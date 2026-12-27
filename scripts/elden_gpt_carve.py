@@ -543,7 +543,10 @@ def render_qdl_xmls(layout: dict, signed_boot_filename: str = "boot-elden-esp-si
     gpt_xml = (
         '<?xml version="1.0" ?>\n'
         "<!-- LUN0 GPT metadata update ONLY (LBA 0..5 primary + 5-sector backup GPT).\n"
-        "     Contains ZERO writes to protected Lenovo partitions sda1..sda15 (LBA 6..5,972,391). -->\n"
+        "     Contains ZERO writes to protected Lenovo partitions sda1..sda15 (LBA 6..5,972,391).\n"
+        "     Pitfall #78: Flash in ONE qdl session with flash_stage2b_full.xml\n"
+        "     (`qdl -s ufs <prog> flash_gpt0_macos.xml flash_stage2b_full.xml`), or pass `-R` (--skip-reset)\n"
+        "     when flashing GPT alone so qdl does not reset the tablet out of 9008 mid-install! -->\n"
         "<data>\n"
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="gpt0_macos_primary.bin" label="PrimaryGPT" num_partition_sectors="6" physical_partition_number="0" start_sector="0"/>\n'
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="gpt0_macos_backup.bin" label="BackupGPT" num_partition_sectors="{bak_cnt}" physical_partition_number="0" start_sector="{bak_start}"/>\n'
@@ -553,7 +556,8 @@ def render_qdl_xmls(layout: dict, signed_boot_filename: str = "boot-elden-esp-si
     stage2b_xml = (
         '<?xml version="1.0" ?>\n'
         f'<!-- Full Stage 2B initial install ({mac["size_gib"]} GiB macOS partition sda19 + 1 GiB ESP + 8 MiB NVRAM + signed {boot_label}).\n'
-        "     Flash flash_gpt0_macos.xml (or qdl write 0/0 gpt0_macos_primary.bin) first; NEVER touches sda1..sda15. -->\n"
+        "     Combine with flash_gpt0_macos.xml in ONE qdl call: `qdl -s ufs <prog> flash_gpt0_macos.xml flash_stage2b_full.xml`\n"
+        "     (or pass `-R` on the GPT step first); NEVER touches sda1..sda15. -->\n"
         "<data>\n"
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="esp.fat" label="macos_esp" num_partition_sectors="{esp["num_sectors"]}" physical_partition_number="0" sparse="false" start_sector="{esp["start_sector"]}"/>\n'
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="macos_nvram.img" label="macos_nvram" num_partition_sectors="{nvr["num_sectors"]}" physical_partition_number="0" sparse="false" start_sector="{nvr["start_sector"]}"/>\n'
@@ -690,6 +694,8 @@ def main() -> int:
         f"--disk-size-mib {lay['macos']['disk_size_mib']}, reserving {lay['macos']['store_overhead_sectors']} store blocks)"
     )
     print(f"  Outputs written to: {out}")
+    print("  Recommended single-session 9008 flash (Pitfall #78 — avoids mid-flash qdl auto-reset):")
+    print(f"    cd {out} && qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_macos.xml flash_stage2b_full.xml")
     return 0
 
 

@@ -221,15 +221,14 @@ def render_deployment_runbook(
         "# 1. Run offline multi-OS safety doctor (must report 0 errors):",
         "python3 scripts/elden_multiboot.py doctor --bundle <THIS_BUNDLE_DIR>",
         "",
-        "# 2. Confirm battery >= 50% and run qdl dry-run (-n) on both XMLs:",
-        "qdl -n -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml",
-        "qdl -n -s ufs <prog_firehose_ddr.elf> flash_multiboot_esp_boot.xml",
+        "# 2. Confirm battery >= 50%, direct USB (no hub), and run qdl dry-run (-n) on combined XMLs:",
+        "qdl -n -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_multiboot_esp_boot.xml",
         "```",
         "",
         "## 3. Staged Flash Order",
         "",
         "1. Keep two verified copies of your original stock backups (`gpt_main0.bin`, `gpt_backup0.bin`, stock `boot_a.img`).",
-        "2. Flash LUN0 GPT metadata ONLY (`LBA 0..5` + backup GPT): `qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml`.",
+        "2. Flash LUN0 GPT metadata (`LBA 0..5` + backup GPT) **in the same qdl session** as the ESP/boot XML (or pass `-R` / `--skip-reset` on the GPT step so `qdl` never resets the tablet out of 9008 mid-flash, Pitfall #78): `qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_multiboot_esp_boot.xml` (or `flash_stage2b_multiboot.xml` for full macOS install; if flashing GPT alone first, use `qdl -R -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml`).",
     ])
     if "android" in layout["systems"]:
         lines.append(

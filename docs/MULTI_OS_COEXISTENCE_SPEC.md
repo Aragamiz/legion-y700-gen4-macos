@@ -140,8 +140,8 @@ What `stage` produces inside `/tmp/elden-tripleboot/`:
 python3 scripts/elden_multiboot.py doctor --bundle /tmp/elden-tripleboot
 python3 scripts/elden_multiboot.py inspect-boot /tmp/elden-tripleboot/boot-elden-multiboot-signed.img
 cd /tmp/elden-tripleboot
-qdl -n -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml
-qdl -n -s ufs <prog_firehose_ddr.elf> flash_multiboot_esp_boot.xml
+qdl -n -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_multiboot_esp_boot.xml
+# Always flash GPT + payload in ONE qdl session (or pass -R on GPT first) so qdl never auto-resets out of 9008 mid-flash (Pitfall #78).
 ```
 
 ### Step 4 — Linux Partition & Boot-Guard Setup (When `linux` Is Selected)

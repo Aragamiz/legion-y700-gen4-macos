@@ -1071,6 +1071,41 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "一加"):
                 ENG.resolve_tb322fc_firmware(fw_dir, up_dir, dl_dir, cfg)
 
+    def test_pitfall78_on_device_engine_holds_session_during_install(self) -> None:
+        """Pitfall #78: installer_session_hold() must create /run/installer-hold, heartbeat
+        /run/installer-active during long downloads/writes, and clean up on both success and failure."""
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hold_p = root / "installer-hold"
+            active_p = root / "installer-active"
+
+            # 1. Normal completion: hold file exists inside context, active timestamp is written, cleaned up on exit
+            with ENG.installer_session_hold(hold_p, active_p, heartbeat_interval_s=0.05):
+                self.assertTrue(hold_p.is_file())
+                self.assertTrue(active_p.is_file())
+                t0 = active_p.stat().st_mtime_ns
+                time.sleep(0.12)
+                self.assertGreaterEqual(active_p.stat().st_mtime_ns, t0)
+                self.assertTrue(hold_p.is_file())
+            self.assertFalse(hold_p.exists())
+            self.assertTrue(active_p.is_file())
+
+            # 2. Exception inside install: hold file MUST still be cleaned up so idle guard recovers
+            with self.assertRaisesRegex(RuntimeError, "simulated-mid-flash-error"):
+                with ENG.installer_session_hold(hold_p, active_p, heartbeat_interval_s=0.05):
+                    self.assertTrue(hold_p.is_file())
+                    raise RuntimeError("simulated-mid-flash-error")
+            self.assertFalse(hold_p.exists())
+
+            # 3. Pre-existing external hold file MUST NOT be deleted when context exits
+            hold_p.write_text("external\n", encoding="ascii")
+            with ENG.installer_session_hold(hold_p, active_p, heartbeat_interval_s=0.05):
+                self.assertTrue(hold_p.is_file())
+            self.assertTrue(hold_p.is_file())
+            self.assertEqual(hold_p.read_text(encoding="ascii"), "external\n")
+
 
 if __name__ == "__main__":
     unittest.main()

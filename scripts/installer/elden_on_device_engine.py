@@ -34,7 +34,7 @@ Linux RAM installer (`7.4.0-rc6-elden-inst` with `apfs.ko`, `mkapfs`, `apfsck`, 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import importlib.util
@@ -48,6 +48,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -64,6 +66,8 @@ SCAN_REL = Path("EFI/DARWIN/scan")
 BACKUP_REL = Path("EFI/elden-installer/backup")
 DEFAULT_AOSP_TESTKEY = Path("/opt/erhai/keys/aosp_testkey_rsa4096.pem")
 DEFAULT_ABL_CMDLINE = Path("/run/erhai/abl-cmdline")
+DEFAULT_INSTALLER_HOLD = Path("/run/installer-hold")
+DEFAULT_INSTALLER_ACTIVE = Path("/run/installer-active")
 DEFAULT_UPSTREAM_ADRENO_RAW = (
     "https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.17.0/firmware/vendor/erhai/Adreno830"
 )
@@ -337,6 +341,63 @@ def userdata_gib_for_layout(layout_id: str, disk_gb: int) -> int:
     return max(32, usable - mac_gib - 2)
 
 
+def _touch_installer_active(active_path: Path) -> None:
+    """Refresh /run/installer-active with monotonic uptime seconds for /init SESSION_SECONDS guard."""
+    if not active_path.parent.is_dir():
+        return
+    try:
+        uptime_p = Path("/proc/uptime")
+        if uptime_p.is_file():
+            secs = uptime_p.read_text(encoding="ascii").split()[0].split(".")[0]
+        else:
+            secs = str(int(time.monotonic()))
+        active_path.write_text(f"{secs}\n", encoding="ascii")
+    except OSError:
+        pass
+
+
+@contextmanager
+def installer_session_hold(
+    hold_path: Path = DEFAULT_INSTALLER_HOLD,
+    active_path: Path = DEFAULT_INSTALLER_ACTIVE,
+    *,
+    heartbeat_interval_s: float = 30.0,
+):
+    """Hold /run/installer-hold and periodically touch /run/installer-active during active installs.
+
+    Prevents /init's SESSION_SECONDS (default 1800 s) idle timeout watchdog from issuing a mid-flash
+    `sync; reboot -f` while downloading/decrypting the ~15 GiB Apple OS payload over slow Wi-Fi (Pitfall #78).
+    """
+    created_hold = False
+    if hold_path.parent.is_dir() and not hold_path.exists():
+        try:
+            hold_path.write_text(f"{os.getpid()}\n", encoding="ascii")
+            created_hold = True
+        except OSError:
+            created_hold = False
+    _touch_installer_active(active_path)
+
+    stop_ev = threading.Event()
+
+    def _heartbeat() -> None:
+        while not stop_ev.wait(max(0.05, heartbeat_interval_s)):
+            _touch_installer_active(active_path)
+
+    hb = threading.Thread(target=_heartbeat, daemon=True)
+    hb.start()
+    try:
+        yield hold_path
+    finally:
+        stop_ev.set()
+        hb.join(timeout=2.0)
+        _touch_installer_active(active_path)
+        if created_hold:
+            try:
+                hold_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 @dataclass
 class EngineConfig:
     mode: str = "update"  # "update" | "reinstall-macos" | "install"
@@ -369,6 +430,8 @@ class EngineConfig:
     programs_dir: Path = Path("/opt/erhai/bin")
     apfs_ko: Path = Path("/lib/modules/apfs.ko")
     work_root: Path = Path("/run/elden-install-work")
+    installer_hold_path: Path = DEFAULT_INSTALLER_HOLD
+    installer_active_path: Path = DEFAULT_INSTALLER_ACTIVE
 
     def resolved_slot(self) -> str:
         return self.slot if self.slot in ("a", "b") else detect_active_slot(self.cmdline_path)
@@ -833,7 +896,11 @@ def run_on_device_install(
     for d in (downloads_dir, prebuilt_dir, ram_backup_dir):
         d.mkdir(parents=True, exist_ok=True)
 
+    hold_stack = ExitStack()
     try:
+        hold_stack.enter_context(
+            installer_session_hold(cfg.installer_hold_path, cfg.installer_active_path)
+        )
         # ---- STAGE 1: CHECK ----
         emit(steps_map["check"], 5, 300 if cfg.mode != "update" else 120)
         pwr = ti.read_linux_power_status(cfg.power_sysfs)
@@ -1039,7 +1106,8 @@ def run_on_device_install(
             "carve_layout": carve_layout,
         }
     finally:
-        # Always re-lock LUN0 read-only on exit (success or error)
+        # Always release session hold & re-lock LUN0 read-only on exit (success or error)
+        hold_stack.close()
         ops.set_lun0_ro(True)
 
 

@@ -370,6 +370,33 @@ class TestFirstInstallTools(unittest.TestCase):
             self.assertNotEqual(r_corrupt.returncode, 0)
             self.assertIn("payload_hash_mismatch", r_corrupt.stderr)
 
+    def test_pitfall78_docs_and_xml_prevent_mid_flash_qdl_reset(self) -> None:
+        """Pitfall #78: FIRST_INSTALL, multiboot runbook, and carved XMLs must combine GPT + Stage 2B
+        into one qdl session (or pass -R/--skip-reset) and document rapid-bootloop 9008 rescue."""
+        first_install = (REPO_ROOT / "docs/FIRST_INSTALL.md").read_text(encoding="utf-8")
+        self.assertIn("flash_gpt0_macos.xml flash_stage2b_full.xml", first_install)
+        self.assertIn("-R", first_install)
+        # Ensure we no longer instruct two consecutive non-(-R) live qdl calls
+        self.assertNotIn(
+            "qdl -s ufs <你的prog_firehose_ddr.elf> flash_gpt0_macos.xml\n   qdl -s ufs <你的prog_firehose_ddr.elf> flash_stage2b_full.xml",
+            first_install,
+        )
+
+        troubleshooting = (REPO_ROOT / "docs/TROUBLESHOOTING.md").read_text(encoding="utf-8")
+        self.assertIn("快速无限重启", troubleshooting)
+        self.assertIn("拔掉双口全部 USB 线", troubleshooting)
+        self.assertIn("长边 USB-C 口", troubleshooting)
+
+        esp_packager = (REPO_ROOT / "scripts/multiboot/esp_packager.py").read_text(encoding="utf-8")
+        self.assertIn("flash_gpt0_multiboot.xml flash_multiboot_esp_boot.xml", esp_packager)
+        self.assertIn("qdl -R -s ufs", esp_packager)
+
+        stock_512 = _make_synthetic_stock_lun0_gpt(123_871_226)
+        res_512 = gpt_mod.carve_lun0_gpt(stock_512, board_toml=BOARD_TOML, userdata_gib=1)
+        xmls = gpt_mod.render_qdl_xmls(res_512["layout"])
+        self.assertIn("flash_gpt0_macos.xml flash_stage2b_full.xml", xmls["flash_gpt0_macos.xml"])
+        self.assertIn("flash_gpt0_macos.xml flash_stage2b_full.xml", xmls["flash_stage2b_full.xml"])
+
 
 if __name__ == "__main__":
     unittest.main()

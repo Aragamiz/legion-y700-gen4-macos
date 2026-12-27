@@ -254,21 +254,26 @@ python3 scripts/verify_release.py \
 
 ## 6. 分步安全刷写（先 Stage 2A 验证引导，再 Stage 2B 写盘）
 
-1. **所有 XML 先跑 `qdl -n` 空跑（Dry-Run）**，确认零报错且电量 ≥ 50%：
+1. **所有 XML 先跑 `qdl -n` 空跑（Dry-Run）**，确认零报错、**直连电脑主板原生 USB 口（禁用 USB Hub/扩展坞）**且电量 **≥ 50%**（`disk.sparse` 写入约 20 分钟，9008 下无 PD 快充，低电量易中途欠压重启）：
    ```bash
    cd /tmp/elden-stage2b
-   qdl -n -s ufs <你的prog_firehose_ddr.elf> flash_gpt0_macos.xml
-   qdl -n -s ufs <你的prog_firehose_ddr.elf> flash_stage2b_full.xml
+   qdl -n -s ufs <你的prog_firehose_ddr.elf> flash_gpt0_macos.xml flash_stage2b_full.xml
    ```
-2. **（推荐）Stage 2A 无损探路**：先**只写 `boot_a`**（不改 LUN0，务必确认 `boot-elden-esp-signed.img` 经最新版 `elden-sign-boot.py` 封装为 **GKI v4 `header_version=4`、无内置 DTB**，Pitfall #70）：
+2. **（推荐）Stage 2A 无损探路**：先**只写 `boot_a`**（不改 LUN0，务必确认 `boot-elden-esp-signed.img` 经最新版 `elden-sign-boot.py` 封装为 **GKI v4 `header_version=4`、无内置 DTB**，且来自 `v0.17.0-elden-toolkit5.3+`，避免 Pitfall #70/#71/#77）：
    - 因为 `--esp` 分包结构下 `erhai-esp.fd` 不内嵌 `UniXNU.efi`（`UniXNU.efi` 位于 `macos_esp`），**无 `macos_esp` 时不会进入 UniXNU 图形菜单**；
-   - **Stage 2A 正确成功判据**：开机过绿锁后屏幕进入 UEFI 文本提示 **`No macos_esp partition with the EFI system type`** 并停留约 **30 秒**后冷重启（而不是在 Fastboot 里选 `START` 后立刻秒退回 Fastboot）。看到该 UEFI 文本即证明 `ABL → AVB → shim → UEFI FD` 链路 100% 打通，随后关机重进 9008。
-3. **Stage 2B 正式写入 LUN0 GPT（仅 `LBA 0..5` + 备 GPT）与 macOS 四件套**：
+   - **Stage 2A 正确成功判据**：开机过绿锁后屏幕进入 UEFI 文本提示 **`No macos_esp partition with the EFI system type`** 并停留约 **30 秒**后冷重启（而不是在 Fastboot 里选 `START` 后立刻秒退回 Fastboot，也不是黑屏秒重启）。看到该 UEFI 文本即证明 `ABL → AVB → shim → UEFI FD` 链路 100% 打通，随后关机重进 9008。
+3. **Stage 2B 正式写入 LUN0 GPT（仅 `LBA 0..5` + 备 GPT）与 macOS 四件套（务必同一次 9008 会话连续刷完！）**：
+   > ⚠️ **严禁拆成两条不带 `-R` 的独立 `qdl` 命令执行（Pitfall #78）**：`qdl` 默认每执行完一条命令就会立刻发送 `<power value="reset"/>` 自动重启退出 9008！若先单独刷 `flash_gpt0_macos.xml` 放任重启，平板会带着“已缩容 `userdata` + 未格式化的 `macos_esp`”进入半成品态甚至触发快速重启循环。请使用下方**单条合并命令**一次性刷完（若必须分两次执行，第一步务必加 `-R` / `--skip-reset` 保持留在 9008；使用 QFIL 等图形工具时，请先关闭“刷完自动重启”或在同一次会话内连续勾选两个 XML）：
    ```bash
    cd /tmp/elden-stage2b
-   qdl -s ufs <你的prog_firehose_ddr.elf> flash_gpt0_macos.xml
-   qdl -s ufs <你的prog_firehose_ddr.elf> flash_stage2b_full.xml
+   # 推荐：同一条 qdl 命令连续写入 GPT + Stage 2B 四件套，全部写完后再统一复位重启
+   qdl -s ufs <你的prog_firehose_ddr.elf> flash_gpt0_macos.xml flash_stage2b_full.xml
+
+   # 若确需分两条命令执行，第一条 MUST 加 -R (--skip-reset) 防止中途重启退出 9008：
+   # qdl -R -s ufs <你的prog_firehose_ddr.elf> flash_gpt0_macos.xml
+   # qdl -s ufs <你的prog_firehose_ddr.elf> flash_stage2b_full.xml
    ```
+   > 如刷机中途不幸断连并出现快速无限重启 / 长按无法关机，请立刻查看 [`docs/TROUBLESHOOTING.md#recovery`](TROUBLESHOOTING.md#recovery) 的 **9008 强行截断脱困步骤**。
 4. **首次进入 macOS 桌面后安装 6 套配套工具**：
    下载本仓库 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) 最新 `toolkit` 压缩包（含 `EldenStatus`、`EldenKeyboard`、`EldenPowerKeySleep`、`EldenOta`、`EldenHaptics`、`EldenUnlock`），尤其是运行：
    ```bash

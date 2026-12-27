@@ -436,6 +436,8 @@ class EldenSetupServer:
                 "step": last_step[0],
                 "detail": " ".join(str(exc).split())[:300],
             })
+        finally:
+            self.mark()
 
     def handle(self, action: dict) -> None:
         self.mark()

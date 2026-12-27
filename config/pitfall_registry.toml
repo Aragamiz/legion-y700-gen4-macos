@@ -1019,3 +1019,18 @@ guards = [
   "verify_release.py::check_boot_a_avb",
   "test_prebuilt_and_macos_assembly.py::test_pitfall77_rejects_truncated_fd_bytes_esp_shim_and_boot_a",
 ]
+
+[[pitfalls]]
+id = 78
+workspace_ids = [80]
+severity = "P0"
+subsystem = "mid_flash_reset_qdl_and_installer_hold"
+summary = "Two mid-flash auto-reset traps that strand TB322FC in rapid boot loops where long-press power-off appears ineffective while USB VBUS is attached: (1) qdl sends Firehose <power value='reset'/> by default after every invocation; splitting flash_gpt0_macos.xml and flash_stage2b_full.xml (or multiboot GPT + payload XMLs) into two separate qdl calls without -R/--skip-reset reboots out of 9008 immediately after carving LUN0 GPT before esp.fat/disk.sparse are written, leaving truncated userdata + unformatted EFI partition; (2) Plan B on-device installer /init enforces SESSION_SECONDS=1800 idle reboot -f unless /run/installer-hold exists, which previously was never created during 15 GiB Apple OS download/decrypt. Fix: combine GPT + Stage 2B XMLs into one qdl invocation (or require -R on step 1) across docs/FIRST_INSTALL.md, scripts/elden_gpt_carve.py, scripts/multiboot/esp_packager.py, and docs/MULTI_OS_COEXISTENCE_SPEC.md; document rapid-bootloop 9008 rescue (unplug both USB-C ports, S2 hard-reset blackout cutover to Vol+-only on long-edge native USB) in docs/TROUBLESHOOTING.md; and hold /run/installer-hold + heartbeat /run/installer-active via installer_session_hold() inside elden_on_device_engine.py::run_on_device_install()."
+enforcement = "automated_guard"
+guards = [
+  "docs/FIRST_INSTALL.md::token:flash_gpt0_macos.xml flash_stage2b_full.xml",
+  "docs/TROUBLESHOOTING.md::token:快速无限重启",
+  "scripts/installer/elden_on_device_engine.py::installer_session_hold",
+  "test_first_install_tools.py::test_pitfall78_docs_and_xml_prevent_mid_flash_qdl_reset",
+  "test_on_device_installer.py::test_pitfall78_on_device_engine_holds_session_during_install",
+]
