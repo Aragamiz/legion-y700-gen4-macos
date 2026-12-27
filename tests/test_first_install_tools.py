@@ -177,6 +177,15 @@ class TestFirstInstallTools(unittest.TestCase):
         self.assertEqual(lay256["macos"]["start_sector"], 6_498_728)
         self.assertEqual(lay256["macos"]["num_sectors"], 54_892_115)
 
+        # 2b. 1 TB SKU (synthetic ~1 TB UFS LUN0 -> sku_guess == "1TB", sda1..sda15 untouched)
+        stock_1tb = _make_synthetic_stock_lun0_gpt(247_742_458)
+        res_1tb = gpt_mod.carve_lun0_gpt(stock_1tb, board_toml=BOARD_TOML, userdata_gib=1)
+        lay1tb = res_1tb["layout"]
+        self.assertEqual(lay1tb["sku_guess"], "1TB")
+        self.assertEqual(lay1tb["macos"]["start_sector"], 6_498_728)
+        self.assertEqual(lay1tb["macos"]["num_sectors"], 247_742_458 - 6_498_728 + 1)
+        self.assertGreater(lay1tb["macos"]["size_gib"], 900.0)
+
         # 3. Tampering with sda1..sda15 in input GPT MUST raise ValueError immediately
         tampered = bytearray(stock_512)
         # Corrupt sda1 last_lba at entry 0 offset 40..48 and fix CRCs so only redline check catches it

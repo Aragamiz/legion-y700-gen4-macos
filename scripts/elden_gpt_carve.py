@@ -225,7 +225,12 @@ def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOM
 
     total_sectors = backup_lba + 1
     approx_gb = round((total_sectors * SECTOR_SIZE) / 1_000_000_000)
-    sku = "512GB" if total_sectors > 90_000_000 else "256GB"
+    if total_sectors > 180_000_000:
+        sku = "1TB"
+    elif total_sectors > 90_000_000:
+        sku = "512GB"
+    else:
+        sku = "256GB"
     return {
         "sku_guess": sku,
         "approx_decimal_gb": approx_gb,
@@ -590,7 +595,7 @@ def main() -> int:
         "--userdata-gib",
         type=int,
         default=1,
-        help="Shrunk Android sda16 userdata size in GiB (default: 1 GiB pure-macOS layout -> 447.74 GiB on 512GB / 209.40 GiB on 256GB)",
+        help="Shrunk Android sda16 userdata size in GiB (default: 1 GiB pure-macOS layout -> ~920 GiB on 1TB / 447.74 GiB on 512GB / 209.40 GiB on 256GB)",
     )
     ap.add_argument(
         "--macos-esp-start-lba",

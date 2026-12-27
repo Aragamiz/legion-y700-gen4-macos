@@ -228,7 +228,12 @@ def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOM
         raise ValueError(f"Unexpected backup_lba={backup_lba} vs last_usable={last_usable}")
 
     total_sectors = backup_lba + 1
-    sku = "512GB" if total_sectors > 90_000_000 else "256GB"
+    if total_sectors > 180_000_000:
+        sku = "1TB"
+    elif total_sectors > 90_000_000:
+        sku = "512GB"
+    else:
+        sku = "256GB"
     usable_after_protected_gib = ((last_usable - USERDATA_FIRST_LBA + 1) * SECTOR_SIZE) / GIB
 
     return {
@@ -291,11 +296,11 @@ def _resolve_sizes(
     sizing: MultiBootSizing,
 ) -> dict[str, int]:
     """Compute GiB allocations for each non-growing OS and validate capacity fits."""
-    is_512 = sku == "512GB"
+    is_large_sku = sku in ("512GB", "1TB")
 
     def default_gib(sid: str) -> int:
         t = OS_CATALOG[sid]
-        return t.recommended_gib_512 if is_512 else t.recommended_gib_256
+        return t.recommended_gib_512 if is_large_sku else t.recommended_gib_256
 
     # Determine which partition absorbs remaining capacity
     grow = sizing.grow_target.strip().lower()

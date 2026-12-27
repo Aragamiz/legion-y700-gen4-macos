@@ -40,9 +40,10 @@
 - `[BANNED] ... matches BANNED OnePlus Pad 2 Pro (erhai) ...`
 
 ### 原因与处理
-1. **Wi-Fi 6 个文件 `[MISSING]`**：`amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg` 位于平板 **`modem_a` 分区**（`/image/peach/`），不在 `vendor_a`。GPU / 触控 / VPU / 功放 ACF 在 `vendor_a:/firmware/`。
-2. **不同 ZUXOS 版本 `.mbn` 哈希提示**：不同底包（如 `.063` / `.073` / `.096` / `.096_ST_260201` / `.259` / 未来新 OTA）的高通 PIL 签名段不同，且运行时 `.mbn` 必须与平板当前槽位的 XBL/TZ 匹配。`v0.17.0` 起驱动与脚本已默认启用**三层联想 PIL ELF 证书链校验**：先拦截所有一加固件，再匹配已登记白名单，对未登记的联想新批次只要是合法 32-bit LE ELF 且带有 `Elden Attestation CA1` + `Elden Root CA1` 联想签名链即可直接放行并交由硬件 QTEE 验签（无需等登记哈希）；若需严格仅放行已登记批次可手动传 `--strict-pins` / `--strict-firmware-pins`。
-3. **`[BANNED]` 命中一加固件**：严禁混用一加 Pad 2 Pro（`erhai`）固件，请从本机 TB322FC 分区重新提取。
+1. **Wi-Fi 6 个文件 `[MISSING]`**：`amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg` 位于平板 **`modem_a` 分区**（`/image/peach/`），不在 `vendor_a`。注意 `modem_a` 是 **4096 B 扇区的 FAT16 镜像**（带 VFAT 长文件名，8.3 短名为随机哈希），请用 Linux `mount -t vfat -o ro`、`mtools`（`mdir -i modem_a.img ::/image/peach/`）或新版 `7zz` 提取；GPU / 触控 / VPU / 功放 ACF 在 `vendor_a:/firmware/`。
+2. **仅 `vpu35_4v.mbn` / `novatek_ts_csot_3k_fw.bin` 失配（`zap`/`gmu`/`acf` 却命中）**：TB322FC 的 `vendor_a` 为带 `lz4_0padding` 的 **EROFS**，`vpu35_4v.mbn`（2,392,776 B）与 `novatek_ts_csot_3k_fw.bin`（253,952 B）包含 > 16 KiB 大压缩簇。**切勿使用 `7z` 或非标准 EROFS 解包器解包 `vendor_a`**（易静默损坏大文件）；请使用 Linux `mount -t erofs -o ro` 或 `erofs-utils`（`fsck.erofs --extract=...` / `dump.erofs --cat`）提取并核对字节数。
+3. **不同 ZUXOS 版本 `.mbn` 哈希提示**：不同底包（如 `.063` / `.073` / `.096` / `.096_ST_260201` / `.259` / 未来新 OTA）的高通 PIL 签名段不同，且运行时 `.mbn` 必须与平板当前槽位的 XBL/TZ 匹配。`v0.17.0` 起驱动与脚本已默认启用**三层联想 PIL ELF 证书链校验**：先拦截所有一加固件，再匹配已登记白名单，对未登记的联想新批次只要是合法 32-bit LE ELF 且带有 `Elden Attestation CA1` + `Elden Root CA1` 联想签名链即可直接放行并交由硬件 QTEE 验签（无需等登记哈希）；若需严格仅放行已登记批次可手动传 `--strict-pins` / `--strict-firmware-pins`。
+4. **`[BANNED]` 命中一加固件**：严禁混用一加 Pad 2 Pro（`erhai`）固件，请从本机 TB322FC 分区重新提取。
 
 ---
 
@@ -65,6 +66,7 @@
    ```
    - 512GB（`lastUsable = 123,871,226`）自动生成 `sda19 macos = 6498728+117372499`（**447.74 GiB**）；
    - 256GB（`lastUsable = 61,390,842`）自动生成 `sda19 macos = 6498728+54892115`（**209.40 GiB**）；
+   - 1TB 机型动态切分至盘尾 `lastUsable` 并识别为 `1TB`（切分前建议先跑 `--inspect-only` 确认 `sda1..sda15` 保护边界一致）；
    - 输出的主 GPT 严格只有 24,576 B（`LBA 0..5`），配套 XML 自动带齐 `file_sector_offset="0"`。
 
 ---

@@ -158,7 +158,7 @@ class TestOsCatalogAndTiers(unittest.TestCase):
 
 class TestMultiBootGptPlanner(unittest.TestCase):
     def test_triple_boot_512gb_and_256gb_carve_redlines(self):
-        for sectors, expected_sku in ((123_871_232, "512GB"), (61_400_000, "256GB")):
+        for sectors, expected_sku in ((247_742_464, "1TB"), (123_871_232, "512GB"), (61_400_000, "256GB")):
             stock = make_synthetic_stock_lun0_gpt(total_sectors=sectors)
             res = carve_multiboot_gpt(
                 stock,
