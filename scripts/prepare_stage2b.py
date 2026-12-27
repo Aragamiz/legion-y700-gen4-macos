@@ -404,6 +404,18 @@ def _format_fat32_image(esp_path: Path, esp_mib: int) -> None:
         )
 
 
+def _load_sensor_pack_mod():
+    import importlib.util
+
+    path = _SCRIPT_DIR / "elden_sensor_pack.py"
+    spec = importlib.util.spec_from_file_location("elden_sensor_pack", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def build_esp_fat(
     esp_path: Path,
     *,
@@ -418,6 +430,12 @@ def build_esp_fat(
     mcopy = shutil.which("mcopy")
     if not mmd or not mcopy:
         raise RuntimeError("Missing 'mmd'/'mcopy' from mtools (install via 'apt install mtools' or 'brew install mtools')")
+
+    if sensors_pack is not None:
+        sp_mod = _load_sensor_pack_mod()
+        sp_info = sp_mod.inspect_sensor_pack(sensors_pack)
+        if not sp_info["ok"]:
+            raise ValueError(f"Invalid erhai-sensors.pack ({sensors_pack}): " + "; ".join(sp_info["errors"]))
 
     _format_fat32_image(esp_path, esp_mib)
     for d in ("::/EFI", "::/EFI/BOOT", "::/EFI/UNIXNU", "::/EFI/DARWIN"):
@@ -463,7 +481,9 @@ def main() -> int:
     ap.add_argument("--unlocked-bl", action="store_true", help="Route 2 unlocked bootloader: repack raw boot to 96 MiB GKI v4 without AOSP testkey signing")
     ap.add_argument("--allow-unlisted-lenovo-mbn", action="store_true", help="Pass --allow-unlisted-lenovo-mbn to verify_release.py for unlisted TB322FC ZUXOS ZAP/VPU35 batches")
     ap.add_argument("--signed-boot-name", default="boot-elden-esp-signed.img", help="Output filename for 96 MiB boot_a/boot_b image")
-    ap.add_argument("--sensors-pack", type=Path, default=None, help="Optional erhai-sensors.pack for ::/EFI/DARWIN/")
+    ap.add_argument("--sensors-pack", type=Path, default=None, help="Path to TB322FC erhai-sensors.pack for ::/EFI/DARWIN/ (required for auto-rotation & ALS)")
+    ap.add_argument("--vendor-dir", type=Path, default=None, help="Optional extracted TB322FC vendor_a root (or vendor_a/etc/sensors) to build erhai-sensors.pack on the fly")
+    ap.add_argument("--persist-dir", type=Path, default=None, help="Optional extracted TB322FC persist (sda6) root for factory IMU calibration (used with --vendor-dir)")
     ap.add_argument("--esp-mib", type=int, default=1024, help="esp.fat size in MiB (default: 1024)")
     ap.add_argument("--nvram-mib", type=int, default=8, help="macos_nvram.img size in MiB (default: 8)")
     ap.add_argument("--skip-gate", action="store_true", help="Skip verify_release.py gate (for synthetic unit tests only)")
@@ -476,6 +496,55 @@ def main() -> int:
     work = args.work_dir.resolve()
     work.mkdir(parents=True, exist_ok=True)
 
+    sp_mod = _load_sensor_pack_mod()
+    resolved_sensors_pack: Path | None = None
+    if args.sensors_pack is not None:
+        if not args.sensors_pack.is_file():
+            sys.exit(f"ERROR: --sensors-pack not found: {args.sensors_pack}")
+        sp_info = sp_mod.inspect_sensor_pack(args.sensors_pack)
+        if not sp_info["ok"]:
+            sys.exit("ERROR: Invalid --sensors-pack: " + "; ".join(sp_info["errors"]))
+        resolved_sensors_pack = args.sensors_pack.resolve()
+        print(
+            f"[sensors] Using erhai-sensors.pack: {resolved_sensors_pack} "
+            f"({sp_info['size_bytes']:,} B, {sp_info['file_count']} files, registry={sp_info['registry_file_count']})"
+        )
+    elif args.vendor_dir is not None:
+        built_pack = work / "erhai-sensors.pack"
+        sp_info = sp_mod.build_elden_sensor_pack(
+            vendor_sensors_root=args.vendor_dir,
+            out_path=built_pack,
+            persist_root=args.persist_dir,
+        )
+        resolved_sensors_pack = built_pack
+        print(
+            f"[sensors] Built erhai-sensors.pack: {built_pack} "
+            f"({sp_info['size_bytes']:,} B, {sp_info['file_count']} files, registry={sp_info['registry_file_count']})"
+        )
+    else:
+        sibling_pack = args.boot_bin.resolve().parent / "erhai-sensors.pack"
+        if sibling_pack.is_file():
+            sp_info = sp_mod.inspect_sensor_pack(sibling_pack)
+            if sp_info["ok"]:
+                resolved_sensors_pack = sibling_pack
+                print(
+                    f"[sensors] Auto-detected sibling erhai-sensors.pack: {sibling_pack} "
+                    f"({sp_info['size_bytes']:,} B, {sp_info['file_count']} files, registry={sp_info['registry_file_count']})"
+                )
+            else:
+                print(
+                    f"[WARN] Ignoring invalid sibling {sibling_pack}: " + "; ".join(sp_info["errors"]),
+                    file=sys.stderr,
+                )
+
+    if resolved_sensors_pack is None:
+        print(
+            "[WARN] Pitfall #82: No erhai-sensors.pack staged into ::/EFI/DARWIN/erhai-sensors.pack!\n"
+            "       On fresh installs, auto-rotation (sm8750-rotated) and ALS auto-brightness WILL NOT WORK without it.\n"
+            "       Pass --sensors-pack <path> or --vendor-dir <vendor_a_dir> [--persist-dir <persist_dir>].",
+            file=sys.stderr,
+        )
+
     esp_path = work / "esp.fat"
     nvram_path = work / "macos_nvram.img"
     id_path = work / "IDENTITY.BIN"
@@ -486,7 +555,7 @@ def main() -> int:
         boot_bin=args.boot_bin,
         unixnu_efi=args.unixnu_efi,
         identity_file=id_path,
-        sensors_pack=args.sensors_pack,
+        sensors_pack=resolved_sensors_pack,
         esp_mib=args.esp_mib,
     )
     with nvram_path.open("wb") as nf:
@@ -587,6 +656,8 @@ def main() -> int:
             "--esp-fat",
             str(esp_path),
         ]
+        if resolved_sensors_pack:
+            gate_cmd.extend(["--sensors-pack", str(resolved_sensors_pack)])
         if args.allow_unlisted_lenovo_mbn:
             gate_cmd.append("--allow-unlisted-lenovo-mbn")
         if signed_boot:

@@ -501,6 +501,114 @@ class TestFirstInstallTools(unittest.TestCase):
         self.assertIn("flash_gpt0_macos.xml flash_stage2b_full.xml", xmls["flash_gpt0_macos.xml"])
         self.assertIn("flash_gpt0_macos.xml flash_stage2b_full.xml", xmls["flash_stage2b_full.xml"])
 
+    def test_pitfall82_elden_sensor_pack_and_stage2b_wiring(self) -> None:
+        """Pitfall #82: elden_sensor_pack builds & validates Lenovo json.lst SSCPACK1 packs,
+        rejects corrupt/OnePlus/in-repo packs, and wires cleanly into Plan A & Stage 2B."""
+        sp_mod = _load_script_mod("elden_sensor_pack", "scripts/elden_sensor_pack.py")
+        asm_mod = _load_script_mod("elden_assemble_macos", "scripts/elden-assemble-macos.py")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vendor = root / "vendor_a"
+            (vendor / "etc/sensors/config").mkdir(parents=True)
+            (vendor / "etc/sensors/sns_reg_config").write_text("version=1\nfile=input=json.lst\n", encoding="utf-8")
+            (vendor / "etc/sensors/config/json.lst").write_text("pakala_icm4x6xa_0.json\n", encoding="utf-8")
+            (vendor / "etc/sensors/config/pakala_icm4x6xa_0.json").write_text('{"config":{}}\n', encoding="utf-8")
+
+            persist = root / "persist"
+            (persist / "sensors/registry/registry").mkdir(parents=True)
+            (persist / "sensors/registry/parsed_file_list.csv").write_text("pakala_icm4x6xa_0.json\n", encoding="utf-8")
+            (persist / "sensors/registry/registry/pakala_icm4x6xa_0.json.icm4x6xa_0").write_text('{"bias":[0,0,0]}\n', encoding="utf-8")
+
+            # 1. Build with vendor_a only (no persist -> stock defaults allowed, 6 TB322FC soc0 defaults)
+            pack_nopersist = root / "out-nopersist.pack"
+            s1 = sp_mod.build_elden_sensor_pack(vendor_sensors_root=vendor, out_path=pack_nopersist)
+            self.assertTrue(s1["ok"])
+            self.assertTrue(s1["has_reg_config"])
+            self.assertTrue(s1["has_json_lst"])
+            self.assertFalse(s1["has_registry"])
+            self.assertEqual(s1["soc0_count"], 6)
+            self.assertEqual(s1["soc0_source"], "default_tb322fc")
+            vr_errs1, vr_meta1 = vr_mod.check_sensor_pack(pack_nopersist)
+            self.assertEqual(vr_errs1, [])
+            self.assertTrue(vr_meta1["passed"])
+
+            # 2. Build with vendor_a + persist (includes factory IMU calibration registry)
+            pack_full = root / "out-full.pack"
+            s2 = sp_mod.build_elden_sensor_pack(vendor_sensors_root=vendor, persist_root=persist, out_path=pack_full)
+            self.assertTrue(s2["ok"])
+            self.assertTrue(s2["has_registry"])
+            self.assertEqual(s2["registry_file_count"], 1)
+            vr_errs2, vr_meta2 = vr_mod.check_sensor_pack(pack_full)
+            self.assertEqual(vr_errs2, [])
+            self.assertEqual(vr_meta2["registry_file_count"], 1)
+
+            # 3. Counterexample A: corrupted checksum must fail BOTH inspect_sensor_pack & verify_release
+            bad_pack = root / "corrupt.pack"
+            bad_raw = bytearray(pack_full.read_bytes())
+            bad_raw[24] ^= 0xFF
+            bad_pack.write_bytes(bad_raw)
+            self.assertFalse(sp_mod.inspect_sensor_pack(bad_pack)["ok"])
+            bad_vr_errs, _ = vr_mod.check_sensor_pack(bad_pack)
+            self.assertTrue(any("checksum" in e.lower() for e in bad_vr_errs), msg=bad_vr_errs)
+
+            # 4. Counterexample B: OnePlus /odm/etc/sensor/config/json_list without Lenovo json.lst MUST fail
+            oplus_blob = sp_mod.pack_sscpack1({
+                "/vendor/etc/sensors/sns_reg_config": b"version=1\n",
+                "/odm/etc/sensor/config/json_list": b"oplus.json\n",
+                "/sys/devices/soc0/soc_id": b"639\n",
+            })
+            oplus_pack = root / "oplus.pack"
+            oplus_pack.write_bytes(oplus_blob)
+            self.assertFalse(sp_mod.inspect_sensor_pack(oplus_pack)["ok"])
+            oplus_vr_errs, _ = vr_mod.check_sensor_pack(oplus_pack)
+            self.assertTrue(any("OnePlus" in e for e in oplus_vr_errs), msg=oplus_vr_errs)
+
+            # 5. Counterexample C: refusing to write private sensor pack inside git repository
+            with self.assertRaisesRegex(ValueError, "git repository"):
+                sp_mod.build_elden_sensor_pack(
+                    vendor_sensors_root=vendor,
+                    out_path=REPO_ROOT / "erhai-sensors.pack",
+                )
+
+            # 6. Plan A assembly helper auto-builds release/erhai-sensors.pack from --vendor-dir (+ --persist-dir)
+            rel_dir = root / "release"
+            sp_out, sp_info = asm_mod.prepare_sensor_pack_for_release(
+                fw_dir=None,
+                vendor_dir=vendor,
+                persist_dir=persist,
+                sensors_pack=None,
+                release_dir=rel_dir,
+                dry_run=False,
+            )
+            self.assertEqual(sp_out, rel_dir / "erhai-sensors.pack")
+            self.assertTrue(sp_out.is_file())
+            self.assertTrue(sp_info["has_registry"])
+
+            # 7. prepare_stage2b.py rejects invalid --sensors-pack and warns clearly when absent
+            p2b_src = (REPO_ROOT / "scripts/prepare_stage2b.py").read_text(encoding="utf-8")
+            self.assertIn("Pitfall #82", p2b_src)
+            self.assertIn("--vendor-dir", p2b_src)
+            boot_dummy = root / "BOOT.BIN"
+            boot_dummy.write_bytes(b"BOOT")
+            efi_dummy = root / "UniXNU.efi"
+            efi_dummy.write_bytes(b"EFI")
+            r_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts/prepare_stage2b.py"),
+                    "--work-dir", str(root / "w-bad"),
+                    "--boot-bin", str(boot_dummy),
+                    "--unixnu-efi", str(efi_dummy),
+                    "--sensors-pack", str(bad_pack),
+                    "--skip-gate",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn("Invalid --sensors-pack", r_bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
