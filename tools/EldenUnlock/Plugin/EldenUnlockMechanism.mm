@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <string>
+#include <vector>
 
 #include "EldenUnlockCore.h"
 #include "EldenUnlockBridge.h"
@@ -156,14 +157,156 @@ void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli) {
     CFRelease(modes);
 }
 
-NSRect currentMainDisplayFrame(void) {
-    CGDirectDisplayID d = CGMainDisplayID();
+CGDirectDisplayID screenDisplayID(NSScreen *scr) {
+    if (!scr) return kCGNullDirectDisplay;
+    NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+    return [num isKindOfClass:[NSNumber class]] ? static_cast<CGDirectDisplayID>(num.unsignedIntValue) : kCGNullDirectDisplay;
+}
+
+CGDirectDisplayID findBuiltinPanelDisplayID(void) {
+    CGDirectDisplayID ids[16] = {};
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(16, ids, &count) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (CGDisplayIsBuiltin(ids[i])) return ids[i];
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            if (CGDisplayVendorNumber(ids[i]) == kEldenPanelVendorId &&
+                CGDisplayModelNumber(ids[i]) == kEldenPanelModelId) {
+                return ids[i];
+            }
+        }
+    }
+    CGDirectDisplayID mainId = CGMainDisplayID();
+    if (CGDisplayIsBuiltin(mainId) ||
+        (CGDisplayVendorNumber(mainId) == kEldenPanelVendorId &&
+         CGDisplayModelNumber(mainId) == kEldenPanelModelId)) {
+        return mainId;
+    }
+    return kCGNullDirectDisplay;
+}
+
+bool screenNameMatchesElden(NSScreen *scr) {
+    if (!scr) return false;
+    NSString *name = nil;
+    if (@available(macOS 10.15, *)) {
+        name = scr.localizedName;
+    }
+    if (![name isKindOfClass:[NSString class]] || name.length == 0) return false;
+    return ([name rangeOfString:@"Y700" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+           ([name rangeOfString:@"Lenovo" options:NSCaseInsensitiveSearch].location != NSNotFound);
+}
+
+bool isEldenPanelScreen(NSScreen *scr) {
+    if (!scr) return false;
+    CGDirectDisplayID did = screenDisplayID(scr);
+    UnlockDisplayDescriptor d;
+    d.displayId = static_cast<uint32_t>(did);
+    if (did != kCGNullDirectDisplay) {
+        d.isBuiltin = CGDisplayIsBuiltin(did);
+        d.vendorId  = CGDisplayVendorNumber(did);
+        d.modelId   = CGDisplayModelNumber(did);
+    }
+    d.nameMatchesElden = screenNameMatchesElden(scr);
+    if (isEldenPanelDescriptor(d)) return true;
+    // Last-resort off-console Retina geometry match: TB322FC 16:10 panel (1904x3040 / 3040x1904 physical @ 2x)
+    CGFloat sf = scr.backingScaleFactor;
+    if (sf >= 1.9) {
+        long pw = llround(scr.frame.size.width * sf);
+        long ph = llround(scr.frame.size.height * sf);
+        long sMin = (pw < ph) ? pw : ph;
+        long sMax = (pw < ph) ? ph : pw;
+        if (sMin >= 1520 && sMin <= 2544 && sMax >= 2430 && sMax <= 4064) {
+            double ratio = static_cast<double>(sMax) / static_cast<double>(sMin);
+            if (fabs(ratio - (3040.0 / 1904.0)) < 0.03) return true;
+        }
+    }
+    return false;
+}
+
+NSScreen *selectPrimaryUnlockScreen(void) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count == 0) return [NSScreen mainScreen];
+    CGDirectDisplayID mainId = CGMainDisplayID();
+    std::vector<UnlockDisplayDescriptor> descs;
+    descs.reserve(screens.count);
+    for (NSScreen *scr in screens) {
+        CGDirectDisplayID did = screenDisplayID(scr);
+        UnlockDisplayDescriptor d;
+        d.displayId        = static_cast<uint32_t>(did);
+        d.isBuiltin        = (did != kCGNullDirectDisplay) && CGDisplayIsBuiltin(did);
+        d.vendorId         = (did != kCGNullDirectDisplay) ? CGDisplayVendorNumber(did) : 0u;
+        d.modelId          = (did != kCGNullDirectDisplay) ? CGDisplayModelNumber(did) : 0u;
+        d.nameMatchesElden = isEldenPanelScreen(scr);
+        d.isMain           = (did != kCGNullDirectDisplay) && (did == mainId);
+        d.width            = scr.frame.size.width;
+        d.height           = scr.frame.size.height;
+        descs.push_back(d);
+    }
+    int idx = selectUnlockPrimaryDisplayIndex(descs);
+    if (idx >= 0 && static_cast<NSUInteger>(idx) < screens.count) {
+        return screens[static_cast<NSUInteger>(idx)];
+    }
+    return [NSScreen mainScreen] ?: screens.firstObject;
+}
+
+NSRect currentPrimaryUnlockFrame(NSScreen *primaryScreen) {
+    if (primaryScreen && primaryScreen.frame.size.width > 1.0 && primaryScreen.frame.size.height > 1.0) {
+        return primaryScreen.frame;
+    }
+    CGDirectDisplayID d = findBuiltinPanelDisplayID();
+    if (d == kCGNullDirectDisplay) d = CGMainDisplayID();
     CGRect b = CGDisplayBounds(d);
     if (b.size.width > 1.0 && b.size.height > 1.0) {
         return NSMakeRect(b.origin.x, b.origin.y, b.size.width, b.size.height);
     }
-    NSScreen *scr = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
-    return scr ? scr.frame : NSMakeRect(0, 0, 1520, 952);
+    return NSMakeRect(0, 0, 1520, 952);
+}
+
+NSView *createSecondaryShieldView(NSSize size) {
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
+    root.wantsLayer = YES;
+    root.layer.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.05 blue:0.07 alpha:1.0].CGColor;
+    root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    NSView *card = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 132)];
+    card.wantsLayer = YES;
+    card.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.08].CGColor;
+    card.layer.cornerRadius = 22.0;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.18].CGColor;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField *title = [NSTextField labelWithString:@"屏幕已锁定"];
+    title.font = [NSFont systemFontOfSize:20.0 weight:NSFontWeightSemibold];
+    title.textColor = [NSColor colorWithWhite:1.0 alpha:0.94];
+    title.alignment = NSTextAlignmentCenter;
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField *subtitle = [NSTextField labelWithString:@"请在平板主屏输入 PIN / 图案，或直接用键盘输入密码后按回车"];
+    subtitle.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular];
+    subtitle.textColor = [NSColor colorWithWhite:1.0 alpha:0.68];
+    subtitle.alignment = NSTextAlignmentCenter;
+    subtitle.lineBreakMode = NSLineBreakByWordWrapping;
+    subtitle.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [card addSubview:title];
+    [card addSubview:subtitle];
+    [root addSubview:card];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:root.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:440.0],
+        [title.topAnchor constraintEqualToAnchor:card.topAnchor constant:26.0],
+        [title.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24.0],
+        [title.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24.0],
+        [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:10.0],
+        [subtitle.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24.0],
+        [subtitle.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24.0],
+        [subtitle.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-26.0],
+    ]];
+    return root;
 }
 
 } // namespace
@@ -173,6 +316,31 @@ NSRect currentMainDisplayFrame(void) {
 @implementation EldenUnlockWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    // Allow exact placement on secondary / negative-origin displays without AppKit clamping back to Main Display.
+    (void)screen;
+    return frameRect;
+}
+@end
+
+@interface EldenUnlockShieldWindow : NSWindow
+@property (nonatomic, weak) NSWindow *primaryUnlockWindow;
+@end
+@implementation EldenUnlockShieldWindow
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    (void)screen;
+    return frameRect;
+}
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    NSWindow *primary = self.primaryUnlockWindow;
+    if (primary) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [primary makeKeyAndOrderFront:nil];
+    }
+}
 @end
 
 struct EldenUnlockPluginCtx {
@@ -184,13 +352,112 @@ struct EldenUnlockMechCtx {
     AuthorizationEngineRef engine;
     char mechId[64];
     EldenUnlockWindow * __strong window;
+    NSMutableArray<NSWindow *> * __strong shieldWindows;
     id __strong screenObserver;
+    bool reconfigCallbackRegistered;
     bool completed;
     bool touchAcquired;
     DisplayAlignState targetDisplayState;
     uint32_t realignRetries;
     uint32_t scaleRealignRetries;
 };
+
+static void teardownShieldWindowsOnMain(NSMutableArray<NSWindow *> *shields) {
+    if (!shields) return;
+    for (NSWindow *sw in shields) {
+        [sw orderOut:nil];
+        [sw close];
+    }
+    [shields removeAllObjects];
+}
+
+static void logScreensSnapshot(const char *tag, NSScreen *chosenPrimary) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    CGDirectDisplayID chosenId = screenDisplayID(chosenPrimary);
+    pluginLog("%s: screens=%lu chosenId=0x%x", tag, static_cast<unsigned long>(screens.count), chosenId);
+    for (NSUInteger i = 0; i < screens.count; ++i) {
+        NSScreen *s = screens[i];
+        CGDirectDisplayID sid = screenDisplayID(s);
+        NSString *nm = @"";
+        if (@available(macOS 10.15, *)) nm = s.localizedName ?: @"";
+        pluginLog("  scr[%lu] id=0x%x builtin=%d v=0x%x m=0x%x sf=%.2f name=%s frame=%s",
+                  static_cast<unsigned long>(i), sid,
+                  (sid != kCGNullDirectDisplay && CGDisplayIsBuiltin(sid)) ? 1 : 0,
+                  (sid != kCGNullDirectDisplay) ? CGDisplayVendorNumber(sid) : 0u,
+                  (sid != kCGNullDirectDisplay) ? CGDisplayModelNumber(sid) : 0u,
+                  static_cast<double>(s.backingScaleFactor),
+                  [nm UTF8String],
+                  [NSStringFromRect(s.frame) UTF8String]);
+    }
+}
+
+static void rebuildShieldWindowsOnMain(EldenUnlockMechCtx *m, NSScreen *primaryScreen) {
+    if (!m || m->completed) return;
+    if (!m->shieldWindows) {
+        m->shieldWindows = [NSMutableArray array];
+    } else {
+        teardownShieldWindowsOnMain(m->shieldWindows);
+    }
+    CGDirectDisplayID primaryId = screenDisplayID(primaryScreen);
+    for (NSScreen *scr in [NSScreen screens]) {
+        CGDirectDisplayID sid = screenDisplayID(scr);
+        if (scr == primaryScreen || (primaryId != kCGNullDirectDisplay && sid == primaryId)) continue;
+        NSRect f = scr.frame;
+        if (f.size.width <= 1.0 || f.size.height <= 1.0) continue;
+        EldenUnlockShieldWindow *sw = [[EldenUnlockShieldWindow alloc]
+            initWithContentRect:f
+                      styleMask:NSWindowStyleMaskBorderless
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        sw.primaryUnlockWindow = m->window;
+        sw.backgroundColor = [NSColor blackColor];
+        sw.opaque = YES;
+        sw.hasShadow = NO;
+        sw.releasedWhenClosed = NO;
+        sw.level = NSScreenSaverWindowLevel + 10;
+        sw.canBecomeVisibleWithoutLogin = YES;
+        sw.hidesOnDeactivate = NO;
+        sw.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                NSWindowCollectionBehaviorStationary |
+                                NSWindowCollectionBehaviorFullScreenAuxiliary;
+        sw.contentView = createSecondaryShieldView(f.size);
+        [sw setFrame:f display:YES];
+        [sw orderFrontRegardless];
+        [m->shieldWindows addObject:sw];
+        pluginLog("  shield id=0x%x target=%s actual=%s",
+                  sid, [NSStringFromRect(f) UTF8String], [NSStringFromRect(sw.frame) UTF8String]);
+    }
+}
+
+static void relayoutAllUnlockWindowsOnMain(EldenUnlockMechCtx *m, const char *reason) {
+    if (!m || m->completed || !m->window) return;
+    NSScreen *pScr = selectPrimaryUnlockScreen();
+    NSRect f = currentPrimaryUnlockFrame(pScr);
+    logScreensSnapshot(reason, pScr);
+    [m->window setFrame:f display:YES];
+    m->window.contentView.frame = NSMakeRect(0, 0, f.size.width, f.size.height);
+    rebuildShieldWindowsOnMain(m, pScr);
+    [NSApp activateIgnoringOtherApps:YES];
+    [m->window makeKeyAndOrderFront:nil];
+    [m->window orderFrontRegardless];
+    pluginLog("%s done: primary actual=%s shields=%lu",
+              reason, [NSStringFromRect(m->window.frame) UTF8String],
+              static_cast<unsigned long>(m->shieldWindows.count));
+}
+
+static void eldenDisplayReconfigCallback(CGDirectDisplayID display,
+                                         CGDisplayChangeSummaryFlags flags,
+                                         void *userInfo) {
+    (void)display;
+    if (flags & kCGDisplayBeginConfigurationFlag) return;
+    EldenUnlockMechCtx *m = static_cast<EldenUnlockMechCtx *>(userInfo);
+    if (!m) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!m->completed && m->window) {
+            relayoutAllUnlockWindowsOnMain(m, "CGDisplayReconfig");
+        }
+    });
+}
 
 static void releaseTouchAsync(EldenUnlockMechCtx *m) {
     if (!m || !m->touchAcquired) return;
@@ -203,14 +470,21 @@ static void releaseTouchAsync(EldenUnlockMechCtx *m) {
 
 static void teardownUnlockWindow(EldenUnlockMechCtx *m) {
     if (!m) return;
+    if (m->reconfigCallbackRegistered) {
+        CGDisplayRemoveReconfigurationCallback(eldenDisplayReconfigCallback, m);
+        m->reconfigCallbackRegistered = false;
+    }
     EldenUnlockWindow *win = m->window;
+    NSMutableArray<NSWindow *> *shields = m->shieldWindows;
     id obs = m->screenObserver;
     m->window = nil;
+    m->shieldWindows = nil;
     m->screenObserver = nil;
-    if (!win && !obs) return;
+    if (!win && !shields && !obs) return;
 
     void (^closeBlock)(void) = ^{
         if (obs) [[NSNotificationCenter defaultCenter] removeObserver:obs];
+        teardownShieldWindowsOnMain(shields);
         if (win) {
             [win orderOut:nil];
             [win close];
@@ -312,25 +586,27 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
     NSString *initialJson = [NSString stringWithUTF8String:statusResp.c_str()] ?: @"{}";
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        CGDirectDisplayID mainDisp = CGMainDisplayID();
-        uint32_t liveDeg = readLiveDisplayRotationDeg(mainDisp);
-        uint32_t liveScaleMilli = readLiveEffectiveScaleMilli(mainDisp);
+        // Strictly align rotation & HiDPI ONLY on the built-in TB322FC panel (never mutate external DP monitors).
+        CGDirectDisplayID panelDisp = findBuiltinPanelDisplayID();
+        uint32_t liveDeg = (panelDisp != kCGNullDirectDisplay) ? readLiveDisplayRotationDeg(panelDisp) : 0u;
+        uint32_t liveScaleMilli = (panelDisp != kCGNullDirectDisplay) ? readLiveEffectiveScaleMilli(panelDisp) : kDefaultScaleMilli;
         uint32_t targetDeg = computeLockscreenTargetRotation(savedDisplay, static_cast<int>(liveDeg));
         uint32_t targetScaleMilli = computeLockscreenTargetScaleMilli(savedDisplay, liveScaleMilli);
 
-        if (savedDisplay.hasSaved) {
+        if (savedDisplay.hasSaved && panelDisp != kCGNullDirectDisplay && CGDisplayIsBuiltin(panelDisp)) {
             if (targetDeg != liveDeg) {
-                CGError rotErr = callSLSSetDisplayRotation(mainDisp, targetDeg);
+                CGError rotErr = callSLSSetDisplayRotation(panelDisp, targetDeg);
                 if (rotErr == 1014) m->realignRetries = 2u;
             }
-            uint32_t curScaleMilli = readLiveEffectiveScaleMilli(mainDisp);
+            uint32_t curScaleMilli = readLiveEffectiveScaleMilli(panelDisp);
             int32_t scaleDiff = static_cast<int32_t>(curScaleMilli) - static_cast<int32_t>(targetScaleMilli);
             if (targetScaleMilli >= 1000u && (scaleDiff > 25 || scaleDiff < -25)) {
-                applyHiDPIScaleForSession(mainDisp, targetScaleMilli);
+                applyHiDPIScaleForSession(panelDisp, targetScaleMilli);
             }
         }
 
-        NSRect scrFrame = currentMainDisplayFrame();
+        NSScreen *primaryScreen = selectPrimaryUnlockScreen();
+        NSRect scrFrame = currentPrimaryUnlockFrame(primaryScreen);
         EldenUnlockWindow *win = [[EldenUnlockWindow alloc]
             initWithContentRect:scrFrame
                       styleMask:NSWindowStyleMaskBorderless
@@ -340,7 +616,7 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
         win.opaque = YES;
         win.hasShadow = NO;
         win.releasedWhenClosed = NO;
-        win.level = NSScreenSaverWindowLevel + 10;
+        win.level = NSScreenSaverWindowLevel + 12;
         win.canBecomeVisibleWithoutLogin = YES;
         win.hidesOnDeactivate = NO;
         win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -470,28 +746,45 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
         rootView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         win.contentView = rootView;
         m->window = win;
+        [win setFrame:scrFrame display:YES];
+        logScreensSnapshot("UI SHOW INIT", primaryScreen);
+        rebuildShieldWindowsOnMain(m, primaryScreen);
 
-        __weak EldenUnlockWindow *weakWin = win;
+        if (!m->reconfigCallbackRegistered) {
+            if (CGDisplayRegisterReconfigurationCallback(eldenDisplayReconfigCallback, m) == kCGErrorSuccess) {
+                m->reconfigCallbackRegistered = true;
+            }
+        }
+
         m->screenObserver = [[NSNotificationCenter defaultCenter]
             addObserverForName:NSApplicationDidChangeScreenParametersNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
-            EldenUnlockWindow *w = weakWin;
-            if (!w || m->completed) return;
-            NSRect f = currentMainDisplayFrame();
-            [w setFrame:f display:YES];
-            w.contentView.frame = NSMakeRect(0, 0, f.size.width, f.size.height);
+            relayoutAllUnlockWindowsOnMain(m, "DidChangeScreenParameters");
         }];
+
+        // Re-verify placement right after SecurityAgentHelper moves on-console (kCGSDisplayMovedOnConsoleInternal ~280ms).
+        __weak EldenUnlockWindow *weakWin = win;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (!weakWin) return;
+            relayoutAllUnlockWindowsOnMain(m, "PostOnConsole350ms");
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (!weakWin) return;
+            relayoutAllUnlockWindowsOnMain(m, "PostOnConsole900ms");
+        });
 
         [NSApp activateIgnoringOtherApps:YES];
         [win makeKeyAndOrderFront:nil];
         [win orderFrontRegardless];
-        pluginLog("UI SHOWN scr=%s rot=%u effScale=%u",
+        pluginLog("UI SHOWN target=%s actual=%s shields=%lu rot=%u effScale=%u",
                   [NSStringFromRect(scrFrame) UTF8String],
-                  readLiveDisplayRotationDeg(mainDisp),
-                  readLiveEffectiveScaleMilli(mainDisp));
+                  [NSStringFromRect(win.frame) UTF8String],
+                  static_cast<unsigned long>(m->shieldWindows.count),
+                  (panelDisp != kCGNullDirectDisplay) ? readLiveDisplayRotationDeg(panelDisp) : 0u,
+                  (panelDisp != kCGNullDirectDisplay) ? readLiveEffectiveScaleMilli(panelDisp) : 0u);
     });
 
     return errAuthorizationSuccess;
@@ -509,9 +802,13 @@ static OSStatus eldenMechDeactivate(AuthorizationMechanismRef inMechanism) {
 
 static OSStatus eldenMechDestroy(AuthorizationMechanismRef inMechanism) {
     EldenUnlockMechCtx *m = static_cast<EldenUnlockMechCtx *>(inMechanism);
+    m->completed = true;
     releaseTouchAsync(m);
     teardownUnlockWindow(m);
-    delete m;
+    // Defer free onto main queue so any already-queued reconfig/screenObserver block finishes before delete.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        delete m;
+    });
     return errAuthorizationSuccess;
 }
 
@@ -522,6 +819,7 @@ static OSStatus eldenMechCreate(AuthorizationPluginRef inPlugin,
     EldenUnlockMechCtx *m = new EldenUnlockMechCtx();
     m->plugin = static_cast<EldenUnlockPluginCtx *>(inPlugin);
     m->engine = inEngine;
+    m->reconfigCallbackRegistered = false;
     m->completed = false;
     m->touchAcquired = false;
     strlcpy(m->mechId, mechanismId ? mechanismId : "", sizeof(m->mechId));

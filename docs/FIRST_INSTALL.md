@@ -316,6 +316,7 @@ python3 scripts/verify_release.py \
    # 若只想装程序、暂不开启后台自启，可加 --no-autostart；若想让状态栏/软键盘登录自启，可加 --autostart
    ```
    > 若只需单独安装电源键息屏/瞬时锁屏守护进程，也可直接运行 `sudo bash tools/EldenPowerKeySleep/install_powerkey_sleep.sh`。
+   > **可选初始横屏支持（默认不锁定）**：物理面板原生为竖屏；若希望新装机首次登录即进入横屏，可在本地组装时加 `--initial-rotation 90`（或在 `recipe.toml` 写 `initial_rotation = 90`），或在进桌面后运行 `bash tools/install_elden_toolkit.sh --init-rotation 90`（均仅做一次性初始化、不锁定自动旋转；如需锁定可再传 `--lock-rotation on`）。
    > 若早期首次装机漏放了 `erhai-sensors.pack` 导致自动旋转/自动亮度不工作，无需重装系统，按 [TROUBLESHOOTING.md §7.5](TROUBLESHOOTING.md#fresh-install-sensors-pack) 机内原地补入即可。
 
 ---

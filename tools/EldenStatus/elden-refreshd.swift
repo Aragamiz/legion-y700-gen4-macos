@@ -122,10 +122,12 @@ private func readSysctlString(_ name: String) -> String? {
 /// Reusable IOKit service handle cache to avoid repeated IOServiceGetMatchingService IPC on hot ticks.
 private final class CachedIOService {
     private let className: String
+    private let filter: ((io_service_t) -> Bool)?
     private var service: io_service_t = IO_OBJECT_NULL
 
-    init(_ className: String) {
+    init(_ className: String, filter: ((io_service_t) -> Bool)? = nil) {
         self.className = className
+        self.filter = filter
     }
 
     deinit {
@@ -141,7 +143,23 @@ private final class CachedIOService {
 
     private func ensure() -> io_service_t {
         if service == IO_OBJECT_NULL {
-            service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(className))
+            if let filter {
+                var iter: io_iterator_t = IO_OBJECT_NULL
+                if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iter) == KERN_SUCCESS {
+                    defer { IOObjectRelease(iter) }
+                    while true {
+                        let cand = IOIteratorNext(iter)
+                        if cand == IO_OBJECT_NULL { break }
+                        if filter(cand) {
+                            service = cand
+                            break
+                        }
+                        IOObjectRelease(cand)
+                    }
+                }
+            } else {
+                service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(className))
+            }
         }
         return service
     }
@@ -174,7 +192,17 @@ private final class CachedIOService {
 }
 
 private let gHidService = CachedIOService("IOHIDSystem")
-private let gGopService = CachedIOService("NativeGopDisplay")
+private let gGopService = CachedIOService("NativeGopDisplay") { svc in
+    if let role = IORegistryEntryCreateCFProperty(svc, "NativeGopDisplayRole" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+       role == "external" {
+        return false
+    }
+    if let ext = IORegistryEntryCreateCFProperty(svc, "external" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
+        if let b = ext as? Bool, b { return false }
+        if let n = ext as? NSNumber, n.intValue != 0 { return false }
+    }
+    return true
+}
 private let gBattService = CachedIOService("AppleSmartBattery")
 private let gThermalService = CachedIOService("Sm8750Thermal")
 
@@ -219,59 +247,159 @@ private func displayInfoValid(_ info: [String: Any]) -> Bool {
     return w >= 320 && h >= 320 && s >= 1 && hz >= 30
 }
 
-private func displayInfoMatches(_ a: [String: Any], _ b: [String: Any]) -> Bool {
-    for key in ["Wide", "High", "Scale", "Hz", "Depth"] {
+private func displayInfoMatches(_ a: [String: Any], _ b: [String: Any], checkOrigin: Bool = false) -> Bool {
+    let keys = checkOrigin
+        ? ["Wide", "High", "Scale", "Hz", "Depth", "OriginX", "OriginY"]
+        : ["Wide", "High", "Scale", "Hz", "Depth"]
+    for key in keys {
         if intField(a, key) != intField(b, key) { return false }
     }
     return true
 }
 
-private func findSinglePanelEntry(in sets: [String: Any], uuid: String) -> (configIdx: Int, entry: [String: Any])? {
-    guard let configs = sets["Configs"] as? [[String: Any]] else { return nil }
-    for (idx, cfg) in configs.enumerated() {
-        guard let dcs = cfg["DisplayConfig"] as? [[String: Any]], dcs.count == 1,
-              let dc = dcs.first,
-              (dc["UUID"] as? String) == uuid else { continue }
-        return (idx, dc)
+private func isValidRotation(_ rot: Int) -> Bool {
+    return rot == 0 || rot == 90 || rot == 180 || rot == 270
+}
+
+private func topologyKey(for dcs: [[String: Any]]) -> String? {
+    var uuids: [String] = []
+    uuids.reserveCapacity(dcs.count)
+    for dc in dcs {
+        guard let u = dc["UUID"] as? String, !u.isEmpty else { return nil }
+        uuids.append(u.uppercased())
     }
-    return nil
+    guard !uuids.isEmpty else { return nil }
+    return uuids.sorted().joined(separator: ",")
 }
 
-private func displaySetsMatchesTarget(_ existing: [String: Any]?, uuid: String, targetInfo: [String: Any], targetRotation: Int) -> Bool {
+private struct SyncedTopologyConfig {
+    let key: String
+    let configVersion: Any
+    let displayConfigs: [[String: Any]]
+}
+
+private func normalizedDisplayConfigs(_ dcs: [[String: Any]]) -> [[String: Any]]? {
+    guard !dcs.isEmpty else { return nil }
+    var out: [[String: Any]] = []
+    out.reserveCapacity(dcs.count)
+    for var entry in dcs {
+        guard let u = entry["UUID"] as? String, !u.isEmpty,
+              let targetInfo = entry["CurrentInfo"] as? [String: Any],
+              displayInfoValid(targetInfo),
+              let rot = intField(entry, "Rotation"),
+              isValidRotation(rot) else {
+            return nil
+        }
+        // Single-panel config keeps UnmirrorInfo aligned with CurrentInfo so loginwindow never falls back to 1x/stale Hz.
+        // Multi-display configs preserve each display's own CurrentInfo, UnmirrorInfo, OriginX/Y, and Rotation verbatim.
+        if dcs.count == 1 {
+            entry["UnmirrorInfo"] = targetInfo
+        }
+        out.append(entry)
+    }
+    return out
+}
+
+private func extractTargetTopologies(from anyUserSets: [String: Any], panelUuid: String) -> [SyncedTopologyConfig] {
+    guard let configs = anyUserSets["Configs"] as? [[String: Any]] else { return [] }
+    let panelUpper = panelUuid.uppercased()
+    var byKey: [String: SyncedTopologyConfig] = [:]
+    var order: [String] = []
+    for cfg in configs {
+        guard let rawDcs = cfg["DisplayConfig"] as? [[String: Any]],
+              let key = topologyKey(for: rawDcs),
+              rawDcs.contains(where: { ($0["UUID"] as? String)?.uppercased() == panelUpper }),
+              let normDcs = normalizedDisplayConfigs(rawDcs) else {
+            continue
+        }
+        if byKey[key] == nil {
+            order.append(key)
+        }
+        // Later entries in DisplayAnyUserSets reflect more recent WindowServer updates for the same topology.
+        byKey[key] = SyncedTopologyConfig(
+            key: key,
+            configVersion: cfg["ConfigVersion"] ?? 1,
+            displayConfigs: normDcs
+        )
+    }
+    return order.compactMap { byKey[$0] }
+}
+
+private func displayConfigArraysMatch(_ a: [[String: Any]], _ b: [[String: Any]]) -> Bool {
+    guard a.count == b.count else { return false }
+    let multi = a.count > 1
+    var mapA: [String: [String: Any]] = [:]
+    for dc in a {
+        guard let u = dc["UUID"] as? String else { return false }
+        mapA[u.uppercased()] = dc
+    }
+    for dcB in b {
+        guard let u = dcB["UUID"] as? String,
+              let dcA = mapA[u.uppercased()],
+              let rotA = intField(dcA, "Rotation"),
+              let rotB = intField(dcB, "Rotation"),
+              rotA == rotB,
+              let curA = dcA["CurrentInfo"] as? [String: Any],
+              let curB = dcB["CurrentInfo"] as? [String: Any],
+              displayInfoMatches(curA, curB, checkOrigin: multi) else {
+            return false
+        }
+        if !multi {
+            guard let unmA = dcA["UnmirrorInfo"] as? [String: Any],
+                  let unmB = dcB["UnmirrorInfo"] as? [String: Any],
+                  displayInfoMatches(unmA, unmB, checkOrigin: false) else {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+private func displaySetsMatchesTargets(_ existing: [String: Any]?, targets: [SyncedTopologyConfig]) -> Bool {
     guard let existing,
-          let found = findSinglePanelEntry(in: existing, uuid: uuid),
-          let cur = found.entry["CurrentInfo"] as? [String: Any],
-          let unm = found.entry["UnmirrorInfo"] as? [String: Any],
-          let rot = intField(found.entry, "Rotation") else { return false }
-    return rot == targetRotation && displayInfoMatches(cur, targetInfo) && displayInfoMatches(unm, targetInfo)
+          let configs = existing["Configs"] as? [[String: Any]],
+          !targets.isEmpty else { return false }
+    var existingByKey: [String: [[String: Any]]] = [:]
+    for cfg in configs {
+        guard let dcs = cfg["DisplayConfig"] as? [[String: Any]],
+              let key = topologyKey(for: dcs) else { continue }
+        existingByKey[key] = dcs
+    }
+    for target in targets {
+        guard let curDcs = existingByKey[target.key],
+              displayConfigArraysMatch(curDcs, target.displayConfigs) else {
+            return false
+        }
+    }
+    return true
 }
 
-private func buildSyncedDisplaySets(base: [String: Any]?, sourceAnyUserSets: [String: Any], uuid: String, targetInfo: [String: Any], targetRotation: Int) -> [String: Any] {
+private func buildSyncedDisplaySets(base: [String: Any]?, sourceAnyUserSets: [String: Any], targets: [SyncedTopologyConfig]) -> [String: Any] {
     var result = base ?? sourceAnyUserSets
     var configs = (result["Configs"] as? [[String: Any]]) ?? []
-    var updated = false
-    for idx in configs.indices {
-        guard var dcs = configs[idx]["DisplayConfig"] as? [[String: Any]],
-              dcs.count == 1,
-              (dcs[0]["UUID"] as? String) == uuid else { continue }
-        var entry = dcs[0]
-        entry["CurrentInfo"] = targetInfo
-        entry["UnmirrorInfo"] = targetInfo
-        entry["Rotation"] = targetRotation
-        dcs[0] = entry
-        configs[idx]["DisplayConfig"] = dcs
-        updated = true
-        break
-    }
-    if !updated, let srcFound = findSinglePanelEntry(in: sourceAnyUserSets, uuid: uuid) {
-        var entry = srcFound.entry
-        entry["CurrentInfo"] = targetInfo
-        entry["UnmirrorInfo"] = targetInfo
-        entry["Rotation"] = targetRotation
-        configs.append([
-            "ConfigVersion": 1,
-            "DisplayConfig": [entry]
-        ])
+    for target in targets {
+        var matchedIndices: [Int] = []
+        for idx in configs.indices {
+            if let dcs = configs[idx]["DisplayConfig"] as? [[String: Any]],
+               topologyKey(for: dcs) == target.key {
+                matchedIndices.append(idx)
+            }
+        }
+        if let lastIdx = matchedIndices.last {
+            configs[lastIdx]["DisplayConfig"] = target.displayConfigs
+            if configs[lastIdx]["ConfigVersion"] == nil {
+                configs[lastIdx]["ConfigVersion"] = target.configVersion
+            }
+            // Also keep earlier duplicate entries for the same topology aligned so loginwindow cannot pick a stale portrait entry.
+            for idx in matchedIndices.dropLast() {
+                configs[idx]["DisplayConfig"] = target.displayConfigs
+            }
+        } else {
+            configs.append([
+                "ConfigVersion": target.configVersion,
+                "DisplayConfig": target.displayConfigs
+            ])
+        }
     }
     result["Configs"] = configs
     if result["Version"] == nil {
@@ -285,45 +413,42 @@ private func buildSyncedDisplaySets(base: [String: Any]?, sourceAnyUserSets: [St
 
 private func syncLockscreenDisplayConfigIfNeeded() -> Bool {
     guard let uuid = panelDisplayUUID() else { return false }
-    CFPreferencesSynchronize(kWsDisplayDomain, kCFPreferencesAnyUser, kCFPreferencesCurrentHost)
+    CFPreferencesSynchronize(kWsDisplayDomain, kCFPreferencesAnyUser, kCFPreferencesAnyHost)
     guard let anyUserSets = CFPreferencesCopyValue(
         "DisplayAnyUserSets" as CFString,
         kWsDisplayDomain,
         kCFPreferencesAnyUser,
-        kCFPreferencesCurrentHost
-    ) as? [String: Any],
-    let srcFound = findSinglePanelEntry(in: anyUserSets, uuid: uuid),
-    let targetInfo = srcFound.entry["CurrentInfo"] as? [String: Any],
-    displayInfoValid(targetInfo),
-    let targetRotation = intField(srcFound.entry, "Rotation") else {
+        kCFPreferencesAnyHost
+    ) as? [String: Any] else {
         return false
     }
+    let targets = extractTargetTopologies(from: anyUserSets, panelUuid: uuid)
+    guard !targets.isEmpty else { return false }
 
     var wroteAny = false
 
     // 1. Sync global /Library/Preferences/com.apple.windowserver.displays.plist -> DisplaySets
+    // NOTE: macOS cfprefsd requires kCFPreferencesAnyUser + kCFPreferencesAnyHost to persist /Library/Preferences/*.plist.
     let globalSets = CFPreferencesCopyValue(
         "DisplaySets" as CFString,
         kWsDisplayDomain,
         kCFPreferencesAnyUser,
-        kCFPreferencesCurrentHost
+        kCFPreferencesAnyHost
     ) as? [String: Any]
-    if !displaySetsMatchesTarget(globalSets, uuid: uuid, targetInfo: targetInfo, targetRotation: targetRotation) {
+    if !displaySetsMatchesTargets(globalSets, targets: targets) {
         let synced = buildSyncedDisplaySets(
             base: globalSets,
             sourceAnyUserSets: anyUserSets,
-            uuid: uuid,
-            targetInfo: targetInfo,
-            targetRotation: targetRotation
+            targets: targets
         )
         CFPreferencesSetValue(
             "DisplaySets" as CFString,
             synced as CFDictionary,
             kWsDisplayDomain,
             kCFPreferencesAnyUser,
-            kCFPreferencesCurrentHost
+            kCFPreferencesAnyHost
         )
-        CFPreferencesSynchronize(kWsDisplayDomain, kCFPreferencesAnyUser, kCFPreferencesCurrentHost)
+        CFPreferencesSynchronize(kWsDisplayDomain, kCFPreferencesAnyUser, kCFPreferencesAnyHost)
         wroteAny = true
     }
 
@@ -335,13 +460,11 @@ private func syncLockscreenDisplayConfigIfNeeded() -> Bool {
         kCFPreferencesCurrentUser,
         kCFPreferencesCurrentHost
     ) as? [String: Any]
-    if !displaySetsMatchesTarget(rootSets, uuid: uuid, targetInfo: targetInfo, targetRotation: targetRotation) {
+    if !displaySetsMatchesTargets(rootSets, targets: targets) {
         let synced = buildSyncedDisplaySets(
             base: rootSets,
             sourceAnyUserSets: anyUserSets,
-            uuid: uuid,
-            targetInfo: targetInfo,
-            targetRotation: targetRotation
+            targets: targets
         )
         CFPreferencesSetValue(
             "DisplaySets" as CFString,

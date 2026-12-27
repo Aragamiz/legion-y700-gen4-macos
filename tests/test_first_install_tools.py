@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import plistlib
 import struct
 import subprocess
 import sys
@@ -669,6 +670,106 @@ class TestFirstInstallTools(unittest.TestCase):
                 self.assertEqual(argv[0], "/sbin/newfs_msdos")
                 self.assertEqual(argv[argv.index("-c") + 1], "1")
                 self.assertEqual(argv[argv.index("-s") + 1], str(1024 * 256))
+
+    def test_optional_initial_rotation_and_multidisplay_lockscreen_guards(self) -> None:
+        """Optional initial rotation is opt-in (default None, unlocked) and lockscreen/refreshd guard multi-display."""
+        asm_mod = _load_script_mod("elden_assemble_macos_rot", REPO_ROOT / "scripts/elden-assemble-macos.py")
+
+        # 1. Default is None (not forced)
+        self.assertIsNone(asm_mod.resolve_initial_rotation(None, None))
+        self.assertEqual(asm_mod.resolve_initial_rotation(None, 90), 90)
+        self.assertEqual(asm_mod.resolve_initial_rotation(None, 270), 270)
+        with self.assertRaises(ValueError):
+            asm_mod.resolve_initial_rotation(None, 45)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rec = root / "recipe.toml"
+            rec.write_text(
+                '[settings]\nuser = "alice"\npassword = "secret"\ninitial_rotation = 90\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(asm_mod.resolve_initial_rotation(rec, None), 90)
+            self.assertEqual(asm_mod.resolve_initial_rotation(rec, 270), 270)
+            _, acct = asm_mod.resolve_account_settings(rec)
+            self.assertNotIn("initial_rotation", acct)
+
+            bad_rec = root / "bad_recipe.toml"
+            bad_rec.write_text('[settings]\ninitial_rotation = true\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                asm_mod.resolve_initial_rotation(bad_rec, None)
+
+            # 2. stage_optional_initial_rotation: noop when None, one-shot unlocked LaunchAgent when 90
+            staged_none: list[tuple[Path, str, int]] = []
+            asm_mod.stage_optional_initial_rotation(
+                root / "w0", None, lambda src, dst, mode=0o644: staged_none.append((src, dst, mode))
+            )
+            self.assertEqual(staged_none, [])
+
+            staged_90: list[tuple[Path, str, int]] = []
+            asm_mod.stage_optional_initial_rotation(
+                root / "w90", 90, lambda src, dst, mode=0o644: staged_90.append((src, dst, mode))
+            )
+            dst_map = {dst: (src, mode) for src, dst, mode in staged_90}
+            self.assertIn("opt/erhai/libexec/elden-initial-rotation", dst_map)
+            self.assertIn("System/Library/LaunchAgents/org.elden.initial-rotation.plist", dst_map)
+            script_src, script_mode = dst_map["opt/erhai/libexec/elden-initial-rotation"]
+            self.assertEqual(script_mode, 0o755)
+            script_txt = script_src.read_text(encoding="utf-8")
+            self.assertIn("sm8750-rotated", script_txt)
+            self.assertIn("--set 90", script_txt)
+            self.assertNotIn("--touch", script_txt)
+            self.assertNotIn("Locked", script_txt)
+            self.assertIn("elden-initial-rotation.done", script_txt)
+            plist_src, _ = dst_map["System/Library/LaunchAgents/org.elden.initial-rotation.plist"]
+            plist_obj = plistlib.loads(plist_src.read_bytes())
+            self.assertEqual(plist_obj["Label"], "org.elden.initial-rotation")
+            self.assertEqual(plist_obj["ProgramArguments"], ["/opt/erhai/libexec/elden-initial-rotation"])
+
+        # 3. install_elden_toolkit.sh optional --init-rotation / --lock-rotation CLI dry-run & validation
+        r_ok = subprocess.run(
+            ["bash", str(REPO_ROOT / "tools/install_elden_toolkit.sh"), "--dry-run", "--init-rotation", "90"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_ok.returncode, 0, msg=r_ok.stderr)
+        self.assertIn("sm8750-rotated --set 90", r_ok.stdout)
+
+        r_lock = subprocess.run(
+            ["bash", str(REPO_ROOT / "tools/install_elden_toolkit.sh"), "--dry-run", "--lock-rotation", "on"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_lock.returncode, 0, msg=r_lock.stderr)
+        self.assertIn("org.erhai.sm8750-rotated Locked -bool true", r_lock.stdout)
+
+        r_bad = subprocess.run(
+            ["bash", str(REPO_ROOT / "tools/install_elden_toolkit.sh"), "--dry-run", "--init-rotation", "45"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_bad.returncode, 0)
+
+        # 4. Multi-display lockscreen, locking HUD & refreshd structural invariants
+        mech_src = (REPO_ROOT / "tools/EldenUnlock/Plugin/EldenUnlockMechanism.mm").read_text(encoding="utf-8")
+        self.assertIn("findBuiltinPanelDisplayID", mech_src)
+        self.assertIn("EldenUnlockShieldWindow", mech_src)
+        self.assertIn("rebuildShieldWindowsOnMain", mech_src)
+        self.assertIn("CGDisplayIsBuiltin(panelDisp)", mech_src)
+        self.assertIn("constrainFrameRect", mech_src)
+        self.assertIn("CGDisplayRegisterReconfigurationCallback", mech_src)
+
+        sys_src = (REPO_ROOT / "tools/EldenUnlock/EldenUnlockSystem.h").read_text(encoding="utf-8")
+        self.assertIn("isEldenInternalPanelUuid", sys_src)
+
+        ref_src = (REPO_ROOT / "tools/EldenStatus/elden-refreshd.swift").read_text(encoding="utf-8")
+        self.assertIn("NativeGopDisplayRole", ref_src)
+        self.assertIn("extractTargetTopologies", ref_src)
+        self.assertIn("topologyKey", ref_src)
+        self.assertIn("kCFPreferencesAnyHost", ref_src)
+
+        hud_src = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text(encoding="utf-8")
+        self.assertIn("EldenHudCurtainWindow", hud_src)
+        self.assertIn("constrainFrameRect", hud_src)
+        self.assertIn("hudWindows", hud_src)
+        self.assertIn("makeLockingHudWindow", hud_src)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@
 #   bash tools/install_elden_toolkit.sh --uninstall unlock,status
 #   bash tools/install_elden_toolkit.sh --autostart-on status,keyboard
 #   bash tools/install_elden_toolkit.sh --autostart-off status,keyboard,powerkey
+#   bash tools/install_elden_toolkit.sh --init-rotation 90    # Optional initial orientation (keeps auto-rotation unlocked)
+#   bash tools/install_elden_toolkit.sh --lock-rotation on|off
 #   bash tools/install_elden_toolkit.sh --dry-run --install all
 set -euo pipefail
 
@@ -19,6 +21,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 ACTION=""
 ITEMS_ARG=""
+ROTATION_ARG=""
 AUTOSTART_MODE="default"   # default | on | off
 DRY_RUN=0
 ASSUME_YES=0
@@ -36,6 +39,8 @@ usage() {
   bash tools/install_elden_toolkit.sh --uninstall <清单|all>  # 卸载指定工具（安全清理 LaunchAgent/Daemon）
   bash tools/install_elden_toolkit.sh --autostart-on <清单>   # 为指定工具开启开机/登录自启
   bash tools/install_elden_toolkit.sh --autostart-off <清单>  # 为指定工具关闭开机/登录自启
+  bash tools/install_elden_toolkit.sh --init-rotation <角度>  # 可选初始化内屏方向（0/90/180/270，不锁定自动旋转）
+  bash tools/install_elden_toolkit.sh --lock-rotation <on|off> # 可选开启或关闭自动旋转锁定
 
 选项:
   --no-autostart   安装时仅拷贝程序/CLI，不注册或禁用开机自启（适合手动按需运行）
@@ -68,6 +73,8 @@ while [ $# -gt 0 ]; do
     --uninstall) ACTION="uninstall"; ITEMS_ARG="${2:-}"; shift 2 ;;
     --autostart-on) ACTION="autostart-on"; ITEMS_ARG="${2:-}"; shift 2 ;;
     --autostart-off) ACTION="autostart-off"; ITEMS_ARG="${2:-}"; shift 2 ;;
+    --init-rotation) ACTION="init-rotation"; ROTATION_ARG="${2:-}"; shift 2 ;;
+    --lock-rotation) ACTION="lock-rotation"; ROTATION_ARG="${2:-}"; shift 2 ;;
     --no-autostart) AUTOSTART_MODE="off"; shift ;;
     --autostart) AUTOSTART_MODE="on"; shift ;;
     --yes) ASSUME_YES=1; shift ;;
@@ -484,6 +491,42 @@ show_status() {
   [ -d /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle ] && ul_bin="是"
   [ -f /Library/LaunchDaemons/org.elden.unlockd.plist ] && ul_auto="Daemon:开"
   printf "%-10s %-14s %-12s %-18s %s\n" "unlock" "强系统级" "$ul_bin" "$ul_auto" "/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle"
+
+  if [ -x /opt/erhai/libexec/sm8750-rotated ]; then
+    local locked_val
+    locked_val="$(defaults read org.erhai.sm8750-rotated Locked 2>/dev/null || echo 0)"
+    echo "屏幕方向初始化工具: /opt/erhai/libexec/sm8750-rotated (方向锁定: $([ "$locked_val" = "1" ] && echo "已锁定" || echo "未锁定/自动旋转"))"
+  fi
+}
+
+apply_init_rotation() {
+  local deg="$1"
+  case "$deg" in
+    0|90|180|270) ;;
+    *) echo "ERROR: 屏幕方向角度仅支持 0 / 90 / 180 / 270（收到: '$deg'）" >&2; exit 2 ;;
+  esac
+  local bin="/opt/erhai/libexec/sm8750-rotated"
+  if [ "$DRY_RUN" -eq 0 ] && [ ! -x "$bin" ]; then
+    echo "ERROR: 未找到 $bin（请在 Y700 四代 macOS 实机上运行）" >&2
+    exit 1
+  fi
+  echo "==> 初始化内置屏幕方向为 ${deg}°（不锁定自动旋转，BackBoard 原生触控坐标自动跟随）..."
+  run_as_user "$bin" --set "$deg"
+  echo "DONE ✅ 已切换内置屏幕至 ${deg}°（如需锁定当前方向不再自动旋转，可运行 --lock-rotation on）"
+}
+
+apply_lock_rotation() {
+  local mode="$1"
+  local bool_val=""
+  case "$mode" in
+    on|1|true) bool_val="true" ;;
+    off|0|false) bool_val="false" ;;
+    *) echo "ERROR: --lock-rotation 仅支持 on 或 off（收到: '$mode'）" >&2; exit 2 ;;
+  esac
+  echo "==> 设置自动旋转锁定为: $mode ..."
+  run_as_user defaults write org.erhai.sm8750-rotated Locked -bool "$bool_val"
+  run_as_user notifyutil -p org.erhai.sm8750-rotated.prefs
+  echo "DONE ✅ 自动旋转锁定已设置为: $mode"
 }
 
 expand_items() {
@@ -509,9 +552,10 @@ interactive_menu() {
   3) 自定义选择安装（输入代号，逗号分隔，如: status,keyboard,powerkey）
   4) 卸载指定工具或全部卸载
   5) 单独开启/关闭某工具的开机自启
+  6) 初始化屏幕方向（横屏 90° / 270° 或竖屏 0°，默认不锁定自动旋转）
   0) 退出
 MENU
-  read -r -p "输入序号 [0-5]: " choice
+  read -r -p "输入序号 [0-6]: " choice
   case "$choice" in
     1) ACTION="install"; ITEMS_ARG="status,keyboard,powerkey,ota" ;;
     2) ACTION="install"; ITEMS_ARG="all" ;;
@@ -530,6 +574,11 @@ MENU
       [ "$sw" = "on" ] && ACTION="autostart-on" || ACTION="autostart-off"
       read -r -p "输入工具代号（status,keyboard,powerkey,ota,unlock）: " ITEMS_ARG
       ;;
+    6)
+      ACTION="init-rotation"
+      read -r -p "输入初始屏幕方向角度（90=横屏默认, 270=反向横屏, 0=竖屏）[90]: " ROTATION_ARG
+      [ -z "$ROTATION_ARG" ] && ROTATION_ARG="90"
+      ;;
     0|"") exit 0 ;;
     *) echo "无效序号" >&2; exit 2 ;;
   esac
@@ -541,6 +590,16 @@ fi
 
 if [ "$ACTION" = "status" ]; then
   show_status
+  exit 0
+fi
+
+if [ "$ACTION" = "init-rotation" ]; then
+  apply_init_rotation "$ROTATION_ARG"
+  exit 0
+fi
+
+if [ "$ACTION" = "lock-rotation" ]; then
+  apply_lock_rotation "$ROTATION_ARG"
   exit 0
 fi
 

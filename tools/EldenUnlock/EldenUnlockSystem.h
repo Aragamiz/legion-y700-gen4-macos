@@ -213,6 +213,8 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
                         NSString *uuid = dcObj[@"UUID"];
                         NSDictionary *ci = dcObj[@"CurrentInfo"];
                         if (![uuid isKindOfClass:[NSString class]] || ![ci isKindOfClass:[NSDictionary class]]) continue;
+                        // Strictly filter to TB322FC built-in panel UUID: never overwrite external displays' rotation/scale.
+                        if (!elden_unlock::isEldenInternalPanelUuid(std::string([uuid UTF8String]))) continue;
                         NSNumber *w = ci[@"Wide"];
                         NSNumber *h = ci[@"High"];
                         NSNumber *sc = ci[@"Scale"];
@@ -253,14 +255,18 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
                 for (id dcObj in dcs) {
                     if (![dcObj isKindOfClass:[NSMutableDictionary class]]) continue;
                     NSMutableDictionary *dc = (NSMutableDictionary *)dcObj;
+                    NSString *uuid = dc[@"UUID"];
+                    if (![uuid isKindOfClass:[NSString class]] ||
+                        !elden_unlock::isEldenInternalPanelUuid(std::string([uuid UTF8String]))) {
+                        continue;
+                    }
                     NSNumber *curRot = dc[@"Rotation"];
                     if (![curRot isKindOfClass:[NSNumber class]] || curRot.intValue != targetRot) {
                         dc[@"Rotation"] = @(targetRot);
                         mutated = YES;
                     }
                     if (syncCurrentInfo) {
-                        NSString *uuid = dc[@"UUID"];
-                        NSDictionary *wantCi = ([uuid isKindOfClass:[NSString class]]) ? bestInfoByUuid[uuid] : nil;
+                        NSDictionary *wantCi = bestInfoByUuid[uuid];
                         if (wantCi) {
                             NSDictionary *curCi = dc[@"CurrentInfo"];
                             if (![curCi isEqual:wantCi]) {

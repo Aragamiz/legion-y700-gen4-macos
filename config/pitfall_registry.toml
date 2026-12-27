@@ -1094,3 +1094,18 @@ guards = [
   "test_first_install_tools.py::test_pitfall82_elden_sensor_pack_and_stage2b_wiring",
   "test_on_device_installer.py::test_pitfall82_on_device_extract_and_install_sensors_pack",
 ]
+
+[[pitfalls]]
+id = 83
+workspace_ids = [85]
+severity = "P1"
+subsystem = "multidisplay_lockscreen_hud_and_refreshd_displaysets"
+summary = "When an external DisplayPort monitor is attached (especially as Main Display with the internal TB322FC panel at a negative X origin), four multi-display bugs combined to break lockscreen and power-key sleep UX: (1) EldenUnlockMechanism picked NSScreen.mainScreen and queried CGDisplayIsBuiltin while off-console (virtual display IDs), placing the PIN UI on the external monitor and clamping negative-origin windows onto Main Display via default NSWindow constrainFrameRect; (2) EldenStatus showLockingHud used one NSWindow spanning NSScreen.screens.union, clipped to the bottom half of the external monitor under separate Spaces; (3) elden-refreshd synced DisplayAnyUserSets via kCFPreferencesAnyUser+kCFPreferencesCurrentHost (ignored by cfprefsd for global /Library/Preferences/com.apple.windowserver.displays.plist) and only matched single-display sets; (4) EldenUnlockSystem::syncSystemWindowServerDisplayRotation and HiDPI/SLSSetDisplayRotation lacked internal-panel UUID/builtin guards. Fix: select internal panel by builtin/vendor+model/name/16:10 Retina fallback + CGDisplayRegisterReconfigurationCallback + post-on-console relayout, override constrainFrameRect in EldenUnlockWindow/EldenUnlockShieldWindow/EldenHudCurtainWindow, spawn one full-screen HUD curtain per NSScreen, filter NativeGopDisplayRole != external and sync all topologies via kCFPreferencesAnyHost in elden-refreshd."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenUnlock/EldenUnlockCore.h::token:selectUnlockPrimaryDisplayIndex",
+  "tools/EldenUnlock/Plugin/EldenUnlockMechanism.mm::token:EldenUnlockShieldWindow",
+  "tools/EldenStatus/EldenStatus.swift::token:EldenHudCurtainWindow",
+  "tools/EldenStatus/elden-refreshd.swift::token:kCFPreferencesAnyHost",
+  "test_first_install_tools.py::test_optional_initial_rotation_and_multidisplay_lockscreen_guards",
+]

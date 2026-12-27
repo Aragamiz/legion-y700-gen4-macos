@@ -1137,6 +1137,14 @@ final class StatusPopoverController: NSViewController {
 // 3. Fallback (non-power-key idle sleep): tracks both screensDidSleep & willSleep and NEVER lets
 //    macOS's com.apple.screenIsUnlocked preheat teardown wipe pendingLockAfterSleep.
 
+private final class EldenHudCurtainWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 @MainActor
 final class EldenLockManager: NSObject {
     static let shared = EldenLockManager()
@@ -1167,8 +1175,9 @@ final class EldenLockManager: NSObject {
     private var prelockInFlight = false
     private var activePrelockSeq: UInt64 = 0
 
-    // Lightweight translucent Liquid Glass HUD pill ("🔒 正在锁屏…") for instant tactile feedback
-    private var hudWindow: NSWindow?
+    // Per-screen translucent Liquid Glass HUD curtains ("🔒 正在锁屏…") for instant tactile feedback.
+    // Separate windows per NSScreen avoid macOS separate-Spaces clipping & AppKit frame clamping on multi-display setups.
+    private var hudWindows: [NSWindow] = []
     private var hudTimeoutWork: DispatchWorkItem?
 
     private var prelockNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
@@ -1427,38 +1436,28 @@ final class EldenLockManager: NSObject {
         }
     }
 
-    private func showLockingHud() {
-        hudTimeoutWork?.cancel()
-        hudTimeoutWork = nil
-        dismissLockingHud(animated: false)
-
-        let frame: NSRect
-        if let union = NSScreen.screens.map(\.frame).reduce(nil as NSRect?, { acc, r in
-            acc.map { $0.union(r) } ?? r
-        }), union.width > 1, union.height > 1 {
-            frame = union
-        } else {
-            frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1520, height: 952)
-        }
-
-        let panel = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    private func makeLockingHudWindow(for frame: NSRect) -> (NSWindow, NSView) {
+        let panel = EldenHudCurtainWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
         panel.isReleasedWhenClosed = false
         panel.ignoresMouseEvents = true
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 50)
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.setFrame(frame, display: false)
+
+        let contentBounds = NSRect(origin: .zero, size: frame.size)
 
         // Full-screen progressive frosted-glass blur (blends seamlessly into Liquid Glass lockscreen)
-        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
+        let blur = NSVisualEffectView(frame: contentBounds)
         blur.material = .fullScreenUI
         blur.blendingMode = .behindWindow
         blur.state = .active
         blur.autoresizingMask = [.width, .height]
 
         // Soft progressive dim veil that deepens smoothly toward lockscreen & sleep black
-        let dimView = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        let dimView = NSView(frame: contentBounds)
         dimView.wantsLayer = true
         dimView.layer?.backgroundColor = NSColor.black.cgColor
         dimView.alphaValue = 0.0
@@ -1508,23 +1507,61 @@ final class EldenLockManager: NSObject {
         ])
 
         panel.contentView = blur
-        hudWindow = panel
+        panel.setFrame(frame, display: true)
+        return (panel, dimView)
+    }
 
-        // Stage 1 (0 -> 0.42 s): smooth ease-out full-screen frosted blur bloom
-        panel.alphaValue = 0.0
-        panel.orderFrontRegardless()
+    private func showLockingHud() {
+        hudTimeoutWork?.cancel()
+        hudTimeoutWork = nil
+        dismissLockingHud(animated: false)
+
+        var frames: [NSRect] = []
+        for scr in NSScreen.screens {
+            let r = scr.frame
+            guard r.width > 1, r.height > 1 else { continue }
+            if !frames.contains(where: { $0.equalTo(r) }) {
+                frames.append(r)
+            }
+        }
+        if frames.isEmpty {
+            frames = [NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1520, height: 952)]
+        }
+
+        let created: [(NSWindow, NSView)] = frames.map { makeLockingHudWindow(for: $0) }
+        hudWindows = created.map(\.0)
+
+        // Stage 1 (0 -> 0.42 s): smooth ease-out full-screen frosted blur bloom on every display
+        for (panel, _) in created {
+            panel.alphaValue = 0.0
+            panel.orderFrontRegardless()
+        }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.42
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1.0
+            for (panel, _) in created {
+                panel.animator().alphaValue = 1.0
+            }
         }
         // Stage 2 (0.25 -> 1.85 s): gradual velvet dim deepening smoothly toward lockscreen & sleep black
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak panel, weak dimView] in
-            guard panel != nil, let dimView else { return }
+        let weakTargets: [() -> (NSWindow, NSView)?] = created.map { pair in
+            let p = pair.0
+            let d = pair.1
+            return { [weak p, weak d] in
+                guard let p, let d else { return nil }
+                return (p, d)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, !self.hudWindows.isEmpty else { return }
+            let active = Set(self.hudWindows.map(ObjectIdentifier.init))
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 1.6
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                dimView.animator().alphaValue = 0.55
+                for getTarget in weakTargets {
+                    guard let (panel, dimView) = getTarget(), active.contains(ObjectIdentifier(panel)) else { continue }
+                    dimView.animator().alphaValue = 0.55
+                }
             }
         }
         CATransaction.flush()
@@ -1543,22 +1580,29 @@ final class EldenLockManager: NSObject {
     private func dismissLockingHud(animated: Bool = false) {
         hudTimeoutWork?.cancel()
         hudTimeoutWork = nil
-        guard let w = hudWindow else { return }
-        hudWindow = nil
+        let windows = hudWindows
+        guard !windows.isEmpty else { return }
+        hudWindows.removeAll()
         if animated {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                w.animator().alphaValue = 0.0
+                for w in windows {
+                    w.animator().alphaValue = 0.0
+                }
             }, completionHandler: {
                 Task { @MainActor in
-                    w.orderOut(nil)
-                    w.close()
+                    for w in windows {
+                        w.orderOut(nil)
+                        w.close()
+                    }
                 }
             })
         } else {
-            w.orderOut(nil)
-            w.close()
+            for w in windows {
+                w.orderOut(nil)
+                w.close()
+            }
         }
     }
 

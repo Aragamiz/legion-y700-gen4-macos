@@ -121,6 +121,49 @@ static void testDisplayAndKcPassword() {
     assert(selectPreferredDisplayCandidateIndex(cands, 2000u, kEldenPanelShortPx) == 1);
     assert(selectPreferredDisplayCandidateIndex(cands, 2500u, kEldenPanelShortPx) == 2);
 
+    // Built-in panel UUID guard & multi-display primary selection (touch UI stays on built-in panel)
+    assert(isEldenInternalPanelUuid("4E474F50-4449-5350-0000-000000008750"));
+    assert(isEldenInternalPanelUuid("4e474f50-4449-5350-0000-000000008750"));
+    assert(!isEldenInternalPanelUuid("4D672409-0000-0001-0207-E800056E030C"));
+    assert(!isEldenInternalPanelUuid(""));
+
+    // External monitor is Main Display (index 0), built-in touchscreen is index 1 -> MUST pick built-in (1)
+    std::vector<UnlockDisplayDescriptor> dual = {
+        {2u, 0x4d67u, 0x2409u, false, false, true,  2560.0, 1440.0},
+        {1u, 0x0610u, 0x8750u, true,  true,  false, 1520.0,  952.0},
+    };
+    assert(selectUnlockPrimaryDisplayIndex(dual) == 1);
+
+    // Off-console virtual display IDs (CGDisplayIsBuiltin == false for ALL displays!):
+    // MUST still pick TB322FC panel via vendor/model (0x610/0x8750) over external Main Display!
+    std::vector<UnlockDisplayDescriptor> offConsole = {
+        {0x2cu, 0x4d67u, 0x2409u, false, false, true,  2560.0, 1440.0},
+        {0x2bu, 0x0610u, 0x8750u, false, false, false, 1520.0,  952.0},
+    };
+    assert(selectUnlockPrimaryDisplayIndex(offConsole) == 1);
+
+    // Off-console with vendor/model unavailable (0) but screen name/geometry matches TB322FC -> picks index 1
+    std::vector<UnlockDisplayDescriptor> offConsoleNameOnly = {
+        {0x2cu, 0u, 0u, false, false, true,  2560.0, 1440.0},
+        {0x2bu, 0u, 0u, false, true,  false, 1520.0,  952.0},
+    };
+    assert(selectUnlockPrimaryDisplayIndex(offConsoleNameOnly) == 1);
+
+    // No built-in panel reported -> fall back to Main Display (index 1)
+    std::vector<UnlockDisplayDescriptor> extOnly = {
+        {3u, 0x1111u, 0x2222u, false, false, false, 1920.0, 1080.0},
+        {2u, 0x4d67u, 0x2409u, false, false, true,  2560.0, 1440.0},
+    };
+    assert(selectUnlockPrimaryDisplayIndex(extOnly) == 1);
+
+    // Skip zero-size / invalid descriptors
+    std::vector<UnlockDisplayDescriptor> withInvalid = {
+        {1u, 0x0610u, 0x8750u, true,  true,  true,  0.0,    0.0},
+        {2u, 0x4d67u, 0x2409u, false, false, false, 2560.0, 1440.0},
+    };
+    assert(selectUnlockPrimaryDisplayIndex(withInvalid) == 1);
+    assert(selectUnlockPrimaryDisplayIndex({}) == -1);
+
     // /etc/kcpassword XOR decode
     const uint8_t kKey[11] = {0x7D,0x89,0x52,0x23,0xD2,0xBC,0xDD,0xEA,0xA3,0xB9,0x1F};
     const char *plain = "erhai123";

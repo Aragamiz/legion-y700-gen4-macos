@@ -1132,6 +1132,60 @@ inline uint32_t clampDisplayScaleMilli(uint32_t scaleMilli) {
     return scaleMilli;
 }
 
+// Built-in TB322FC NativeGopDisplay IOMFBUUID & ProductAttributes (boards/elden/board.toml [display.hidpi]).
+static constexpr const char *kEldenPanelDisplayUuid = "4E474F50-4449-5350-0000-000000008750";
+static constexpr uint32_t kEldenPanelVendorId = 0x0610u; // 1552
+static constexpr uint32_t kEldenPanelModelId  = 0x8750u; // 34640
+
+inline bool isEldenInternalPanelUuid(const std::string &uuid) {
+    const size_t kLen = std::strlen(kEldenPanelDisplayUuid);
+    if (uuid.size() != kLen) return false;
+    for (size_t i = 0; i < kLen; ++i) {
+        char a = uuid[i];
+        if (a >= 'a' && a <= 'f') a = static_cast<char>(a - 'a' + 'A');
+        if (a != kEldenPanelDisplayUuid[i]) return false;
+    }
+    return true;
+}
+
+struct UnlockDisplayDescriptor {
+    uint32_t displayId        = 0u;
+    uint32_t vendorId         = 0u;
+    uint32_t modelId          = 0u;
+    bool     isBuiltin        = false;
+    bool     nameMatchesElden = false;
+    bool     isMain           = false;
+    double   width            = 0.0;
+    double   height           = 0.0;
+};
+
+inline bool isEldenPanelDescriptor(const UnlockDisplayDescriptor &d) {
+    if (d.isBuiltin) return true;
+    if (d.vendorId == kEldenPanelVendorId && d.modelId == kEldenPanelModelId) return true;
+    if (d.nameMatchesElden) return true;
+    return false;
+}
+
+// Choose which online display hosts the interactive touch PIN/Pattern window:
+// always prefer the built-in TB322FC touchscreen panel (even while off-console before
+// kCGSDisplayMovedOnConsoleInternal flips CGDisplayIsBuiltin true, and even when an external
+// monitor is Main Display), then fall back to main display, then first valid display.
+inline int selectUnlockPrimaryDisplayIndex(const std::vector<UnlockDisplayDescriptor> &displays) {
+    int panelMatchIdx = -1;
+    int mainIdx = -1;
+    int firstValidIdx = -1;
+    for (size_t i = 0; i < displays.size(); ++i) {
+        const auto &d = displays[i];
+        if (d.width <= 1.0 || d.height <= 1.0) continue;
+        if (d.isBuiltin) return static_cast<int>(i);
+        if (panelMatchIdx < 0 && isEldenPanelDescriptor(d)) panelMatchIdx = static_cast<int>(i);
+        if (d.isMain && mainIdx < 0) mainIdx = static_cast<int>(i);
+        if (firstValidIdx < 0) firstValidIdx = static_cast<int>(i);
+    }
+    if (panelMatchIdx >= 0) return panelMatchIdx;
+    return (mainIdx >= 0) ? mainIdx : firstValidIdx;
+}
+
 inline uint32_t computeLockscreenTargetRotation(const DisplayAlignState &saved, int liveDisplayDeg) {
     if (saved.hasSaved) {
         return normalizeDisplayRotationDeg(static_cast<int>(saved.rotationDeg));

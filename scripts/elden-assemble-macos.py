@@ -620,6 +620,8 @@ def resolve_account_settings(
     """
     options = tomllib.loads(user_recipe.read_text(encoding="utf-8")) if user_recipe else {}
     recipe_settings = dict(options.get("settings", {}))
+    # Strip elden-only initial_rotation before forwarding settings to upstream seed_settings.py
+    recipe_settings.pop("initial_rotation", None)
 
     if clean_setup:
         if user is not None or password is not None or no_auto_login:
@@ -680,6 +682,77 @@ def resolve_account_settings(
     return options, settings
 
 
+def resolve_initial_rotation(
+    user_recipe: Path | None = None,
+    cli_initial_rotation: int | None = None,
+) -> int | None:
+    """Resolve optional first-login initial rotation (0/90/180/270; None = keep hardware default, never force-lock)."""
+    val = cli_initial_rotation
+    if val is None and user_recipe is not None:
+        options = tomllib.loads(user_recipe.read_text(encoding="utf-8"))
+        raw = options.get("settings", {}).get("initial_rotation")
+        if raw is not None:
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ValueError(f"Invalid [settings].initial_rotation={raw!r} (expected integer 0, 90, 180, or 270)")
+            val = raw
+    if val is None:
+        return None
+    if val not in (0, 90, 180, 270):
+        raise ValueError(f"Invalid initial_rotation={val!r} (allowed: 0, 90, 180, 270)")
+    return int(val)
+
+
+def stage_optional_initial_rotation(
+    work: Path,
+    initial_rotation: int | None,
+    add_fn,
+) -> None:
+    """Optionally stage a one-shot first-login LaunchAgent that applies initial orientation without locking auto-rotation."""
+    if initial_rotation is None:
+        return
+    if initial_rotation not in (0, 90, 180, 270):
+        raise ValueError(f"Invalid initial_rotation={initial_rotation!r} (allowed: 0, 90, 180, 270)")
+    rot_dir = work / "initial-rotation"
+    rot_dir.mkdir(parents=True, exist_ok=True)
+    script_p = rot_dir / "elden-initial-rotation"
+    script_p.write_text(
+        "#!/bin/sh\n"
+        "# One-shot initial display orientation for TB322FC (does NOT lock auto-rotation).\n"
+        "MARKER=\"$HOME/.config/elden-initial-rotation.done\"\n"
+        "[ -f \"$MARKER\" ] && exit 0\n"
+        "BIN=\"/opt/erhai/libexec/sm8750-rotated\"\n"
+        "[ -x \"$BIN\" ] || exit 0\n"
+        "i=0\n"
+        "while [ \"$i\" -lt 30 ]; do\n"
+        "  if \"$BIN\" --probe 2>/dev/null | grep -q 'panel display: 0x'; then\n"
+        f"    if \"$BIN\" --set {initial_rotation} >/dev/null 2>&1; then\n"
+        "      mkdir -p \"$HOME/.config\"\n"
+        f"      printf '%s\\n' '{initial_rotation}' > \"$MARKER\"\n"
+        "      exit 0\n"
+        "    fi\n"
+        "  fi\n"
+        "  sleep 0.5\n"
+        "  i=$((i + 1))\n"
+        "done\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    script_p.chmod(0o755)
+    plist_p = rot_dir / "org.elden.initial-rotation.plist"
+    plist_p.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "org.elden.initial-rotation",
+                "ProgramArguments": ["/opt/erhai/libexec/elden-initial-rotation"],
+                "LimitLoadToSessionType": "Aqua",
+                "RunAtLoad": True,
+            }
+        )
+    )
+    add_fn(script_p, "opt/erhai/libexec/elden-initial-rotation", mode=0o755)
+    add_fn(plist_p, "System/Library/LaunchAgents/org.elden.initial-rotation.plist", mode=0o644)
+
+
 def build_elden_recipe_files(
     *,
     upstream: Path,
@@ -689,6 +762,7 @@ def build_elden_recipe_files(
     hidpi_portrait: bool,
     user_recipe: Path | None,
     account_settings: dict | None = None,
+    initial_rotation: int | None = None,
 ) -> tuple[dict, list[dict], list[str]]:
     """Build Data + Project file lists for TB322FC (elden) without modifying the upstream checkout."""
     if account_settings is not None:
@@ -769,6 +843,7 @@ def build_elden_recipe_files(
         plistlib.dumps({"DisplayVendorID": vendor, "DisplayProductID": product, "IOGFlags": 4, "scale-resolutions": modes})
     )
     add(override_p, f"Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}")
+    stage_optional_initial_rotation(work, initial_rotation, add)
 
     for item in options.get("file", []):
         assert user_recipe is not None
@@ -1414,6 +1489,13 @@ def main() -> int:
         action="store_true",
         help="Experimental clean install: do not pre-create any local user; boot directly into native Apple Setup Assistant (skip_setup=false)",
     )
+    ap.add_argument(
+        "--initial-rotation",
+        type=int,
+        choices=(0, 90, 180, 270),
+        default=None,
+        help="Optional one-shot first-login display orientation (e.g. 90 or 270 for initial landscape; omitted by default, never locks auto-rotation)",
+    )
     ap.add_argument("--apple-cache", type=Path, help="Cache directory for downloaded Apple IPSW members (default: <work>/apple-cache)")
     ap.add_argument("--existing-disk", type=Path, help="Reuse an existing disk.img (skips full APFS system disk creation)")
     ap.add_argument("--existing-root-inventory", type=Path, help="Reuse root-inventory.json for --existing-disk")
@@ -1473,6 +1555,9 @@ def main() -> int:
         locale=args.locale,
         time_zone=args.time_zone,
     )
+    initial_rotation = resolve_initial_rotation(args.recipe, args.initial_rotation)
+    if initial_rotation is not None:
+        print(f"    INITIAL ROTATION: one-shot {initial_rotation}° on first login (auto-rotation stays unlocked)")
     if not resolved_settings.get("user") and resolved_settings.get("skip_setup") is False:
         print("    ACCOUNT MODE: clean native Setup Assistant (0 pre-seeded users; prepare a USB/BT keyboard for first-boot setup)")
     elif resolved_settings.get("user") == "erhai" and resolved_settings.get("password") == "yzddmr6":
@@ -1572,6 +1657,7 @@ def main() -> int:
         hidpi_portrait=hidpi_portrait,
         user_recipe=args.recipe,
         account_settings=resolved_settings,
+        initial_rotation=initial_rotation,
     )
 
     if args.existing_disk:

@@ -391,6 +391,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Experimental clean install: do not pre-create any local user; boot directly into native Apple Setup Assistant (skip_setup=false)",
     )
+    ap.add_argument(
+        "--initial-rotation",
+        type=int,
+        choices=(0, 90, 180, 270),
+        default=None,
+        help="Optional one-shot first-login display orientation (e.g. 90 or 270 for initial landscape; omitted by default, never locks auto-rotation)",
+    )
     ap.add_argument("--apple-cache", type=Path, help="Cache directory for downloaded Apple IPSW members (default: <work>/apple-cache)")
     ap.add_argument("--apfs-inputs", type=Path, help="Optional offline cache for guest kernel .debs and apfsprogs/linux-apfs-rw archives (default: <work>/apfs-inputs)")
     ap.add_argument("--apfs-prebuilt-dir", type=Path, help="Optional directory containing prebuilt host-tools.json, apfs-*.ko, mkapfs, apfsck, macho-inventory")
@@ -470,6 +477,9 @@ def main(argv: list[str] | None = None) -> int:
         locale=args.locale,
         time_zone=args.time_zone,
     )
+    initial_rotation = shared_asm.resolve_initial_rotation(args.recipe, args.initial_rotation)
+    if initial_rotation is not None:
+        print(f"    INITIAL ROTATION: one-shot {initial_rotation}° on first login (auto-rotation stays unlocked)")
     if not resolved_settings.get("user") and resolved_settings.get("skip_setup") is False:
         print("    ACCOUNT MODE: clean native Setup Assistant (0 pre-seeded users; prepare a USB/BT keyboard for first-boot setup)")
     elif resolved_settings.get("user") == "erhai" and resolved_settings.get("password") == "yzddmr6":
@@ -574,6 +584,7 @@ def main(argv: list[str] | None = None) -> int:
         hidpi_portrait=hidpi_portrait,
         user_recipe=args.recipe,
         account_settings=resolved_settings,
+        initial_rotation=initial_rotation,
     )
     recipe_dict = {
         "base": vol_work,
