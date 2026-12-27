@@ -376,7 +376,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     ap.add_argument("--profile", default=DEFAULT_PROFILE)
     ap.add_argument("--disk-size-mib", type=int, default=458472, help="Target macOS disk size in MiB reserving UniXNU store header+bitmap (512GB=458472, 256GB=214415)")
-    ap.add_argument("--recipe", type=Path, help="Optional custom account/locale recipe.toml")
+    ap.add_argument("--recipe", type=Path, help="Optional custom account/locale recipe.toml (see templates/recipe.example.toml)")
+    ap.add_argument("--user", default=None, help="Custom local macOS admin username (overrides default 'erhai'; pair with --password)")
+    ap.add_argument("--password", default=None, help="Custom local macOS admin password (overrides upstream default)")
+    ap.add_argument("--no-auto-login", action="store_true", help="Disable auto-login so macOS stops at the login screen on cold boot")
+    ap.add_argument("--language", default=None, help="Optional macOS system language (e.g. zh-Hans, en)")
+    ap.add_argument("--locale", default=None, help="Optional macOS locale (e.g. zh_CN, en_US)")
+    ap.add_argument("--time-zone", default=None, help="Optional macOS time zone (e.g. Asia/Shanghai, UTC)")
+    ap.add_argument(
+        "--clean-setup",
+        action="store_true",
+        help="Experimental clean install: do not pre-create any local user; boot directly into native Apple Setup Assistant (skip_setup=false)",
+    )
     ap.add_argument("--apple-cache", type=Path, help="Cache directory for downloaded Apple IPSW members (default: <work>/apple-cache)")
     ap.add_argument("--apfs-inputs", type=Path, help="Optional offline cache for guest kernel .debs and apfsprogs/linux-apfs-rw archives (default: <work>/apfs-inputs)")
     ap.add_argument("--apfs-prebuilt-dir", type=Path, help="Optional directory containing prebuilt host-tools.json, apfs-*.ko, mkapfs, apfsck, macho-inventory")
@@ -446,6 +457,23 @@ def main(argv: list[str] | None = None) -> int:
     mods = order_modules_for_elden(mods, REPO_ROOT)
     print(f"    PASS: prebuilt compliant, {len(verified_fw)} firmware pins verified, profile={args.profile} ({len(mods)} modules)")
 
+    _, resolved_settings = shared_asm.resolve_account_settings(
+        args.recipe,
+        user=args.user,
+        password=args.password,
+        clean_setup=args.clean_setup,
+        no_auto_login=args.no_auto_login,
+        language=args.language,
+        locale=args.locale,
+        time_zone=args.time_zone,
+    )
+    if not resolved_settings.get("user") and resolved_settings.get("skip_setup") is False:
+        print("    ACCOUNT MODE: clean native Setup Assistant (0 pre-seeded users; prepare a USB/BT keyboard for first-boot setup)")
+    elif resolved_settings.get("user") == "erhai" and resolved_settings.get("password") == "yzddmr6":
+        print("    ACCOUNT MODE: upstream default 'erhai' (recommend passing --user/--password, --recipe, or changing password in System Settings)")
+    else:
+        print(f"    ACCOUNT MODE: custom local user '{resolved_settings.get('user')}' (auto_login={bool(resolved_settings.get('auto_login'))})")
+
     if args.dry_run:
         mode_desc = "apfs-local" if args.apfs_local else ("kvm+prebuilt-apfs" if args.apfs_prebuilt_dir else "kvm+auto-apfs")
         print(f"DRY-RUN PASS ✅ All prebuilt archives, firmware pins, and Linux ({mode_desc}) prerequisites verified.")
@@ -511,6 +539,7 @@ def main(argv: list[str] | None = None) -> int:
         work=vol_work,
         hidpi_portrait=hidpi_portrait,
         user_recipe=args.recipe,
+        account_settings=resolved_settings,
     )
     recipe_dict = {
         "base": vol_work,

@@ -1,6 +1,6 @@
 # 首次从零安装完整指南（`TB322FC` / `elden` · 16+512 & 12+256）
 
-[返回中文首页](../README.md) · [English Home](../README.en.md) · [排错指南](TROUBLESHOOTING.md) · [安全红线](../SECURITY.md) · [开发者指南](DEVELOPERS.zh.md)
+[返回中文首页](../README.md) · [English Home](../README.en.md) · [中文多系统安装教程](MULTI_OS_GUIDE.zh.md) · [排错与黑匣子日志](TROUBLESHOOTING.md) · [安全红线](../SECURITY.md) · [开发者指南](DEVELOPERS.zh.md)
 
 > **合规边界说明**：为严格遵守开源协议与版权合规，本仓库**不分发**任何苹果 macOS 系统镜像（`BOOT.BIN`、`disk.img`、`disk.sparse`）、签名后的 `boot_a.img`、联想/高通专有固件（`.mbn`/`.elf`/`.bin`）或 Firehose 引导文件。本手册提供 **100% 可在本地复现** 的从零构建、LUN0 GPT 安全切分、Stage 2A/2B 打包刷写与无损还原闭环。
 
@@ -134,14 +134,24 @@ cp -r <legion-y700-gen4-macos>/boards/elden boards/
 
 # 2. 在 macOS 本机原生组装 disk.img、project.img 与 BOOT.BIN（完整建盘需 sudo 保留 APFS 属主；
 #    若复用已有 disk.img 仅更新 BOOT.BIN，加 --existing-disk 且无需 sudo；
+#    强烈建议加上 --user / --password 或 --recipe 自定义开机密码，避免沿用上游默认密码；
 #    12GB 内存机型可按需加 --gpu-ws-reserve-mib 1024，海外地区可加 --wifi-country US 等）：
 sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
   --prebuilt <下载的elden-prebuilt目录> \
   --upstream <打完补丁的onepluspad-2pro-macos目录> \
   --fw-dir <你提取的10个TB322FC本地固件目录> \
   --work /tmp/elden-mac-work \
-  --disk-size-mib <第3步打印的disk-size-mib>
+  --disk-size-mib <第3步打印的disk-size-mib> \
+  --user <你的用户名> \
+  --password <你的开机密码>
 ```
+
+#### 关于开机账号、密码与纯净原生引导（路线 A1 / A2 通用）
+- **默认行为**：如果不传 `--user`/`--password` 也不传 `--recipe`，脚本会回退到上游默认账号密码（`erhai` / `yzddmr6`、自动登录、跳过设置助理）。装机后在 `toolkit5.4+`（含 `no-effaceable-storage = 1` 修复）上也可直接在「系统设置 → 用户与群组 → 更改密码」无损修改密码（老版本遇错见 [TROUBLESHOOTING.md §7.4](TROUBLESHOOTING.md#stage2b-store-and-uefi-fb)）。
+- **方式 1（命令行直接改账号密码，最省事）**：组装时直接传入 `--user <用户名> --password <密码>`（可选加 `--no-auto-login` 让每次开机停在密码登录屏，或加 `--language en --locale en_US --time-zone UTC` 自定义语言时区）。
+- **方式 2（配置文件模板）**：复制 [`templates/recipe.example.toml`](../templates/recipe.example.toml) 到仓库外（如 `/tmp/my-recipe.toml`），编辑后传入 `--recipe /tmp/my-recipe.toml`。
+- **方式 3（纯净原生引导 · 实验性）**：传入 `--clean-setup`（不可与 `--user`/`--password` 同用），将**不预建任何本地账号**，首次开机直接进入苹果原生 Setup Assistant 欢迎设置向导。
+  > ⚠️ 实操提醒：原生 Setup Assistant 不会预启辅助功能软键盘与中文输入法，且当前尚未做过实机完整向导验证；如选用 `--clean-setup`，建议首次开机准备外接 USB-C / 蓝牙键盘，并跳过 Touch ID / FileVault 等依赖苹果硬件安全芯片的步骤。
 
 ### 路线 A2（无 Mac 的 Linux / Windows WSL2-KVM 用户推荐，免 Docker / Xcode / KDK 与源码编译）
 
@@ -274,12 +284,17 @@ python3 scripts/verify_release.py \
    # qdl -s ufs <你的prog_firehose_ddr.elf> flash_stage2b_full.xml
    ```
    > 如刷机中途不幸断连并出现快速无限重启 / 长按无法关机，请立刻查看 [`docs/TROUBLESHOOTING.md#recovery`](TROUBLESHOOTING.md#recovery) 的 **9008 强行截断脱困步骤**。
-4. **首次进入 macOS 桌面后安装 6 套配套工具**：
-   下载本仓库 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) 最新 `toolkit` 压缩包（含 `EldenStatus`、`EldenKeyboard`、`EldenPowerKeySleep`、`EldenOta`、`EldenHaptics`、`EldenUnlock`），尤其是运行：
+4. **首次进入 macOS 桌面后按需安装配套工具（统一交互脚本，可选装、可开关自启）**：
+   这 6 套 `Elden*` 工具**不预装在系统镜像中**，请下载本仓库 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) 最新 `toolkit` 压缩包，解压后在平板终端运行统一管理脚本按需选装或卸载：
    ```bash
-   sudo bash tools/EldenPowerKeySleep/install_powerkey_sleep.sh
+   # 交互式中文菜单（查看层级/自启状态、勾选安装常用 4 件套或全部 6 套、卸载或单独开关自启）：
+   bash tools/install_elden_toolkit.sh
+
+   # 或者直接命令行安装推荐 4 件套（status + keyboard + powerkey + ota）：
+   bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota
+   # 若只想装程序、暂不开启后台自启，可加 --no-autostart；若想让状态栏/软键盘登录自启，可加 --autostart
    ```
-   以启用电源键瞬时锁屏、`s2idle` 睡眠握手及接扩展坞/禁用睡眠时的电源键息屏支持。
+   > 若只需单独安装电源键息屏/瞬时锁屏守护进程，也可直接运行 `sudo bash tools/EldenPowerKeySleep/install_powerkey_sleep.sh`。
 
 ---
 

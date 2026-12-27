@@ -2,7 +2,7 @@
 
 # Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`) — Multi-OS Coexistence Development Workflow & Toolkit Spec
 
-[中文首页](../README.md) · [English Home](../README.en.md) · [首次安装指南](FIRST_INSTALL.md) · [Prebuilt & Installer 架构](PREBUILT_AND_INSTALLER_SPEC.md) · [安全红线](../SECURITY.md)
+[中文首页](../README.md) · [English Home](../README.en.md) · [中文多系统安装教程](MULTI_OS_GUIDE.zh.md) · [首次安装指南](FIRST_INSTALL.md) · [Prebuilt & Installer 架构](PREBUILT_AND_INSTALLER_SPEC.md) · [安全红线](../SECURITY.md)
 
 > **Scope & Compliance**: This specification and its companion toolkit ([`scripts/elden_multiboot.py`](../scripts/elden_multiboot.py) + [`scripts/multiboot/`](../scripts/multiboot/)) provide a **100% local, zero-proprietary-asset** engineering workflow for community users and developers who want **multi-OS coexistence** (Android, macOS, Mainline Linux, experimental iPadOS, and research Windows on ARM slots) on `TB322FC` (`SM8750P`, 16+512 & 12+256). Single-OS macOS users do **not** need this workflow and can continue using [`docs/FIRST_INSTALL.md`](FIRST_INSTALL.md).
 

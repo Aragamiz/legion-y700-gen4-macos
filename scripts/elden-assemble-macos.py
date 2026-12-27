@@ -603,6 +603,83 @@ def ensure_apple_inputs(
     return resolved, version
 
 
+def resolve_account_settings(
+    user_recipe: Path | None = None,
+    *,
+    user: str | None = None,
+    password: str | None = None,
+    clean_setup: bool = False,
+    no_auto_login: bool = False,
+    language: str | None = None,
+    locale: str | None = None,
+    time_zone: str | None = None,
+) -> tuple[dict, dict]:
+    """Resolve and validate [settings] for seed_settings.py (custom account, clean Setup Assistant, or upstream default).
+
+    Returns (recipe_options, resolved_settings).
+    """
+    options = tomllib.loads(user_recipe.read_text(encoding="utf-8")) if user_recipe else {}
+    recipe_settings = dict(options.get("settings", {}))
+
+    if clean_setup:
+        if user is not None or password is not None or no_auto_login:
+            raise ValueError("--clean-setup cannot be combined with --user, --password, or --no-auto-login")
+        if recipe_settings.get("user"):
+            raise ValueError("--clean-setup conflicts with [settings].user in --recipe; remove user or omit --clean-setup")
+        settings: dict = {"skip_setup": False}
+        return options, settings
+
+    has_cli_account = any(x is not None for x in (user, password, language, locale, time_zone)) or no_auto_login
+    if not user_recipe and not has_cli_account:
+        settings = dict(
+            user="erhai",
+            password="yzddmr6",
+            auto_login=True,
+            accessibility_keyboard=True,
+            skip_setup=True,
+        )
+        return options, settings
+
+    settings = dict(recipe_settings)
+    if not user_recipe:
+        # Building settings from CLI flags without a recipe file
+        if user is not None and password is None:
+            raise ValueError("--user requires --password when --recipe is not provided (refusing to pair a custom user with upstream default password)")
+        settings.setdefault("user", user if user is not None else "erhai")
+        settings.setdefault("password", password if password is not None else "yzddmr6")
+        settings.setdefault("auto_login", True)
+        settings.setdefault("accessibility_keyboard", True)
+        settings.setdefault("skip_setup", True)
+
+    if user is not None:
+        settings["user"] = user
+    if password is not None:
+        settings["password"] = password
+    if no_auto_login:
+        settings["auto_login"] = False
+    if language is not None:
+        settings["language"] = language
+    if locale is not None:
+        settings["locale"] = locale
+    if time_zone is not None:
+        settings["time_zone"] = time_zone
+
+    # Validate account fields eagerly before multi-minute Apple IPSW download
+    acct_user = settings.get("user")
+    if acct_user is not None:
+        if not isinstance(acct_user, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,30}", acct_user):
+            raise ValueError(f"Invalid macOS local account name {acct_user!r} (must match ^[a-z][a-z0-9_]{{0,30}}$)")
+        if acct_user in ("root", "daemon", "nobody", "admin"):
+            raise ValueError(f"Reserved account name {acct_user!r} is not allowed")
+        acct_pw = settings.get("password")
+        if not isinstance(acct_pw, str) or not acct_pw or "\x00" in acct_pw:
+            raise ValueError("Account password must be a non-empty string without NUL bytes")
+    elif any(settings.get(k) for k in ("auto_login", "accessibility_keyboard")):
+        raise ValueError("auto_login / accessibility_keyboard require a pre-seeded [settings].user (or use --clean-setup)")
+
+    return options, settings
+
+
 def build_elden_recipe_files(
     *,
     upstream: Path,
@@ -611,18 +688,14 @@ def build_elden_recipe_files(
     work: Path,
     hidpi_portrait: bool,
     user_recipe: Path | None,
+    account_settings: dict | None = None,
 ) -> tuple[dict, list[dict], list[str]]:
     """Build Data + Project file lists for TB322FC (elden) without modifying the upstream checkout."""
-    options = tomllib.loads(user_recipe.read_text()) if user_recipe else {}
-    settings = options.get("settings", {})
-    if not user_recipe:
-        settings = dict(
-            user="erhai",
-            password="yzddmr6",
-            auto_login=True,
-            accessibility_keyboard=True,
-            skip_setup=True,
-        )
+    if account_settings is not None:
+        options = tomllib.loads(user_recipe.read_text(encoding="utf-8")) if user_recipe else {}
+        settings = dict(account_settings)
+    else:
+        options, settings = resolve_account_settings(user_recipe)
 
     files: list[dict] = []
 
@@ -1258,7 +1331,18 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     ap.add_argument("--profile", default=DEFAULT_PROFILE)
     ap.add_argument("--disk-size-mib", type=int, default=458472, help="Target macOS disk size in MiB reserving UniXNU store header+bitmap (512GB=458472, 256GB=214415)")
-    ap.add_argument("--recipe", type=Path, help="Optional custom account/locale recipe.toml")
+    ap.add_argument("--recipe", type=Path, help="Optional custom account/locale recipe.toml (see templates/recipe.example.toml)")
+    ap.add_argument("--user", default=None, help="Custom local macOS admin username (overrides default 'erhai'; pair with --password)")
+    ap.add_argument("--password", default=None, help="Custom local macOS admin password (overrides upstream default)")
+    ap.add_argument("--no-auto-login", action="store_true", help="Disable auto-login so macOS stops at the login screen on cold boot")
+    ap.add_argument("--language", default=None, help="Optional macOS system language (e.g. zh-Hans, en)")
+    ap.add_argument("--locale", default=None, help="Optional macOS locale (e.g. zh_CN, en_US)")
+    ap.add_argument("--time-zone", default=None, help="Optional macOS time zone (e.g. Asia/Shanghai, UTC)")
+    ap.add_argument(
+        "--clean-setup",
+        action="store_true",
+        help="Experimental clean install: do not pre-create any local user; boot directly into native Apple Setup Assistant (skip_setup=false)",
+    )
     ap.add_argument("--apple-cache", type=Path, help="Cache directory for downloaded Apple IPSW members (default: <work>/apple-cache)")
     ap.add_argument("--existing-disk", type=Path, help="Reuse an existing disk.img (skips full APFS system disk creation)")
     ap.add_argument("--existing-root-inventory", type=Path, help="Reuse root-inventory.json for --existing-disk")
@@ -1307,6 +1391,23 @@ def main() -> int:
         audio_atten=args.audio_atten,
     )
     print(f"    PASS: prebuilt compliant, {len(verified_fw)} firmware pins verified, profile={args.profile} ({len(mods)} modules)")
+
+    _, resolved_settings = resolve_account_settings(
+        args.recipe,
+        user=args.user,
+        password=args.password,
+        clean_setup=args.clean_setup,
+        no_auto_login=args.no_auto_login,
+        language=args.language,
+        locale=args.locale,
+        time_zone=args.time_zone,
+    )
+    if not resolved_settings.get("user") and resolved_settings.get("skip_setup") is False:
+        print("    ACCOUNT MODE: clean native Setup Assistant (0 pre-seeded users; prepare a USB/BT keyboard for first-boot setup)")
+    elif resolved_settings.get("user") == "erhai" and resolved_settings.get("password") == "yzddmr6":
+        print("    ACCOUNT MODE: upstream default 'erhai' (recommend passing --user/--password, --recipe, or changing password in System Settings)")
+    else:
+        print(f"    ACCOUNT MODE: custom local user '{resolved_settings.get('user')}' (auto_login={bool(resolved_settings.get('auto_login'))})")
 
     if args.dry_run:
         print("DRY-RUN PASS ✅ All prebuilt archives, firmware pins, and macOS host prerequisites verified.")
@@ -1368,6 +1469,7 @@ def main() -> int:
         work=vol_work,
         hidpi_portrait=hidpi_portrait,
         user_recipe=args.recipe,
+        account_settings=resolved_settings,
     )
 
     if args.existing_disk:

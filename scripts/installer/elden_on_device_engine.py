@@ -309,8 +309,10 @@ def _format_toml_str(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)
 
 
-def render_user_recipe_toml(region: str, account: dict | None) -> str:
+def render_user_recipe_toml(region: str, account: dict | None, *, clean_setup: bool = False) -> str:
     """Render a deterministic recipe.toml for build_elden_recipe_files() / upstream desktop.py."""
+    if clean_setup:
+        return "[settings]\nskip_setup = false\n"
     user = (account or {}).get("user") or "erhai"
     password = (account or {}).get("password") or "yzddmr6"
     lines = [

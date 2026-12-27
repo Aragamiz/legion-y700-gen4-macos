@@ -1,6 +1,47 @@
 # 常见报错与排错指南（TB322FC / `elden`）
 
-面向首次上手（完整从零安装请先读 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](FIRST_INSTALL.md)**）、不同 ZUXOS 版本（`1.5.10.096` / `1.5.10.063` / `1.1.11.073` / `1.5.10.259` / `1.5.10.358`）或不同容量（12+256 vs 16+512）用户的速查手册。
+面向首次上手（完整从零安装请先读 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](FIRST_INSTALL.md)**，多系统请读 **[中文多系统安装教程 `docs/MULTI_OS_GUIDE.zh.md`](MULTI_OS_GUIDE.zh.md)**）、不同 ZUXOS 版本（`1.5.10.096` / `1.5.10.063` / `1.1.11.073` / `1.5.10.259` / `1.5.10.358`）或不同容量（12+256 vs 16+512）用户的速查手册。
+
+---
+
+## 0. 杀手级排错武器：黑匣子日志一键读取（崩溃 / 莫名重启 / 睡死必取） {#blackbox-logs}
+
+Y700 四代（`TB322FC`）的默认内核启动参数已经全程开启**三套跨重启保留的硬件黑匣子**：
+1. **复位原因黑匣子（`erhai-reset-cause-sdam=0x6e` → `machdep.sm8750_last_reset`）**：保存在 PMK8550 PMIC 的 `SDAM2` 非易失寄存器里，明确记录上一次是如何结束的（正常重启 / 内核 panic / 看门狗超时 / 启动守卫复位）。
+2. **内核崩溃现场黑匣子（`erhai-panic-record=0xc2200000` → `machdep.sm8750_last_panic`）**：保存在独立物理保留内存中，记录上一次内核 panic 的堆栈与故障现场。
+3. **重启前内核日志环形黑匣子（`pstore-console=0xc2000000`，2 MiB → `machdep.sm8750_last_console`）**：重启不丢失，完整留存**上一次重启/睡死/崩溃前最后吐出的内核日志**。
+
+### 场景 A：平板自己重启、睡死或卡顿后，重新开机能进桌面（最常用）
+
+重启进桌面后**尽快**在平板 macOS 终端运行一键采集与自动脱敏脚本（会把三大黑匣子、`dmesg`、版本信息、关键硬件遥测与最近系统日志打包到桌面，自动打码序列号 / 私网 IP / MAC / 用户名路径）：
+
+```bash
+sudo bash scripts/collect_blackbox_logs.sh
+# 若只想 2 秒极速拉取黑匣子（跳过较慢的 log show）：
+sudo bash scripts/collect_blackbox_logs.sh --skip-system-log
+```
+
+如果平板上没有仓库脚本，直接手动运行这两条原生命令也能立刻导出三大黑匣子：
+
+```bash
+sudo sysctl -n machdep.sm8750_last_reset machdep.sm8750_last_panic > ~/Desktop/last-reset.txt
+sudo sysctl -n machdep.sm8750_last_console > ~/Desktop/last-console.txt
+```
+
+### 场景 B：桌面突然闪退回登录界面（不是整机重启）
+- 这通常是图形窗口服务器 `WindowServer` 退出，而非内核重启。
+- 请附上 `/Library/Logs/DiagnosticReports/` 中时间对得上的 `WindowServer*.ips` 崩溃报告，以及紧邻时间段的系统日志：`log show --last 10m --style compact > ~/Desktop/system-log.txt`。
+
+### 场景 C：卡在开机黑屏 / 根本进不去桌面（实时硬件串口黑匣子）
+- 只要 XNU 内核已启动并跑起 USB 调试通道，用数据线把平板**长边 USB-C 口**连到电脑，即可看到两路 USB CDC 串口：
+  - **`ERHAIDBG1`（只读实时日志口）**：内核直接把 `0xc2000000` pstore 环形缓冲里的开机日志实时流式吐出（Mac 上常见设备名 `/dev/cu.usbmodemERHAIDBG1`，可用 `screen` 或 `python3` 只读抓取）；
+  - **`ERHAIDBG3`（诊断 Shell 口）**：可免 SSH 执行紧急诊断（详见 [USB 调试手册](USB_HOST_DEBUG_SPEC.md)）。
+- 如果连 `ERHAIDBG1` 都没有、屏幕在亮屏前毫秒级无限重启，多半是 UEFI 早期失败（Pitfall #70 / #71 / #77），请直接看下方 **§1** 与 **§6.1 抢进 9008 脱困步骤**。
+
+### 场景 D：多系统下切进 Linux 追查睡死/异常复位原因
+- 在 `elden-linux` 中可运行上游 `tools/read-sleep-forensics.py --board boards/elden/board.toml`，直接读取 PMK8550 `SDAM2` 睡眠轮询记录、PMIC `PON` 故障寄存器与 AOSS 复位原因。
+
+> 提 Issue 附日志前，请快速确认未残留个人 Wi-Fi 名称、序列号或账户密码。
 
 ---
 

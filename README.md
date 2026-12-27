@@ -8,7 +8,7 @@
 
 **免解 Bootloader · 保留原厂绿锁 · 多版 ZUXOS 自动兼容 · 随时一键无损回原厂安卓**
 
-[English](README.en.md) · [核心亮点](#为什么装它) · [功能支持一览](#支持状态分模块完整展示) · [配套工具](#好用的配套小工具) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [多系统共存](docs/MULTI_OS_COEXISTENCE_SPEC.md) · [其他代数](#其他代数支持说明) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错指南](docs/TROUBLESHOOTING.md) · [交流群：1139398175](#社区交流与反馈)
+[English](README.en.md) · [核心亮点](#为什么装它) · [功能支持一览](#支持状态分模块完整展示) · [配套工具](#好用的配套小工具) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [多系统教程](docs/MULTI_OS_GUIDE.zh.md) · [其他代数](#其他代数支持说明) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错与黑匣子](docs/TROUBLESHOOTING.md) · [交流群：1139398175](#社区交流与反馈)
 
 <table>
   <tr>
@@ -104,7 +104,7 @@
 
 ## 好用的配套小工具
 
-直接到 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) 下载预编译包即可使用：
+直接到 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) 下载预编译包，运行 `bash tools/install_elden_toolkit.sh` 按需选装、卸载或管理开机自启（6 套工具均不强行预装在系统镜像中）：
 
 - **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心——一键切 60–165Hz 刷新率、80%/旁路充电保护、解除固件限充、四档手电筒、旋转锁，实时查看双口功率与温度。
 - **EldenKeyboard `v3.4`**（[tools/EldenKeyboard](tools/EldenKeyboard)）：专为 8.8 寸屏设计的 6 行液态玻璃软键盘，打字跟手，不弹辅助功能权限窗。
@@ -221,6 +221,6 @@
 ## 社区交流与反馈
 
 - **QQ 交流群**：**`1139398175`**（欢迎一起交流体验、协助构建与问题排查）
-- **问题反馈 / 机型体检**：欢迎在 [GitHub Issues](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues) 提交报错日志或设备体检数据
-- **开发者资料**：[首次安装指南](docs/FIRST_INSTALL.md) · [开发者文档](docs/DEVELOPERS.zh.md) · [安全红线](SECURITY.md) · [排错指南](docs/TROUBLESHOOTING.md) · [USB 调试手册](docs/USB_HOST_DEBUG_SPEC.md)
+- **问题反馈 / 机型体检**：欢迎在 [GitHub Issues](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues) 提交报错日志（异常重启/睡死请先在平板跑 `sudo bash scripts/collect_blackbox_logs.sh` 一键取黑匣子日志，详见 [黑匣子排错](docs/TROUBLESHOOTING.md#blackbox-logs)）
+- **开发者资料**：[首次安装指南](docs/FIRST_INSTALL.md) · [多系统教程](docs/MULTI_OS_GUIDE.zh.md)（[英文架构](docs/MULTI_OS_COEXISTENCE_SPEC.md)） · [账号配置模板](templates/recipe.example.toml) · [开发者文档](docs/DEVELOPERS.zh.md) · [安全红线](SECURITY.md) · [排错指南](docs/TROUBLESHOOTING.md) · [USB 调试手册](docs/USB_HOST_DEBUG_SPEC.md)
 - 特别感谢上游项目 **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** 以及 UniXNU / Snapdragon SM8750 开源社区。本项目原创代码、工具与补丁采用 **BSD-2-Clause-Patent** 协议开源，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Lenovo Legion Y700 Gen 4 (TB322FC / elden) — Custom Account / Clean Setup Recipe Template
+#
+# 用法 / Usage:
+#   1. 复制本文件到仓库外部（如 /tmp/my-elden-recipe.toml），避免把个人密码误提交到 Git：
+#        cp templates/recipe.example.toml /tmp/my-elden-recipe.toml
+#   2. 按需编辑下面的 [settings] 段落后，在组装系统盘时传入 --recipe：
+#        sudo python3 scripts/elden-assemble-macos.py \
+#          --prebuilt <prebuilt目录> --upstream <upstream目录> --fw-dir <固件目录> \
+#          --work /tmp/elden-work --disk-size-mib 458472 --recipe /tmp/my-elden-recipe.toml
+#      （Linux 预编译组装 scripts/elden-assemble-linux.py 与源码构建 ./tools/build desktop 同样支持 --recipe）
+#
+# ==============================================================================
+# 模式 A（推荐日常使用）：自定义本地管理员账号 + 跳过首次设置助理
+# Mode A (Recommended): Custom local admin account + skip Setup Assistant
+# ==============================================================================
+[settings]
+# 用户名仅允许小写字母、数字、下划线，且以小写字母开头（最长 31 字符）
+user = "myuser"
+# 强烈建议改为你自己的密码，不要沿用上游默认密码（装机后也可在系统设置里随时无损修改）
+password = "change-me-please"
+# 系统语言与地区（简体中文: zh-Hans / zh_CN；英文: en / en_US）
+language = "zh-Hans"
+locale = "zh_CN"
+time_zone = "Asia/Shanghai"
+# true = 开机自动免密进桌面（锁屏或 sudo 仍使用上面的密码）；false = 每次开机停在登录界面输密码
+auto_login = true
+# true = 预启辅助功能软键盘，便于无外接键盘时在登录界面触控输入
+accessibility_keyboard = true
+# true = 跳过苹果 Setup Assistant，冷开机直接进入桌面
+skip_setup = true
+
+# ==============================================================================
+# 模式 B（纯净原生引导 · 实验性）：不预建任何账号，首次开机直接进入苹果 Setup Assistant
+# Mode B (Clean Native Setup Assistant · Experimental):
+#   将上面全部字段删掉，仅保留下方两行（或者直接给组装脚本传 --clean-setup 参数）：
+#
+# [settings]
+# skip_setup = false
+#
+# 注意：纯净原生引导不会预启辅助功能软键盘与中文输入法，建议首次开机时准备一个 USB-C
+# 或蓝牙键盘；同时部分依赖硬件安全芯片的设置步骤（如 Touch ID / FileVault）请直接选择跳过。
+# ==============================================================================
