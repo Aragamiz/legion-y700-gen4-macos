@@ -8,7 +8,7 @@
 
 **免解 Bootloader · 保留原厂绿锁 · 随时一键无损回原厂安卓**
 
-[English](README.en.md) · [核心亮点](#为什么装它) · [功能一览](#现在都能用什么) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [其他代数（二/三/五代）](#其他代数支持说明) · [配套工具 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错指南](docs/TROUBLESHOOTING.md) · [开发者文档](docs/DEVELOPERS.zh.md)
+[English](README.en.md) · [核心亮点](#为什么装它) · [功能一览](#现在都能用什么) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [多系统共存](docs/MULTI_OS_COEXISTENCE_SPEC.md) · [其他代数（二/三/五代）](#其他代数支持说明) · [配套工具 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错指南](docs/TROUBLESHOOTING.md) · [开发者文档](docs/DEVELOPERS.zh.md)
 
 <table>
   <tr>

@@ -8,7 +8,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 **No Bootloader Unlock Needed · Keeps Stock Green Lock · Lossless One-Command Return to Android**
 
-[中文](README.md) · [Highlights](#why-run-it) · [What Works](#whats-working) · [Get Started](#how-to-get-started) · [First-Time Install](docs/FIRST_INSTALL.md) · [Gen 2 / 3 / 5](#other-y700-generations) · [Companion Tools (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Developer Guide](docs/DEVELOPERS.md)
+[中文](README.md) · [Highlights](#why-run-it) · [What Works](#whats-working) · [Get Started](#how-to-get-started) · [First-Time Install](docs/FIRST_INSTALL.md) · [Multi-OS](docs/MULTI_OS_COEXISTENCE_SPEC.md) · [Gen 2 / 3 / 5](#other-y700-generations) · [Companion Tools (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Developer Guide](docs/DEVELOPERS.md)
 
 <table>
   <tr>

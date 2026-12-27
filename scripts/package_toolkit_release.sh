@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.15.0-elden-toolkit4.5"
+VERSION="v0.15.0-elden-toolkit4.6"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -33,7 +33,8 @@ trap 'rm -rf "$STAGE_PARENT"' EXIT
 
 mkdir -p "$OUT_DIR" \
   "$STAGE/tools/EldenOta" "$STAGE/tools/EldenStatus" "$STAGE/tools/EldenUnlock" "$STAGE/tools/EldenPowerKeySleep" \
-  "$STAGE/scripts/builder" "$STAGE/config" "$STAGE/boards/elden" "$STAGE/patches" "$STAGE/docs"
+  "$STAGE/scripts/builder" "$STAGE/scripts/installer" "$STAGE/scripts/multiboot" \
+  "$STAGE/config" "$STAGE/boards/elden" "$STAGE/patches" "$STAGE/docs"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
   if [ "$(uname -s)" != "Darwin" ]; then
@@ -65,10 +66,12 @@ cp "$REPO_ROOT/tools/EldenPowerKeySleep/install_powerkey_sleep.sh" "$STAGE/tools
 for sc in \
   check_firmware_pins.py \
   elden-assemble-macos.py \
+  elden-installer-prep.py \
   elden-sign-boot.py \
   elden_avb_downgrade_diag.py \
   elden_gpt_carve.py \
   elden_identity.py \
+  elden_multiboot.py \
   elden_powerkey_sleep.c \
   elden_resign_testkey_chain.py \
   prepare_stage2b.py \
@@ -83,6 +86,8 @@ done
 cp "$REPO_ROOT/scripts/builder/elden-compile-driver.sh" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/builder/elden-pack-boot.sh" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/builder/elden-pack-prebuilt.py" "$STAGE/scripts/builder/"
+cp "$REPO_ROOT/scripts/installer/"*.py "$STAGE/scripts/installer/"
+cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"
 
 cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
 cp "$REPO_ROOT/boards/elden/board.toml" "$STAGE/boards/elden/"
@@ -90,6 +95,7 @@ cp "$REPO_ROOT/boards/elden/elden.dts" "$STAGE/boards/elden/"
 cp "$REPO_ROOT/boards/elden/gop.toml" "$STAGE/boards/elden/"
 cp -R "$REPO_ROOT/patches/v0.15.0-elden" "$STAGE/patches/"
 cp "$REPO_ROOT/docs/FIRST_INSTALL.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/MULTI_OS_COEXISTENCE_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/PREBUILT_AND_INSTALLER_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/TROUBLESHOOTING.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/USB_HOST_DEBUG_SPEC.md" "$STAGE/docs/"
@@ -114,6 +120,8 @@ cat > "$STAGE/README-TOOLKIT.md" <<EOF
 - \`tools/EldenUnlock/\`：触控 PIN/图案锁屏插件 + 1 秒还原脚本 \`restore_authdb.sh\`
 - \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`：电源键息屏/瞬时锁屏守护进程（解决 \`disablesleep 1\` 或外接 USB 扩展坞抑制深睡时的电源键息屏问题）
 - \`docs/FIRST_INSTALL.md\`：从零构建与 9008 首次安装完整手册（含 GKI v4 签包、\`.259/.358\` 免降级 LUN4 重签 \`elden_resign_testkey_chain.py\`、\`elden_gpt_carve.py\` 分区雕刻与 \`prepare_stage2b.py\` 刷机产物打包）
+- \`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\`：多系统共存架构规范与工具包（支持 Android / macOS / Mainline Linux Tier 1 组合及实验性 iPadOS / WOA 规划、LUN0 4K GPT 规划、\`unixnu.toml\` 菜单、单 \`boot_a\` Stage 0 挂载与无损还原）
+- \`docs/PREBUILT_AND_INSTALLER_SPEC.md\` + \`scripts/elden-installer-prep.py\` + \`scripts/installer/\`：方案 A 零 Linux 预编译组装与方案 B 机内离线/在线安装器编排工具
 - \`docs/TROUBLESHOOTING.md\`：刷前诊断（含 \`elden_avb_downgrade_diag.py\` AVB/ABL/MBN 离线体检）、锁屏睡眠排障、AVB \`rollback_index\`（Android 15/16）、固件指纹与分区 QDL 报错速查排障手册
 - \`docs/USB_HOST_DEBUG_SPEC.md\`：平板 USB-C 主机/设备调试手册（Android \`adb/fastboot/9008\`、iPhone \`usbmuxd\`、串口开发板与 \`en1\` CDC-NCM 互连）
 
@@ -145,6 +153,8 @@ cp -r <本工具包目录>/boards/elden boards/
 - \`tools/EldenUnlock/\`: PIN/pattern touch lockscreen AuthorizationPlugin + 1-second \`restore_authdb.sh\` recovery
 - \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`: Power-key display-sleep & instant-lock daemon (restores physical power-key screen-off when \`disablesleep 1\` or USB Host/DP dock sleep hold is active)
 - \`docs/FIRST_INSTALL.md\`: End-to-end first-time EDL 9008 install & reproducible stage2b packaging guide (including GKI v4 boot signing, \`.259/.358\` LUN4 zero-downgrade \`elden_resign_testkey_chain.py\`, \`elden_gpt_carve.py\`, and \`prepare_stage2b.py\`)
+- \`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\`: Multi-OS coexistence spec & CLI toolkit (Android / macOS / Mainline Linux Tier 1 presets plus opt-in experimental iPadOS / WOA planning, 4K LUN0 GPT planner, \`unixnu.toml\` menu builder, single-\`boot_a\` Stage 0 hook/unhook, and offline \`doctor\`)
+- \`docs/PREBUILT_AND_INSTALLER_SPEC.md\` + \`scripts/elden-installer-prep.py\` + \`scripts/installer/\`: Plan A zero-Linux prebuilt assembly and Plan B on-device installer orchestration helpers
 - \`docs/TROUBLESHOOTING.md\`: Troubleshooting guide for sleep/lockscreen debugging, offline AVB/ABL/MBN diagnostics (\`elden_avb_downgrade_diag.py\`), AVB \`rollback_index\` (Android 15/16), firmware pins, and QDL/partition errors
 - \`docs/USB_HOST_DEBUG_SPEC.md\`: Tablet-as-USB-Debugger guide (Android \`adb/fastboot/9008\`, iPhone \`usbmuxd\`, USB-UART boards, and \`en1\` CDC-NCM PC debugging)
 
@@ -217,7 +227,16 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 > **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置、纯文本补丁以及零专有固件的自研开源预编译三件套（\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`，约 13.1 MB），**不含**任何苹果 macOS 镜像或联想/高通专有固件。
 
-### 相比 \`v0.15.0-elden-toolkit4.4\` 的增量更新
+### 相比 \`v0.15.0-elden-toolkit4.5\` 的增量更新
+- **多版 ZUXOS PIL 固件扩展（Issue #10 \`.096_ST_260201\` + 通用联想校验）与门禁去硬编码**：
+  - \`Sm8750Gpu\`（\`StockFirmware.h\`）与 \`Sm8750Video\`（\`pins/vendor-firmware.lock.toml\`）同步合入 Issue #10（\`ZUXOS 1.5.10.096_ST_260201\`）ZAP（\`3ee30cc1...\`）与 VPU35（\`10ead4ea...\`）哈希并刷新 \`elden-prebuilt-kernel.tar.zst\`（现原生通吃 \`.096\` + \`.063\` + \`.096_ST_260201\` 三批次，继续硬拦一加固件）；
+  - \`verify_release.py\`、\`check_firmware_pins.py\`、\`elden-pack-boot.sh\` 与 \`elden-ota\`（同步重编 arm64 二进制）解除会误拦实际用户的硬编码：\`check_boot_a_avb\` 默认放行 \`rollback_index ∈ {0, 1738713600}\` 并支持 \`--expected-rollback-index\` / Route 2 \`--unlocked-bl\`；\`check_qdl_xml\` 新增 \`--custom-gpt\` 支持 12+256 / 1 TB 自定义分区；\`check_boot_bin\` 对国家码、音频衰减（\`107..255\`）、显存预留、DP/SDHC/DPU 档位改为安全范围校验并新增 \`--allow-unlisted-lenovo-mbn\`；\`elden-ota\` 补齐 Pitfall #63/#66/#69/#72/#73 离线二进制门禁；\`elden_gpt_carve.py\` 对齐 \`macos_nvram\` 分区类型 GUID 为 \`7E0056A9-C6BC-4A77-BDBA-D5535F1C827B\`。
+- **方案 B 机内安装器（\`scripts/elden-installer-prep.py\` + \`scripts/installer/\` + \`scripts/builder/elden-installer-build.py\`）**：
+  - 完整合入 TB322FC 机内安装器编排与 FreeType 2 \`3040×1904\` UI 源码（含只读 10 文件固件提取、动态拉取 Release \`PREBUILT-SHA256SUMS\`、\`sda19\` 尾部 ext4 scratch 防 12/16 GB OOM、动态 \`_a/_b\` 槽位、Route 1 绿锁 / Route 2 解锁 BL 双路线支持及 8/8 去 mock 端到端单测）。
+- **多系统共存开发流程与工具包（\`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\` + \`scripts/multiboot/\`）**：
+  - 新增 5 系统（Android / macOS / Mainline Linux / 实验性 iPadOS / 研究级 WOA）共存规范与统一 CLI 工具包（\`matrix\` / \`plan\` / \`menu\` / \`hook-boot\` / \`inspect-boot\` / \`unhook-boot\` / \`stage\` / \`doctor\`），严格锁死 LUN0 \`sda1..sda15\` 保护区与 Pitfall #70/#71 门禁，支持单 \`boot_a\` Stage 0 无损挂载/一键还原与零 sudo 4K FAT32 ESP 打包（12/12 单测全绿）。
+
+### 此前 \`v0.15.0-elden-toolkit4.5\` 包含的重点更新
 - **2026-12-27 资产刷新 — 首次安装 GKI v4 强制封包（Pitfall #70）、\`elden\` 引导防污染门禁（Pitfall #71）与 \`.259/.358\` 免降级 LUN4 重签工具（Issue #4 / #8）**：
   - 修复 \`elden-prebuilt-boot.tar.zst\` 中 \`esp-shim.bin\` / \`UniXNU.efi\` / \`erhai-hw.dtb\` 混入上游 OnePlus \`erhai\`（\`0xAFFFA0000\`）导致无 UEFI 文本循环重启的问题（Pitfall #71），并同步刷新本工具包压缩包与预编译校验和；
   - \`elden-sign-boot.py\`、\`elden-assemble-macos.py\`、\`elden-pack-boot.sh\` 与 \`verify_release.py\` 强制剥离 v2 头与异板 DTB 并转封为 **GKI v4**（\`header_version=4, header_size=1584\`，Pitfall #70），同时硬拦截任何 \`erhai\` 引导污染；
@@ -264,7 +283,16 @@ Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-
 
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, pure-text subsystem patches, and zero-proprietary-firmware open-source prebuilt archives (\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`, ~13.1 MB). It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
-### What's New Since \`v0.15.0-elden-toolkit4.4\`
+### What's New Since \`v0.15.0-elden-toolkit4.5\`
+- **Multi-ZUXOS Firmware Expansion (Issue #10 \`.096_ST_260201\`) & Real-User Verification De-Hardcoding**:
+  - Added Issue #10 (\`ZUXOS 1.5.10.096_ST_260201\`) ZAP (\`3ee30cc1...\`) and VPU35 (\`10ead4ea...\`) SHA-256 hashes to \`Sm8750Gpu\` and \`Sm8750Video\` and rebuilt \`elden-prebuilt-kernel.tar.zst\` (now natively supporting \`.096\` + \`.063\` + \`.096_ST_260201\` while still hard-blocking OnePlus firmware);
+  - Removed real-user false-positive hardcoding in \`verify_release.py\`, \`check_firmware_pins.py\`, \`elden-pack-boot.sh\`, and rebuilt \`elden-ota\`: \`check_boot_a_avb\` accepts \`rollback_index ∈ {0, 1738713600}\` + \`--expected-rollback-index\` / \`--unlocked-bl\`, \`check_qdl_xml\` adds \`--custom-gpt\` (256 GB / 1 TB / custom layouts while still locking \`sda1..sda15\`), \`check_boot_bin\` validates tunable boot-args by safe ranges and adds \`--allow-unlisted-lenovo-mbn\`, \`elden-ota\` adds Pitfall #63/#66/#69/#72/#73 checks, and \`elden_gpt_carve.py\` aligns \`macos_nvram\` partition type GUID to \`7E0056A9-C6BC-4A77-BDBA-D5535F1C827B\`.
+- **Plan B On-Device Installer Tooling (\`scripts/elden-installer-prep.py\`, \`scripts/installer/\`, \`scripts/builder/elden-installer-build.py\`)**:
+  - Landed the complete TB322FC on-device installer orchestration suite and FreeType 2 \`3040×1904\` UI sources (read-only 10-file FW extractor, dynamic Release \`PREBUILT-SHA256SUMS\` refresh, \`sda19\` tail ext4 scratch for 12/16 GB RAM, dynamic \`_a/_b\` slot handling, Route 1 locked-BL & Route 2 unlocked-BL flows, and 8/8 de-mocked E2E tests).
+- **Multi-OS Coexistence Workflow & Toolkit (\`docs/MULTI_OS_COEXISTENCE_SPEC.md\`, \`scripts/elden_multiboot.py\`, \`scripts/multiboot/\`)**:
+  - Added the 5-OS coexistence spec (Android / macOS / Mainline Linux Tier 1 + opt-in experimental iPadOS / research WOA) and unified CLI (\`matrix\`, \`plan\`, \`menu\`, \`hook-boot\`, \`inspect-boot\`, \`unhook-boot\`, \`stage\`, \`doctor\`) with byte-locked \`sda1..sda15\`, Pitfall #70/#71 enforcement, lossless Stage 0 hook/unhook, and zero-sudo 4K FAT32 ESP staging (12/12 unit tests PASS).
+
+### Previous Highlights from \`v0.15.0-elden-toolkit4.5\`
 - **2026-12-27 Asset Refresh — GKI v4 \`boot_a\` Enforcement (Pitfall #70), \`elden\` Boot Anti-Contamination Guard (Pitfall #71), & \`.259/.358\` LUN4 Zero-Downgrade Tooling (Issues #4 & #8)**:
   - Rebuilt \`elden-prebuilt-boot.tar.zst\` with genuine \`ERHAI_BOARD=elden\` \`esp-shim.bin\` (\`0xC2000000\`), \`UniXNU.efi\`, and \`erhai-hw.dtb\` (\`lenovo,elden\`), resolving the blank-screen bootloop caused by OnePlus \`erhai\` (\`0xAFFFA0000\`) contamination (Pitfall #71), and refreshed this toolkit archive so bundled scripts match \`main\`;
   - Enforced automatic v2→GKI v4 (\`header_version=4, header_size=1584\`, Pitfall #70) repacking and Pitfall #71 hard guards across \`elden-sign-boot.py\`, \`elden-assemble-macos.py\`, \`elden-pack-boot.sh\`, \`elden-pack-prebuilt.py\`, and \`verify_release.py\`;
