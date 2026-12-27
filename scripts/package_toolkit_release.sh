@@ -230,10 +230,10 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 - **修好首次装机后黑屏无法挂载系统盘（256GB / 512GB 通用）**：
   - 以前首次装机打包工具直接写入裸系统盘，且自动算出的系统盘容量没有扣除启动存储头与位图占用的几兆空间（256GB 少了约 6 MB、512GB 少了约 14 MB），导致系统内核已经成功启动却拒绝挂载系统盘、一直停在黑屏；
-  - 现已改为自动预留存储头与位图空间（512GB 用 `458472 MiB`、256GB 用 `214415 MiB`），按标准持久化格式自动封装并在刷机前强制校验，不再出现“开机黑屏挂不上盘”。
+  - 现已改为自动预留存储头与位图空间（512GB 用 \`458472 MiB\`、256GB 用 \`214415 MiB\`），按标准持久化格式自动封装并在刷机前强制校验，不再出现“开机黑屏挂不上盘”。
 - **修好自行从源码编译启动固件时出现的噪点横带与花屏条纹滚代码**：
   - 以前自己从源码编译启动固件时，引导界面分辨率漏改仍沿用了一加平板的横屏尺寸，刷到 Y700 四代竖屏上会把启动提示与滚屏日志撕裂成水平噪点横带或看不清字的条纹；
-  - 现已补齐 Y700 四代专属的 `1904×3040` 启动屏幕适配，并在打包装包与刷机前自检里自动拦截错误分辨率的引导文件（预编译包已同步核验为正确分辨率）。
+  - 现已补齐 Y700 四代专属的 \`1904×3040\` 启动屏幕适配，并在打包装包与刷机前自检里自动拦截错误分辨率的引导文件（预编译包已同步核验为正确分辨率）。
 - **延续 v5.0 全部核心能力**：
   - 升级到最新版图形渲染引擎，桌面动画与视频播放更稳、更流畅；
   - 60 / 90 / 120 / 144 / 165 Hz 刷新率切换更顺滑，修复了息屏唤醒后屏幕亮度偶尔慢半拍、背光不同步的问题；
@@ -280,10 +280,10 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 - **Fixed First-Install Black Screen Where macOS Refused to Mount the System Disk (256GB & 512GB)**:
   - Previously, the first-install packager wrote a raw disk image and computed the disk size without reserving a few megabytes for the persistent storage header and bitmap (~6 MB short on 256GB, ~14 MB short on 512GB), causing macOS to boot the kernel yet stop on a black screen unable to mount the root disk;
-  - Partition carving and packaging now automatically reserve header and bitmap space (`458472 MiB` on 512GB, `214415 MiB` on 256GB), wrap the system disk in the proper persistent storage format, and verify it before flashing.
+  - Partition carving and packaging now automatically reserve header and bitmap space (\`458472 MiB\` on 512GB, \`214415 MiB\` on 256GB), wrap the system disk in the proper persistent storage format, and verify it before flashing.
 - **Fixed Horizontal Noise Bands & Garbled Striped Boot Text on Source-Built Boot Firmware**:
   - Previously, building boot firmware from source left the OnePlus Pad screen resolution in the early boot display driver, shearing Y700 Gen 4 boot messages and verbose scrolling logs into unreadable horizontal stripes;
-  - Added the Y700 Gen 4 `1904×3040` early boot display patch and automatic pre-flash checks that block wrong-resolution boot firmware (prebuilt archives are verified clean).
+  - Added the Y700 Gen 4 \`1904×3040\` early boot display patch and automatic pre-flash checks that block wrong-resolution boot firmware (prebuilt archives are verified clean).
 - **Includes All v5.0 Highlights**:
   - Upgraded to the latest graphics engine for smoother desktop animations and hardware video playback;
   - Improved 60 / 90 / 120 / 144 / 165 Hz refresh-rate switching and fixed the occasional screen backlight lag or mismatch after waking from sleep;
