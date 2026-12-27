@@ -45,7 +45,9 @@ CHUNK_TYPE_RAW = 0xCAC1
 CHUNK_TYPE_DONT_CARE = 0xCAC3
 BLOCK_SIZE = 4096
 MIB = 1 << 20
-RUN_PAGES = 1024  # 4 MiB per RAW chunk (matches upstream image/system_disk.py)
+RUN_PAGES = 1024  # 4 MiB read batch
+MAX_RAW_PAGES = 4096  # 16 MiB hard cap per RAW chunk (prevents qdl 2 GiB / int32 overflow)
+COALESCE_GAP_PAGES = 64  # Bridge <= 256 KiB DONT_CARE holes with zeros (cuts ~213k 4K chunks -> ~1k for fast qdl)
 STORE_SELF_CONTAINED = 1
 STORE_SYSTEM = 4
 PLAIN_HASH_LIMIT = 2 * 1024**3
@@ -175,13 +177,18 @@ def write_android_sparse_pair(
     partition_sectors: int | None = None,
     block_size: int = BLOCK_SIZE,
     require_mib_aligned: bool = False,
+    max_raw_pages: int = MAX_RAW_PAGES,
+    coalesce_gap_pages: int = COALESCE_GAP_PAGES,
 ) -> dict:
     """Encode raw APFS `disk.img` into UniXNU persistent store `disk.sparse` + `disk-header.sparse`.
 
     Produces bit-exact `SHNGDATA` + `SHNGEXT1` store images matching upstream `image/system_disk.py`:
       - Block 0: store header (zeroed in `disk.sparse`, written last in `disk-header.sparse`)
-      - Blocks 1..bitmap_blocks: presence bitmap (1 bit per 4 KiB disk page)
+      - Blocks 1..bitmap_blocks: presence bitmap (1 bit per 4 KiB disk page; ONLY true non-zero pages set)
       - Blocks (1 + bitmap_blocks)..(1 + bitmap_blocks + pages - 1): non-zero disk pages
+      - Bridges small zero gaps (<= `coalesce_gap_pages`, default 256 KiB) with zero pages inside RAW chunks
+        while keeping every RAW chunk (including 1TB+ metadata/bitmap) strictly <= `max_raw_pages` (default 16 MiB),
+        preventing both 213k tiny-chunk 6-hour qdl flashes and >= 2 GiB signed-32-bit qdl chunk overflows.
     """
     total_bytes = raw_disk_path.stat().st_size
     if total_bytes == 0 or total_bytes % block_size != 0:
@@ -190,6 +197,10 @@ def write_android_sparse_pair(
         raise ValueError(
             f"{raw_disk_path}: size {total_bytes} B must be whole-MiB aligned for UniXNU system disk"
         )
+    if max_raw_pages < 1 or max_raw_pages > 16384:
+        raise ValueError(f"max_raw_pages must be in 1..16384 (<= 64 MiB), got {max_raw_pages}")
+    if coalesce_gap_pages < 0:
+        raise ValueError(f"coalesce_gap_pages must be >= 0, got {coalesce_gap_pages}")
 
     pages = total_bytes // block_size
     bmp_blocks = store_bitmap_blocks(pages, block_size)
@@ -213,14 +224,25 @@ def write_android_sparse_pair(
     chunks = 0
     cursor = first_page
     present = 0
+    bridged_zero_pages = 0
+    max_emitted_raw_blocks = 0
+    meta_spans: list[tuple[int, int, int]] = []  # (file_offset, meta_blk_start, blk_count)
 
-    # 1. Stream-write disk.sparse: zero block 0 + full bitmap + non-zero disk pages + trailing DONT_CARE.
+    # 1. Stream-write disk.sparse: zero block 0 + full bitmap (split <= max_raw_pages) + data runs + trailing DONT_CARE.
     with raw_disk_path.open("rb") as src, body_sparse_path.open("wb") as out:
         out.write(bytes(28))
-        out.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, first_page, 12 + first_page * block_size))
-        meta_at = out.tell()
-        out.write(bytes(first_page * block_size))
-        chunks += 1
+        meta_rem = first_page
+        meta_blk = 0
+        while meta_rem > 0:
+            take = min(max_raw_pages, meta_rem)
+            out.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, take, 12 + take * block_size))
+            meta_spans.append((out.tell(), meta_blk, take))
+            out.write(bytes(take * block_size))
+            chunks += 1
+            if take > max_emitted_raw_blocks:
+                max_emitted_raw_blocks = take
+            meta_blk += take
+            meta_rem -= take
 
         def _skip_to(target_block: int) -> None:
             nonlocal chunks, cursor
@@ -229,29 +251,31 @@ def write_android_sparse_pair(
                 chunks += 1
                 cursor = target_block
 
-        def _emit_raw(page_index: int, run: list[bytes]) -> None:
-            nonlocal chunks, cursor, present
+        def _emit_raw(page_index: int, run_pages_buf: list[bytes]) -> None:
+            nonlocal chunks, cursor, max_emitted_raw_blocks
             _skip_to(first_page + page_index)
-            n = len(run)
+            n = len(run_pages_buf)
             out.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, n, 12 + n * block_size))
-            out.write(b"".join(run))
+            out.write(b"".join(run_pages_buf))
             chunks += 1
             cursor += n
-            present += n
-            for i in range(page_index, page_index + n):
-                bitmap[i >> 3] |= 1 << (i & 7)
+            if n > max_emitted_raw_blocks:
+                max_emitted_raw_blocks = n
+
+        run: list[bytes] = []
+        run_start = 0
 
         for start, end in _iter_data_ranges(src, total_bytes):
             page_start = start // block_size
             if first_page + page_start < cursor:
                 page_start = cursor - first_page
+            if run and page_start < run_start + len(run):
+                page_start = run_start + len(run)
             page_end = (end + block_size - 1) // block_size
             if page_start >= page_end:
                 continue
             src.seek(page_start * block_size)
             index = page_start
-            run: list[bytes] = []
-            run_start = 0
             while index < page_end:
                 batch_pages = min(RUN_PAGES, page_end - index)
                 buf = src.read(batch_pages * block_size)
@@ -260,19 +284,36 @@ def write_android_sparse_pair(
                 for at in range(0, len(buf), block_size):
                     page = buf[at : at + block_size]
                     if page != zero_block:
-                        if run and (run_start + len(run) != index or len(run) == RUN_PAGES):
+                        bitmap[index >> 3] |= 1 << (index & 7)
+                        present += 1
+                        if run:
+                            gap = index - (run_start + len(run))
+                            if gap <= coalesce_gap_pages and len(run) + gap + 1 <= max_raw_pages:
+                                if gap > 0:
+                                    run.extend([zero_block] * gap)
+                                    bridged_zero_pages += gap
+                                run.append(page)
+                            else:
+                                _emit_raw(run_start, run)
+                                run_start = index
+                                run = [page]
+                        else:
+                            run_start = index
+                            run = [page]
+                        if len(run) >= max_raw_pages:
                             _emit_raw(run_start, run)
                             run = []
-                        if not run:
-                            run_start = index
-                        run.append(page)
                     index += 1
-            if run:
-                _emit_raw(run_start, run)
+        if run:
+            _emit_raw(run_start, run)
+            run = []
 
         _skip_to(part_blocks)
-        out.seek(meta_at + block_size)
-        out.write(bitmap)
+        # Backfill exact metadata region (block 0 zeroed + blocks 1..bmp_blocks bitmap) across metadata RAW spans.
+        meta_blob = memoryview(zero_block + bytes(bitmap))
+        for file_off, blk_start, blk_cnt in meta_spans:
+            out.seek(file_off)
+            out.write(meta_blob[blk_start * block_size : (blk_start + blk_cnt) * block_size])
         out.seek(0)
         out.write(struct.pack("<I4H4I", SPARSE_MAGIC, 1, 0, 28, 12, block_size, part_blocks, chunks, 0))
 
@@ -292,7 +333,9 @@ def write_android_sparse_pair(
         "bitmap_blocks": bmp_blocks,
         "first_page_block": first_page,
         "present_pages": present,
-        "raw_blocks_written": first_page + present,
+        "bridged_zero_pages": bridged_zero_pages,
+        "raw_blocks_written": first_page + present + bridged_zero_pages,
+        "max_raw_blocks": max_emitted_raw_blocks,
         "chunks": chunks,
         "store_meta_sha256": hashlib.sha256(header_block + bytes(bitmap)).hexdigest(),
         "body_sparse_bytes": body_sparse_path.stat().st_size,

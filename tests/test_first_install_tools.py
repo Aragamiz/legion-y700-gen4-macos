@@ -315,6 +315,110 @@ class TestFirstInstallTools(unittest.TestCase):
             self.assertEqual(s2b_mod.max_store_disk_mib(54_892_115), 214_415)
             self.assertEqual(s2b_mod.max_store_disk_mib(117_372_499), 458_472)
 
+    def test_sparse_coalescing_16mib_cap_and_split_metadata_bitmap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            raw_p = td_p / "disk.img"
+            body_p = td_p / "disk.sparse"
+            hdr_p = td_p / "disk-header.sparse"
+            pages = 96
+            part_sectors = pages + 6
+            # Non-zero pages at 0, 3 (gap=2 <= 4 -> bridged), 5 (gap=1 <= 4 -> bridged, hits max_raw_pages=6),
+            # 6 (adjacent -> starts next RAW chunk), and 40 (gap=33 > 4 -> DONT_CARE).
+            nz_pages = {
+                0: b"P0" + b"\x11" * 4094,
+                3: b"P3" + b"\x22" * 4094,
+                5: b"P5" + b"\x33" * 4094,
+                6: b"P6" + b"\x44" * 4094,
+                40: b"P40" + b"\x55" * 4093,
+            }
+            buf = bytearray(pages * 4096)
+            for idx, data in nz_pages.items():
+                buf[idx * 4096 : (idx + 1) * 4096] = data
+            raw_p.write_bytes(buf)
+
+            # First test: small-gap coalescing with cap=6 blocks and gap=4 blocks.
+            res = s2b_mod.write_android_sparse_pair(
+                raw_p,
+                body_p,
+                hdr_p,
+                partition_sectors=part_sectors,
+                max_raw_pages=6,
+                coalesce_gap_pages=4,
+            )
+            self.assertEqual(res["present_pages"], len(nz_pages))
+            self.assertEqual(res["bridged_zero_pages"], 3)  # pages 1, 2, 4 bridged as zeros inside RAW
+            self.assertEqual(res["max_raw_blocks"], 6)
+
+            # Decode disk.sparse and verify exact chunk sizes, bitmap (ONLY true non-zero pages set), and payload.
+            sp = body_p.read_bytes()
+            magic, maj, min_v, fhdr, chdr, bsz, tblks, tchunks, _csum = struct.unpack_from("<I4H4I", sp, 0)
+            self.assertEqual((magic, maj, min_v, fhdr, chdr, bsz, tblks), (0xED26FF3A, 1, 0, 28, 12, 4096, part_sectors))
+            disk_buf = bytearray(b"\xee" * (part_sectors * 4096))
+            off = 28
+            out_blk = 0
+            dont_care_count = 0
+            for _ in range(tchunks):
+                ctype, _r, cblks, tsz = struct.unpack_from("<2H2I", sp, off)
+                if ctype == 0xCAC1:
+                    self.assertLessEqual(cblks, 6)
+                    self.assertEqual(tsz, 12 + cblks * 4096)
+                    disk_buf[out_blk * 4096 : (out_blk + cblks) * 4096] = sp[off + 12 : off + tsz]
+                elif ctype == 0xCAC3:
+                    self.assertEqual(tsz, 12)
+                    dont_care_count += 1
+                else:
+                    self.fail(f"Unexpected chunk type {ctype:#x}")
+                out_blk += cblks
+                off += tsz
+            self.assertEqual(out_blk, part_sectors)
+            self.assertGreaterEqual(dont_care_count, 2)  # large gap (7..39) + trailing gap
+            self.assertEqual(disk_buf[:4096], b"\x00" * 4096)
+            bitmap = disk_buf[4096 : 2 * 4096]
+            for idx in range(pages):
+                bit = (bitmap[idx >> 3] >> (idx & 7)) & 1
+                self.assertEqual(bit, 1 if idx in nz_pages else 0, f"bitmap mismatch at page {idx}")
+            for idx, data in nz_pages.items():
+                self.assertEqual(bytes(disk_buf[(2 + idx) * 4096 : (3 + idx) * 4096]), data)
+            for bridged_idx in (1, 2, 4):
+                self.assertEqual(bytes(disk_buf[(2 + bridged_idx) * 4096 : (3 + bridged_idx) * 4096]), b"\x00" * 4096)
+
+            v_errs, v_meta = vr_mod.check_store_sparse_pair(body_p, hdr_p, expected_partition_sectors=part_sectors)
+            self.assertEqual(v_errs, [], v_errs)
+            self.assertEqual(v_meta["body_max_raw_blocks"], 6)
+
+            # Second test: split metadata/bitmap across multiple RAW chunks (max_raw_pages=1 -> block 0 and bitmap split).
+            body_split = td_p / "disk-split.sparse"
+            hdr_split = td_p / "disk-split-header.sparse"
+            res_split = s2b_mod.write_android_sparse_pair(
+                raw_p,
+                body_split,
+                hdr_split,
+                partition_sectors=part_sectors,
+                max_raw_pages=1,
+                coalesce_gap_pages=4,
+            )
+            self.assertEqual(res_split["max_raw_blocks"], 1)
+            self.assertEqual(res_split["store_meta_sha256"], res["store_meta_sha256"])
+            split_errs, _ = vr_mod.check_store_sparse_pair(body_split, hdr_split, expected_partition_sectors=part_sectors)
+            self.assertEqual(split_errs, [], split_errs)
+
+            # Third test: verify_release MUST reject oversized RAW chunks (> 64 MiB = 16384 blocks) to block qdl 32-bit overflow.
+            oversized_p = td_p / "oversized-body.sparse"
+            huge_blks = 16385
+            with oversized_p.open("wb") as of:
+                of.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, huge_blks, 1, 0))
+                of.write(struct.pack("<2H2I", 0xCAC1, 0, huge_blks, 12 + huge_blks * 4096))
+                of.truncate(28 + 12 + huge_blks * 4096)
+            huge_hdr = td_p / "oversized-hdr.sparse"
+            hdr_blk = s2b_mod.build_store_header(huge_blks - 2, 1)
+            with huge_hdr.open("wb") as hf:
+                hf.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, huge_blks, 2, 0))
+                hf.write(struct.pack("<2H2I", 0xCAC1, 0, 1, 12 + 4096) + hdr_blk)
+                hf.write(struct.pack("<2H2I", 0xCAC3, 0, huge_blks - 1, 12))
+            ov_errs, _ = vr_mod.check_store_sparse_pair(oversized_p, huge_hdr, expected_partition_sectors=huge_blks)
+            self.assertTrue(any("RAW chunk" in e and "64 MiB" in e for e in ov_errs), ov_errs)
+
     def test_restore_android_boot_dry_run_supports_oem_259_and_rejects_corrupt(self) -> None:
         restore_sh = SCRIPTS_DIR / "restore_android_boot.sh"
         oem_priv = rsa.generate_private_key(public_exponent=65537, key_size=4096)

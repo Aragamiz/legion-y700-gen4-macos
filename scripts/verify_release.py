@@ -1994,7 +1994,7 @@ def check_store_sparse_pair(
     if errors:
         return errors, meta
 
-    def _read_first_chunk(p: Path) -> tuple[tuple[int, int, int, int, int, int, int, int], tuple[int, int, int], bytes]:
+    def _inspect_sparse(p: Path, *, walk_all: bool = False) -> dict:
         with p.open("rb") as fh:
             hdr_b = fh.read(28)
             if len(hdr_b) < 28:
@@ -2003,22 +2003,74 @@ def check_store_sparse_pair(
             magic, maj, _min, fhdr, chdr, bsz, tblks, tchunks, _csum = shdr
             if (magic, maj, fhdr, chdr, bsz) != (0xED26FF3A, 1, 28, 12, 4096):
                 raise ValueError(f"{p.name}: invalid Android sparse header (magic={magic:#x}, bsz={bsz})")
-            ch_b = fh.read(12)
-            if len(ch_b) < 12:
+            ch0_b = fh.read(12)
+            if len(ch0_b) < 12:
                 raise ValueError(f"{p.name}: missing first sparse chunk")
-            ctype, _r, cblks, tsz = struct.unpack("<2H2I", ch_b)
-            blk0 = fh.read(4096) if ctype == 0xCAC1 and cblks >= 1 else b""
-            return (magic, maj, fhdr, chdr, bsz, tblks, tchunks, _csum), (ctype, cblks, tsz), blk0
+            ctype0, _r0, cblks0, tsz0 = struct.unpack("<2H2I", ch0_b)
+            blk0 = fh.read(4096) if ctype0 == 0xCAC1 and cblks0 >= 1 else b""
+            leading_raw_blocks = 0
+            max_raw_blocks = 0
+            summed_blocks = 0
+            if walk_all:
+                fh.seek(28)
+                in_leading_raw = True
+                for idx in range(tchunks):
+                    ch_b = fh.read(12)
+                    if len(ch_b) < 12:
+                        raise ValueError(f"{p.name}: truncated chunk header #{idx}")
+                    ctype, _r, cblks, tsz = struct.unpack("<2H2I", ch_b)
+                    if tsz < 12:
+                        raise ValueError(f"{p.name}: invalid chunk #{idx} total_sz={tsz}")
+                    summed_blocks += cblks
+                    if ctype == 0xCAC1:
+                        if tsz != 12 + cblks * 4096:
+                            raise ValueError(
+                                f"{p.name}: RAW chunk #{idx} total_sz={tsz} != 12 + {cblks}*4096"
+                            )
+                        if in_leading_raw:
+                            leading_raw_blocks += cblks
+                        if cblks > max_raw_blocks:
+                            max_raw_blocks = cblks
+                    else:
+                        in_leading_raw = False
+                    fh.seek(tsz - 12, 1)
+            else:
+                leading_raw_blocks = cblks0 if ctype0 == 0xCAC1 else 0
+                max_raw_blocks = leading_raw_blocks
+                summed_blocks = tblks
+            return {
+                "hdr": (magic, maj, fhdr, chdr, bsz, tblks, tchunks, _csum),
+                "ch0": (ctype0, cblks0, tsz0),
+                "blk0": blk0,
+                "leading_raw_blocks": leading_raw_blocks,
+                "max_raw_blocks": max_raw_blocks,
+                "summed_blocks": summed_blocks,
+            }
 
     try:
-        b_hdr, b_ch0, b_blk0 = _read_first_chunk(body_sparse_path)
-        h_hdr, h_ch0, h_blk0 = _read_first_chunk(header_sparse_path)
+        b_info = _inspect_sparse(body_sparse_path, walk_all=True)
+        h_info = _inspect_sparse(header_sparse_path, walk_all=False)
     except ValueError as exc:
         return [f"STORE SPARSE REDLINE (Pitfall #74): {exc}"], meta
+
+    b_hdr, b_ch0, b_blk0 = b_info["hdr"], b_info["ch0"], b_info["blk0"]
+    h_hdr, h_ch0, h_blk0 = h_info["hdr"], h_info["ch0"], h_info["blk0"]
 
     b_tblks, h_tblks = b_hdr[5], h_hdr[5]
     meta["body_total_blocks"] = b_tblks
     meta["header_total_blocks"] = h_tblks
+    meta["body_max_raw_blocks"] = b_info["max_raw_blocks"]
+    if b_info["summed_blocks"] != b_tblks:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse chunk block sum ({b_info['summed_blocks']}) "
+            f"!= sparse header total_blocks ({b_tblks})"
+        )
+    if b_info["max_raw_blocks"] > 16384:  # > 64 MiB risks qdl USB bulk / signed-32-bit overflow (e.g. 2 GiB chunk)
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse contains oversized RAW chunk "
+            f"({b_info['max_raw_blocks']} blocks = {b_info['max_raw_blocks'] * 4096 / (1 << 20):.1f} MiB > 64 MiB cap; "
+            f"qdl can corrupt huge RAW chunks on UFS); re-pack with scripts/prepare_stage2b.py (<= 16 MiB chunks)"
+        )
     if b_tblks != h_tblks:
         errors.append(
             f"STORE SPARSE REDLINE (Pitfall #74): total_blocks mismatch between disk.sparse ({b_tblks}) "
@@ -2080,10 +2132,10 @@ def check_store_sparse_pair(
     required_blocks = 1 + bmp_blocks + pages
     meta["bitmap_blocks"] = bmp_blocks
     meta["required_blocks"] = required_blocks
-    if b_ch0[1] < 1 + bmp_blocks:
+    if b_info["leading_raw_blocks"] < 1 + bmp_blocks:
         errors.append(
-            f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse chunk 0 ({b_ch0[1]} blocks) is smaller than "
-            f"1 header + {bmp_blocks} bitmap blocks"
+            f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse leading RAW blocks ({b_info['leading_raw_blocks']}) "
+            f"smaller than 1 header + {bmp_blocks} bitmap blocks"
         )
     if required_blocks > b_tblks:
         errors.append(
