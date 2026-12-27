@@ -6,7 +6,7 @@
 
 > **当前状态诚实说明**：
 > - **多系统工具链与架构已就绪**：仓库内的 `scripts/elden_multiboot.py`、`scripts/multiboot/` 与离线单元测试（`tests/test_multiboot_toolkit.py`）已完整支持 **Android（ZUXOS）+ macOS 27.3 + Mainline Linux（`elden-linux`）** 任意组合、256GB / 512GB / 1TB、A/B 槽、免解 BL 绿锁（单 `boot_a` Stage 0 挂载）以及跨系统共享 exFAT 分区。
-> - **实机验证边界**：单系统 macOS 已通过 33/33 实机长期验证（`b8cef017`），多系统工具链目前已完成全部离线单测、GPT/AVB/Stage 0 二进制校验与 `doctor` 红线门禁；**多系统完整真机刷写切换尚未作为官方默认主线做破坏性实机烤机**，动手前务必做好第 1 步的原厂三件套双份备份。
+> - **实机验证边界**：单系统 macOS 已通过 33/33 实机长期验证（`9ad51f6b`），多系统工具链目前已完成全部离线单测、GPT/AVB/Stage 0 二进制校验与 `doctor` 红线门禁；**多系统完整真机刷写切换尚未作为官方默认主线做破坏性实机烤机**，动手前务必做好第 1 步的原厂三件套双份备份。
 
 ---
 

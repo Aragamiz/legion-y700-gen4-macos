@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.17.0-elden-toolkit5.4"
+VERSION="v0.17.0-elden-toolkit5.5"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -240,7 +240,7 @@ PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.17.0-elden/*.patc
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代（TB322FC）macOS 配套工具包 — \`${VERSION}\`
 
-> **实机验证版本编号**：**\`b8cef017\`**（33 项实机检测全部通过，已完成完整图形、触控、Wi-Fi、声音、休眠与充电验证）。
+> **实机验证版本编号**：**\`9ad51f6b\`**（33 项实机检测与多轮物理休眠唤醒震动恢复全部通过，已完成完整图形、触控、Wi-Fi、声音、休眠与充电验证）。
 > **合规说明**：本工具包与预编译组件仅包含开源工具、安全检查脚本与文本补丁，**不含**任何苹果系统镜像或联想/高通专有固件，均由用户在自己设备上本地提取或下载。
 
 ---
@@ -293,7 +293,7 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ## Lenovo Legion Y700 Gen 4 (TB322FC) macOS Companion Toolkit — \`${VERSION}\`
 
-> **Hardware-verified build**: **\`b8cef017\`** (33/33 live device checks passed across graphics, touch, Wi-Fi, audio, sleep, and charging).
+> **Hardware-verified build**: **\`9ad51f6b\`** (33/33 live device checks + multi-cycle physical sleep/wake haptics recovery passed across graphics, touch, Wi-Fi, audio, sleep, and charging).
 > **Compliance Notice**: This toolkit and prebuilt bundle contain only open-source utilities, safety-check scripts, and text patches. **No** Apple macOS images or Lenovo/Qualcomm proprietary firmware are included.
 
 ---

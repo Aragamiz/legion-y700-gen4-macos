@@ -43,7 +43,7 @@
    bash tools/EldenOta/build_elden_ota.sh && bash tools/EldenHaptics/build_elden_haptic.sh && bash tools/EldenStatus/build_elden_status.sh
    ```
    `EldenStatus` 自动监测固件 80% 充放保护（`0x30 prop=24..26`）并提供显式一键解除（`elden-clear-fw-charge-ctrl=1` -> `0x31 prop=24=0`，开机零自动写入）。原地升级 `EldenStatus.app` / `elden-refreshd` / `elden-ota` 时直接覆盖文件并用 `launchctl kickstart -k` 重启，避免删除重装 plist 导致系统重复弹窗。
-6. **核心板级 boot-args、运行时 sysctl 与相机 CLI（`KNOWN_GOOD b8cef017`，`33/33` 实机自检）**：
+6. **核心板级 boot-args、运行时 sysctl 与相机 CLI（`KNOWN_GOOD 9ad51f6b`，`33/33` 实机自检）**：
    - 存储 / 触控 / CPU / 自动对焦：`native-ufs-wb=1 native-ufs-deliver=1`、`elden-touch-dma=1 elden-touch-dma-hz=16000000`、`ml-timeout-debug-ack=0`、`elden-cam-af=1`。
    - 运行时调优 sysctl：`machdep.native_ufs_deliver={0,1,2}`、`kern.erhai_cpu.{interactive_floor_mode,up_rate_limit_us,down_rate_limit_us,thermal_smooth}`、`machdep.sm8750_wifi_{tx_opt,idle_tick,ps,poll_adapt}`、`kern.elden_dp_audio={0,1}`。
    - 相机 CLI：`erhai-camera --rear|--front OUT.png [--frames N] [--focus 0..1023|--af] [--no-cal] [--no-chromatix]`，独立只读导出 `erhai-camera --dump-eeprom rear|front [OUT.bin]`；CMIO plist 开关：`org.erhai.camera.extension` 下 `EepromCalibration` 与 `ChromatixPipeline`。

@@ -43,7 +43,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
    bash tools/EldenOta/build_elden_ota.sh && bash tools/EldenHaptics/build_elden_haptic.sh && bash tools/EldenStatus/build_elden_status.sh
    ```
    (`elden-ota` backs up to `EFI/DARWIN/BOOT.PREV.BIN` for native UEFI `macos_nvram` 2-fail auto-rollback, clears `ErhaiBootMailbox`, and clears `autoLoginUserScreenLocked` unless `--keep-screen-lock` is passed. `EldenStatus` detects firmware 80% BATTMGR charge holds via `0x30 prop=24..26` and exposes an explicit one-click unlock via `elden-clear-fw-charge-ctrl=1` (`0x31 prop=24=0`, 0 boot auto-writes). When updating `EldenStatus.app`/`elden-refreshd`/`elden-ota`, replace in place and run `launchctl kickstart -k` without deleting existing `LaunchAgents/*.plist` so macOS BTM preserves its UUID.)
-6. **Key board boot-args, runtime sysctls & camera CLI (`KNOWN_GOOD b8cef017`, `33/33` live selfcheck)**:
+6. **Key board boot-args, runtime sysctls & camera CLI (`KNOWN_GOOD 9ad51f6b`, `33/33` live selfcheck)**:
    - Storage / Touch / CPU / Camera AF: `native-ufs-wb=1 native-ufs-deliver=1`, `elden-touch-dma=1 elden-touch-dma-hz=16000000`, `ml-timeout-debug-ack=0`, `elden-cam-af=1`.
    - Runtime tuning sysctls: `machdep.native_ufs_deliver={0,1,2}`, `kern.erhai_cpu.{interactive_floor_mode,up_rate_limit_us,down_rate_limit_us,thermal_smooth}`, `machdep.sm8750_wifi_{tx_opt,idle_tick,ps,poll_adapt}`, `kern.elden_dp_audio={0,1}`.
    - Camera CLI: `erhai-camera --rear|--front OUT.png [--frames N] [--focus 0..1023|--af] [--no-cal] [--no-chromatix]`, and standalone RO dump `erhai-camera --dump-eeprom rear|front [OUT.bin]`; CMIO plist kill-switches: `EepromCalibration` & `ChromatixPipeline` under `org.erhai.camera.extension`.
