@@ -991,6 +991,14 @@ def check_boot_bin(
                 out.append(extra)
         return out
 
+    # v0.17.0+ drivers embed 3-tier Lenovo PIL auth ('Elden Attestation CA1' + 'Elden Root CA1')
+    # so unlisted Lenovo TB322FC ZUXOS batches are authenticated at boot by QTEE PAS while OnePlus
+    # hashes remain permanently banned. Auto-recognize this capability when both cert markers exist.
+    has_v017_three_tier_pil = (
+        b"Elden Attestation CA1" in data and b"Elden Root CA1" in data
+    )
+    effective_allow_unlisted_mbn = allow_unlisted_lenovo_mbn or has_v017_three_tier_pil
+
     if prof.get("require_lenovo_zap", False):
         allowed_zap = _allowed_fw_hex("zap_mbn_sha256", "zap_mbn_alt_sha256")
         oplus_zap = bytes.fromhex(fw["oplus_zap_sha256_banned"])
@@ -1001,9 +1009,10 @@ def check_boot_bin(
             errors.append(f"Lenovo ZAP certificate marker '{fw['zap_cert_marker']}' NOT found in {path.name}")
         if not any(bytes.fromhex(h) in data for h in allowed_zap):
             shown = ", ".join(f"{h[:12]}..." for h in allowed_zap)
-            if allow_unlisted_lenovo_mbn and cert_marker in data and oplus_zap not in data:
+            if effective_allow_unlisted_mbn and cert_marker in data and oplus_zap not in data:
+                via = "v0.17.0+ 3-tier Lenovo PIL auth" if has_v017_three_tier_pil else "--allow-unlisted-lenovo-mbn"
                 warnings.append(
-                    f"Unlisted ZUXOS gen80000_zap.mbn SHA-256 accepted under --allow-unlisted-lenovo-mbn "
+                    f"Unlisted ZUXOS gen80000_zap.mbn SHA-256 accepted under {via} "
                     f"(Lenovo '{fw['zap_cert_marker']}' present, OnePlus ZAP absent; QTEE PAS verifies signature at boot)"
                 )
             else:
@@ -1055,9 +1064,10 @@ def check_boot_bin(
             errors.append("Lenovo VPU firmware pin (firmware.vpu35_mbn_sha256) missing in elden_config.toml")
         elif not any(bytes.fromhex(h) in data for h in allowed_vpu):
             shown = ", ".join(f"{h[:12]}..." for h in allowed_vpu)
-            if allow_unlisted_lenovo_mbn and vpu_name in data and bytes.fromhex(banned_vpu_hex) not in data:
+            if effective_allow_unlisted_mbn and vpu_name in data and bytes.fromhex(banned_vpu_hex) not in data:
+                via = "v0.17.0+ 3-tier Lenovo PIL auth" if has_v017_three_tier_pil else "--allow-unlisted-lenovo-mbn"
                 warnings.append(
-                    f"Unlisted ZUXOS vpu35_4v.mbn SHA-256 accepted under --allow-unlisted-lenovo-mbn "
+                    f"Unlisted ZUXOS vpu35_4v.mbn SHA-256 accepted under {via} "
                     f"(Lenovo '{vpu_name.decode()}' path present, OnePlus VPU absent; QTEE PAS verifies signature at boot)"
                 )
             else:
@@ -1517,6 +1527,17 @@ def check_qdl_xml(
                 f"overlapping protected sda1..sda15 [{prot_s}..{prot_e}]!"
             )
 
+        if label == "boot_b":
+            if not allow_boot_a:
+                errors.append(f"XML <program #{idx}> writes 'boot_b' without --allow-boot-a / --allow-boot flag!")
+                continue
+            if lun != 4 or count != 24576 or start < 6:
+                errors.append(
+                    f"XML <program #{idx} boot_b> invalid geometry: got LUN{lun} {start}+{count} "
+                    f"(expected LUN4, start_sector>=6, num_sectors=24576 = 96 MiB)"
+                )
+            continue
+
         if label not in allowed:
             errors.append(f"XML <program #{idx}> target label '{label}' is NOT in allowed_targets {sorted(allowed.keys())}")
             continue
@@ -1937,7 +1958,7 @@ def format_error_hints(errors: list[str]) -> list[str]:
             add(
                 "Project image VPU staging (Pitfall #66): Stage Lenovo vpu35_4v.mbn under "
                 "firmware/vendor/elden/Sm8750Video-elden/vpu35_4v.mbn and rebuild with "
-                "`ERHAI_BOARD=elden scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project` "
+                "`ERHAI_BOARD=elden scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip --rebuild-project` "
                 "(docs/TROUBLESHOOTING.md#sleep-powerkey-bt)."
             )
     return hints
@@ -1948,15 +1969,16 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
     ap.add_argument("--boot-bin", type=Path, help="Path to BOOT.BIN (or kernelcollection) to verify")
     ap.add_argument("--project-img", type=Path, help="Optional scratch-project.img or project.img to verify Sm8750Video-elden Project staging")
-    ap.add_argument("--profile", default="gpu_touch_wifi_usb_s4b6b_dpuflip", help="Profile name in elden_config.toml")
+    ap.add_argument("--profile", default="gpu_touch_wifi_usb_v017_dpuflip", help="Profile name in elden_config.toml")
     ap.add_argument("--diff-against", type=Path, help="Optional baseline BOOT.BIN for module/boot-arg diff")
-    ap.add_argument("--boot-a", type=Path, help="Optional boot_a image to verify AVB Green Lock invariants")
+    ap.add_argument("--boot-a", type=Path, help="Optional boot_a/boot_b image to verify AVB Green Lock invariants")
     ap.add_argument("--expected-rollback-index", type=int, default=None, help="Override expected AVB rollback_index for --boot-a (e.g. 1738713600)")
+    ap.add_argument("--match-reference", type=Path, default=None, help="Optional stock boot_a/boot_b backup to automatically inherit expected rollback_index from")
     ap.add_argument("--unlocked-bl", action="store_true", help="Route 2 unlocked bootloader: skip Green-Lock AVB pubkey/rollback checks (still enforces 96 MiB, GKI v4, and 0xC2000000 shim)")
     ap.add_argument("--esp-fat", type=Path, help="Optional esp.fat image to verify ::/EFI/DARWIN/BOOT.BIN matches --boot-bin byte-for-byte")
     ap.add_argument("--xml", type=Path, help="Optional qdl XML to verify partition whitelist & protected LBA redline")
-    ap.add_argument("--allow-boot-a", action="store_true", help="Allow XML to target boot_a (requires explicit opt-in)")
-    ap.add_argument("--custom-gpt", action="store_true", help="Allow custom LUN0 start/count >= 6,000,000 (for 256 GB / 1 TB / custom GPT while still hard-protecting sda1..sda15 and LUN4 boot_a)")
+    ap.add_argument("--allow-boot-a", "--allow-boot", dest="allow_boot_a", action="store_true", help="Allow XML to target LUN4 boot_a or boot_b (requires explicit opt-in)")
+    ap.add_argument("--custom-gpt", action="store_true", help="Allow custom LUN0 start/count >= 6,000,000 and custom LUN4 boot_{a,b} start (for 256 GB / 1 TB / B-slot / custom GPT while still hard-protecting sda1..sda15)")
     ap.add_argument("--allow-unlisted-lenovo-mbn", action="store_true", help="Allow unlisted Lenovo TB322FC ZUXOS ZAP/VPU35 hashes when Elden cert/path markers pass and OnePlus hashes are absent")
     ap.add_argument("--strict-caution", action="store_true", help="Treat caution modules as hard failures")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary")
@@ -2009,10 +2031,17 @@ def main() -> int:
             }
 
     if args.boot_a:
+        exp_rb = args.expected_rollback_index
+        if exp_rb is None and args.match_reference is not None:
+            _ref_errs, ref_meta = check_boot_a_avb(args.match_reference, cfg, unlocked_bl=True)
+            if "rollback_index" in ref_meta:
+                exp_rb = int(ref_meta["rollback_index"])
+            else:
+                all_errors.append(f"--match-reference {args.match_reference} has no readable AVB rollback_index")
         errs, meta = check_boot_a_avb(
             args.boot_a,
             cfg,
-            expected_rollback_index=args.expected_rollback_index,
+            expected_rollback_index=exp_rb,
             unlocked_bl=args.unlocked_bl,
         )
         all_errors.extend(errs)

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Stage a verified BOOT.BIN into <workdir>/stage2b/esp.fat with automatic archiving & pre-flash gate.
 # Usage:
-#   ELDEN_WORKDIR=/path/to/work ELDEN_BUILD_HOST=builder ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
-#   ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --from-local <file>
+#   ELDEN_WORKDIR=/path/to/work ELDEN_BUILD_HOST=builder ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
+#   ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip --from-local <file>
 #   ./scripts/stage_esp.sh --mark-known-good <release_dir_or_boot_bin>
 set -euo pipefail
 
@@ -17,10 +17,11 @@ CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 BUILD_HOST="${ELDEN_BUILD_HOST:-builder}"
 REMOTE_RELEASE_DIR="${ELDEN_REMOTE_RELEASE_DIR:-/data/elden-macos/release}"
 
-PROFILE="gpu_touch_wifi_usb_s4b6b_dpuflip"
+PROFILE="gpu_touch_wifi_usb_v017_dpuflip"
 FROM_LOCAL=""
 MARK_GOOD=""
 SKIP_ESP_WRITE=0
+ALLOW_UNLISTED_MBN=0
 IDENTITY_FILE="${ELDEN_IDENTITY_FILE:-}"
 SKIP_IDENTITY=0
 IDENTITY_TOOL="$SCRIPT_DIR/elden_identity.py"
@@ -35,6 +36,7 @@ while [[ $# -gt 0 ]]; do
     --remote-release-dir) need_arg "$@"; REMOTE_RELEASE_DIR="$2"; shift 2 ;;
     --identity) need_arg "$@"; IDENTITY_FILE="$2"; shift 2 ;;
     --skip-identity) SKIP_IDENTITY=1; shift ;;
+    --allow-unlisted-lenovo-mbn) ALLOW_UNLISTED_MBN=1; shift ;;
     --mark-known-good) need_arg "$@"; MARK_GOOD="$2"; shift 2 ;;
     --archive-only) SKIP_ESP_WRITE=1; shift ;;
     -h|--help)
@@ -86,12 +88,15 @@ if [[ -z "$FROM_LOCAL" ]]; then
 fi
 
 echo "[2/4] Running pre-flash gate (profile=$PROFILE)..."
-DIFF_ARGS=()
+EXTRA_VERIFY_ARGS=()
 if [[ -L "$RELEASES/KNOWN_GOOD.BOOT.BIN" && -f "$RELEASES/KNOWN_GOOD.BOOT.BIN" ]]; then
-  DIFF_ARGS=(--diff-against "$RELEASES/KNOWN_GOOD.BOOT.BIN")
+  EXTRA_VERIFY_ARGS+=(--diff-against "$RELEASES/KNOWN_GOOD.BOOT.BIN")
+fi
+if [[ "$ALLOW_UNLISTED_MBN" -eq 1 ]]; then
+  EXTRA_VERIFY_ARGS+=(--allow-unlisted-lenovo-mbn)
 fi
 
-python3 "$VERIFY" --config "$CONFIG" --boot-bin "$REL_DIR/BOOT.BIN" --profile "$PROFILE" ${DIFF_ARGS[@]+"${DIFF_ARGS[@]}"} | tee "$REL_DIR/gate_report.txt"
+python3 "$VERIFY" --config "$CONFIG" --boot-bin "$REL_DIR/BOOT.BIN" --profile "$PROFILE" ${EXTRA_VERIFY_ARGS[@]+"${EXTRA_VERIFY_ARGS[@]}"} | tee "$REL_DIR/gate_report.txt"
 
 if [[ "$SKIP_ESP_WRITE" -eq 1 ]]; then
   echo "[DONE] Archived and verified only (esp.fat untouched): $REL_DIR"

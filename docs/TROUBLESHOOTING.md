@@ -41,7 +41,7 @@
 
 ### 原因与处理
 1. **Wi-Fi 6 个文件 `[MISSING]`**：`amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg` 位于平板 **`modem_a` 分区**（`/image/peach/`），不在 `vendor_a`。GPU / 触控 / VPU / 功放 ACF 在 `vendor_a:/firmware/`。
-2. **不同 ZUXOS 版本 `.mbn` 哈希 `[FAIL]`**：不同底包（如 `.063` / `.073` / `.096` / `.259`）的高通 PIL 签名段不同，且运行时 `.mbn` 必须与平板当前槽位的 XBL/TZ 匹配。最新预构建包已原生内置 **`.096` + `.063`** 的 GPU ZAP 与 VPU35 多版本白名单；若你处于尚未登记的批次（如 `.073` / `.259`），欢迎在 Issue 贴出只读 SHA-256 与字节长度登记进白名单，或按 [`docs/FIRST_INSTALL.md`](FIRST_INSTALL.md) 第 2 节同步更新 `config/elden_config.toml`、`StockFirmware.h`（`kAltDigests`）、`pins/vendor-firmware.lock.toml`（`alt_sha256`）后重编 `Sm8750Gpu` / `Sm8750Video`。
+2. **不同 ZUXOS 版本 `.mbn` 哈希提示**：不同底包（如 `.063` / `.073` / `.096` / `.096_ST_260201` / `.259` / 未来新 OTA）的高通 PIL 签名段不同，且运行时 `.mbn` 必须与平板当前槽位的 XBL/TZ 匹配。`v0.17.0` 起驱动与脚本已默认启用**三层联想 PIL ELF 证书链校验**：先拦截所有一加固件，再匹配已登记白名单，对未登记的联想新批次只要是合法 32-bit LE ELF 且带有 `Elden Attestation CA1` + `Elden Root CA1` 联想签名链即可直接放行并交由硬件 QTEE 验签（无需等登记哈希）；若需严格仅放行已登记批次可手动传 `--strict-pins` / `--strict-firmware-pins`。
 3. **`[BANNED]` 命中一加固件**：严禁混用一加 Pad 2 Pro（`erhai`）固件，请从本机 TB322FC 分区重新提取。
 
 ---
@@ -77,7 +77,7 @@
      sudo bash tools/EldenPowerKeySleep/install_powerkey_sleep.sh
      ```
 2. **锁屏/空闲进入系统睡眠约 5 秒后闪烁硬重启（无 panic 记录）**：
-   - **检查 1（全新 `./tools/build` 板级透传，Pitfall #63）**：旧版上游 `tools/build` 在 `docker run` 时未透传 `ERHAI_BOARD=elden`，会误把 `Sm8750Dpu` 编译为一加 `Tianma NT36532`（GPIO 111/14），亮屏靠 UEFI GOP 能进桌面，但一进 `s2idle`（`sm8750-dpu-cold=3`）就会重置面板硬重启。更新最新补丁并跑 `python3 scripts/verify_release.py --boot-bin BOOT.BIN --profile gpu_touch_wifi_usb_s4b6b_dpuflip`（会自动拦截 `Tianma NT36532` / `ktz8866` 泄露）；机内也可临时执行 `sudo sysctl -w machdep.sm8750_dpu_cold=0` 做 10 秒 A/B 验证。
+   - **检查 1（全新 `./tools/build` 板级透传，Pitfall #63）**：旧版上游 `tools/build` 在 `docker run` 时未透传 `ERHAI_BOARD=elden`，会误把 `Sm8750Dpu` 编译为一加 `Tianma NT36532`（GPIO 111/14），亮屏靠 UEFI GOP 能进桌面，但一进 `s2idle`（`sm8750-dpu-cold=3`）就会重置面板硬重启。更新最新补丁并跑 `python3 scripts/verify_release.py --boot-bin BOOT.BIN --profile gpu_touch_wifi_usb_v017_dpuflip`（会自动拦截 `Tianma NT36532` / `ktz8866` 泄露）；机内也可临时执行 `sudo sysctl -w machdep.sm8750_dpu_cold=0` 做 10 秒 A/B 验证。
    - **检查 2（接有 USB 键鼠/U 盘/DP 扩展坞时的自动睡眠，Pitfall #64）**：`AppleUSBXHCI` 不支持 SM8750 DWC3 `s2idle` 挂起。最新 `Sm8750Policy` 已在检测到 USB Host 或 DP AltMode 时自动持有 `IOPMrootDomain` CPU 睡眠断言（`ioreg -r -c Sm8750Policy | grep usb-sleep-hold` 为 `Yes`），自动阻止 `powerd` 锁屏睡死触发 32 秒看门狗复位。
    - **检查 3（连接蓝牙键盘等 BLE 外设时的睡眠隔离，Pitfall #64）**：最新 `Sm8750Bluetooth` 已修复 WCN7861 IBS 跨睡眠唤醒帧同步，并提供免重刷运行时开关——若需测试或规避特定蓝牙键盘在 `kParkUart` 下的休眠兼容性，直接在终端执行：
      ```bash
@@ -98,12 +98,12 @@
 ## 6. 进 9008 与无损还原原厂安卓 {#recovery}
 
 ```bash
-# ZUXOS 1.5.10.096 原厂备份（rb=0, AOSP testkey）：
+# ZUXOS 1.5.10.096 / 1.1.11.073 / 1.5.10.063 原厂 AOSP testkey 备份（默认自动兼容 rb=0 与 rb=1738713600）：
 scripts/restore_android_boot.sh --boot-img <原厂boot_a.img> [--restore-gpt <原厂gpt_main0.bin>]
 
-# ZUXOS 1.1.11.073 原厂备份（rb=1738713600, AOSP testkey）：
-scripts/restore_android_boot.sh --boot-img <073原厂boot_a.img> --expected-rollback-index 1738713600 [--restore-gpt <原厂gpt_main0.bin>]
+# 若平板当前激活的是 B 槽（需提供原厂 gpt_main4.bin 或 --boot-start-sector）：
+scripts/restore_android_boot.sh --slot b --gpt4 <原厂gpt_main4.bin> --boot-img <原厂boot_b.img> [--restore-gpt <原厂gpt_main0.bin>]
 
 # ZUXOS 1.5.10.259 / .358 原厂 OEM 签名备份（需平板当前 vbmeta_a/super 匹配或已解锁 BL）：
-scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-oem --expected-rollback-index 1738713600 [--restore-gpt <原厂gpt_main0.bin>]
+scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-oem [--restore-gpt <原厂gpt_main0.bin>]
 ```

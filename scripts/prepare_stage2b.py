@@ -249,13 +249,16 @@ def main() -> int:
     ap.add_argument("--boot-bin", type=Path, required=True, help="Path to built BOOT.BIN")
     ap.add_argument("--unixnu-efi", type=Path, required=True, help="Path to built UniXNU.efi ($OUT/UniXNU.efi)")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to config/elden_config.toml")
-    ap.add_argument("--profile", default="gpu_touch_wifi_usb_s4b6b_dpuflip", help="Profile in elden_config.toml")
+    ap.add_argument("--profile", default="gpu_touch_wifi_usb_v017_dpuflip", help="Profile in elden_config.toml")
     ap.add_argument("--disk-img", type=Path, default=None, help="Optional $OUT/desktop/volumes/disk.img to encode into disk.sparse + disk-header.sparse")
-    ap.add_argument("--raw-esp-boot", type=Path, default=None, help="Optional unsigned ESP-loader boot image ($REL/boot-elden-esp-raw.img) to AVB-sign")
-    ap.add_argument("--stock-boot", type=Path, default=None, help="Backed-up stock boot_a.img (--reference for elden-sign-boot.py)")
+    ap.add_argument("--raw-esp-boot", type=Path, default=None, help="Optional unsigned ESP-loader boot image ($REL/boot-elden-esp-raw.img) to AVB-sign (or pad for --unlocked-bl)")
+    ap.add_argument("--stock-boot", type=Path, default=None, help="Backed-up stock boot_a/boot_b.img (--reference for elden-sign-boot.py)")
     ap.add_argument("--avb-key", type=Path, default=None, help="AOSP testkey_rsa4096.pem private key for Route 1 locked-BL signing")
-    ap.add_argument("--match-reference-rollback", action="store_true", help="Inherit non-zero stock rollback_index (e.g. 1738713600 on ZUXOS 1.1.11.073)")
-    ap.add_argument("--signed-boot-name", default="boot-elden-esp-signed.img", help="Output filename for signed 96 MiB boot_a image")
+    ap.add_argument("--match-reference-rollback", action="store_true", default=True, help="Inherit stock rollback_index from --stock-boot (default: enabled for .096/.063/.073/.096_ST_260201 compatibility)")
+    ap.add_argument("--require-rollback-zero", action="store_true", help="Strictly enforce rollback_index=0 when signing boot_a (disables auto-matching non-zero stock rollback_index)")
+    ap.add_argument("--unlocked-bl", action="store_true", help="Route 2 unlocked bootloader: repack raw boot to 96 MiB GKI v4 without AOSP testkey signing")
+    ap.add_argument("--allow-unlisted-lenovo-mbn", action="store_true", help="Pass --allow-unlisted-lenovo-mbn to verify_release.py for unlisted TB322FC ZUXOS ZAP/VPU35 batches")
+    ap.add_argument("--signed-boot-name", default="boot-elden-esp-signed.img", help="Output filename for 96 MiB boot_a/boot_b image")
     ap.add_argument("--sensors-pack", type=Path, default=None, help="Optional erhai-sensors.pack for ::/EFI/DARWIN/")
     ap.add_argument("--esp-mib", type=int, default=1024, help="esp.fat size in MiB (default: 1024)")
     ap.add_argument("--nvram-mib", type=int, default=8, help="macos_nvram.img size in MiB (default: 8)")
@@ -298,29 +301,52 @@ def main() -> int:
         print("[2/4] Skipping disk.sparse (pass --disk-img $OUT/desktop/volumes/disk.img for full Stage 2B).")
 
     signed_boot = None
+    match_rb = args.match_reference_rollback and not args.require_rollback_zero
     if args.raw_esp_boot:
-        if not args.stock_boot or not args.avb_key:
-            sys.exit("ERROR: --raw-esp-boot requires both --stock-boot and --avb-key")
         signed_boot = work / args.signed_boot_name
-        print(f"[3/4] Signing 96 MiB ESP-loader boot_a -> {signed_boot.name}...")
-        sign_cmd = [
-            sys.executable,
-            str(_SCRIPT_DIR / "elden-sign-boot.py"),
-            "sign",
-            "--input",
-            str(args.raw_esp_boot),
-            "--output",
-            str(signed_boot),
-            "--key",
-            str(args.avb_key),
-            "--reference",
-            str(args.stock_boot),
-        ]
-        if args.match_reference_rollback:
-            sign_cmd.append("--match-reference-rollback")
-        subprocess.run(sign_cmd, check=True)
+        if args.unlocked_bl:
+            print(f"[3/4] Packing 96 MiB unlocked-BL GKI v4 boot image -> {signed_boot.name}...")
+            tmp_v4 = work / ".boot-elden-esp-v4.raw"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(_SCRIPT_DIR / "elden-sign-boot.py"),
+                    "repack-v4",
+                    "--input",
+                    str(args.raw_esp_boot),
+                    "--output",
+                    str(tmp_v4),
+                ],
+                check=True,
+            )
+            raw_v4 = tmp_v4.read_bytes()
+            tmp_v4.unlink(missing_ok=True)
+            part_bytes = 100_663_296
+            if len(raw_v4) > part_bytes:
+                sys.exit(f"ERROR: GKI v4 boot payload ({len(raw_v4)} B) exceeds 96 MiB ({part_bytes} B)")
+            signed_boot.write_bytes(raw_v4 + b"\x00" * (part_bytes - len(raw_v4)))
+        else:
+            if not args.stock_boot or not args.avb_key:
+                sys.exit("ERROR: --raw-esp-boot requires both --stock-boot and --avb-key (or pass --unlocked-bl for Route 2)")
+            print(f"[3/4] Signing 96 MiB ESP-loader boot image -> {signed_boot.name}...")
+            sign_cmd = [
+                sys.executable,
+                str(_SCRIPT_DIR / "elden-sign-boot.py"),
+                "sign",
+                "--input",
+                str(args.raw_esp_boot),
+                "--output",
+                str(signed_boot),
+                "--key",
+                str(args.avb_key),
+                "--reference",
+                str(args.stock_boot),
+            ]
+            if match_rb:
+                sign_cmd.append("--match-reference-rollback")
+            subprocess.run(sign_cmd, check=True)
     else:
-        print("[3/4] Skipping boot_a signing (pass --raw-esp-boot + --stock-boot + --avb-key to build signed boot_a).")
+        print("[3/4] Skipping boot_a signing (pass --raw-esp-boot + --stock-boot + --avb-key, or --unlocked-bl).")
 
     if not args.skip_gate:
         print("[4/4] Running mandatory pre-flash gate (verify_release.py)...")
@@ -336,8 +362,14 @@ def main() -> int:
             "--esp-fat",
             str(esp_path),
         ]
-        if signed_boot and not args.match_reference_rollback:
+        if args.allow_unlisted_lenovo_mbn:
+            gate_cmd.append("--allow-unlisted-lenovo-mbn")
+        if signed_boot:
             gate_cmd.extend(["--boot-a", str(signed_boot)])
+            if args.unlocked_bl:
+                gate_cmd.append("--unlocked-bl")
+            elif match_rb and args.stock_boot:
+                gate_cmd.extend(["--match-reference", str(args.stock_boot)])
         subprocess.run(gate_cmd, check=True)
 
     print(f"PASS ✅ Stage 2B artifacts ready in {work}")

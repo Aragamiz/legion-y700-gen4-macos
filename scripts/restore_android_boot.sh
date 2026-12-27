@@ -8,6 +8,7 @@
 # Usage:
 #   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img --dry-run
 #   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img [--expected-rollback-index 1738713600] [--allow-stock-oem]
+#   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_b.img --slot b --gpt4 /path/to/gpt_main4.bin [--allow-stock-oem]
 #   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img --restore-gpt /path/to/gpt_main0.bin [--gpt-backup /path/to/gpt_backup0.bin]
 set -euo pipefail
 
@@ -21,6 +22,9 @@ STOCK_BOOT="${ELDEN_STOCK_BOOT:-$WORKDIR/boot.img}"
 EDL_SERIAL="${ELDEN_EDL_SERIAL:-}"
 GPT_MAIN=""
 GPT_BACKUP=""
+GPT4=""
+SLOT="a"
+BOOT_START_SECTOR=""
 EXPECTED_RB=""
 ALLOW_STOCK_OEM=0
 
@@ -33,24 +37,63 @@ while [[ $# -gt 0 ]]; do
     --boot-img) need_arg "$@"; STOCK_BOOT="$2"; shift 2 ;;
     --restore-gpt) need_arg "$@"; GPT_MAIN="$2"; shift 2 ;;
     --gpt-backup) need_arg "$@"; GPT_BACKUP="$2"; shift 2 ;;
+    --slot) need_arg "$@"; SLOT="$2"; shift 2 ;;
+    --gpt4) need_arg "$@"; GPT4="$2"; shift 2 ;;
+    --boot-start-sector) need_arg "$@"; BOOT_START_SECTOR="$2"; shift 2 ;;
     --expected-rollback-index) need_arg "$@"; EXPECTED_RB="$2"; shift 2 ;;
     --allow-stock-oem) ALLOW_STOCK_OEM=1; shift ;;
     --serial) need_arg "$@"; EDL_SERIAL="$2"; shift 2 ;;
     -h|--help)
-      sed -n '3,11p' "$0"
+      sed -n '3,12p' "$0"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
+[[ "$SLOT" == "a" || "$SLOT" == "b" ]] || { echo "ERROR: --slot must be 'a' or 'b' (got '$SLOT')" >&2; exit 2; }
 [[ -f "$STOCK_BOOT" ]] || { echo "ERROR: stock boot.img not found at $STOCK_BOOT" >&2; exit 1; }
 
+if [[ -n "$GPT4" ]]; then
+  BOOT_START_SECTOR="$(python3 - "$GPT4" "$SLOT" <<'PY'
+import struct, sys
+from pathlib import Path
+data = Path(sys.argv[1]).read_bytes()
+label = f"boot_{sys.argv[2]}"
+if len(data) < 8192 or data[4096:4104] != b"EFI PART":
+    sys.exit(f"ERROR: invalid LUN4 GPT header in {sys.argv[1]}")
+num_entries, entry_sz = struct.unpack_from("<II", data, 4096 + 80)
+entries_lba = struct.unpack_from("<Q", data, 4096 + 72)[0]
+base = entries_lba * 4096
+for i in range(num_entries):
+    off = base + i * entry_sz
+    if off + 128 > len(data):
+        break
+    if data[off:off+16] == b"\x00" * 16:
+        continue
+    first_lba, last_lba = struct.unpack_from("<QQ", data, off + 32)
+    name = data[off+56:off+128].decode("utf-16-le", "replace").rstrip("\x00")
+    if name == label:
+        if last_lba - first_lba + 1 != 24576:
+            sys.exit(f"ERROR: unexpected {label} sector count {last_lba - first_lba + 1} (expected 24576)")
+        print(first_lba)
+        raise SystemExit(0)
+sys.exit(f"ERROR: partition '{label}' not found in {sys.argv[1]}")
+PY
+)"
+elif [[ -z "$BOOT_START_SECTOR" ]]; then
+  if [[ "$SLOT" == "b" ]]; then
+    echo "ERROR: --slot b requires --gpt4 <gpt_main4.bin> or --boot-start-sector <LBA> (never hardcode boot_b LBA)." >&2
+    exit 2
+  fi
+  BOOT_START_SECTOR="113318"
+fi
+
 if [[ "$ALLOW_STOCK_OEM" -eq 0 && -z "$EXPECTED_RB" ]]; then
-  echo "[1/3] Verifying stock boot.img AVB Green Lock invariants (rb=0, AOSP testkey)..."
+  echo "[1/3] Verifying stock boot_${SLOT}.img AVB Green Lock invariants (rb in {0, 1738713600}, AOSP testkey)..."
   if ! python3 "$VERIFY" --config "$CONFIG" --boot-a "$STOCK_BOOT"; then
-    echo "  Hint: If restoring a genuine ZUXOS 1.1.11.073 backup (AOSP testkey, rb=1738713600), pass --expected-rollback-index 1738713600." >&2
-    echo "  Hint: If restoring a genuine OEM-signed ZUXOS 1.5.10.259/.358 backup (when device vbmeta_a matches or BL is unlocked), pass --allow-stock-oem." >&2
+    echo "  Hint: If restoring a stock AOSP-testkey backup with a newer rollback_index, pass --expected-rollback-index <N>." >&2
+    echo "  Hint: If restoring a genuine OEM-signed ZUXOS 1.5.10.259/.358 backup (when device vbmeta_${SLOT} matches or BL is unlocked), pass --allow-stock-oem." >&2
     exit 1
   fi
 else
@@ -163,14 +206,14 @@ if [[ -n "$EDL_SERIAL" ]]; then
   SERIAL_ARGS=(-S "$EDL_SERIAL")
 fi
 
-echo "[2/3] Flashing stock boot_a (4/113318+24576)$( [[ -n "$GPT_MAIN" ]] && echo " + LUN0 GPT metadata" ) and reading back..."
+echo "[2/3] Flashing stock boot_${SLOT} (4/${BOOT_START_SECTOR}+24576)$( [[ -n "$GPT_MAIN" ]] && echo " + LUN0 GPT metadata" ) and reading back..."
 cd "$WORKDIR"
 TMP_READBACK="$WORKDIR/verify_restore_readback.img"
 TMP_GPT_RB="$WORKDIR/verify_restore_gpt_readback.bin"
 TMP_GPT_BAK_RB="$WORKDIR/verify_restore_gpt_backup_readback.bin"
 rm -f "$TMP_READBACK" "$TMP_GPT_RB" "$TMP_GPT_BAK_RB"
 
-QDL_OPS=(write 4/113318 "$STOCK_BOOT" read 4/113318+24576 "$TMP_READBACK")
+QDL_OPS=(write "4/${BOOT_START_SECTOR}" "$STOCK_BOOT" read "4/${BOOT_START_SECTOR}+24576" "$TMP_READBACK")
 if [[ -n "$GPT_MAIN" ]]; then
   QDL_OPS+=(write 0/0 "$GPT_MAIN_SAFE" read "0/0+${GPT_MAIN_SECTORS}" "$TMP_GPT_RB")
   if [[ "$GPT_BACKUP_LBA" != "-" ]]; then

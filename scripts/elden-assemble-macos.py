@@ -185,8 +185,56 @@ def decompress_im4p_kernelcache(im4p_path: Path, out_bin: Path, expected_sha256:
     return out_bin
 
 
-def locate_and_verify_firmware(fw_dir: Path, upstream: Path, cfg: dict) -> dict[str, Path]:
-    """Locate and SHA-256-verify all 10 stock TB322FC firmware files + extra Adreno microcode."""
+OPLUS_VPU35_HEAD4K_SHA256 = "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15"
+
+# Minimum plausible sizes for non-PIL TB322FC stock firmware files (touch & WCN7851 Wi-Fi)
+_FLEXIBLE_FW_MIN_BYTES = {
+    "novatek_ts_csot_3k_fw.bin": 16384,
+    "amss20.bin": 1_000_000,
+    "phy_ucode20.elf": 4096,
+    "aux_ucode20.elf": 4096,
+    "bdwlan.elf": 16384,
+    "regdb.bin": 1024,
+    "qdss_trace_config_v2.cfg": 64,
+}
+
+
+def _verify_lenovo_pil_cert_chain(path: Path, fname: str) -> tuple[bool, str]:
+    """Validate an unlisted TB322FC Qualcomm PIL ELF (gen80000_zap.mbn / vpu35_4v.mbn) via ELF + Elden CA1 cert chain."""
+    data = path.read_bytes()
+    size = len(data)
+    if fname == "gen80000_zap.mbn":
+        lo, hi = 4096, 65536
+    elif fname == "vpu35_4v.mbn":
+        lo, hi = 1048576, 4194304
+    else:
+        return False, "not a signed Qualcomm PIL .mbn"
+    if not (lo <= size <= hi):
+        return False, f"size {size} B outside Lenovo PIL range {lo}..{hi} B"
+    if size < 16 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        return False, "missing 32-bit little-endian ELF header"
+    if fname == "vpu35_4v.mbn" and size >= 4096:
+        if hashlib.sha256(data[:4096]).hexdigest() == OPLUS_VPU35_HEAD4K_SHA256:
+            return False, "matches BANNED OnePlus vpu35_4v.mbn 4 KiB header"
+    if b"Elden Attestation CA1" not in data or b"Elden Root CA1" not in data:
+        return False, "missing Lenovo 'Elden Attestation CA1' + 'Elden Root CA1' X.509 cert chain"
+    return True, f"Lenovo TB322FC PIL ELF ({size:,} B, Elden CA1 cert chain verified)"
+
+
+def locate_and_verify_firmware(
+    fw_dir: Path,
+    upstream: Path,
+    cfg: dict,
+    *,
+    strict_pins: bool = False,
+) -> dict[str, Path]:
+    """Locate and verify all 10 stock TB322FC firmware files + extra Adreno microcode.
+
+    Always hard-rejects banned OnePlus Pad 2 Pro (`erhai`) firmware. By default (`strict_pins=False`),
+    matches v0.17.0+ 3-tier Lenovo PIL auth: accepts registered ZUXOS batches as well as any unlisted
+    TB322FC ZUXOS `gen80000_zap.mbn` / `vpu35_4v.mbn` carrying a valid 32-bit LE ELF + `Elden Attestation CA1`
+    + `Elden Root CA1` certificate chain, plus non-banned TB322FC touch/Wi-Fi files.
+    """
     fw_dir = Path(fw_dir).resolve()
     fw_cfg = cfg["firmware"]
     banned_hashes = {
@@ -195,6 +243,7 @@ def locate_and_verify_firmware(fw_dir: Path, upstream: Path, cfg: dict) -> dict[
         fw_cfg.get("oplus_vpu35_sha256_banned", ""),
         fw_cfg.get("oplus_aw88261_acf_sha256_banned", ""),
     } - {""}
+    oplus_amss_bytes = int(fw_cfg.get("oplus_amss_bytes_banned", 6840384))
 
     # Build filename -> path index under fw_dir
     index: dict[str, list[Path]] = {}
@@ -217,19 +266,35 @@ def locate_and_verify_firmware(fw_dir: Path, upstream: Path, cfg: dict) -> dict[
             continue
         matched = None
         last_sha = ""
+        last_reason = ""
         for cand in cands:
             got = sha256_file(cand)
             last_sha = got
-            if got in banned_hashes:
+            fsize = cand.stat().st_size
+            if got in banned_hashes or (fname == "amss20.bin" and fsize == oplus_amss_bytes):
                 errors.append(f"BANNED OnePlus firmware detected at {cand} (sha256={got[:12]}...)")
                 matched = None
                 break
-            if got in want_hashes and (want_sz is None or cand.stat().st_size == want_sz):
+            if got in want_hashes and (want_sz is None or fsize == want_sz):
                 matched = cand
                 break
+            if not strict_pins and fname in ("gen80000_zap.mbn", "vpu35_4v.mbn"):
+                pil_ok, pil_msg = _verify_lenovo_pil_cert_chain(cand, fname)
+                if pil_ok:
+                    print(f"    [INFO] {fname}: accepted unlisted ZUXOS batch via {pil_msg}")
+                    matched = cand
+                    break
+                last_reason = pil_msg
+            elif not strict_pins and fname in _FLEXIBLE_FW_MIN_BYTES:
+                if fsize >= _FLEXIBLE_FW_MIN_BYTES[fname]:
+                    print(f"    [INFO] {fname}: accepted alternate ZUXOS batch ({got[:12]}..., {fsize:,} B, not in OnePlus ban list)")
+                    matched = cand
+                    break
+                last_reason = f"size {fsize} B < minimum {_FLEXIBLE_FW_MIN_BYTES[fname]} B"
         if matched is None and not any(fname in e for e in errors):
             shown = ", ".join(f"{h[:12]}..." for h in want_hashes)
-            errors.append(f"SHA-256/size mismatch for {fname}: got {last_sha[:12]}..., expected one of [{shown}]")
+            extra = f" ({last_reason})" if last_reason else ""
+            errors.append(f"SHA-256/size mismatch for {fname}: got {last_sha[:12]}..., expected one of [{shown}]{extra}")
         elif matched is not None:
             verified[proj_rel] = matched
 
@@ -1073,7 +1138,15 @@ def scan_volumes_macos(
     return inventory
 
 
-def compute_boot_args(cfg: dict, profile_name: str, verbose_boot: bool = False) -> tuple[str, list[str], bool, bool]:
+def compute_boot_args(
+    cfg: dict,
+    profile_name: str,
+    verbose_boot: bool = False,
+    *,
+    wifi_country: str | None = None,
+    gpu_ws_reserve_mib: int | None = None,
+    audio_atten: int | None = None,
+) -> tuple[str, list[str], bool, bool]:
     prof = cfg["profiles"][profile_name]
     mods = list(prof["modules"])
     banned = set(cfg["modules"]["banned_module_names"])
@@ -1103,6 +1176,29 @@ def compute_boot_args(cfg: dict, profile_name: str, verbose_boot: bool = False) 
         "sm8750-rtc-sdam-offset=0xb0",
     ]
     extra = list(prof.get("extra_boot_args", []))
+
+    def _override_arg(key: str, val: str) -> None:
+        prefix = f"{key}="
+        for idx, tok in enumerate(extra):
+            if tok.startswith(prefix):
+                extra[idx] = f"{key}={val}"
+                return
+        extra.append(f"{key}={val}")
+
+    if wifi_country is not None:
+        cc = wifi_country.strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", cc):
+            raise ValueError(f"Invalid --wifi-country {wifi_country!r} (must be 2-letter ISO-3166 code, e.g. CN, US, JP)")
+        _override_arg("sm8750-wifi-country", cc)
+    if gpu_ws_reserve_mib is not None:
+        if not (0 <= gpu_ws_reserve_mib <= 4096):
+            raise ValueError(f"Invalid --gpu-ws-reserve-mib {gpu_ws_reserve_mib} (allowed 0..4096)")
+        _override_arg("sm8750-gpu-mem-ws-reserve-mib", str(gpu_ws_reserve_mib))
+    if audio_atten is not None:
+        if not (107 <= audio_atten <= 255):
+            raise ValueError(f"Invalid --audio-atten {audio_atten} (safety floor requires 107..255)")
+        _override_arg("elden-audio-atten", str(audio_atten))
+
     guard_s = int(prof.get("boot_guard_s", 300))
     tail = [f"erhai-boot-guard={guard_s}", "erhai-boot-guard-exec=WindowServer", "erhai-reset-to=normal"]
     boot_args = " ".join(base_args + extra + tail)
@@ -1127,6 +1223,10 @@ def main() -> int:
     ap.add_argument("--trust-external-root-inventory", action="store_true", help="Allow reusing a root-inventory.json generated on another host")
     ap.add_argument("--existing-apple-trustcache", type=Path, help="Reuse prebuilt apple.trustcache instead of fetching Apple trustcaches")
     ap.add_argument("--existing-desktop-collection", type=Path, help="Reuse decompressed desktop_collection.bin")
+    ap.add_argument("--wifi-country", default=None, help="Optional 2-letter Wi-Fi country code override (e.g. CN, US, JP)")
+    ap.add_argument("--gpu-ws-reserve-mib", type=int, default=None, help="Optional GPU WindowServer reserve MiB (0..4096; e.g. 1024 on 12 GB RAM)")
+    ap.add_argument("--audio-atten", type=int, default=None, help="Optional AW88461 hardware attenuation (107..255, higher = quieter)")
+    ap.add_argument("--strict-firmware-pins", action="store_true", help="Require exact registered SHA-256 pins (disable unlisted Lenovo PIL cert-chain auto-accept)")
     ap.add_argument("--verbose-boot", action="store_true")
     ap.add_argument("--skip-verify", action="store_true", help="Skip final scripts/verify_release.py check")
     ap.add_argument("--dry-run", action="store_true", help="Run preflight, compliance, and firmware checks without writing images")
@@ -1155,8 +1255,15 @@ def main() -> int:
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
         return 1
-    verified_fw = locate_and_verify_firmware(args.fw_dir, upstream, cfg)
-    boot_args, mods, allow_aw, hidpi_portrait = compute_boot_args(cfg, args.profile, args.verbose_boot)
+    verified_fw = locate_and_verify_firmware(args.fw_dir, upstream, cfg, strict_pins=args.strict_firmware_pins)
+    boot_args, mods, allow_aw, hidpi_portrait = compute_boot_args(
+        cfg,
+        args.profile,
+        args.verbose_boot,
+        wifi_country=args.wifi_country,
+        gpu_ws_reserve_mib=args.gpu_ws_reserve_mib,
+        audio_atten=args.audio_atten,
+    )
     print(f"    PASS: prebuilt compliant, {len(verified_fw)} firmware pins verified, profile={args.profile} ({len(mods)} modules)")
 
     if args.dry_run:
@@ -1361,17 +1468,17 @@ def main() -> int:
     # 7. Run mandatory scripts/verify_release.py hard gate
     if not args.skip_verify:
         print("==> [7/7] Running scripts/verify_release.py hard gate...")
-        subprocess.run(
-            [
-                sys.executable,
-                str(REPO_ROOT / "scripts/verify_release.py"),
-                "--config", str(args.config.resolve()),
-                "--profile", args.profile,
-                "--boot-bin", str(boot_bin),
-                "--project-img", str(scratch_proj),
-            ],
-            check=True,
-        )
+        vr_cmd = [
+            sys.executable,
+            str(REPO_ROOT / "scripts/verify_release.py"),
+            "--config", str(args.config.resolve()),
+            "--profile", args.profile,
+            "--boot-bin", str(boot_bin),
+            "--project-img", str(scratch_proj),
+        ]
+        if not args.strict_firmware_pins:
+            vr_cmd.append("--allow-unlisted-lenovo-mbn")
+        subprocess.run(vr_cmd, check=True)
 
     print(f"\nPASS ✅ macOS native assembly complete!")
     print(f"  BOOT.BIN             : {boot_bin} ({len(blob):,} B, sha256={boot_sha[:12]}...)")

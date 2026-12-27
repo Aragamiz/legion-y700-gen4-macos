@@ -1029,7 +1029,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
             json.dumps(
                 {
                     "screen": "welcome",
-                    "version": "v0.15.0",
+                    "version": "v0.17.0",
                     "macos": "27.3 (26C62)",
                     "status": status_offline,
                     "device": {
@@ -1051,7 +1051,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
             json.dumps(
                 {
                     "screen": "welcome",
-                    "version": "v0.15.0",
+                    "version": "v0.17.0",
                     "macos": "27.3 (26C62)",
                     "status": status_online,
                     "device": {

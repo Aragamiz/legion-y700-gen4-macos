@@ -90,9 +90,10 @@ def _audit_qdl_xml(xml_path: Path, layout: dict) -> list[str]:
                 errs.append(
                     f"{xml_path.name} #{idx}: BackupGPT mismatch (got LUN{lun} {start}+{count}, expected LUN0 {bak_start}+{bak_cnt})"
                 )
-        elif label == "boot_a":
-            if lun != ba.get("lun") or start != ba.get("start_sector") or count != ba.get("num_sectors"):
-                errs.append(f"{xml_path.name} #{idx}: boot_a LBA mismatch")
+        elif label in ("boot_a", "boot_b"):
+            expected_boot_lbl = ba.get("label", "boot_a")
+            if label != expected_boot_lbl or lun != ba.get("lun") or start != ba.get("start_sector") or count != ba.get("num_sectors"):
+                errs.append(f"{xml_path.name} #{idx}: {label} LBA mismatch")
         elif label in by_name:
             spec = by_name[label]
             if lun != spec.get("lun", 0) or start != spec["start_sector"] or count != spec["num_sectors"]:

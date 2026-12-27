@@ -55,9 +55,14 @@ fi
 cd "$REPO"
 
 # Prebuilt XNU 27.3 kernel.macho from upstream archive layout (if not already present).
-if [[ ! -f "$OUT/builder/out/k27/kernel.macho" && -f "$INP/prebuilt/v0.15.0/erhai-prebuilt-kernel.tar.zst" ]]; then
-  echo "[1/5] Restoring prebuilt kernel.macho from v0.15.0 erhai-prebuilt-kernel.tar.zst..."
-  tar --zstd -xf "$INP/prebuilt/v0.15.0/erhai-prebuilt-kernel.tar.zst" -C "$OUT" builder/out/k27/kernel.macho
+if [[ ! -f "$OUT/builder/out/k27/kernel.macho" ]]; then
+  for _pv in v0.17.0 v0.15.0; do
+    if [[ -f "$INP/prebuilt/${_pv}/erhai-prebuilt-kernel.tar.zst" ]]; then
+      echo "[1/5] Restoring prebuilt kernel.macho from ${_pv} erhai-prebuilt-kernel.tar.zst..."
+      tar --zstd -xf "$INP/prebuilt/${_pv}/erhai-prebuilt-kernel.tar.zst" -C "$OUT" builder/out/k27/kernel.macho
+      break
+    fi
+  done
 fi
 
 # Pitfall #46 & #47 guard: block missing boards/elden/gop.toml and unadapted OnePlus prebuilt userland binaries
@@ -67,7 +72,7 @@ from pathlib import Path
 cfg = tomllib.loads(Path(sys.argv[1]).read_text())
 out = Path(sys.argv[2])
 if not Path("boards/elden/gop.toml").is_file():
-    sys.exit("ABORT (Pitfall #47): missing boards/elden/gop.toml required by v0.15.0 DPU/ADT")
+    sys.exit("ABORT (Pitfall #47): missing boards/elden/gop.toml required by DPU/ADT")
 wf = out / "wifi/install/usr/local/libexec/wcn7860-firmware"
 if wf.is_file():
     data = wf.read_bytes()

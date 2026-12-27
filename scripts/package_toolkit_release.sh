@@ -123,11 +123,11 @@ cat > "$STAGE/README-TOOLKIT.md" <<EOF
 - \`docs/TROUBLESHOOTING.md\`：刷前诊断（含 \`elden_avb_downgrade_diag.py\` AVB/ABL/MBN 离线体检）、锁屏睡眠排障、AVB \`rollback_index\`（Android 15/16）、固件指纹与分区 QDL 报错速查排障手册
 - \`docs/USB_HOST_DEBUG_SPEC.md\`：平板 USB-C 主机/设备调试手册（Android \`adb/fastboot/9008\`、iPhone \`usbmuxd\`、串口开发板与 \`en1\` CDC-NCM 互连）
 
-### 2. 刷机前只读体检（12+256 / 16+512 通用）
-先备份原厂 \`boot_a.img\` 与 LUN0 分区表，再运行（报错处理见 \`docs/TROUBLESHOOTING.md\`）：
+### 2. 刷机前只读体检（12+256 / 16+512、多版 ZUXOS 通用）
+先备份原厂 \`boot_a.img\`（或当前激活的 \`boot_b.img\`）与分区表，再运行（不同 ZUXOS 版本会自动按联想证书链核验；报错处理见 \`docs/TROUBLESHOOTING.md\`）：
 \`\`\`bash
-python3 scripts/elden-sign-boot.py inspect <原厂boot_a.img>
-python3 scripts/elden-sign-boot.py verify <原厂boot_a.img>
+python3 scripts/elden-sign-boot.py inspect <原厂boot镜像>
+python3 scripts/elden-sign-boot.py verify <原厂boot镜像>
 python3 scripts/check_firmware_pins.py --fw-root <本机提取的固件目录> --require-video --require-audio
 \`\`\`
 
@@ -156,11 +156,11 @@ cp -r <本工具包目录>/boards/elden boards/
 - \`docs/TROUBLESHOOTING.md\`: Troubleshooting guide for sleep/lockscreen debugging, offline AVB/ABL/MBN diagnostics (\`elden_avb_downgrade_diag.py\`), AVB \`rollback_index\` (Android 15/16), firmware pins, and QDL/partition errors
 - \`docs/USB_HOST_DEBUG_SPEC.md\`: Tablet-as-USB-Debugger guide (Android \`adb/fastboot/9008\`, iPhone \`usbmuxd\`, USB-UART boards, and \`en1\` CDC-NCM PC debugging)
 
-### 2. Read-Only Pre-Flight Check (12+256 / 16+512 TB322FC)
-Back up your stock \`boot_a.img\` and LUN0 GPT table first, then run (see \`docs/TROUBLESHOOTING.md\` if any check flags an issue):
+### 2. Read-Only Pre-Flight Check (12+256 / 16+512, Multi-ZUXOS)
+Back up your stock \`boot_a.img\` (or active \`boot_b.img\`) and partition table first, then run (unlisted Lenovo ZUXOS batches are verified automatically via the Lenovo certificate chain; see \`docs/TROUBLESHOOTING.md\` if any check flags an issue):
 \`\`\`bash
-python3 scripts/elden-sign-boot.py inspect <your-stock-boot_a.img>
-python3 scripts/elden-sign-boot.py verify <your-stock-boot_a.img>
+python3 scripts/elden-sign-boot.py inspect <your-stock-boot-img>
+python3 scripts/elden-sign-boot.py verify <your-stock-boot-img>
 python3 scripts/check_firmware_pins.py --fw-root <your-extracted-fw-dir> --require-video --require-audio
 \`\`\`
 
@@ -219,130 +219,94 @@ COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
 PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.17.0-elden/*.patch | awk -F: '{s+=$2} END{print s}')"
 
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
-## 联想拯救者 Y700 四代 (\`TB322FC\` / \`elden\`) 工具包发布 — \`${VERSION}\`
+## 联想拯救者 Y700 四代（TB322FC）macOS 配套工具包 — \`${VERSION}\`
 
-基于上游 \`onepluspad-2pro-macos\` **\`v0.17.0\`（\`8ba1bacd\` + 2 项上游热修 · Metal 4 TurnipMetal + 联想专属 \`boards/elden/pins/\` + 三层联想 PIL ELF 证书链校验 + Pitfall #72/#73 门禁）** 构建，实机验收基线 **\`b8cef017\`**（\`gpu_touch_wifi_usb_v017_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
-
-> **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、纯联想板级配置、纯文本补丁以及零专有固件的自研开源 \`v0.17.0\` 预编译三件套（\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`，约 13.1 MB），**不含**任何苹果 macOS 镜像或联想/高通专有固件。
-
-### \`v0.17.0-elden-toolkit5.0\` 主线升级重点（相比 \`v0.15.0-elden-toolkit4.6\`）
-- **全面切换至上游 \`v0.17.0\`（\`8ba1bacd\`）主线，晋升新 \`KNOWN_GOOD\` 基线 \`b8cef017\`（\`gpu_touch_wifi_usb_v017_dpuflip\`）**：
-  - 完整合入 Metal 4 TurnipMetal、上游 \`v0.17.0\` \`timing::change\` 60–165 Hz 刷新率切换桥接、\`sm8750-backlight\` / \`sm8750-touch\` 标准服务名对齐（彻底消除休眠背光延迟与唤醒时序错位，Pitfall #73）、GPU 双环抢占 \`sm8750-gpu-ifpc=0\` 安全基线（Pitfall #72，6,719 次提交 0 recovery / 0 watchdog）、WLS/PPS 功率遥测恢复及 2-LM 单对硬件光标；
-  - 新增纯联想板级锁文件 \`boards/elden/pins/{vendor-firmware,audio}.lock.toml\`（0 条一加项），并在 \`Sm8750Gpu\` 与 \`Sm8750Video\` 落地**三层联想 PIL ELF 认证**（① \`volatile\` XOR-0x5A 永久封杀一加固件且不落 \`.rodata\`；② 优先命中已登记的 \`.096\` / \`.063\` / \`.096_ST_260201\` 哈希；③ 对未来未登记的新 ZUXOS 批次校核 32-bit LE ELF + \`Elden Attestation CA1\` / \`Elden Root CA1\` 证书链并由硬件 QTEE PAS 验签），彻底告别每次 ZUXOS 更新都要等登记哈希的痛点；
-  - 同步发布 \`v0.17.0\` 零专有固件预编译三件套（\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`，含 \`b8cef017\` 实机验收同源驱动与 Metal 4 用户态）与 8 模块纯文本 \`patches/v0.17.0-elden/\`（${PATCH_FILE_COUNT} 个改动文件 + 7 个 \`boards/elden/\` 顶层文件，100% 字节一致）。
-
-### 此前 \`v0.15.0-elden-toolkit4.6\` 包含的重点更新
-- **多版 ZUXOS PIL 固件扩展（Issue #10 \`.096_ST_260201\` + 通用联想校验）与门禁去硬编码**：
-  - \`Sm8750Gpu\`（\`StockFirmware.h\`）与 \`Sm8750Video\`（\`pins/vendor-firmware.lock.toml\`）同步合入 Issue #10（\`ZUXOS 1.5.10.096_ST_260201\`）ZAP（\`3ee30cc1...\`）与 VPU35（\`10ead4ea...\`）哈希并刷新 \`elden-prebuilt-kernel.tar.zst\`（现原生通吃 \`.096\` + \`.063\` + \`.096_ST_260201\` 三批次，继续硬拦一加固件）；
-  - \`verify_release.py\`、\`check_firmware_pins.py\`、\`elden-pack-boot.sh\` 与 \`elden-ota\`（同步重编 arm64 二进制）解除会误拦实际用户的硬编码：\`check_boot_a_avb\` 默认放行 \`rollback_index ∈ {0, 1738713600}\` 并支持 \`--expected-rollback-index\` / Route 2 \`--unlocked-bl\`；\`check_qdl_xml\` 新增 \`--custom-gpt\` 支持 12+256 / 1 TB 自定义分区；\`check_boot_bin\` 对国家码、音频衰减（\`107..255\`）、显存预留、DP/SDHC/DPU 档位改为安全范围校验并新增 \`--allow-unlisted-lenovo-mbn\`；\`elden-ota\` 补齐 Pitfall #63/#66/#69/#72/#73 离线二进制门禁；\`elden_gpt_carve.py\` 对齐 \`macos_nvram\` 分区类型 GUID 为 \`7E0056A9-C6BC-4A77-BDBA-D5535F1C827B\`。
-- **方案 B 机内安装器（\`scripts/elden-installer-prep.py\` + \`scripts/installer/\` + \`scripts/builder/elden-installer-build.py\`）**：
-  - 完整合入 TB322FC 机内安装器编排与 FreeType 2 \`3040×1904\` UI 源码（含只读 10 文件固件提取、动态拉取 Release \`PREBUILT-SHA256SUMS\`、\`sda19\` 尾部 ext4 scratch 防 12/16 GB OOM、动态 \`_a/_b\` 槽位、Route 1 绿锁 / Route 2 解锁 BL 双路线支持及 8/8 去 mock 端到端单测）。
-- **多系统共存开发流程与工具包（\`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\` + \`scripts/multiboot/\`）**：
-  - 新增 5 系统（Android / macOS / Mainline Linux / 实验性 iPadOS / 研究级 WOA）共存规范与统一 CLI 工具包（\`matrix\` / \`plan\` / \`menu\` / \`hook-boot\` / \`inspect-boot\` / \`unhook-boot\` / \`stage\` / \`doctor\`），严格锁死 LUN0 \`sda1..sda15\` 保护区与 Pitfall #70/#71 门禁，支持单 \`boot_a\` Stage 0 无损挂载/一键还原与零 sudo 4K FAT32 ESP 打包（12/12 单测全绿）。
-
-### 此前 \`v0.15.0-elden-toolkit4.5\` 包含的重点更新
-- **2026-12-27 资产刷新 — 首次安装 GKI v4 强制封包（Pitfall #70）、\`elden\` 引导防污染门禁（Pitfall #71）与 \`.259/.358\` 免降级 LUN4 重签工具（Issue #4 / #8）**：
-  - 修复 \`elden-prebuilt-boot.tar.zst\` 中 \`esp-shim.bin\` / \`UniXNU.efi\` / \`erhai-hw.dtb\` 混入上游 OnePlus \`erhai\`（\`0xAFFFA0000\`）导致无 UEFI 文本循环重启的问题（Pitfall #71），并同步刷新本工具包压缩包与预编译校验和；
-  - \`elden-sign-boot.py\`、\`elden-assemble-macos.py\`、\`elden-pack-boot.sh\` 与 \`verify_release.py\` 强制剥离 v2 头与异板 DTB 并转封为 **GKI v4**（\`header_version=4, header_size=1584\`，Pitfall #70），同时硬拦截任何 \`erhai\` 引导污染；
-  - 工具包同步收录 \`.259/.358\` 免降级 LUN4 三分区重签工具 **\`scripts/elden_resign_testkey_chain.py\`**、离线只读 AVB/ABL/MBN 诊断工具 **\`scripts/elden_avb_downgrade_diag.py\`** 与 **\`scripts/patch_invariants.py\`**。
-- **零 Linux 预编译与 macOS 原生组装（方案 A，\`docs/PREBUILT_AND_INSTALLER_SPEC.md\`）+ 纯 PD 充电器深睡阻断修复（Pitfall #69，新基线 \`f600f13c\`）**：
-  - 将 \`AW88461\` 的 \`aw882xx_acf.bin\` 从编译期内联解耦为运行时 VFS 加载（\`/Library/Firmware/EldenAudio/aw882xx_acf.bin\`），新增 \`scripts/builder/elden-pack-prebuilt.py\`（13.1 MB 合规预编译三件套：\`boot\` 318 KB + \`kernel\` 9.11 MB + \`userland\` 3.69 MB，零苹果/零厂商固件）与 \`scripts/elden-assemble-macos.py\`（macOS 原生 28 秒组装 \`disk.img\` / \`project.img\` / \`BOOT.BIN\`，免 Linux / Docker / KVM / Xcode / KDK，同时完整保留免解 BL 绿锁）；
-  - 修复 \`Sm8750UsbHost\` 将纯 PD 充电器（\`provider=0, PD, partnerFlags=0\`）误判为 \`Host\` 进而拉起 \`AppleUSBXHCI\` 与 \`sm8750-policy-usb-sleep-hold=Yes\` 拦截 \`s2idle\` 深睡的问题（Pitfall #69）；插电源实机验证 42.82 秒 \`s2idle state=3\` 深睡（\`cxsd 39.89 s\` / \`ddr 39.94 s\`，\`aborted=0\`）与唤醒后运行时 ACF 扬声器重放全部通过；
-  - 补丁集同步包含 \`KeyStoreStandIn\` 空密码 ShadowHash 解锁校验与 \`EldenSdhc\` 弹出/休眠重识别状态机硬化，并清理历史冗余配置档位（232 文件分包与顶层 \`boards/elden/\` 100% 字节一致）。
-
-### 此前 \`v0.15.0-elden-toolkit4.4\` 包含的重点更新
-- **非默认 HiDPI 缩放分辨率高速滑动分裂根治 — 2-LM QSEED4 硬件缩放（Issue #6，Pitfall #68，新基线 \`174b7796\`）**：
-  - 修复 \`Sm8750Dpu\`（\`DpuFlip.h\`）沿用上游 4 管线硬编码（\`scaleReady = path.count == 4\`）导致 TB322FC 2-LM（\`VIG0+VIG1\`）在非 200% 缩放档位下被拒并退回 CPU 单缓冲软缩放撕裂的问题，放开 2 管线 QSEED4（\`path.count == 2 || path.count == 4\`，保留 VIG/非 multirect/零偏移校验），感谢 @znc15 提供复现与实测补丁；
-  - 实机全矩阵验证覆盖全部 5 档 HiDPI 缩放（\`250%/225%/200%/175%/150%\`）× \`60/90/120/144/165 Hz\`（含 \`150% @ 165 Hz\` 12 秒全屏不可压缩随机噪点压测），全程 \`0 underrun / 0 decode-error / 0 copied / 0 refused\`；
-  - \`dpu_flip_host.cpp\`、\`verify_release.py\` 与 \`tests/test_verify_release.py\` 同步新增 2-LM QSEED4 ASan/UBSan 单测与 Pitfall #68 回归守卫。
-
-### 此前 \`v0.15.0-elden-toolkit4.3\` 包含的重点更新
-- **硬件光标切换残片 / 多光标重影根治（Issue #5，Pitfall #67）**：
-  - 修复 \`NativeGopDisplay\`（\`GopCompose.h\` / \`NativeGopDisplay.cpp\`）在高刷新率提交与低刷新率扫描（90/60 Hz）错配时，被 \`fSlot\` 合并覆盖的旧纯光标 swap 滞留 \`fInFlight\` 导致 \`WindowServer\` 3+1 光标池耗尽、未清零复用的问题：被覆盖后立即释放 \`IOFence\` 并安全退场，同时规避 \`IOMobileFramebufferLegacy::surface_complete\` 非虚调用 \`surface_unmap()\` 的下溢隐患；
-  - \`Sm8750Dpu\`（\`Sm8750DpuFlipClient.h\` / \`DpuFlip.h\`）新增 \`kSm8750DpuCursorShowDirty\` 并在全帧翻转路径透传光标像素脏标记，实机 165/120/90/60 Hz + 实时动画 25/25 轮（7,000 次切换）0 残影；
-  - \`verify_release.py\` 与 \`tests/test_verify_release.py\` 同步新增 Pitfall #67 回归守卫。
-
-### 此前 \`v0.15.0-elden-toolkit4.2\` 包含的重点更新
-- **锁屏睡眠稳定性修复与 \`EldenPowerKeySleep\` 守护进程（Issue #3，Pitfalls #63–#64, #66）**：
-  - 修复 \`tools/build-support/desktop.py\` 在 \`ERHAI_BOARD=elden\` 下 \`PROJECT_MOUNTS\` 与 \`video_firmware()\` 对 \`Library/Firmware/Sm8750Video-elden\` 的严格挂载（消除回退一加固件的隐患），并在 \`Sm8750Video\`（\`VideoBringup.h\`）中对 PAS 启动前的固件读取/校验失败（阶段 30..33）先完整下电 GDSC/时钟/SMMU/DMA 再置软解回退标志，彻底根除 \`V9c quarantine (power-held 1)\` 在 \`s2idle\` 撤回 \`BCM MM1\` 时引发的 32 秒看门狗硬重启（感谢 @BLACKXUAN233 精准定位），同时在 \`verify_release.py\` 与 \`elden-pack-boot.sh\` 新增 \`BOOT.BIN\` 内嵌 \`DBRDISK1\`（\`scratch-project.img\`）二进制直检；
-  - 修复上游 \`tools/build\` 跨 Docker 容器丢失 \`ERHAI_BOARD=elden\` 环境变量并补齐纯净开源 **\`boards/elden/elden.dts\`**（防止从零构建时误编入一加 \`Tianma NT36532\` 面板驱动与错误 \`ramoops\` 地址导致锁屏 \`s2idle\` 闪屏看门狗硬重启，并在 \`verify_release.py\` 新增 \`BOOT.BIN\` 跨板符号拦截）；
-  - \`Sm8750Policy\` 新增 USB Host / DP 扩展坞连接期间的 \`IOPMrootDomain\` CPU 睡眠抑制断言（\`syncUsbSleepHold\`）与 \`setPowerState(kOff)\` 兜底拦截，防止 \`powerd\` 锁屏 5 秒自动发起 \`Software Sleep\` 触发 32 秒看门狗复位；
-  - \`Sm8750Bluetooth\` 补齐 WCN7861 IBS 跨 \`s2idle\` 唤醒状态同步（保留硬件流控暂停的半包 H4 计数），并新增免重刷运行时开关 \`sysctl machdep.sm8750_bt_park={0,1}\`（及启动参数 \`sm8750-bt-park\`）；
-  - 新增第 6 套预编译 arm64 工具 **\`tools/EldenPowerKeySleep\`**（含 BTM 安全的 \`install_powerkey_sleep.sh\`），解决 \`pmset disablesleep 1\` 或外接扩展坞下按电源键无法息屏的问题。
-- **首次安装完整可复现闭环（Issue #4，Pitfall #65）**：
-  - 新增 **\`docs/FIRST_INSTALL.md\`** 首次安装端到端手册（覆盖 ZUXOS \`.259\` 降级 \`.073\` 的绿锁 \`Route A\` 与解锁 BL \`Route B\` 双路线对比、固件提取与 \`\$OUT\` 初始化）；
-  - 新增纯 Python LUN0 分区表安全雕刻工具 **\`scripts/elden_gpt_carve.py\`**（字节级锁死 \`sda1..sda15\` 保护区，支持 512GB \`447.74 GiB\` / 256GB \`209.40 GiB\` 布局与 \`qdl\` XML 生成）与 stage2b 打包脚本 **\`scripts/prepare_stage2b.py\`**（纯流式生成 \`disk.sparse\`、延迟超块 \`disk-header.sparse\`、\`esp.fat\` 与 \`macos_nvram.img\`）；
-  - \`scripts/builder/elden-pack-boot.sh\` 兼容全新 \`./tools/build\` 产物目录结构，\`scripts/restore_android_boot.sh\` 新增 \`--allow-stock-oem\` 与 \`--expected-rollback-index\` 原厂签名校验还原支持。
-
-### 压缩包内容
-- **6 套预编译 macOS arm64 配套工具**：\`EldenStatus.app\` + \`elden-refreshd\`、\`EldenKeyboard.app\` v3.4、\`elden-ota\`、\`elden-haptic\`、\`EldenUnlock\`、\`elden-powerkey-sleep\`
-- **\`v0.17.0-elden\` 8 模块纯文本补丁集**（${PATCH_FILE_COUNT} 个文件 + 7 个 \`boards/elden/\` 顶层文件，零二进制占位）+ **\`docs/FIRST_INSTALL.md\`** + **\`docs/MULTI_OS_COEXISTENCE_SPEC.md\`** + **\`docs/TROUBLESHOOTING.md\`** + \`docs/USB_HOST_DEBUG_SPEC.md\` + 双语 \`README-TOOLKIT.md\`
-- **升级版首次安装、刷前只读体检与无损还原脚本**：\`elden_gpt_carve.py\`、\`prepare_stage2b.py\`、\`elden-sign-boot.py\`、\`elden_resign_testkey_chain.py\`、\`elden_avb_downgrade_diag.py\`、\`check_firmware_pins.py\`、\`patch_invariants.py\`、\`verify_release.py\`、\`restore_android_boot.sh\`
+> **实机验证版本编号**：**\`b8cef017\`**（33 项实机检测全部通过，已完成完整图形、触控、Wi-Fi、声音、休眠与充电验证）。
+> **合规说明**：本工具包与预编译组件仅包含开源工具、安全检查脚本与文本补丁，**不含**任何苹果系统镜像或联想/高通专有固件，均由用户在自己设备上本地提取或下载。
 
 ---
 
-## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
+### 本次更新重点（通俗说明）
 
-Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.17.0\` (\`8ba1bacd\` + 2 dev hotfixes · Metal 4 TurnipMetal + pure Lenovo \`boards/elden/pins/\` + 3-tier Lenovo PIL ELF verification + Pitfall #72/#73 gates)** and verified against hardware baseline **\`b8cef017\`** (**\`gpu_touch_wifi_usb_v017_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
+- **画面更流畅、刷新率与亮屏体验全面升级**：
+  - 升级到最新版图形渲染引擎，桌面动画与视频播放更稳、更流畅；
+  - 60 / 90 / 120 / 144 / 165 Hz 刷新率切换更顺滑，修复了息屏唤醒后屏幕亮度偶尔慢半拍、背光不同步的问题；
+  - 恢复了双 USB-C 口快充功率与温控实时显示，高负载长时间使用不花屏、不卡死。
+- **不再挑剔平板当前的安卓系统版本与硬件配置**：
+  - 装机、升级和刷前自检工具**不再死卡少数几个 ZUXOS 版本号**——以后哪怕平板升级了新版联想官方系统，只要是从自己 Y700 四代提取的正版联想固件，工具都会自动识别放行，不用再等作者手动登记版本（同时依然会严格拦截一加等非本机固件，防止刷错）；
+  - 全面兼容 **12+256 / 16+512** 不同容量与自定义分区大小、**A 槽 / B 槽** 不同启动槽位，以及 **锁 BL（绿锁）与已解锁 BL** 两种装机路线，首次从头装机和后续还原安卓都不再被硬编码报错拦住。
+- **装机与日常使用更省心**：
+  - 同步提供免 Linux 电脑、在 Mac 上就能直接组装的预编译组件，以及机内直接安装与多系统共存（安卓 / macOS / Linux 自由切换）工具；
+  - 继续严格保护原厂底层的 15 个关键分区，并支持随时无损还原回原厂安卓系统。
 
-> **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, pure Lenovo board metadata, pure-text subsystem patches, and zero-proprietary-firmware open-source \`v0.17.0\` prebuilt archives (\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`, ~13.1 MB). It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
+### 往期已包含的重要修复回顾
 
-### What's New in \`v0.17.0-elden-toolkit5.0\` (Since \`v0.15.0-elden-toolkit4.6\`)
-- **Full Mainline Cutover to Upstream \`v0.17.0\` (\`8ba1bacd\`) & New \`KNOWN_GOOD\` Baseline \`b8cef017\` (\`gpu_touch_wifi_usb_v017_dpuflip\`)**:
-  - Rebases all \`elden\` drivers onto upstream \`v0.17.0\` with Metal 4 TurnipMetal, \`timing::change\` 60–165 Hz switching bridge, canonical \`sm8750-backlight\`/\`sm8750-touch\` IOReg service names (fixing sleep/wake backlight sync, Pitfall #73), 2-ring GPU preemption safety (\`sm8750-gpu-ifpc=0\`, Pitfall #72, 0 recoveries / 0 watchdogs across 6,719 submits), WLS/PPS power telemetry, and 2-LM single-pair hardware cursor;
-  - Adds pure Lenovo board pin lockfiles (\`boards/elden/pins/{vendor-firmware,audio}.lock.toml\`, 0 OnePlus entries) and **3-tier Lenovo PIL ELF verification** in \`Sm8750Gpu\` & \`Sm8750Video\` (XOR-0x5A OnePlus ban with zero raw literals in \`.rodata\` -> registered \`.096\`/\`.063\`/\`.096_ST_260201\` hashes -> 32-bit LE ELF + \`Elden Attestation CA1\`/\`Elden Root CA1\` cert-chain + QTEE PAS hardware auth for future ZUXOS updates);
-  - Ships freshly built \`v0.17.0\` zero-proprietary-firmware prebuilt archives (\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`) and the 8-module pure-text \`patches/v0.17.0-elden/\` series (${PATCH_FILE_COUNT} patched files + 7 top-level \`boards/elden/\` files, 100% byte-identical).
+- **修好不同显示缩放下的高速滑动撕裂 / 画面分裂**：以前在系统设置里调成非默认缩放比例（如 150%、175%、225%）后，快速滚动网页或应用窗口时画面会上下错位分裂；现已全部改走硬件缩放，全缩放档位 × 60–165 Hz 滑动都不再撕裂。
+- **修好鼠标指针残影与双光标问题**：以前在 60 / 90 Hz 下快速移动鼠标、划过窗口边缘或切换文字输入光标时，屏幕上偶尔会留下半截旧指针或双光标重影；现已彻底消除。
+- **修好锁屏休眠自动重启、插充电器睡不深与电源键息屏**：
+  - 修复了锁屏或合盖几秒后偶发闪屏重启的问题；
+  - 修复了插着普通 PD 快充头无法进入深度休眠省电的问题；
+  - 修复了外接蓝牙键盘或 USB 扩展坞时的休眠冲突；
+  - 内置电源键息屏小工具：就算手动关闭了系统休眠或接了扩展坞，短按电源键也能立刻熄屏并锁屏。
+- **修好首次装机反复退回 Fastboot 或黑屏重启**：修复了部分高版本系统首次刷机后进不去启动界面或开机黑屏循环的问题，并提供免降级整个安卓系统的安全重签方案。
+- **修好空密码解锁与存储卡热插拔异常**：修复了系统空密码登录弹窗偶发校验失败，以及外接 TF 存储卡弹出或休眠唤醒后认不出来的问题。
 
-### Previous Highlights from \`v0.15.0-elden-toolkit4.6\`
-- **Multi-ZUXOS Firmware Expansion (Issue #10 \`.096_ST_260201\`) & Real-User Verification De-Hardcoding**:
-  - Added Issue #10 (\`ZUXOS 1.5.10.096_ST_260201\`) ZAP (\`3ee30cc1...\`) and VPU35 (\`10ead4ea...\`) SHA-256 hashes to \`Sm8750Gpu\` and \`Sm8750Video\` and rebuilt \`elden-prebuilt-kernel.tar.zst\` (now natively supporting \`.096\` + \`.063\` + \`.096_ST_260201\` while still hard-blocking OnePlus firmware);
-  - Removed real-user false-positive hardcoding in \`verify_release.py\`, \`check_firmware_pins.py\`, \`elden-pack-boot.sh\`, and rebuilt \`elden-ota\`: \`check_boot_a_avb\` accepts \`rollback_index ∈ {0, 1738713600}\` + \`--expected-rollback-index\` / \`--unlocked-bl\`, \`check_qdl_xml\` adds \`--custom-gpt\` (256 GB / 1 TB / custom layouts while still locking \`sda1..sda15\`), \`check_boot_bin\` validates tunable boot-args by safe ranges and adds \`--allow-unlisted-lenovo-mbn\`, \`elden-ota\` adds Pitfall #63/#66/#69/#72/#73 checks, and \`elden_gpt_carve.py\` aligns \`macos_nvram\` partition type GUID to \`7E0056A9-C6BC-4A77-BDBA-D5535F1C827B\`.
-- **Plan B On-Device Installer Tooling (\`scripts/elden-installer-prep.py\`, \`scripts/installer/\`, \`scripts/builder/elden-installer-build.py\`)**:
-  - Landed the complete TB322FC on-device installer orchestration suite and FreeType 2 \`3040×1904\` UI sources (read-only 10-file FW extractor, dynamic Release \`PREBUILT-SHA256SUMS\` refresh, \`sda19\` tail ext4 scratch for 12/16 GB RAM, dynamic \`_a/_b\` slot handling, Route 1 locked-BL & Route 2 unlocked-BL flows, and 8/8 de-mocked E2E tests).
-- **Multi-OS Coexistence Workflow & Toolkit (\`docs/MULTI_OS_COEXISTENCE_SPEC.md\`, \`scripts/elden_multiboot.py\`, \`scripts/multiboot/\`)**:
-  - Added the 5-OS coexistence spec (Android / macOS / Mainline Linux Tier 1 + opt-in experimental iPadOS / research WOA) and unified CLI (\`matrix\`, \`plan\`, \`menu\`, \`hook-boot\`, \`inspect-boot\`, \`unhook-boot\`, \`stage\`, \`doctor\`) with byte-locked \`sda1..sda15\`, Pitfall #70/#71 enforcement, lossless Stage 0 hook/unhook, and zero-sudo 4K FAT32 ESP staging (12/12 unit tests PASS).
+### 压缩包内包含什么
+- **6 款开箱即用的平板配套软件**：
+  - **状态栏控制中心（EldenStatus）**：一键切 60–165 Hz 刷新率、80% / 40–60% / 旁路充电保护、一键解除固件限充、四档手电筒、旋转锁、快充功率与温度监控；
+  - **浮动软键盘（EldenKeyboard）**：专为 8.8 寸屏设计的 6 行悬浮键盘，无弹窗权限打扰；
+  - **免电脑机内更新工具（EldenOta）**：在平板 macOS 里直接更新内核/驱动，更新失败自动回滚到上一个可用版本；
+  - **双马达震动工具（EldenHaptics）**：免管理员密码触发双线性马达触感反馈；
+  - **触控锁屏插件（EldenUnlock）**：支持 PIN 码与图案触控解锁，附带 1 秒还原脚本；
+  - **电源键息屏小工具（EldenPowerKeySleep）**：防休眠或接扩展坞时保持电源键正常熄屏锁屏。
+- **完整中文教程与安全脚本**：涵盖首次从头装机手册、多系统共存手册、常见问题排障指南、刷前只读体检脚本与一键还原安卓脚本，以及全套 ${PATCH_FILE_COUNT} 个改动文件的纯文本补丁包。
 
-### Previous Highlights from \`v0.15.0-elden-toolkit4.5\`
-- **2026-12-27 Asset Refresh — GKI v4 \`boot_a\` Enforcement (Pitfall #70), \`elden\` Boot Anti-Contamination Guard (Pitfall #71), & \`.259/.358\` LUN4 Zero-Downgrade Tooling (Issues #4 & #8)**:
-  - Rebuilt \`elden-prebuilt-boot.tar.zst\` with genuine \`ERHAI_BOARD=elden\` \`esp-shim.bin\` (\`0xC2000000\`), \`UniXNU.efi\`, and \`erhai-hw.dtb\` (\`lenovo,elden\`), resolving the blank-screen bootloop caused by OnePlus \`erhai\` (\`0xAFFFA0000\`) contamination (Pitfall #71), and refreshed this toolkit archive so bundled scripts match \`main\`;
-  - Enforced automatic v2→GKI v4 (\`header_version=4, header_size=1584\`, Pitfall #70) repacking and Pitfall #71 hard guards across \`elden-sign-boot.py\`, \`elden-assemble-macos.py\`, \`elden-pack-boot.sh\`, \`elden-pack-prebuilt.py\`, and \`verify_release.py\`;
-  - Bundled **\`scripts/elden_resign_testkey_chain.py\`** (LUN4-only \`.259/.358\` zero-downgrade testkey re-signer), **\`scripts/elden_avb_downgrade_diag.py\`** (read-only AVB/ABL/MBN diagnostic), and **\`scripts/patch_invariants.py\`** directly inside the toolkit archive.
-- **Zero-Linux Compliant Prebuilt & Native macOS Assembly (Plan A, \`docs/PREBUILT_AND_INSTALLER_SPEC.md\`) + Pure PD Wall Charger \`s2idle\` Fix (Pitfall #69, baseline \`f600f13c\`)**:
-  - Decoupled \`AW88461\` \`aw882xx_acf.bin\` to runtime VFS load (\`/Library/Firmware/EldenAudio/aw882xx_acf.bin\`), added \`scripts/builder/elden-pack-prebuilt.py\` (13.1 MB compliant prebuilt bundle: \`boot\` 318 KB + \`kernel\` 9.11 MB + \`userland\` 3.69 MB, 0 Apple / 0 vendor firmware) and \`scripts/elden-assemble-macos.py\` (28 s native macOS assembly with zero Linux/Docker/KVM/Xcode/KDK while keeping Route 1 locked-BL green boot intact);
-  - Fixed \`Sm8750UsbHost\` treating pure USB-C PD wall chargers (\`provider=0, PD, partnerFlags=0\`) as \`Host\` and triggering \`Sm8750Policy\` \`sm8750-policy-usb-sleep-hold=Yes\` (Pitfall #69); verified live 42.82 s \`s2idle state=3\` deep sleep while charging (\`cxsd 39.89 s\`, \`ddr 39.94 s\`, \`aborted=0\`) plus post-wake runtime-ACF stereo replay;
-  - Synced \`KeyStoreStandIn\` empty-password ShadowHash verification and \`EldenSdhc\` eject/sleep state-machine hardening across the 232-file subsystem patch series.
+---
 
-### Previous Highlights from \`v0.15.0-elden-toolkit4.4\`
-- **2-LM QSEED4 Hardware Scaling Across All HiDPI Resolutions & 60–165 Hz (Issue #6, Pitfall #68, baseline \`174b7796\`)**:
-  - Fixed \`Sm8750Dpu\` (\`DpuFlip.h\`) where upstream's 4-pipe-only \`scaleReady = path.count == 4\` disabled QSEED4 hardware scaling on TB322FC's 2-LM \`VIG0+VIG1\` display path, forcing non-200% HiDPI resolutions onto single-buffered CPU bilinear \`compose()\` with visible scrolling splits (thanks to @znc15 for the report, root cause, and initial patch);
-  - Enabled \`scaleReady = path.count == 2 || path.count == 4\` (retaining VIG / non-multirect / zero-offset / QSEED4 capture guards) and verified all 5 HiDPI scales (\`250%/225%/200%/175%/150%\`) × \`60/90/120/144/165 Hz\` on live TB322FC hardware (including 12 s worst-case incompressible RGB noise at \`150% @ 165 Hz\`) with \`0 underruns / 0 decode-errors / 0 copied / 0 steady-state refusals\`;
-  - Added 2-LM QSEED4 ASan/UBSan tests in \`dpu_flip_host.cpp\` and Pitfall #68 guards in \`verify_release.py\` and \`tests/test_verify_release.py\`.
+## Lenovo Legion Y700 Gen 4 (TB322FC) macOS Companion Toolkit — \`${VERSION}\`
 
-### Previous Highlights from \`v0.15.0-elden-toolkit4.3\`
-- **Hardware Cursor Remnant / Double-Cursor Root-Cause Fix (Issue #5, Pitfall #67)**:
-  - Fixed \`NativeGopDisplay\` (\`GopCompose.h\` / \`NativeGopDisplay.cpp\`) so unstarted cursor-only swaps superseded in \`fSlot\` are retired immediately (completing/releasing their \`IOFence\` and releasing/nulling \`IOSurface*\` before \`swap_complete_gated(false)\` to avoid \`IOMFB\`'s non-virtual \`surface_unmap()\` underflow), preventing \`WindowServer\`'s 3+1 cursor pool from exhausting into uncleared surface reuse under 90/60 Hz VRR rate mismatch;
-  - Added \`kSm8750DpuCursorShowDirty\` in \`Sm8750Dpu\` (\`Sm8750DpuFlipClient.h\` / \`DpuFlip.h\`) and propagated \`job.overlayChanged\` on full-frame flips (verified 25/25 trials, 7,000 rapid switches, 0 dirty surfaces across 165/120/90/60 Hz + live animation, 0 \`QuartzCore\` pool evictions on 60 Hz \`dtrace\`);
-  - Added Pitfall #67 regression guards to \`verify_release.py\` and \`tests/test_verify_release.py\`.
+> **Hardware-verified build**: **\`b8cef017\`** (33/33 live device checks passed across graphics, touch, Wi-Fi, audio, sleep, and charging).
+> **Compliance Notice**: This toolkit and prebuilt bundle contain only open-source utilities, safety-check scripts, and text patches. **No** Apple macOS images or Lenovo/Qualcomm proprietary firmware are included.
 
-### Previous Highlights from \`v0.15.0-elden-toolkit4.2\`
-- **Lockscreen / \`s2idle\` Sleep Stability Fixes & \`EldenPowerKeySleep\` Companion Daemon (Issue #3, Pitfalls #63–#64, #66)**:
-  - Enforced strict \`Library/Firmware/Sm8750Video-elden\` \`PROJECT_MOUNTS\` + zero-fallback \`video_firmware()\` in \`tools/build-support/desktop.py\`, updated \`Sm8750Video\` (\`VideoBringup.h\`) to cleanly tear down VPU GDSCs/clocks/SMMU/DMA before latching software-decode fallback on pre-PAS firmware errors (stages 30..33, preventing \`V9c quarantine (power-held 1)\` from deadlocking \`s2idle\` \`BCM MM1\` withdrawal — root cause identified by @BLACKXUAN233), and added embedded \`DBRDISK1\` \`scratch-project.img\` binary inspection in \`verify_release.py\` and \`elden-pack-boot.sh\`;
-  - Fixed \`tools/build\` board environment forwarding (\`ERHAI_BOARD=elden\`) across all Docker build stages, added clean-room **\`boards/elden/elden.dts\`**, and enforced \`BOOT.BIN\` board-leak guards in \`verify_release.py\` (blocking accidental \`Tianma NT36532\` / \`ktz8866\` builds that hard-reset on \`s2idle\` panel suspend);
-  - Added \`IOPMrootDomain\` CPU sleep-hold assertions (\`syncUsbSleepHold\`) plus \`setPowerState(kOff)\` cancellation in \`Sm8750Policy\` whenever USB Host or a DP dock is active, blocking \`powerd\` auto-sleep 32 s watchdog resets;
-  - Hardened WCN7861 Bluetooth IBS wake state synchronization across \`s2idle\` (preserving RTS/CTS-paused H4 frame counters) and added runtime \`sysctl machdep.sm8750_bt_park={0,1}\` + boot-arg \`sm8750-bt-park\`;
-  - Added the 6th pre-built arm64 utility **\`tools/EldenPowerKeySleep\`** (with BTM-safe \`install_powerkey_sleep.sh\`) to restore physical power-key display sleep & instant lock when \`disablesleep 1\` or USB sleep hold is active.
-- **Reproducible First-Time Install Closed Loop (Issue #4, Pitfall #65)**:
-  - Added **\`docs/FIRST_INSTALL.md\`** covering ZUXOS \`.259 -> .073\` locked-BL (\`Route A\`) vs unlocked-BL (\`Route B\`) workflows, firmware extraction, and fresh \`\$OUT\` bring-up;
-  - Added pure-Python LUN0 GPT inspector/carver **\`scripts/elden_gpt_carve.py\`** (byte-locking protected \`sda1..sda15\`) and stage2b packager **\`scripts/prepare_stage2b.py\`** (streaming Android Sparse \`disk.sparse\`, deferred-superblock \`disk-header.sparse\`, \`esp.fat\`, and \`macos_nvram.img\`);
-  - Upgraded \`scripts/builder/elden-pack-boot.sh\` for fresh \`./tools/build\` trees and \`scripts/restore_android_boot.sh\` with \`--allow-stock-oem\` and \`--expected-rollback-index\`.
+---
 
-### What's Included
-- **6 Pre-built macOS arm64 Companion Utilities** (ad-hoc signed): \`EldenStatus.app\` + \`elden-refreshd\`, \`EldenKeyboard.app\` v3.4, \`elden-ota\`, \`elden-haptic\`, \`EldenUnlock\`, and \`elden-powerkey-sleep\`
-- **Subsystem-Split \`v0.17.0\` Patch Series** (\`patches/v0.17.0-elden/01..08\`, ${PATCH_FILE_COUNT} files + 7 \`boards/elden/\` files, pure text) + **\`docs/FIRST_INSTALL.md\`** + **\`docs/MULTI_OS_COEXISTENCE_SPEC.md\`** + **\`docs/TROUBLESHOOTING.md\`** + \`docs/USB_HOST_DEBUG_SPEC.md\` + bilingual \`README-TOOLKIT.md\`
-- **Upgraded First-Install, Pre-Flight & Restore Suite**: \`elden_gpt_carve.py\`, \`prepare_stage2b.py\`, \`elden-sign-boot.py\`, \`elden_resign_testkey_chain.py\`, \`elden_avb_downgrade_diag.py\`, \`check_firmware_pins.py\`, \`patch_invariants.py\`, \`verify_release.py\`, \`restore_android_boot.sh\`
+### What's New (Plain-Language Summary)
 
-### Call for \`TB322FC 12+256\` Data / 征集 12+256 分区体检数据 ([Issue #1](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/1))
-If you own a **TB322FC 12GB+256GB** (or another ZUXOS revision) and want to help add verified 256 GB partition templates without unlocking Bootloader, run the read-only checks in \`README-TOOLKIT.md\` and share the sanitized output on [Issue #1](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/1).
+- **Smoother Graphics, Refresh-Rate Switching & Wake-Up**:
+  - Upgraded to the latest graphics engine for smoother desktop animations and hardware video playback;
+  - Improved 60 / 90 / 120 / 144 / 165 Hz refresh-rate switching and fixed the occasional screen backlight lag or mismatch after waking from sleep;
+  - Restored live dual USB-C fast-charging power and temperature readings, with rock-solid stability under sustained load.
+- **Works Out of the Box Across Different ZUXOS Versions & Tablet Configurations**:
+  - Installation, update, and pre-flight checks **no longer block users just because their tablet is on a newer or different Lenovo ZUXOS version** — genuine Lenovo firmware extracted from your own Y700 Gen 4 is recognized automatically without waiting for manual hash updates (while wrong-device OnePlus firmware is still strictly blocked);
+  - Full out-of-the-box support for both **12+256 and 16+512** models, custom partition layouts, active **Slot A or Slot B**, and both **Locked Bootloader (Green Boot)** and **Unlocked Bootloader** setups.
+- **Easier First-Time Setup & Daily Use**:
+  - Ships updated zero-Linux prebuilt components for direct macOS assembly, plus on-device installer and multi-OS coexistence (Android / macOS / Linux) tools;
+  - Preserves strict protection over all 15 factory system partitions and supports one-command lossless restore back to stock Android.
+
+### Key Fixes Included from Previous Releases
+
+- **Fixed Screen Splitting When Scrolling at Non-Default Display Scaling**: Scrolling web pages or app windows quickly at scaled resolutions (150%, 175%, 225%, etc.) previously caused horizontal splits; hardware scaling now works cleanly across all display scales from 60 to 165 Hz.
+- **Fixed Mouse Cursor Ghosting & Double Cursors**: Eliminated leftover cursor fragments and double pointers when moving rapidly across windows or text fields at 60 / 90 Hz.
+- **Fixed Lock-Screen Sleep Reboots, Charging Deep Sleep & Power-Key Screen Off**:
+  - Fixed unexpected screen flashes and reboots a few seconds after locking the tablet or letting it sleep;
+  - Fixed regular USB-C PD wall chargers preventing deep power-saving sleep;
+  - Fixed sleep conflicts when Bluetooth keyboards or USB-C hubs/docks are connected;
+  - Included the Power-Key Sleep helper so pressing the physical power button still turns off the screen and locks immediately even when system sleep is disabled or a dock is attached.
+- **Fixed First-Install Fastboot Loops & Black-Screen Bootloops**: Fixed boot-image packaging and wrong-board boot issues that caused first-time installs on newer stock systems to loop back to Fastboot or reboot on a black screen, and added a zero-downgrade install option for newer Android 16 ZUXOS builds.
+- **Fixed Empty-Password Login & MicroSD Re-Detection**: Fixed empty-password unlock prompt failures and microSD card ejection/wake re-detection issues.
+
+### What's Inside
+- **6 Ready-to-Use macOS Companion Apps & Tools**:
+  - **EldenStatus**: Menu bar control center for 60–165 Hz refresh rate, 80% / 40–60% / bypass battery protection, one-click firmware charge-limit unlock, 4-level flashlight, rotation lock, and live charging/thermal stats;
+  - **EldenKeyboard**: 6-row floating soft keyboard tailored for the 8.8-inch display with zero accessibility permission popups;
+  - **EldenOta**: Update macOS boot files directly on the tablet without a PC, with automatic rollback to the previous working version if anything goes wrong;
+  - **EldenHaptics**: Dual linear-motor haptic feedback helper;
+  - **EldenUnlock**: Touch-friendly PIN and pattern lock-screen plugin with a 1-second restore script;
+  - **EldenPowerKeySleep**: Keeps physical power-button screen-off and instant lock working while docked or with sleep disabled.
+- **Full Guides, Safety Scripts & Text Patches**: First-install guide, multi-OS guide, troubleshooting guide, read-only pre-flight checks, stock Android restore helper, and the complete ${PATCH_FILE_COUNT}-file open-source patch series.
+
+### Call for 12+256 Feedback / 征集 12+256 实测反馈 ([Issue #1](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/1))
+If you own a **TB322FC 12GB+256GB** (or a newer ZUXOS release) and want to share your read-only pre-flight report, please post the sanitized output on [Issue #1](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/1).
 
 ### Checksums (\`SHA-256\`)
 \`\`\`text

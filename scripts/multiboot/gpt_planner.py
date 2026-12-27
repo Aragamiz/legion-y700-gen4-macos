@@ -385,6 +385,9 @@ def carve_multiboot_gpt(
     allow_experimental: bool = False,
     allow_research: bool = False,
     keep_existing: bool = False,
+    boot_slot: str = "a",
+    gpt4_path: Path | None = None,
+    rawprogram4_path: Path | None = None,
 ) -> dict:
     """Plan & carve a TB322FC LUN0 multi-OS GPT (strictly LBA 0..5 primary + 5-sector backup)."""
     sz = sizing or MultiBootSizing()
@@ -662,6 +665,18 @@ def carve_multiboot_gpt(
             item["macos_disk_size_mib"] = macos_store_capacity_mib(nbytes)
         parts_summary.append(item)
 
+    import importlib.util as _ilu
+    _carve_path = _REPO_ROOT / "scripts/elden_gpt_carve.py"
+    _spec = _ilu.spec_from_file_location("_elden_gpt_carve_lun4", _carve_path)
+    assert _spec and _spec.loader
+    _cmod = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_cmod)
+    boot_geo = _cmod.resolve_lun4_boot_geometry(
+        slot=boot_slot,
+        gpt4_path=gpt4_path,
+        rawprogram4_path=rawprogram4_path,
+    )
+
     layout = {
         "schema_version": 1,
         "board": "elden",
@@ -679,9 +694,10 @@ def carve_multiboot_gpt(
         "partitions": parts_summary,
         "by_name": {item["name"]: item for item in parts_summary},
         "boot_a": {
-            "lun": 4,
-            "start_sector": 113318,
-            "num_sectors": 24576,
+            "label": boot_geo["label"],
+            "lun": int(boot_geo["lun"]),
+            "start_sector": int(boot_geo["start_sector"]),
+            "num_sectors": int(boot_geo["num_sectors"]),
         },
     }
     return {
@@ -719,22 +735,23 @@ def render_multiboot_qdl_xmls(
         "</data>\n"
     )
 
+    boot_label = ba.get("label", "boot_a")
     esp_boot_xml = (
         '<?xml version="1.0" ?>\n'
-        f"<!-- TB322FC Multi-OS ({sys_label}) ESP + NVRAM + Unified Stage 0 boot_a flash (never touches sda1..sda15). -->\n"
+        f"<!-- TB322FC Multi-OS ({sys_label}) ESP + NVRAM + Unified Stage 0 {boot_label} flash (never touches sda1..sda15). -->\n"
         "<data>\n"
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="esp.fat" label="macos_esp" '
         f'num_partition_sectors="{esp["num_sectors"]}" physical_partition_number="0" sparse="false" start_sector="{esp["start_sector"]}"/>\n'
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="macos_nvram.img" label="macos_nvram" '
         f'num_partition_sectors="{nvr["num_sectors"]}" physical_partition_number="0" sparse="false" start_sector="{nvr["start_sector"]}"/>\n'
-        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="{signed_boot_filename}" label="boot_a" '
+        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="{signed_boot_filename}" label="{boot_label}" '
         f'num_partition_sectors="{ba["num_sectors"]}" physical_partition_number="{ba["lun"]}" sparse="false" start_sector="{ba["start_sector"]}"/>\n'
         "</data>\n"
     )
 
     stage2b_lines = [
         '<?xml version="1.0" ?>',
-        f"<!-- TB322FC Multi-OS ({sys_label}) Stage 2B full flash (ESP + NVRAM + optional macOS APFS + Stage 0 boot_a). -->",
+        f"<!-- TB322FC Multi-OS ({sys_label}) Stage 2B full flash (ESP + NVRAM + optional macOS APFS + Stage 0 {boot_label}). -->",
         "<data>",
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="esp.fat" label="macos_esp" '
         f'num_partition_sectors="{esp["num_sectors"]}" physical_partition_number="0" sparse="false" start_sector="{esp["start_sector"]}"/>',
@@ -750,7 +767,7 @@ def render_multiboot_qdl_xmls(
             f'num_partition_sectors="{mac["num_sectors"]}" physical_partition_number="0" sparse="true" start_sector="{mac["start_sector"]}"/>',
         ])
     stage2b_lines.append(
-        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="{signed_boot_filename}" label="boot_a" '
+        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="{signed_boot_filename}" label="{boot_label}" '
         f'num_partition_sectors="{ba["num_sectors"]}" physical_partition_number="{ba["lun"]}" sparse="false" start_sector="{ba["start_sector"]}"/>'
     )
     stage2b_lines.append("</data>\n")

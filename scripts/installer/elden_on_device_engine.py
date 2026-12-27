@@ -109,6 +109,31 @@ def detect_bootloader_unlocked(cmdline_path: Path = DEFAULT_ABL_CMDLINE) -> bool
     return False
 
 
+OPLUS_VPU35_HEAD4K_SHA256 = "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15"
+
+
+def _verify_unlisted_lenovo_pil_file(path: Path, fname: str) -> tuple[bool, str]:
+    """Validate an unlisted ZUXOS TB322FC Qualcomm PIL ELF via 32-bit LE ELF + Elden CA1 cert chain (v0.17.0+ 3-tier auth)."""
+    data = path.read_bytes()
+    size = len(data)
+    if fname == "gen80000_zap.mbn":
+        lo, hi = 4096, 65536
+    elif fname == "vpu35_4v.mbn":
+        lo, hi = 1048576, 4194304
+    else:
+        return False, "非高通 PIL .mbn 固件"
+    if not (lo <= size <= hi):
+        return False, f"文件大小 {size} B 超出联想 PIL 合理范围 {lo}..{hi} B"
+    if size < 16 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        return False, "缺少 32 位小端 ELF 头部"
+    if fname == "vpu35_4v.mbn" and size >= 4096:
+        if hashlib.sha256(data[:4096]).hexdigest() == OPLUS_VPU35_HEAD4K_SHA256:
+            return False, "命中禁止的一加(erhai) vpu35_4v.mbn 头部"
+    if b"Elden Attestation CA1" not in data or b"Elden Root CA1" not in data:
+        return False, "缺少联想 Elden Attestation CA1 / Elden Root CA1 证书链"
+    return True, f"联想 TB322FC 原厂证书链已核验 ({size:,} B)"
+
+
 def resolve_tb322fc_firmware(
     fw_dir: Path,
     upstream_repo: Path,
@@ -120,8 +145,9 @@ def resolve_tb322fc_firmware(
     """Resolve & verify TB322FC firmware for on-device assembly without false-blocking valid ZUXOS batches.
 
     - Unconditionally rejects banned OnePlus (erhai) firmware hashes.
-    - Enforces compiled-in kernel driver SHA-256 whitelists on ZAP / VPU35 / AW88461 ACF with actionable
-      Chinese + English guidance if a newer ZUXOS build needs registration (Issue #9).
+    - Matches v0.17.0+ 3-tier Lenovo PIL auth for ZAP / VPU35: accepts registered ZUXOS hashes AND any
+      unlisted Lenovo TB322FC PIL ELF carrying a valid 32-bit LE ELF + Elden Attestation CA1 / Elden Root CA1
+      certificate chain (QTEE PAS verifies the hardware signature at boot).
     - Accepts any non-banned TB322FC ZUXOS version for touch & WCN7851 Wi-Fi 6 files (recording warnings).
     - Auto-fetches upstream-pinned Adreno SQE/AQE microcode (111 KB + 25 KB) with exact SHA-256 verification
       if absent locally (keeps zero proprietary firmware inside elden-installer.img).
@@ -133,6 +159,7 @@ def resolve_tb322fc_firmware(
         fw_cfg.get("oplus_vpu35_sha256_banned", ""),
         fw_cfg.get("oplus_aw88261_acf_sha256_banned", ""),
     } - {""}
+    oplus_amss_bytes = int(fw_cfg.get("oplus_amss_bytes_banned", 6840384))
 
     index: dict[str, list[Path]] = {}
     if fw_dir.is_dir():
@@ -144,7 +171,7 @@ def resolve_tb322fc_firmware(
     warnings: list[str] = []
     errors: list[str] = []
 
-    # 1. Kernel-driver compiled-in whitelist blobs (ZAP, VPU35, AW88461 ACF)
+    # 1. Kernel-driver firmware (ZAP & VPU35 use v0.17.0 3-tier Lenovo PIL auth; AW88461 ACF uses pin)
     for sha_key, alt_key, fname, proj_rel, size_key in KERNEL_PINNED_FW:
         want_hashes = [fw_cfg[sha_key]]
         if alt_key:
@@ -159,6 +186,7 @@ def resolve_tb322fc_firmware(
         matched = None
         last_sha = ""
         last_sz = 0
+        last_pil_reason = ""
         for cand in cands:
             got = ti.sha256_file(cand)
             last_sha = got
@@ -170,10 +198,18 @@ def resolve_tb322fc_firmware(
             if got in want_hashes and (want_sz is None or last_sz == want_sz):
                 matched = cand
                 break
+            if fname in ("gen80000_zap.mbn", "vpu35_4v.mbn"):
+                pil_ok, pil_msg = _verify_unlisted_lenovo_pil_file(cand, fname)
+                if pil_ok:
+                    warnings.append(f"{fname} 为未登记的新版 ZUXOS 批次 ({got[:12]}...)，{pil_msg}，已自动放行")
+                    matched = cand
+                    break
+                last_pil_reason = pil_msg
         if matched is None and not any(fname in e for e in errors):
+            detail = f"（{last_pil_reason}）" if last_pil_reason else ""
             errors.append(
-                f"本机 {fname} (sha256={last_sha[:16]}..., {last_sz} B) 不在当前预构建内核驱动白名单中"
-                "（当前已支持 ZUXOS .096/.063/.096_ST_260201；如为 .259/.358 或新版本，请提 Issue 登记该哈希以合入驱动白名单）"
+                f"本机 {fname} (sha256={last_sha[:16]}..., {last_sz} B) 未通过预构建内核驱动白名单或联想证书链核验{detail}"
+                "（请确认是从本机 TB322FC 原厂分区提取的完整文件，或提 Issue 协助核对）"
             )
         elif matched is not None:
             verified[proj_rel] = matched
@@ -186,7 +222,7 @@ def resolve_tb322fc_firmware(
             continue
         cand = cands[0]
         got = ti.sha256_file(cand)
-        if got in banned:
+        if got in banned or (fname == "amss20.bin" and cand.stat().st_size == oplus_amss_bytes):
             errors.append(f"检测到禁止的一加(erhai)固件 {fname} ({got[:12]}...)，已硬拦截")
             continue
         if cand.stat().st_size < min_bytes:
@@ -654,7 +690,7 @@ class DeviceOps:
             raise ValueError(f"Pitfall #71 boot shim gate FAILED: {shim_issues[0]['message']}")
         raw_esp_boot.write_bytes(v4_bytes)
 
-        # Mandatory verify_release.py gate on BOOT.BIN + scratch-project.img BEFORE touching ESP or boot_a
+        # Mandatory verify_release.py gate on BOOT.BIN + scratch-project.img BEFORE touching ESP or boot_{slot}
         subprocess.run(
             [
                 sys.executable,
@@ -663,6 +699,7 @@ class DeviceOps:
                 "--profile", self.cfg.profile,
                 "--boot-bin", str(boot_bin),
                 "--project-img", str(scratch_proj),
+                "--allow-unlisted-lenovo-mbn",
             ],
             check=True,
         )

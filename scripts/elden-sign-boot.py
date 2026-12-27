@@ -30,6 +30,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 EXPECTED_PUBKEY_SHA1 = "2597c218aae470a130f61162feaae70afd97f011"
 PARTITION_BYTES = 100663296  # 96 MiB (24576 * 4096)
 EXPECTED_ROLLBACK_INDEX = 0
+KNOWN_GOOD_ROLLBACK_INDICES = (0, 1738713600)
 EXPECTED_FLAGS = 0
 EXPECTED_LOCATION = 0
 EXPECTED_ALG = 2  # AVB_ALGORITHM_TYPE_SHA256_RSA4096
@@ -553,19 +554,19 @@ def main() -> int:
     i = sub.add_parser("inspect", help="Read-only full AVB inspection (never aborts early on rollback/key mismatch)")
     i.add_argument("image", type=Path)
 
-    v = sub.add_parser("verify", help="Verify a 96 MiB signed boot_a image and show full diagnostics + hints")
+    v = sub.add_parser("verify", help="Verify a 96 MiB signed boot_a/boot_b image and show full diagnostics + hints")
     v.add_argument("image", type=Path)
-    v.add_argument("--reference", type=Path, help="Optional stock boot.img to enforce identical props")
+    v.add_argument("--reference", type=Path, help="Optional stock boot.img to enforce identical props and rollback_index")
     v.add_argument(
         "--expected-rollback-index",
         type=int,
-        default=EXPECTED_ROLLBACK_INDEX,
-        help="Expected AVB rollback_index (default: 0 for ZUXOS 1.5.10.096; pass stock value e.g. 1738713600 on Android 16)",
+        default=None,
+        help="Expected AVB rollback_index (default: match --reference when provided, otherwise allow verified TB322FC indices 0 and 1738713600)",
     )
     v.add_argument(
         "--match-reference-rollback",
         action="store_true",
-        help="When --reference is supplied, expect rollback_index to match --reference instead of 0",
+        help="When --reference is supplied, expect rollback_index to match --reference (now enabled automatically if --expected-rollback-index is omitted)",
     )
 
     s = sub.add_parser("sign", help="Sign a raw Android boot image for Route 1 locked BL (auto-converts v2 -> GKI v4)")
@@ -602,7 +603,7 @@ def main() -> int:
             return 0
 
         if args.cmd == "inspect":
-            info = inspect_avb_boot(args.image, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
+            info = inspect_avb_boot(args.image, expected_rollback_index=None)
             print(json.dumps(info, indent=2))
             if info["issues"]:
                 _print_diagnostics(info)
@@ -612,18 +613,26 @@ def main() -> int:
             exp_rb = args.expected_rollback_index
             ref_info = None
             if args.reference:
+                use_ref_rb = args.match_reference_rollback or exp_rb is None
                 ref_info = inspect_avb_boot(
                     args.reference,
-                    expected_rollback_index=None if args.match_reference_rollback else exp_rb,
+                    expected_rollback_index=None if use_ref_rb else exp_rb,
                 )
                 if not ref_info["passed"]:
                     print(json.dumps(ref_info, indent=2))
                     _print_diagnostics(ref_info)
                     return 1
-                if args.match_reference_rollback:
+                if use_ref_rb:
                     exp_rb = int(ref_info["rollback_index"])
 
             info = inspect_avb_boot(args.image, expected_rollback_index=exp_rb)
+            if exp_rb is None and info["rollback_index"] is not None and info["rollback_index"] not in KNOWN_GOOD_ROLLBACK_INDICES:
+                info["issues"].append(_issue(
+                    "unlisted_rollback_index",
+                    f"rollback_index={info['rollback_index']} is outside default verified set {list(KNOWN_GOOD_ROLLBACK_INDICES)}",
+                    f"If this matches your tablet's own stock boot backup, pass --expected-rollback-index {info['rollback_index']} (or --reference <stock_boot.img>).",
+                ))
+                info["passed"] = False
             if ref_info and info["props"] != ref_info["props"]:
                 info["issues"].append(_issue(
                     "props_mismatch",

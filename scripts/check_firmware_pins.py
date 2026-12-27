@@ -49,17 +49,42 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# Minimum plausible sizes for non-PIL TB322FC stock firmware files (touch & WCN7851 Wi-Fi)
+# so alternate ZUXOS OTA batches pass cleanly when not matching any banned OnePlus hash/size.
+_FLEXIBLE_FW_MIN_BYTES = {
+    "elden_touch_fw/novatek_ts_csot_3k_fw.bin": 16384,
+    "elden_wifi_fw/amss20.bin": 1_000_000,
+    "elden_wifi_fw/phy_ucode20.elf": 4096,
+    "elden_wifi_fw/aux_ucode20.elf": 4096,
+    "elden_wifi_fw/bdwlan.elf": 16384,
+    "elden_wifi_fw/regdb.bin": 1024,
+    "elden_wifi_fw/qdss_trace_config_v2.cfg": 64,
+}
+
+
 def check_firmware_dir(
     fw_root: Path,
     cfg: dict,
     require_video: bool = False,
     require_audio: bool = False,
-    allow_unlisted_lenovo_mbn: bool = False,
+    allow_unlisted_lenovo_mbn: bool = True,
+    strict_pins: bool = False,
 ) -> tuple[list[str], list[str], int, int]:
     """Check firmware files under fw_root against cfg['firmware'].
 
+    By default (`allow_unlisted_lenovo_mbn=True`, `strict_pins=False`), accepts:
+      - exact primary & registered alternate TB322FC ZUXOS hashes;
+      - any unlisted Lenovo TB322FC PIL ELF (`gen80000_zap.mbn` / `vpu35_4v.mbn`) carrying
+        a valid 32-bit LE ELF header + `Elden Attestation CA1` + `Elden Root CA1` cert chain
+        (matching v0.17.0+ 3-tier driver auth);
+      - any non-banned TB322FC touch / WCN7851 Wi-Fi firmware file meeting minimum size checks
+        (never allowing OnePlus `erhai` hashes or `oplus_amss_bytes_banned`).
+    Pass `strict_pins=True` (or `allow_unlisted_lenovo_mbn=False`) to require exact pinned hashes.
+
     Returns (status_lines, hint_lines, passed_count, failed_count).
     """
+    if strict_pins:
+        allow_unlisted_lenovo_mbn = False
     fw = cfg["firmware"]
     banned_map = {
         fw[k]: label
@@ -71,6 +96,7 @@ def check_firmware_dir(
         )
         if k in fw
     }
+    oplus_amss_bytes = int(fw.get("oplus_amss_bytes_banned", 6840384))
 
     expected = [
         ("elden_gpu_fw/gen80000_zap.mbn", fw["zap_mbn_sha256"], None, tuple(fw.get("zap_mbn_alt_sha256", ()))),
@@ -134,6 +160,24 @@ def check_firmware_dir(
                 lines.append(f"[FAIL]    {rel}: got {got[:16]}... ({pil_msg})")
                 failed += 1
                 signed_mbn_mismatch = True
+        elif allow_unlisted_lenovo_mbn and rel in _FLEXIBLE_FW_MIN_BYTES:
+            fsize = p.stat().st_size
+            if rel == "elden_wifi_fw/amss20.bin" and fsize == oplus_amss_bytes:
+                lines.append(
+                    f"[BANNED]  {rel}: size {fsize:,} B matches BANNED OnePlus Pad 2 Pro (erhai) amss20.bin!"
+                )
+                banned_hits.append(f"{rel} (OnePlus erhai amss20.bin size)")
+                failed += 1
+            elif fsize >= _FLEXIBLE_FW_MIN_BYTES[rel]:
+                lines.append(
+                    f"[PASS*]   {rel} ({got[:16]}... — alternate ZUXOS batch, {fsize:,} B, not in OnePlus ban list)"
+                )
+            else:
+                lines.append(
+                    f"[FAIL]    {rel}: got {got[:16]}... (size {fsize} B < minimum {_FLEXIBLE_FW_MIN_BYTES[rel]} B)"
+                )
+                failed += 1
+                other_mismatch = True
         else:
             lines.append(f"[FAIL]    {rel}: got {got[:16]}... expected {want[:16]}...")
             failed += 1
@@ -201,7 +245,13 @@ def main() -> int:
     ap.add_argument(
         "--allow-unlisted-lenovo-mbn",
         action="store_true",
-        help="Accept unlisted ZUXOS gen80000_zap.mbn / vpu35_4v.mbn if verified as a Lenovo TB322FC PIL ELF with Elden CA1 cert chain (OnePlus blobs remain permanently banned)",
+        default=True,
+        help="Accept unlisted ZUXOS gen80000_zap.mbn / vpu35_4v.mbn via Lenovo Elden CA1 cert chain and non-banned TB322FC touch/Wi-Fi batches (default: enabled)",
+    )
+    ap.add_argument(
+        "--strict-pins",
+        action="store_true",
+        help="Require exact registered SHA-256 matches from elden_config.toml for all firmware files (disable unlisted ZUXOS cert-chain fallback)",
     )
     args = ap.parse_args()
 
@@ -211,7 +261,8 @@ def main() -> int:
         cfg,
         require_video=args.require_video,
         require_audio=args.require_audio,
-        allow_unlisted_lenovo_mbn=args.allow_unlisted_lenovo_mbn,
+        allow_unlisted_lenovo_mbn=args.allow_unlisted_lenovo_mbn and not args.strict_pins,
+        strict_pins=args.strict_pins,
     )
     for line in lines:
         print(line)

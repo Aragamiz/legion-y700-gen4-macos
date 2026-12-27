@@ -31,6 +31,7 @@ import struct
 import sys
 import tomllib
 import uuid
+import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 
@@ -242,6 +243,53 @@ def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOM
     }
 
 
+def resolve_lun4_boot_geometry(
+    *,
+    slot: str = "a",
+    gpt4_path: Path | None = None,
+    rawprogram4_path: Path | None = None,
+) -> dict:
+    """Resolve LUN4 boot_{a,b} start_sector & num_sectors from device gpt_main4.bin / rawprogram4.xml."""
+    if slot not in ("a", "b"):
+        raise ValueError(f"Unsupported Android slot {slot!r} (expected 'a' or 'b')")
+    label = f"boot_{slot}"
+    if gpt4_path is not None:
+        data = gpt4_path.read_bytes()
+        if len(data) < SECTOR_SIZE * 2 or data[SECTOR_SIZE : SECTOR_SIZE + 8] != b"EFI PART":
+            raise ValueError(f"Invalid LUN4 GPT header in {gpt4_path}")
+        num_entries, entry_sz = struct.unpack_from("<II", data, SECTOR_SIZE + 80)
+        entries_lba = struct.unpack_from("<Q", data, SECTOR_SIZE + 72)[0]
+        base = entries_lba * SECTOR_SIZE
+        for i in range(num_entries):
+            off = base + i * entry_sz
+            if off + 128 > len(data):
+                break
+            if data[off : off + 16] == b"\x00" * 16:
+                continue
+            first_lba, last_lba = struct.unpack_from("<QQ", data, off + 32)
+            name = data[off + 56 : off + 128].decode("utf-16-le", "replace").rstrip("\x00")
+            if name == label:
+                return {"label": label, "lun": 4, "start_sector": first_lba, "num_sectors": last_lba - first_lba + 1}
+        raise ValueError(f"Partition '{label}' not found in LUN4 GPT {gpt4_path}")
+    if rawprogram4_path is not None:
+        root = ET.parse(rawprogram4_path).getroot()
+        for elem in root.iter("program"):
+            if elem.attrib.get("physical_partition_number") == "4" and elem.attrib.get("label") == label:
+                return {
+                    "label": label,
+                    "lun": 4,
+                    "start_sector": int(elem.attrib["start_sector"]),
+                    "num_sectors": int(elem.attrib["num_partition_sectors"]),
+                }
+        raise ValueError(f"Partition '{label}' not found in LUN4 XML {rawprogram4_path}")
+    if slot == "b":
+        raise ValueError(
+            "Slot 'b' requires --gpt4 <gpt_main4.bin> or --rawprogram4 <rawprogram4.xml> "
+            "so boot_b start_sector comes directly from your tablet's LUN4 GPT (never hardcoded)."
+        )
+    return {"label": "boot_a", "lun": 4, "start_sector": 113318, "num_sectors": 24576}
+
+
 def carve_lun0_gpt(
     gpt_main_bytes: bytes,
     *,
@@ -250,6 +298,7 @@ def carve_lun0_gpt(
     macos_esp_start_lba: int | None = None,
     esp_mib: int = 1024,
     nvram_mib: int = 8,
+    boot_target: dict | None = None,
 ) -> dict:
     """Build primary (24 KiB, LBA 0..5) & backup (20 KiB) LUN0 GPT blobs carving sda17..sda19."""
     info = inspect_lun0_gpt(gpt_main_bytes, board_toml=board_toml)
@@ -437,7 +486,8 @@ def carve_lun0_gpt(
             "size_mib": (macos_sectors * SECTOR_SIZE) // (1024 * 1024),
             "size_gib": round(macos_sectors * SECTOR_SIZE / (1024**3), 2),
         },
-        "boot_a": {
+        "boot_a": boot_target or {
+            "label": "boot_a",
             "lun": 4,
             "start_sector": 113318,
             "num_sectors": 24576,
@@ -468,16 +518,17 @@ def render_qdl_xmls(layout: dict, signed_boot_filename: str = "boot-elden-esp-si
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="gpt0_macos_backup.bin" label="BackupGPT" num_partition_sectors="{bak_cnt}" physical_partition_number="0" start_sector="{bak_start}"/>\n'
         "</data>\n"
     )
+    boot_label = ba.get("label", "boot_a")
     stage2b_xml = (
         '<?xml version="1.0" ?>\n'
-        f'<!-- Full Stage 2B initial install ({mac["size_gib"]} GiB macOS partition sda19 + 1 GiB ESP + 8 MiB NVRAM + signed boot_a).\n'
+        f'<!-- Full Stage 2B initial install ({mac["size_gib"]} GiB macOS partition sda19 + 1 GiB ESP + 8 MiB NVRAM + signed {boot_label}).\n'
         "     Flash flash_gpt0_macos.xml (or qdl write 0/0 gpt0_macos_primary.bin) first; NEVER touches sda1..sda15. -->\n"
         "<data>\n"
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="esp.fat" label="macos_esp" num_partition_sectors="{esp["num_sectors"]}" physical_partition_number="0" sparse="false" start_sector="{esp["start_sector"]}"/>\n'
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="macos_nvram.img" label="macos_nvram" num_partition_sectors="{nvr["num_sectors"]}" physical_partition_number="0" sparse="false" start_sector="{nvr["start_sector"]}"/>\n'
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk.sparse" label="macos" num_partition_sectors="{mac["num_sectors"]}" physical_partition_number="0" sparse="true" start_sector="{mac["start_sector"]}"/>\n'
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk-header.sparse" label="macos" num_partition_sectors="{mac["num_sectors"]}" physical_partition_number="0" sparse="true" start_sector="{mac["start_sector"]}"/>\n'
-        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="{signed_boot_filename}" label="boot_a" num_partition_sectors="{ba["num_sectors"]}" physical_partition_number="{ba["lun"]}" sparse="false" start_sector="{ba["start_sector"]}"/>\n'
+        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="{signed_boot_filename}" label="{boot_label}" num_partition_sectors="{ba["num_sectors"]}" physical_partition_number="{ba["lun"]}" sparse="false" start_sector="{ba["start_sector"]}"/>\n'
         "</data>\n"
     )
     esp_xml = (
@@ -552,8 +603,11 @@ def main() -> int:
     ap.add_argument(
         "--signed-boot-name",
         default="boot-elden-esp-signed.img",
-        help="Filename for boot_a in generated flash_stage2b_full.xml",
+        help="Filename for boot_{a,b} in generated flash_stage2b_full.xml",
     )
+    ap.add_argument("--slot", choices=("a", "b"), default="a", help="Active Android A/B boot slot on LUN4 (default: a)")
+    ap.add_argument("--gpt4", type=Path, default=None, help="Optional LUN4 gpt_main4.bin to read exact boot_a/boot_b LBA")
+    ap.add_argument("--rawprogram4", type=Path, default=None, help="Optional LUN4 rawprogram4.xml to read exact boot_a/boot_b LBA")
     ap.add_argument(
         "--update-config",
         type=Path,
@@ -571,6 +625,7 @@ def main() -> int:
     if not args.out_dir:
         ap.error("--out-dir is required unless --inspect-only is passed")
 
+    boot_target = resolve_lun4_boot_geometry(slot=args.slot, gpt4_path=args.gpt4, rawprogram4_path=args.rawprogram4)
     res = carve_lun0_gpt(
         raw,
         board_toml=args.board_toml,
@@ -578,6 +633,7 @@ def main() -> int:
         macos_esp_start_lba=args.macos_esp_start_lba,
         esp_mib=args.esp_mib,
         nvram_mib=args.nvram_mib,
+        boot_target=boot_target,
     )
     out = args.out_dir
     out.mkdir(parents=True, exist_ok=True)

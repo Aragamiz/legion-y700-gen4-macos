@@ -153,7 +153,7 @@ class EldenSetupServer:
         async_net: bool = True,
     ):
         self.send_line = send_fn
-        self.release = release or {"version": "v0.15.0", "macos": "27.3 (26C62)", "assets": ""}
+        self.release = release or {"version": "v0.17.0", "macos": "27.3 (26C62)", "assets": ""}
         self.probe_fn = device_probe_fn
         self.net_bin = net_bin
         self.mark_bin = mark_bin
@@ -221,7 +221,7 @@ class EldenSetupServer:
             return self.history[-1] if self.history else None
 
     def _short_version(self) -> str:
-        v = str(self.release.get("version", "v0.15.0"))
+        v = str(self.release.get("version", "v0.17.0"))
         return v.split("-")[0] if "-" in v else v
 
     def _welcome_msg(self) -> dict:

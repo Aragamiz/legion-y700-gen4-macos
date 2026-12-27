@@ -546,7 +546,7 @@ def pack_prebuilt(
         res = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True)
         if res.returncode == 0:
             upstream_commit = res.stdout.strip()
-    upstream_version = (repo / "VERSION").read_text().strip() if (repo / "VERSION").is_file() else "0.15.0"
+    upstream_version = (repo / "VERSION").read_text().strip() if (repo / "VERSION").is_file() else "0.17.0"
 
     fw = cfg.get("firmware", {})
     firmware_pins = {k: v for k, v in fw.items() if k.endswith("_sha256") or k.endswith("_bytes")}

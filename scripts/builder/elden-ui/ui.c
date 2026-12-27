@@ -426,7 +426,7 @@ static void build_welcome(const cJSON *m)
     const cJSON *installed = cJSON_GetObjectItemCaseSensitive(m, "installed");
     const cJSON *modes = cJSON_GetObjectItemCaseSensitive(m, "modes");
     const cJSON *st = cJSON_GetObjectItemCaseSensitive(m, "status");
-    const char *ver = jstr(m, "version") ? jstr(m, "version") : "v0.15.0";
+    const char *ver = jstr(m, "version") ? jstr(m, "version") : "v0.17.0";
     const char *macos = jstr(m, "macos") ? jstr(m, "macos") : "27.3 (26C62)";
     const char *wssid = st ? jstr(st, "wifi_ssid") : NULL;
 

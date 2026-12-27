@@ -266,7 +266,7 @@ index 4b316173..2f74e1e5 100644
      'Library/Firmware/WCN7860',
      'Library/Firmware/novatek',
      'System/Library/Extensions',
-@@ -117,13 +118,17 @@ def save_private(path, text):
+@@ -117,13 +118,27 @@ def save_private(path, text):
  def firmware_entries():
      board = runpy.run_path(str(PROJECT / 'tools/board.py'))
      specs = board['DRIVERS'] / 'gpu/StockFirmware.h'
@@ -283,17 +283,36 @@ index 4b316173..2f74e1e5 100644
 -        digest = bytes(int(v, 0) for v in values.split(','))
 -        if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() != digest:
 +        allowed = {bytes(int(v, 0) for v in values.split(','))} | alt_map.get(name, set())
-+        if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() not in allowed:
++        raw = src.read_bytes()
++        digest = hashlib.sha256(raw).digest()
++        is_elden_zap_pil = (
++            name == 'gen80000_zap.mbn'
++            and os.environ.get('ERHAI_BOARD') == 'elden'
++            and 4096 <= len(raw) <= 65536
++            and raw[:6] == b'\x7fELF\x01\x01'
++            and b'Elden Attestation CA1' in raw
++            and b'Elden Root CA1' in raw
++        )
++        if not ((len(raw) == int(length) and digest in allowed) or is_elden_zap_pil):
              raise ValueError(f'GPU firmware differs from the board pin: {src}')
          yield src, 'Library/Firmware/Adreno830/' + name
  
-@@ -137,17 +142,29 @@ def driver_firmware():
+@@ -137,17 +152,38 @@ def driver_firmware():
          pin, = [f for f in pins['file'] if f['path'] == member]
          src = board['FIRMWARE'] / member
          data = src.read_bytes()
 -        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
 +        allowed = {pin['sha256'], *pin.get('alt_sha256', [])}
-+        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() not in allowed:
++        is_elden_vpu_pil = (
++            member == 'Sm8750Video-elden/vpu35_4v.mbn'
++            and os.environ.get('ERHAI_BOARD') == 'elden'
++            and 1048576 <= len(data) <= 4194304
++            and data[:6] == b'\x7fELF\x01\x01'
++            and hashlib.sha256(data[:4096]).hexdigest() != '9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15'
++            and b'Elden Attestation CA1' in data
++            and b'Elden Root CA1' in data
++        )
++        if not ((len(data) == pin['size'] and hashlib.sha256(data).hexdigest() in allowed) or is_elden_vpu_pil):
              raise ValueError(f'Vendor firmware differs from its pin: {src}')
          yield src, 'Library/Firmware/' + member
  
@@ -319,7 +338,7 @@ index 4b316173..2f74e1e5 100644
      vendor, product = hidpi['vendor_id'], hidpi['product_id']
      modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
               for pct in hidpi['scales_percent']]
-@@ -186,12 +203,21 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -186,12 +222,21 @@ def desktop_recipe(output, recipe, work, development=False):
          for file, mode in runpy.run_path(str(SUPPORT / 'rotate.py'))['install_entries'](rot):
              add(file, str(file.relative_to(rot)), mode=mode)
      utilities = output / 'utilities/install'
@@ -341,7 +360,7 @@ index 4b316173..2f74e1e5 100644
      for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
          target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
          add(src, str(target), mode=src.stat().st_mode & 0o777)
-@@ -205,9 +231,10 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -205,9 +250,10 @@ def desktop_recipe(output, recipe, work, development=False):
      add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
      add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
      add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')

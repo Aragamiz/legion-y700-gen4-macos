@@ -22,6 +22,7 @@ from pathlib import Path
 import struct
 import sys
 import tomllib
+import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
@@ -133,21 +134,67 @@ def inspect_installer_boot_image(path: Path) -> dict:
 inspect_android_boot_v2 = inspect_installer_boot_image
 
 
-def write_boot_a_only_xml(xml_path: Path, image_filename: str, cfg: dict) -> None:
-    """Emit a strict LUN4 boot_a-ONLY QDL rawprogram XML (zero LUN0 writes!)."""
+def _resolve_boot_slot_geometry(
+    cfg: dict,
+    *,
+    slot: str = "a",
+    gpt4: Path | None = None,
+    rawprogram4: Path | None = None,
+) -> tuple[str, int, int, int]:
+    if slot not in ("a", "b"):
+        raise ValueError(f"Unsupported slot {slot!r} (expected 'a' or 'b')")
+    label = f"boot_{slot}"
+    sector_bytes = int(cfg["partitions"].get("sector_size", 4096))
+    if gpt4 is not None:
+        data = gpt4.read_bytes()
+        if len(data) < sector_bytes * 2 or data[sector_bytes : sector_bytes + 8] != b"EFI PART":
+            raise ValueError(f"Invalid LUN4 GPT header in {gpt4}")
+        num_entries, entry_sz = struct.unpack_from("<II", data, sector_bytes + 80)
+        entries_lba = struct.unpack_from("<Q", data, sector_bytes + 72)[0]
+        base = entries_lba * sector_bytes
+        for i in range(num_entries):
+            off = base + i * entry_sz
+            if off + 128 > len(data):
+                break
+            if data[off : off + 16] == b"\x00" * 16:
+                continue
+            first_lba, last_lba = struct.unpack_from("<QQ", data, off + 32)
+            name = data[off + 56 : off + 128].decode("utf-16-le", "replace").rstrip("\x00")
+            if name == label:
+                return label, 4, first_lba, last_lba - first_lba + 1
+        raise ValueError(f"Partition '{label}' not found in {gpt4}")
+    if rawprogram4 is not None:
+        root = ET.parse(rawprogram4).getroot()
+        for elem in root.iter("program"):
+            if elem.attrib.get("physical_partition_number") == "4" and elem.attrib.get("label") == label:
+                return label, 4, int(elem.attrib["start_sector"]), int(elem.attrib["num_partition_sectors"])
+        raise ValueError(f"Partition '{label}' not found in {rawprogram4}")
+    if slot == "b":
+        raise ValueError("Slot 'b' requires --gpt4 <gpt_main4.bin> or --rawprogram4 <rawprogram4.xml> for exact boot_b LBA.")
     boot_cfg = cfg["partitions"]["allowed_targets"]["boot_a"]
-    lun = int(boot_cfg["lun"])
-    start_lba = int(boot_cfg["start_sector"])
-    sectors = int(boot_cfg["num_sectors"])
+    return "boot_a", int(boot_cfg["lun"]), int(boot_cfg["start_sector"]), int(boot_cfg["num_sectors"])
+
+
+def write_boot_a_only_xml(
+    xml_path: Path,
+    image_filename: str,
+    cfg: dict,
+    *,
+    slot: str = "a",
+    gpt4: Path | None = None,
+    rawprogram4: Path | None = None,
+) -> None:
+    """Emit a strict LUN4 boot_{a,b}-ONLY QDL rawprogram XML (zero LUN0 writes!)."""
+    label, lun, start_lba, sectors = _resolve_boot_slot_geometry(cfg, slot=slot, gpt4=gpt4, rawprogram4=rawprogram4)
     sector_bytes = int(cfg["partitions"].get("sector_size", 4096))
     if lun != 4 or sectors != 24576 or sector_bytes != 4096:
-        raise ValueError(f"Unexpected TB322FC boot_a geometry: lun={lun} sectors={sectors} sector_bytes={sector_bytes}")
+        raise ValueError(f"Unexpected TB322FC {label} geometry: lun={lun} sectors={sectors} sector_bytes={sector_bytes}")
     xml = (
         '<?xml version="1.0" ?>\n'
         "<data>\n"
-        f'  <!-- TB322FC Plan B on-device installer: LUN4 boot_a ONLY (zero LUN0 / sda1..sda15 writes) -->\n'
+        f'  <!-- TB322FC Plan B on-device installer: LUN4 {label} ONLY (zero LUN0 / sda1..sda15 writes) -->\n'
         f'  <program SECTOR_SIZE_IN_BYTES="{sector_bytes}" file_sector_offset="0" '
-        f'filename="{image_filename}" label="boot_a" num_partition_sectors="{sectors}" '
+        f'filename="{image_filename}" label="{label}" num_partition_sectors="{sectors}" '
         f'physical_partition_number="{lun}" sparse="false" start_sector="{start_lba}"/>\n'
         "</data>\n"
     )
@@ -163,6 +210,9 @@ def prepare_locked_bl_installer(
     key_path: Path | None = None,
     expected_sha256: str | None = None,
     allow_unlocked: bool = False,
+    slot: str = "a",
+    gpt4: Path | None = None,
+    rawprogram4: Path | None = None,
 ) -> dict:
     """Sign `installer_img` for TB322FC locked-BL green boot and generate LUN4 boot_a-only XML."""
     if expected_sha256:
@@ -195,7 +245,7 @@ def prepare_locked_bl_installer(
     # Strip any trailing AVB padding from installer_img so elden-sign-boot.py signs only the v2 payload
     raw_payload = out_dir / ".elden-installer-payload.raw"
     signed_img = out_dir / "elden-installer-signed.img"
-    xml_path = out_dir / "flash_installer_boot_a.xml"
+    xml_path = out_dir / f"flash_installer_boot_{slot}.xml"
     try:
         with installer_img.open("rb") as src, raw_payload.open("wb") as dst:
             remaining = v2["payload_size"]
@@ -227,9 +277,10 @@ def prepare_locked_bl_installer(
     if not verify_report.get("passed") or signed_img.stat().st_size != BOOT_PARTITION_BYTES:
         raise ValueError(f"Signed installer failed self-verification: {verify_report}")
 
-    write_boot_a_only_xml(xml_path, signed_img.name, cfg)
+    write_boot_a_only_xml(xml_path, signed_img.name, cfg, slot=slot, gpt4=gpt4, rawprogram4=rawprogram4)
     return {
         "route": "locked_bl_green_boot" if stock_report.get("pubkey_matches_aosp_testkey") else "unlocked_bl_signed",
+        "slot": slot,
         "installer_v2": v2,
         "stock_rollback_index": int(stock_report["rollback_index"]),
         "stock_props": stock_report.get("props", {}),
@@ -249,7 +300,10 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
     ap.add_argument("--key", type=Path, default=None, help="Path to AOSP testkey_rsa4096.pem")
     ap.add_argument("--expected-sha256", type=str, default=None, help="Optional expected SHA-256 of elden-installer.img")
-    ap.add_argument("--allow-unlocked", action="store_true", help="Allow signing against non-AOSP stock boot_a on unlocked BL")
+    ap.add_argument("--allow-unlocked", action="store_true", help="Allow signing against non-AOSP stock boot on unlocked BL")
+    ap.add_argument("--slot", choices=("a", "b"), default="a", help="Active Android A/B boot slot on LUN4 (default: a)")
+    ap.add_argument("--gpt4", type=Path, default=None, help="Optional LUN4 gpt_main4.bin to read exact boot_a/boot_b LBA")
+    ap.add_argument("--rawprogram4", type=Path, default=None, help="Optional LUN4 rawprogram4.xml to read exact boot_a/boot_b LBA")
     ap.add_argument("--inspect-only", action="store_true", help="Only validate elden-installer.img header & budget")
     args = ap.parse_args()
 
@@ -276,6 +330,9 @@ def main() -> int:
         key_path=args.key,
         expected_sha256=args.expected_sha256,
         allow_unlocked=args.allow_unlocked,
+        slot=args.slot,
+        gpt4=args.gpt4,
+        rawprogram4=args.rawprogram4,
     )
     print(json.dumps(res, indent=2))
     print(f"\nPASS ✅ Ready for 6-second 9008 boot_a flash (zero LUN0 writes):")

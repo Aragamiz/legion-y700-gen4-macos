@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Gated qdl flasher for macos_esp + macos_nvram ONLY (never touches sda1..sda15, macOS system partition sda19, or boot_a).
 # Usage:
-#   ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --dry-run
-#   ELDEN_WORKDIR=/path/to/work [ELDEN_EDL_SERIAL=<serial>] ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
+#   ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip --dry-run
+#   ELDEN_WORKDIR=/path/to/work [ELDEN_EDL_SERIAL=<serial>] ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip [--custom-gpt]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,8 +13,10 @@ STAGE2B="$WORKDIR/stage2b"
 VERIFY="$SCRIPT_DIR/verify_release.py"
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 
-PROFILE="gpu_touch_wifi_usb_s4b6b_dpuflip"
+PROFILE="gpu_touch_wifi_usb_v017_dpuflip"
 DRY_RUN=0
+CUSTOM_GPT=0
+ALLOW_UNLISTED_MBN=0
 XML="$REPO_ROOT/templates/qdl/flash_esp.xml"
 BOOT_BIN="$STAGE2B/BOOT.BIN"
 ESP_FAT="$STAGE2B/esp.fat"
@@ -30,6 +32,8 @@ while [[ $# -gt 0 ]]; do
     --boot-bin) need_arg "$@"; BOOT_BIN="$2"; shift 2 ;;
     --esp-fat) need_arg "$@"; ESP_FAT="$2"; shift 2 ;;
     --serial) need_arg "$@"; EDL_SERIAL="$2"; shift 2 ;;
+    --custom-gpt) CUSTOM_GPT=1; shift ;;
+    --allow-unlisted-lenovo-mbn) ALLOW_UNLISTED_MBN=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       sed -n '3,6p' "$0"
@@ -40,11 +44,17 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "[1/3] Running pre-flash hard gate (BOOT.BIN + esp.fat payload match + XML partition whitelist)..."
-DIFF_ARGS=()
+EXTRA_VERIFY_ARGS=()
 if [[ -f "$STAGE2B/releases/KNOWN_GOOD.BOOT.BIN" ]]; then
-  DIFF_ARGS=(--diff-against "$STAGE2B/releases/KNOWN_GOOD.BOOT.BIN")
+  EXTRA_VERIFY_ARGS+=(--diff-against "$STAGE2B/releases/KNOWN_GOOD.BOOT.BIN")
 fi
-python3 "$VERIFY" --config "$CONFIG" --boot-bin "$BOOT_BIN" --esp-fat "$ESP_FAT" --profile "$PROFILE" --xml "$XML" ${DIFF_ARGS[@]+"${DIFF_ARGS[@]}"}
+if [[ "$CUSTOM_GPT" -eq 1 ]]; then
+  EXTRA_VERIFY_ARGS+=(--custom-gpt)
+fi
+if [[ "$ALLOW_UNLISTED_MBN" -eq 1 ]]; then
+  EXTRA_VERIFY_ARGS+=(--allow-unlisted-lenovo-mbn)
+fi
+python3 "$VERIFY" --config "$CONFIG" --boot-bin "$BOOT_BIN" --esp-fat "$ESP_FAT" --profile "$PROFILE" --xml "$XML" ${EXTRA_VERIFY_ARGS[@]+"${EXTRA_VERIFY_ARGS[@]}"}
 
 echo "[2/3] Running qdl -n dry-run against $XML..."
 (cd "$WORKDIR" && qdl -n -s ufs prog_firehose_ddr.elf "$XML")

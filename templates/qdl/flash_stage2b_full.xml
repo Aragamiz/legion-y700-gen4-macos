@@ -6,5 +6,5 @@
   <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="macos_nvram.img" label="macos_nvram" num_partition_sectors="2048" physical_partition_number="0" sparse="false" start_sector="87097344"/>
   <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk.sparse" label="macos" num_partition_sectors="36771835" physical_partition_number="0" sparse="true" start_sector="87099392"/>
   <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk-header.sparse" label="macos" num_partition_sectors="36771835" physical_partition_number="0" sparse="true" start_sector="87099392"/>
-  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="boot-elden-esp-v0.14.0-signed.img" label="boot_a" num_partition_sectors="24576" physical_partition_number="4" sparse="false" start_sector="113318"/>
+  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="boot-elden-esp-signed.img" label="boot_a" num_partition_sectors="24576" physical_partition_number="4" sparse="false" start_sector="113318"/>
 </data>

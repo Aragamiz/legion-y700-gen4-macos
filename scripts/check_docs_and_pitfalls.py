@@ -372,20 +372,36 @@ def check_cross_doc_consistency(
             errors.append(f"CROSS-DOC DRIFT in CONTRIBUTING.md: baseline '{m_ct.group(1)}' != '{latest_kg}'")
         _check_num("CONTRIBUTING.md", ct, r"`(\d+)`-file patch series", patch_file_count, "patch file count")
 
-    # scripts/package_toolkit_release.sh
+    # scripts/package_toolkit_release.sh (baseline sync + plain-language user release notes guard)
     pk = _read("scripts/package_toolkit_release.sh")
-    if pk is not None and latest_kg:
-        for pat, desc in (
-            (r"实机验收基线 \*\*\\`([0-9a-f]{8})\\`\*\*", "ZH release notes baseline sha8"),
-            (r"verified against hardware baseline \*\*\\`([0-9a-f]{8})\\`\*\*", "EN release notes baseline sha8"),
-        ):
-            m_pk = re.search(pat, pk)
-            if not m_pk:
-                errors.append(f"CROSS-DOC DRIFT in scripts/package_toolkit_release.sh: missing {desc}")
-            elif m_pk.group(1) != latest_kg:
-                errors.append(
-                    f"CROSS-DOC DRIFT in scripts/package_toolkit_release.sh: {desc} '{m_pk.group(1)}' != '{latest_kg}'"
-                )
+    if pk is not None:
+        if latest_kg:
+            for pat, desc in (
+                (r"(?:实机验收基线|实机验证版本编号[：:]\s*\*\*|\*\*实机验证版本编号\*\*[：:]\s*\*\*)\s*\\`([0-9a-f]{8})\\`", "ZH release notes baseline sha8"),
+                (r"(?:verified against hardware baseline|Hardware-verified build\*\*[：:]\s*\*\*)\s*\\`([0-9a-f]{8})\\`", "EN release notes baseline sha8"),
+            ):
+                m_pk = re.search(pat, pk)
+                if not m_pk:
+                    errors.append(f"CROSS-DOC DRIFT in scripts/package_toolkit_release.sh: missing {desc}")
+                elif m_pk.group(1) != latest_kg:
+                    errors.append(
+                        f"CROSS-DOC DRIFT in scripts/package_toolkit_release.sh: {desc} '{m_pk.group(1)}' != '{latest_kg}'"
+                    )
+        m_rn = re.search(r'cat > "\$OUT_DIR/RELEASE_NOTES\.md" <<EOF\n(.*?)\nEOF', pk, re.S)
+        if m_rn:
+            rn_body = m_rn.group(1)
+            jargon_rules = (
+                (r"\b[A-Za-z0-9_/-]+\.(?:cpp|hpp|h|py|toml|c|dts|swift)\b", "code filename"),
+                (r"\bPitfalls?\s*#\d+\b", "internal Pitfall ID"),
+                (r"\b(?:IOFence|IOSurface|surface_unmap|DBRDISK1|QSEED4|syncUsbSleepHold|s2idle|BCM MM1|V9c quarantine|StockFirmware|VideoBringup|DpuFlip|GopCompose|kSm8750[A-Za-z0-9_]*)\b", "low-level code symbol"),
+            )
+            for jpat, jdesc in jargon_rules:
+                jm = re.search(jpat, rn_body)
+                if jm:
+                    errors.append(
+                        f"PLAIN-LANGUAGE RELEASE NOTES VIOLATION in scripts/package_toolkit_release.sh: "
+                        f"found {jdesc} '{jm.group(0)}' in RELEASE_NOTES.md (describe user-visible fixes in plain language instead)"
+                    )
 
     # erhai-camera --dump-eeprom CLI syntax parity (#62): must document standalone 'erhai-camera --dump-eeprom rear|front'
     for rel in ("docs/CAMERA_GC08A8_SPEC.md", "docs/DEVELOPERS.md", "docs/DEVELOPERS.zh.md"):

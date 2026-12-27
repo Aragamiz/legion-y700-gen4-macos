@@ -9,7 +9,7 @@
 ## 0. 先分清：你是「首次装机」还是「已装机更新」？
 
 - **首次从原厂安卓装机**（平板 LUN0 还是原厂 `sda1..sda16` 16 个分区）：**严禁直接运行 `scripts/flash_esp.sh`！** 原厂 `sda16`（`userdata`）占据了 `LBA 5,972,392` 之后的全部空间，未先切分出 `sda17..sda19`（`macos_esp` / `macos_nvram` / `macos`）就直接刷 ESP 会写进安卓 `userdata`。请完整按本文 **第 1～7 步** 执行。
-- **已完成首次装机、日常更新内核**：直接在 macOS 机内用 `tools/EldenOta/elden-ota`（或宿主机 `scripts/ota_push.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --reboot` / 9008 `scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip`）即可，耗时约 6 秒，绝不触碰 `sda19` 数据盘。
+- **已完成首次装机、日常更新内核**：直接在 macOS 机内用 `tools/EldenOta/elden-ota`（或宿主机 `scripts/ota_push.sh --profile gpu_touch_wifi_usb_v017_dpuflip --reboot` / 9008 `scripts/flash_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip --custom-gpt`）即可，耗时约 6 秒，绝不触碰 `sda19` 数据盘。
 
 ---
 
@@ -91,14 +91,8 @@ python3 scripts/elden_gpt_carve.py --gpt-main <你的原厂gpt_main0.bin> --insp
 python3 scripts/check_firmware_pins.py --fw-root <你整理的本地固件目录> --require-video --require-audio
 ```
 
-- 若为 **`1.5.10.096` 或 `1.5.10.063`**：全部 10 项直接 `PASS`（预构建包内 `Sm8750Gpu` 与 `Sm8750Video` 已原生内置 `.096` + `.063` 多版本 SHA-256 白名单，无需自行重编）。
-- 若为其他批次（如 **`1.1.11.073` / `1.5.10.259` / `1.5.10.358`**）且个别文件（如 `gen80000_zap.mbn`、`vpu35_4v.mbn` 或 `amss20.bin`）因高通 PIL 签名批次不同提示 SHA-256 不一致（只要不是 `[BANNED]` 一加固件）：可先在 Issue 贴出只读 SHA-256 与字节大小登记进预构建白名单，或按单一真源同步更新后自行重编（重编所需锁定工具链：`Kernel_Debug_Kit_26.5.2_build_25F84.dmg`、`Xcode 26.5` `iPhoneOS26.5.sdk`、`Xcode 26.1` `MacOSX26.1.sdk`）：
-  1. 本仓库 `config/elden_config.toml` 的 `[firmware]` 段（`zap_mbn_alt_sha256` / `vpu35_mbn_alt_sha256`）；
-  2. 打完补丁后的上游源码树：
-     - GPU ZAP：`drivers/soc/gpu/erhai/StockFirmware.h`（`kAltDigests`）
-     - VPU35：`pins/vendor-firmware.lock.toml`（`Sm8750Video-elden/vpu35_4v.mbn` 的 `alt_sha256`）
-     - 触控 / Wi-Fi：`pins/vendor-firmware.lock.toml` 与 `boards/erhai/board.toml`（`[[wifi.firmware]]`，含 `sbl_sha256`）
-     - 音频 ACF：`pins/audio.lock.toml`（`board = "elden"` 段）
+- 若为 **`1.5.10.096`、`1.5.10.063` 或 `1.5.10.096_ST_260201`**：全部 13 项直接精确命中 `PASS`。
+- 若为其他版本（如 **`1.1.11.073` / `1.5.10.138` / `1.5.10.259` / `1.5.10.358` 或未来新 ZUXOS OTA**）：**无需等仓库登记哈希**！最新版 `v0.17.0` 驱动与全部组装/校验脚本已默认支持**联想三层原厂证书链识别**（永久封杀一加固件，同时对合法联想 TB322FC `gen80000_zap.mbn` / `vpu35_4v.mbn` 自动核验 `Elden Attestation CA1` + `Elden Root CA1` 证书链并放行，开机时由高通硬件 QTEE 验签）；触控与 Wi-Fi 固件也会在确认不属于一加黑名单后自动放行。若遇到 `aw882xx_acf.bin` 等罕见差异，可在 Issue 贴出只读 SHA-256 协助核对。
 
 ---
 
@@ -111,6 +105,7 @@ python3 scripts/check_firmware_pins.py --fw-root <你整理的本地固件目录
 #   - 512GB 机型：sda17 macos_esp=6234536+262144(1GiB), sda18 macos_nvram=6496680+2048(8MiB), sda19 macos=6498728+117372499 (447.74 GiB / --disk-size-mib 458486)
 #   - 256GB 机型：sda17 macos_esp=6234536+262144(1GiB), sda18 macos_nvram=6496680+2048(8MiB), sda19 macos=6498728+54892115  (209.40 GiB / --disk-size-mib 214422)
 # 如需保留更大安卓空间做双系统备份，把 --userdata-gib 1 改成例如 --userdata-gib 128 即可。
+# 如果平板当前活动槽位是 B 槽（_b），额外加上 --slot b --gpt4 <你的gpt_main4.bin>（或 --rawprogram4 <rawprogram4.xml>）。
 cp config/elden_config.toml /tmp/elden_my_config.toml
 python3 scripts/elden_gpt_carve.py \
   --gpt-main <你的原厂gpt_main0.bin> \
@@ -130,15 +125,16 @@ python3 scripts/elden_gpt_carve.py \
 如果你使用 **Apple Silicon 或 Intel Mac**，配合 GitHub Release 发布的合规预构建包（`elden-prebuilt-{boot,kernel,userland}.tar.zst` + `PREBUILT-SHA256SUMS`，约 13 MB，零苹果文件、零联想固件）以及第 2 步从自己平板提取的 10 个本地固件，可直接用 [`scripts/elden-assemble-macos.py`](../scripts/elden-assemble-macos.py) 在 macOS 本机原生组装（需安装 `zstd` 与 Xcode Command Line Tools 的 `clang`；无需 `dtc`、Docker 或 KVM）：
 
 ```bash
-# 1. 拉取上游 v0.15.0 源码并打入 elden 补丁（无需编译）
+# 1. 拉取上游 v0.17.0 源码并打入 elden 补丁（无需编译）
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
 cd onepluspad-2pro-macos
-git checkout c5dee36fa8637bc6b558168fc0609f5ae8750547
-git apply <legion-y700-gen4-macos>/patches/v0.15.0-elden/*.patch
+git checkout 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+git apply <legion-y700-gen4-macos>/patches/v0.17.0-elden/*.patch
 cp -r <legion-y700-gen4-macos>/boards/elden boards/
 
 # 2. 在 macOS 本机原生组装 disk.img、project.img 与 BOOT.BIN（完整建盘需 sudo 保留 APFS 属主；
-#    若复用已有 disk.img 仅更新 BOOT.BIN，加 --existing-disk 且无需 sudo）：
+#    若复用已有 disk.img 仅更新 BOOT.BIN，加 --existing-disk 且无需 sudo；
+#    12GB 内存机型可按需加 --gpu-ws-reserve-mib 1024，海外地区可加 --wifi-country US 等）：
 sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
   --prebuilt <下载的elden-prebuilt目录> \
   --upstream <打完补丁的onepluspad-2pro-macos目录> \
@@ -151,14 +147,14 @@ sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
 
 ### 路线 B：在 x86_64 Linux 主机上从零编译 `$OUT` 并打包 `BOOT.BIN`
 
-> 构建环境要求与上游 **[yzddmr6/onepluspad-2pro-macos `v0.15.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/c5dee36fa8637bc6b558168fc0609f5ae8750547)** 完全一致（Ubuntu/Debian `x86_64` + Docker + KVM + 本地 `$INPUTS` 目录准备好上游 `pins/apple.lock.toml` / `pins/kernel-build.lock.toml` 所需的 macOS 27.3 IPSW、KDK 与 Xcode SDK）。
+> 构建环境要求与上游 **[yzddmr6/onepluspad-2pro-macos `v0.17.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/8ba1bacd308cd8c9f370867ffa0f331450a854c4)** 完全一致（Ubuntu/Debian `x86_64` + Docker + KVM + 本地 `$INPUTS` 目录准备好上游 `pins/apple.lock.toml` / `pins/kernel-build.lock.toml` 所需的 macOS 27.3 IPSW、KDK 与 Xcode SDK）。
 
 ```bash
-# 1. 克隆上游 v0.15.0 并打入全部 8 个 elden 子系统补丁 + 板级描述（含 elden.dts 与 gop.toml）
+# 1. 克隆上游 v0.17.0 并打入全部 8 个 elden 子系统补丁 + 板级描述（含 elden.dts 与 gop.toml）
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
 cd onepluspad-2pro-macos
-git checkout c5dee36fa8637bc6b558168fc0609f5ae8750547
-git apply <legion-y700-gen4-macos>/patches/v0.15.0-elden/*.patch
+git checkout 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+git apply <legion-y700-gen4-macos>/patches/v0.17.0-elden/*.patch
 cp -r <legion-y700-gen4-macos>/boards/elden boards/
 
 # 2. 按第 2 步放入从本机提取的 10 个固件文件（放入 firmware/vendor/...）
@@ -181,7 +177,7 @@ ELDEN_INP="$INPUTS" \
 ELDEN_REL="$REL" \
 ELDEN_CONFIG=/tmp/elden_my_config.toml \
 <legion-y700-gen4-macos>/scripts/builder/elden-pack-boot.sh \
-  --profile gpu_touch_wifi_usb_s4b6b_dpuflip \
+  --profile gpu_touch_wifi_usb_v017_dpuflip \
   --rebuild-project
 ```
 
@@ -198,25 +194,25 @@ ELDEN_CONFIG=/tmp/elden_my_config.toml \
 使用 `scripts/prepare_stage2b.py` 将上述产物自动打包为 `esp.fat`、`macos_nvram.img`、`disk.sparse` + `disk-header.sparse`（内置纯 Python 流式 Sparse 编码器，无需安装 `img2simg`，且自动延后写入前 64 KiB APFS 超块防止断电半残挂载）以及 AVB 签名的 96 MiB `boot-elden-esp-signed.img`：
 
 ```bash
-# 若原厂参考 boot_a 为 1.5.10.096 (rb=0)，去掉下方 --match-reference-rollback；
-# 若原厂参考 boot_a 为 1.1.11.073 (rb=1738713600, AOSP testkey)，保留 --match-reference-rollback：
+# 默认自动继承原厂参考 boot_a/boot_b 的 rollback_index（通吃 .096 rb=0 及 .063/.073/.096_ST_260201 rb=1738713600）；
+# 若平板已解锁 Bootloader，可去掉 --stock-boot 与 --avb-key，直接改传 --unlocked-bl：
 python3 scripts/prepare_stage2b.py \
   --work-dir /tmp/elden-stage2b \
   --config /tmp/elden_my_config.toml \
-  --profile gpu_touch_wifi_usb_s4b6b_dpuflip \
+  --profile gpu_touch_wifi_usb_v017_dpuflip \
   --boot-bin "$REL/BOOT.BIN" \
   --unixnu-efi "$OUT/UniXNU.efi" \
   --disk-img "$OUT/desktop/volumes/disk.img" \
   --raw-esp-boot "$REL/boot-elden-esp-raw.img" \
   --stock-boot <当前底包对应的原厂boot_a.img> \
-  --avb-key <AOSP_testkey_rsa4096.pem> \
-  --match-reference-rollback
+  --avb-key <AOSP_testkey_rsa4096.pem>
 
-# 对生成的 qdl 刷机 XML 再跑一遍分区红线静态硬门禁：
+# 对生成的 qdl 刷机 XML 再跑一遍分区红线静态硬门禁（自定义分区或 B 槽加 --custom-gpt）：
 python3 scripts/verify_release.py \
   --config /tmp/elden_my_config.toml \
   --xml /tmp/elden-stage2b/flash_stage2b_full.xml \
-  --allow-boot-a
+  --allow-boot-a \
+  --custom-gpt
 ```
 
 ---

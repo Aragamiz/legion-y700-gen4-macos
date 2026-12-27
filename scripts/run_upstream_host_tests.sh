@@ -21,13 +21,13 @@ usage() {
   cat <<'EOF'
 Usage: scripts/run_upstream_host_tests.sh [options]
 
-Shallow-fetches upstream onepluspad-2pro-macos pinned to c5dee36 (or copies
---upstream-dir), verifies and applies all patches in patches/v0.15.0-elden/,
+Shallow-fetches upstream onepluspad-2pro-macos pinned to 8ba1bacd (or copies
+--upstream-dir), verifies and applies all patches in patches/v0.17.0-elden/,
 copies boards/elden/, generates board headers, and compiles + executes all
 portable C/C++ host test suites under ASan + UBSan.
 
 Options:
-  --upstream-dir <dir>   Use an existing clean upstream checkout at c5dee36 (copied read-only)
+  --upstream-dir <dir>   Use an existing clean upstream checkout at 8ba1bacd (copied read-only)
   --repo-root <dir>      Path to legion-y700-gen4-macos repo root (default: auto-detected)
   --keep-workdir         Preserve temporary build/test directory for debugging
   --no-sanitizers        Build without -fsanitize=address,undefined

@@ -450,8 +450,14 @@ def build_testkey_chain_bundle(
     raw_esp_boot: Path | None = None,
     gpt4: Path | None = None,
     rawprogram4: Path | None = None,
+    slot: str = "a",
 ) -> dict:
-    """Build and cryptographically verify the 3-partition LUN4 testkey bundle."""
+    """Build and cryptographically verify the 3-partition LUN4 testkey bundle for slot _a or _b."""
+    if slot not in ("a", "b"):
+        raise ValueError(f"Unsupported Android slot {slot!r} (expected 'a' or 'b')")
+    boot_part = f"boot_{slot}"
+    vbmeta_part = f"vbmeta_{slot}"
+    abl_part = f"abl_{slot}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Verify supplied ABL embeds AOSP testkey (hard gate)
@@ -465,13 +471,13 @@ def build_testkey_chain_bundle(
             "(from ZUXOS 1.1.11.073 / 1.5.10.096 / 1.5.10.138)."
         )
 
-    # 2. Inspect stock boot_a to inherit exact rollback_index & props (accepts OEM-signed stock boot_a)
+    # 2. Inspect stock boot_{slot} to inherit exact rollback_index & props (accepts OEM-signed stock boot)
     stock_boot_info = sign_mod.inspect_avb_boot(stock_boot, expected_rollback_index=None)
     if stock_boot_info["rollback_index"] is None or stock_boot_info["original_image_size"] is None:
-        raise ValueError(f"Stock boot_a is missing valid AVB footer: {stock_boot_info['issues']}")
+        raise ValueError(f"Stock {boot_part} is missing valid AVB footer: {stock_boot_info['issues']}")
 
-    # 3. Sign boot_a payload (Stage A: stock Android payload; Stage B: macOS raw ESP boot)
-    out_boot = out_dir / "boot_a_testkey.img"
+    # 3. Sign boot_{slot} payload (Stage A: stock Android payload; Stage B: macOS raw ESP boot)
+    out_boot = out_dir / f"{boot_part}_testkey.img"
     mode = "macos-esp" if raw_esp_boot is not None else "android-smoke"
     if raw_esp_boot is not None:
         payload_bytes, _ = sign_mod.repack_v2_to_gki_v4(raw_esp_boot.read_bytes())
@@ -486,9 +492,9 @@ def build_testkey_chain_bundle(
         stock_boot_info=stock_boot_info,
     )
 
-    # 4. Rebuild vbmeta_a: top-level AOSP testkey, ONLY `boot` chain -> AOSP testkey;
-    #    `vbmeta_system` (LUN0 sda12) and `recovery` (LUN4) keep stock OEM chain keys untouched!
-    out_vbmeta = out_dir / "vbmeta_a_testkey.img"
+    # 4. Rebuild vbmeta_{slot}: top-level AOSP testkey, ONLY `boot` chain -> AOSP testkey;
+    #    `vbmeta_system` and `recovery` keep stock OEM chain keys untouched!
+    out_vbmeta = out_dir / f"{vbmeta_part}_testkey.img"
     vbmeta_summary = rebuild_vbmeta_override_chains(
         stock_vbmeta_path=stock_vbmeta,
         out_vbmeta_path=out_vbmeta,
@@ -496,8 +502,8 @@ def build_testkey_chain_bundle(
         override_chains={"boot"},
     )
 
-    # 5. Stage verified testkey abl_a
-    out_abl = out_dir / "abl_a_testkey.elf"
+    # 5. Stage verified testkey abl_{slot}
+    out_abl = out_dir / f"{abl_part}_testkey.elf"
     shutil.copyfile(testkey_abl, out_abl)
 
     # 6. Optional: emit strictly LUN4-only flash & rollback XMLs using device's own GPT4 / rawprogram4
@@ -509,12 +515,12 @@ def build_testkey_chain_bundle(
             assert rawprogram4 is not None
             lun4_map = _extract_lun4_partitions_from_xml(rawprogram4)
 
-        required = ("boot_a", "vbmeta_a", "abl_a")
+        required = (boot_part, vbmeta_part, abl_part)
         missing = [p for p in required if p not in lun4_map]
         if missing:
             raise ValueError(f"LUN4 partition map missing required entries: {', '.join(missing)}")
 
-        for part, fpath in (("boot_a", out_boot), ("vbmeta_a", out_vbmeta), ("abl_a", out_abl)):
+        for part, fpath in ((boot_part, out_boot), (vbmeta_part, out_vbmeta), (abl_part, out_abl)):
             start, num = lun4_map[part]
             cap = num * SECTOR_SIZE
             if fpath.stat().st_size > cap:
@@ -522,14 +528,14 @@ def build_testkey_chain_bundle(
                     f"{part} image ({fpath.stat().st_size} B) exceeds LUN4 slot capacity ({cap} B)"
                 )
 
-        # Flash order: boot_a -> vbmeta_a -> abl_a LAST
+        # Flash order: boot_{slot} -> vbmeta_{slot} -> abl_{slot} LAST
         flash_xml = out_dir / "flash_testkey_chain_lun4.xml"
         _write_lun4_qdl_xml(
             flash_xml,
             [
-                ("boot_a", out_boot.name, lun4_map["boot_a"][0], lun4_map["boot_a"][1]),
-                ("vbmeta_a", out_vbmeta.name, lun4_map["vbmeta_a"][0], lun4_map["vbmeta_a"][1]),
-                ("abl_a", out_abl.name, lun4_map["abl_a"][0], lun4_map["abl_a"][1]),
+                (boot_part, out_boot.name, lun4_map[boot_part][0], lun4_map[boot_part][1]),
+                (vbmeta_part, out_vbmeta.name, lun4_map[vbmeta_part][0], lun4_map[vbmeta_part][1]),
+                (abl_part, out_abl.name, lun4_map[abl_part][0], lun4_map[abl_part][1]),
             ],
         )
 
@@ -538,14 +544,15 @@ def build_testkey_chain_bundle(
         _write_lun4_qdl_xml(
             restore_xml,
             [
-                ("abl_a", "stock_abl_a.elf", lun4_map["abl_a"][0], lun4_map["abl_a"][1]),
-                ("vbmeta_a", "stock_vbmeta_a.img", lun4_map["vbmeta_a"][0], lun4_map["vbmeta_a"][1]),
-                ("boot_a", "stock_boot_a.img", lun4_map["boot_a"][0], lun4_map["boot_a"][1]),
+                (abl_part, f"stock_{abl_part}.elf", lun4_map[abl_part][0], lun4_map[abl_part][1]),
+                (vbmeta_part, f"stock_{vbmeta_part}.img", lun4_map[vbmeta_part][0], lun4_map[vbmeta_part][1]),
+                (boot_part, f"stock_{boot_part}.img", lun4_map[boot_part][0], lun4_map[boot_part][1]),
             ],
         )
         xml_info = {
             "flash_xml": flash_xml.name,
             "restore_xml": restore_xml.name,
+            "slot": slot,
             "lun4_geometry": {
                 p: {"start_sector": lun4_map[p][0], "num_sectors": lun4_map[p][1]}
                 for p in required
@@ -554,9 +561,11 @@ def build_testkey_chain_bundle(
 
     manifest = {
         "mode": mode,
+        "slot": slot,
         "lun0_touched": False,
         "xbl_tz_downgraded": False,
         "boot_a": {
+            "partition": boot_part,
             "file": out_boot.name,
             "size": boot_verify["size"],
             "sha256": boot_verify["sha256"],
@@ -567,6 +576,7 @@ def build_testkey_chain_bundle(
         },
         "vbmeta_a": vbmeta_summary,
         "abl_a": {
+            "partition": abl_part,
             "file": out_abl.name,
             "size": abl_info["size"],
             "sha256": abl_info["sha256"],
@@ -608,6 +618,7 @@ def main(argv: list[str] | None = None) -> int:
             "Omit for Stage A stock-.259 Android smoke test."
         ),
     )
+    parser.add_argument("--slot", choices=("a", "b"), default="a", help="Active Android A/B slot on LUN4 (default: a)")
     parser.add_argument("--gpt4", type=Path, default=None, help="Device LUN4 gpt_main4.bin to emit LUN4 QDL XML")
     parser.add_argument(
         "--rawprogram4",
@@ -626,6 +637,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_esp_boot=args.raw_esp_boot,
         gpt4=args.gpt4,
         rawprogram4=args.rawprogram4,
+        slot=args.slot,
     )
     print(json.dumps(manifest, indent=2))
     return 0

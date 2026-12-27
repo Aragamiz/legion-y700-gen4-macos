@@ -146,6 +146,9 @@ def cmd_plan(args) -> int:
         allow_experimental=args.allow_experimental,
         allow_research=args.allow_research,
         keep_existing=args.keep_existing,
+        boot_slot=args.slot,
+        gpt4_path=args.gpt4,
+        rawprogram4_path=args.rawprogram4,
     )
     write_carve_outputs(carved, args.out_dir, signed_boot_filename=args.signed_boot_name)
     lay = carved["layout"]
@@ -257,6 +260,9 @@ def cmd_stage(args) -> int:
         allow_experimental=args.allow_experimental,
         allow_research=args.allow_research,
         keep_existing=args.keep_existing,
+        boot_slot=args.slot,
+        gpt4_path=args.gpt4,
+        rawprogram4_path=args.rawprogram4,
     )
     signed_name = (
         "boot-elden-multiboot-signed.img"
@@ -352,6 +358,9 @@ def _add_sizing_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--nvram-mib", type=int, default=8, help="macos_nvram size in MiB (must be 8)")
     p.add_argument("--grow-target", default="auto", help="OS/partition absorbing remaining space (auto|macos|linux|android|ipados|windows|shared)")
     p.add_argument("--keep-existing", action="store_true", help="Refuse moving/resizing any existing OS partition in input GPT")
+    p.add_argument("--slot", choices=("a", "b"), default="a", help="Active Android A/B boot slot on LUN4 (default: a; slot b requires --gpt4 or --rawprogram4)")
+    p.add_argument("--gpt4", type=Path, default=None, help="Backed-up LUN4 primary GPT (gpt_main4.bin) to resolve exact boot_a/boot_b LBA")
+    p.add_argument("--rawprogram4", type=Path, default=None, help="Optional stock rawprogram4.xml to resolve exact boot_a/boot_b LBA")
 
 
 def build_parser() -> argparse.ArgumentParser:
