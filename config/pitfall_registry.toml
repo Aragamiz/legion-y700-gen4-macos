@@ -1120,3 +1120,30 @@ enforcement = "automated_guard"
 guards = [
   "test_haptic_recovery.py::test_wake",
 ]
+
+[[pitfalls]]
+id = 85
+workspace_ids = []
+severity = "P0"
+subsystem = "unixnu_efi_android_action_sdam2_cold_reset"
+summary = "Prebuilt UniXNU.efi shipped in v0.17.0-elden-toolkit5.3..5.5 (SHA-256 0321bc71..., 205,312 B) was carried forward from an earlier Dec 21 v0.14.0 build compiled before boards/elden/board.toml added [boot.stage0] sdam_ppid=0x071 / sdam_offset=0x50 / sdam_stage_offset=0x70 (commit f767b72). With ERHAI_SDAM_PPID==0 in ErhaiBootBoard.h, clang constant-folded ErhaiSdamInit() to EFI_UNSUPPORTED and dead-code-eliminated the entire SPMI SDAM2 write/read-back/boot-guard-clear/ResetSystem(EfiResetCold=0) path in ErhaiBootActionAndroid(), causing the UniXNU menu Android item to always log 'Menu android unavailable: no SDAM2' and fall back to macOS (Issue #16). Fix: rebuild UniXNU.efi and erhai-esp.fd with ERHAI_BOARD=elden (and ERHAI_UNIXNU_NO_TOUCH_FW=1 so zero proprietary Lenovo touch firmware is embedded), verifying 0x0C402000 APID map (core+0x2000), 0x0C42D000 config, 0x0C500000 channels, PPID=0x71, 0x50=0x01/0x51=0xfe read-back, and gRT->ResetSystem(EfiResetCold=0); enforce binary gate in both elden-pack-prebuilt.py::_verify_elden_unixnu_efi and verify_release.py::check_unixnu_efi."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-pack-prebuilt.py::_verify_elden_unixnu_efi",
+  "verify_release.py::check_unixnu_efi",
+  "test_prebuilt_and_macos_assembly.py::test_pitfall85_rejects_unixnu_without_android_sdam2_action",
+  "test_verify_release.py::test_pitfall85_board_toml_sdam2_and_unixnu_efi_gate",
+]
+
+[[pitfalls]]
+id = 86
+workspace_ids = []
+severity = "P1"
+subsystem = "verify_release_custom_gpt_metadata_and_sparse_pair"
+summary = "verify_release.py::check_qdl_xml(..., custom_gpt=True) rejected two valid XMLs emitted by elden_multiboot.py stage / elden_gpt_carve.py (Issue #17): (1) flash_gpt0_multiboot.xml PrimaryGPT (LUN0 0+6) and BackupGPT (LUN0 backup_gpt_start_lba+5) failed 'NOT in allowed_targets', and (2) flash_stage2b_multiboot.xml's intentional ordered SHNGDATA persistent-store pair disk.sparse -> disk-header.sparse on identical macos LBA bounds failed 'overlaps earlier <program macos>'. Fix: validate PrimaryGPT/BackupGPT as reserved GPT metadata regions derived from adjacent layout_summary.json (while preserving the LUN0 sda1..sda15 protected-range redline) and exempt ONLY the exact ordered pair disk.sparse -> disk-header.sparse on identical macos coordinates in --custom-gpt mode."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_qdl_xml",
+  "test_verify_release.py::test_issue17_custom_gpt_metadata_and_stage2b_sparse_header_pair",
+  "test_multiboot_toolkit.py::test_full_cli_stage_and_doctor_with_negative_counterexamples",
+]

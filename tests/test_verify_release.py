@@ -2936,6 +2936,28 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "boards/elden/board.toml [adt.defaults.u32] must set no-effaceable-storage = 1 for APFS SecureToken/password changes",
         )
 
+    def test_pitfall85_board_toml_sdam2_and_unixnu_efi_gate(self) -> None:
+        """Pitfall #85 (Issue #16): boards/elden/board.toml must set SDAM2 stage0 pins and check_unixnu_efi must block DCE'd Android action."""
+        import struct as _struct
+        import tomllib
+        board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+        st0 = board_cfg.get("boot", {}).get("stage0", {})
+        self.assertEqual(st0.get("sdam_ppid"), 0x71)
+        self.assertEqual(st0.get("sdam_offset"), 0x50)
+        self.assertEqual(st0.get("sdam_stage_offset"), 0x70)
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "UniXNU_stale.efi"
+            bad.write_bytes(
+                b"MZ\x00\x00"
+                + _struct.pack("<Q", 0xC2000000)
+                + _struct.pack("<II", 0x52800000 | (1904 << 5), 0x52800001 | (3040 << 5))
+                + b"Menu android unavailable: no SDAM2\x00"
+                + b"\x00" * 64
+            )
+            errs, meta = vr.check_unixnu_efi(bad)
+            self.assertFalse(meta["passed"])
+            self.assertTrue(any("Pitfall #85" in e for e in errs), errs)
+
     def test_pitfall80_aw86937_haptics_bitfields_guard(self) -> None:
         """Pitfall #80 (PR #12): AW86937 PLAYCFG3 AUTO_BST must be bit 4 (0x10), never bit 2 (0x04 = BRK_BST_MD)."""
         patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")
@@ -2968,6 +2990,120 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         bad_ibus = patch_text.replace("[PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, 0x30u, 0x30u, F_OPTIONAL}", "[PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, NA, NA, F_OPTIONAL}")
         errs3 = vr.check_elden_pen_f1_and_sc8541_ibus_patch(bad_ibus)
         self.assertTrue(any("PbmLenovoIbusTotal" in e for e in errs3), errs3)
+
+    def test_issue17_custom_gpt_metadata_and_stage2b_sparse_header_pair(self) -> None:
+        """Issue #17: verify_release.py --custom-gpt accepts exact PrimaryGPT/BackupGPT + disk.sparse->disk-header.sparse pair and blocks all invalid variants."""
+        import json as _json
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            layout = {
+                "sector_size": 4096,
+                "backup_gpt_start_lba": 123871227,
+                "backup_gpt_num_sectors": 5,
+                "backup_header_lba": 123871231,
+                "last_usable_lba": 123871226,
+            }
+            (td_p / "layout_summary.json").write_text(_json.dumps(layout), encoding="utf-8")
+
+            # 1. Exact PrimaryGPT (LUN0 0+6) + BackupGPT (LUN0 123871227+5) passes in --custom-gpt mode
+            gpt_xml = td_p / "flash_gpt0_multiboot.xml"
+            gpt_xml.write_text(
+                '<?xml version="1.0" ?>\n<data>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="gpt0_multiboot_primary.bin" label="PrimaryGPT" num_partition_sectors="6" physical_partition_number="0" start_sector="0"/>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="gpt0_multiboot_backup.bin" label="BackupGPT" num_partition_sectors="5" physical_partition_number="0" start_sector="123871227"/>\n'
+                '</data>\n',
+                encoding="utf-8",
+            )
+            e_gpt_ok, _ = vr.check_qdl_xml(gpt_xml, self.cfg, custom_gpt=True)
+            self.assertEqual(e_gpt_ok, [], e_gpt_ok)
+
+            # 1b. Without --custom-gpt, PrimaryGPT/BackupGPT remain rejected
+            e_gpt_noflag, _ = vr.check_qdl_xml(gpt_xml, self.cfg, custom_gpt=False)
+            self.assertTrue(any("requires --custom-gpt" in e for e in e_gpt_noflag), e_gpt_noflag)
+
+            # 2. Wrong GPT start/count and sda1..sda15 overlap still fail
+            gpt_bad_cnt = td_p / "bad_gpt_cnt.xml"
+            gpt_bad_cnt.write_text(
+                '<?xml version="1.0" ?>\n<data>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="gpt0_primary.bin" label="PrimaryGPT" num_partition_sectors="7" physical_partition_number="0" start_sector="0"/>\n'
+                '</data>\n',
+                encoding="utf-8",
+            )
+            e_bad_cnt, _ = vr.check_qdl_xml(gpt_bad_cnt, self.cfg, custom_gpt=True)
+            self.assertTrue(any("REDLINE VIOLATION" in e for e in e_bad_cnt), e_bad_cnt)
+            self.assertTrue(any("PrimaryGPT" in e and "mismatch" in e for e in e_bad_cnt), e_bad_cnt)
+
+            gpt_bad_bak = td_p / "bad_gpt_bak.xml"
+            gpt_bad_bak.write_text(
+                '<?xml version="1.0" ?>\n<data>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="gpt0_backup.bin" label="BackupGPT" num_partition_sectors="5" physical_partition_number="0" start_sector="123871220"/>\n'
+                '</data>\n',
+                encoding="utf-8",
+            )
+            e_bad_bak, _ = vr.check_qdl_xml(gpt_bad_bak, self.cfg, custom_gpt=True)
+            self.assertTrue(any("BackupGPT" in e and "mismatch" in e for e in e_bad_bak), e_bad_bak)
+
+            # 2b. Missing or inconsistent layout_summary.json fails
+            no_layout_dir = td_p / "no_layout"
+            no_layout_dir.mkdir()
+            gpt_no_layout = no_layout_dir / "flash_gpt0_multiboot.xml"
+            gpt_no_layout.write_text(gpt_xml.read_text(encoding="utf-8"), encoding="utf-8")
+            e_no_layout, _ = vr.check_qdl_xml(gpt_no_layout, self.cfg, custom_gpt=True)
+            self.assertTrue(any("layout_summary.json" in e for e in e_no_layout), e_no_layout)
+
+            bad_layout_dir = td_p / "bad_layout"
+            bad_layout_dir.mkdir()
+            (bad_layout_dir / "layout_summary.json").write_text(
+                _json.dumps({**layout, "last_usable_lba": 123871200}), encoding="utf-8"
+            )
+            gpt_bad_layout = bad_layout_dir / "flash_gpt0_multiboot.xml"
+            gpt_bad_layout.write_text(gpt_xml.read_text(encoding="utf-8"), encoding="utf-8")
+            e_bad_layout, _ = vr.check_qdl_xml(gpt_bad_layout, self.cfg, custom_gpt=True)
+            self.assertTrue(any("inconsistent" in e for e in e_bad_layout), e_bad_layout)
+
+            # 3. Exact Stage 2B sparse/header pair on identical macos range passes in --custom-gpt mode
+            s2b_xml = td_p / "flash_stage2b_multiboot.xml"
+            s2b_xml.write_text(
+                '<?xml version="1.0" ?>\n<data>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="esp.fat" label="macos_esp" num_partition_sectors="262144" physical_partition_number="0" sparse="false" start_sector="64432128"/>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="macos_nvram.img" label="macos_nvram" num_partition_sectors="2048" physical_partition_number="0" sparse="false" start_sector="64694272"/>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" sparse="true" start_sector="64696320"/>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk-header.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" sparse="true" start_sector="64696320"/>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="boot-elden-multiboot-signed.img" label="boot_a" num_partition_sectors="24576" physical_partition_number="4" sparse="false" start_sector="113318"/>\n'
+                '</data>\n',
+                encoding="utf-8",
+            )
+            e_s2b_ok, _ = vr.check_qdl_xml(s2b_xml, self.cfg, allow_boot_a=True, custom_gpt=True)
+            self.assertEqual(e_s2b_ok, [], e_s2b_ok)
+
+            # 4. Third duplicate, wrong order, non-header same-range file, or mismatched count still fail
+            for name, body in (
+                (
+                    "third_dup.xml",
+                    '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" start_sector="64696320"/>\n'
+                    '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk-header.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" start_sector="64696320"/>\n'
+                    '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk-header.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" start_sector="64696320"/>\n',
+                ),
+                (
+                    "reversed_order.xml",
+                    '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk-header.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" start_sector="64696320"/>\n'
+                    '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" start_sector="64696320"/>\n',
+                ),
+                (
+                    "non_header_dup.xml",
+                    '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" start_sector="64696320"/>\n'
+                    '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="other.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" start_sector="64696320"/>\n',
+                ),
+                (
+                    "count_mismatch.xml",
+                    '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk.sparse" label="macos" num_partition_sectors="59174907" physical_partition_number="0" start_sector="64696320"/>\n'
+                    '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk-header.sparse" label="macos" num_partition_sectors="59174900" physical_partition_number="0" start_sector="64696320"/>\n',
+                ),
+            ):
+                p_bad = td_p / name
+                p_bad.write_text(f'<?xml version="1.0" ?>\n<data>\n{body}</data>\n', encoding="utf-8")
+                errs_bad, _ = vr.check_qdl_xml(p_bad, self.cfg, custom_gpt=True)
+                self.assertTrue(any("overlaps earlier" in e for e in errs_bad), f"{name} should fail overlap: {errs_bad}")
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

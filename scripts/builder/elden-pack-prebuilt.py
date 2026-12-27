@@ -482,8 +482,32 @@ def _verify_elden_esp_shim(data: bytes, violations: list[str], *, fd_bytes: int 
         )
 
 
+def _scan_unixnu_android_sdam_arm64(data: bytes) -> dict[str, bool]:
+    """Scan ARM64 code in UniXNU.efi for SM8750 SPMI SDAM2 (PPID=0x71) and ResetSystem(EfiResetCold=0) (Pitfall #85)."""
+    n = len(data) - (len(data) % 4)
+    insns = struct.unpack_from(f"<{n // 4}I", data, 0) if n >= 4 else ()
+    has_spmi_core = struct.pack("<I", 0x0C400000) in data or any((x & 0x7FFFFFE0) == 0x52A18800 for x in insns)
+    has_spmi_chnl = struct.pack("<I", 0x0C500000) in data or any((x & 0x7FFFFFE0) == 0x52A18A00 for x in insns)
+    has_sdam_ppid = any((x & 0x7FFFFFE0) == 0x528E2000 for x in insns)  # movz w/x, #0x7100
+    cold_w0_insns = {0x2A1F03E0, 0xAA1F03E0, 0x52800000, 0xD2800000}
+    has_cold_reset = False
+    for i in range(len(insns) - 1):
+        # gRT->ResetSystem is at offset 0x68 in EFI_RUNTIME_SERVICES: ldr xR, [xR, #0x68]; blr xR
+        if (insns[i] & 0xFFFFFC00) == 0xF9403400 and (insns[i + 1] & 0xFFFFFC1F) == 0xD63F0000:
+            window = insns[max(0, i - 8) : i]
+            if any(w in cold_w0_insns for w in window):
+                has_cold_reset = True
+                break
+    return {
+        "has_spmi_core": has_spmi_core,
+        "has_spmi_chnl": has_spmi_chnl,
+        "has_sdam_ppid": has_sdam_ppid,
+        "has_cold_reset": has_cold_reset,
+    }
+
+
 def _verify_elden_unixnu_efi(data: bytes, violations: list[str]) -> None:
-    """Reject OnePlus erhai UniXNU.efi (0xAFFF00000 ramoops Pitfall #71 or 3392x2400 FB Pitfall #75)."""
+    """Reject OnePlus erhai UniXNU.efi (Pitfall #71/#75) or stale UniXNU.efi missing SDAM2 Android action (Pitfall #85)."""
     if ERHAI_RAMOOPS_BASE_U64 in data or ERHAI_RAMOOPS_CONSOLE_U64 in data:
         violations.append(
             "UniXNU.efi (Pitfall #71): embeds OnePlus erhai ramoops 0xAFFF00000; "
@@ -504,6 +528,24 @@ def _verify_elden_unixnu_efi(data: bytes, violations: list[str]) -> None:
         violations.append(
             f"UniXNU.efi (Pitfall #75): DarwinLoader missing TB322FC 1904x3040 framebuffer immediates (found {sorted(imms)}); "
             f"apply boards/elden/uefi.patch and rebuild firmware"
+        )
+    # Pitfall #85 (Issue #16): Ensure ErhaiBootActionAndroid() was compiled with ERHAI_SDAM_PPID=0x71
+    # (not constant-folded into a dead EFI_UNSUPPORTED branch).
+    for marker in (b"Menu android request written", b"Menu android failed: SDAM2 read-back"):
+        if marker not in data:
+            violations.append(
+                f"UniXNU.efi (Pitfall #85): missing Android SDAM2 action marker {marker.decode()!r} "
+                f"(compiled with ERHAI_SDAM_PPID=0? Rebuild firmware with ERHAI_BOARD=elden board.toml [boot.stage0])"
+            )
+    sdam_sig = _scan_unixnu_android_sdam_arm64(data)
+    if not (sdam_sig["has_spmi_core"] and sdam_sig["has_spmi_chnl"] and sdam_sig["has_sdam_ppid"]):
+        violations.append(
+            f"UniXNU.efi (Pitfall #85): missing SM8750 SPMI SDAM2 ARM64 path "
+            f"(core={sdam_sig['has_spmi_core']}, chnl={sdam_sig['has_spmi_chnl']}, ppid71={sdam_sig['has_sdam_ppid']})"
+        )
+    if not sdam_sig["has_cold_reset"]:
+        violations.append(
+            "UniXNU.efi (Pitfall #85): missing gRT->ResetSystem(EfiResetCold=0) call sequence in Android/reboot action"
         )
 
 

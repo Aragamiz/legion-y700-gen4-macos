@@ -474,6 +474,17 @@ class TestBootHookAndDoctorE2E(unittest.TestCase):
             doc = audit_multiboot_bundle(bundle)
             self.assertTrue(doc["passed"], doc)
 
+            # Issue #17: verify_release.py --custom-gpt must accept the emitted GPT metadata and Stage 2B XMLs
+            import tomllib as _tomllib
+            import verify_release as _vr
+            _cfg = _tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text(encoding="utf-8"))
+            e_gpt, _ = _vr.check_qdl_xml(bundle / "flash_gpt0_multiboot.xml", _cfg, custom_gpt=True)
+            self.assertEqual(e_gpt, [], f"verify_release --custom-gpt rejected flash_gpt0_multiboot.xml: {e_gpt}")
+            e_s2b, _ = _vr.check_qdl_xml(
+                bundle / "flash_stage2b_multiboot.xml", _cfg, allow_boot_a=True, custom_gpt=True
+            )
+            self.assertEqual(e_s2b, [], f"verify_release --custom-gpt rejected flash_stage2b_multiboot.xml: {e_s2b}")
+
             # Negative counterexample 1: deleting Ext4Dxe.efi breaks Linux ESP verification
             (bundle / "esp_root/EFI/UniXNU/Ext4Dxe.efi").unlink()
             doc_no_ext4 = audit_multiboot_bundle(bundle)

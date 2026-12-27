@@ -1544,6 +1544,65 @@ def check_boot_a_avb(
     return errors, meta
 
 
+def _load_adjacent_gpt_metadata_spec(
+    xml_path: Path,
+    prot_e: int,
+    sector_size: int,
+) -> tuple[dict[str, tuple[int, int, int]] | None, str | None]:
+    """Derive exact PrimaryGPT/BackupGPT geometry from adjacent layout_summary.json (Issue #17)."""
+    layout_path = xml_path.parent / "layout_summary.json"
+    if not layout_path.is_file():
+        return None, (
+            f"GPT metadata targets (PrimaryGPT/BackupGPT) require adjacent {layout_path.name} "
+            f"emitted by elden_multiboot.py / elden_gpt_carve.py"
+        )
+    try:
+        layout = json.loads(layout_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"Failed to parse adjacent {layout_path.name}: {exc}"
+    if not isinstance(layout, dict):
+        return None, f"Adjacent {layout_path.name} must be a JSON object"
+    bak_start = layout.get("backup_gpt_start_lba")
+    bak_cnt = layout.get("backup_gpt_num_sectors", 5)
+    if (
+        not isinstance(bak_start, int)
+        or isinstance(bak_start, bool)
+        or not isinstance(bak_cnt, int)
+        or isinstance(bak_cnt, bool)
+    ):
+        return None, f"Adjacent {layout_path.name} missing integer backup_gpt_start_lba / backup_gpt_num_sectors"
+    if bak_cnt != 5:
+        return None, f"Adjacent {layout_path.name} has backup_gpt_num_sectors={bak_cnt} (expected 5)"
+    if bak_start < 6_000_000 or bak_start <= prot_e:
+        return None, (
+            f"Adjacent {layout_path.name} has invalid backup_gpt_start_lba={bak_start} "
+            f"(must be >= 6,000,000 and above protected sda1..sda15 end {prot_e})"
+        )
+    sec_in_layout = layout.get("sector_size")
+    if sec_in_layout is not None and (isinstance(sec_in_layout, bool) or sec_in_layout != sector_size):
+        return None, f"Adjacent {layout_path.name} sector_size={sec_in_layout} != {sector_size}"
+    last_usable = layout.get("last_usable_lba")
+    if last_usable is not None and (
+        not isinstance(last_usable, int) or isinstance(last_usable, bool) or bak_start != last_usable + 1
+    ):
+        return None, (
+            f"Adjacent {layout_path.name} inconsistent: backup_gpt_start_lba({bak_start}) "
+            f"!= last_usable_lba({last_usable}) + 1"
+        )
+    bak_hdr = layout.get("backup_header_lba")
+    if bak_hdr is not None and (
+        not isinstance(bak_hdr, int) or isinstance(bak_hdr, bool) or bak_hdr != bak_start + bak_cnt - 1
+    ):
+        return None, (
+            f"Adjacent {layout_path.name} inconsistent: backup_header_lba({bak_hdr}) "
+            f"!= backup_gpt_start_lba({bak_start}) + {bak_cnt} - 1"
+        )
+    return {
+        "PrimaryGPT": (0, 0, 6),
+        "BackupGPT": (0, bak_start, bak_cnt),
+    }, None
+
+
 def check_qdl_xml(
     xml_path: Path,
     cfg: dict,
@@ -1564,7 +1623,11 @@ def check_qdl_xml(
     prot_s = part_cfg["lun0_protected_start"]
     prot_e = part_cfg["lun0_protected_end_inclusive"]
     allowed = part_cfg["allowed_targets"]
-    lun0_ranges: list[tuple[int, int, str]] = []
+    lun0_ranges: list[tuple[int, int, str, str]] = []
+    paired_macos_header_ranges: set[tuple[int, int]] = set()
+    gpt_meta_loaded = False
+    gpt_meta_specs: dict[str, tuple[int, int, int]] | None = None
+    gpt_meta_err: str | None = None
 
     root = tree.getroot()
     for idx, elem in enumerate(root.findall("program"), 1):
@@ -1598,6 +1661,37 @@ def check_qdl_xml(
                 f"REDLINE VIOLATION: XML <program #{idx} {label}> writes LUN0 [{start}..{end_incl}], "
                 f"overlapping protected sda1..sda15 [{prot_s}..{prot_e}]!"
             )
+
+        if label in ("PrimaryGPT", "BackupGPT"):
+            if not custom_gpt:
+                errors.append(
+                    f"XML <program #{idx}> reserved GPT metadata target '{label}' requires --custom-gpt "
+                    f"with adjacent layout_summary.json"
+                )
+                continue
+            if not gpt_meta_loaded:
+                gpt_meta_specs, gpt_meta_err = _load_adjacent_gpt_metadata_spec(
+                    xml_path, prot_e, part_cfg["sector_size"]
+                )
+                gpt_meta_loaded = True
+            if gpt_meta_err or gpt_meta_specs is None:
+                errors.append(f"XML <program #{idx} {label}>: {gpt_meta_err}")
+                continue
+            exp_lun, exp_start, exp_cnt = gpt_meta_specs[label]
+            if lun != exp_lun or start != exp_start or count != exp_cnt:
+                errors.append(
+                    f"XML <program #{idx} {label}> reserved GPT metadata mismatch: "
+                    f"got LUN{lun} {start}+{count}, expected LUN{exp_lun} {exp_start}+{exp_cnt}"
+                )
+                continue
+            for prev_s, prev_e, prev_lbl, _prev_fn in lun0_ranges:
+                if not (end_incl < prev_s or start > prev_e):
+                    errors.append(
+                        f"XML <program #{idx} {label}> LUN0 [{start}..{end_incl}] overlaps "
+                        f"earlier <program {prev_lbl}> [{prev_s}..{prev_e}]!"
+                    )
+            lun0_ranges.append((start, end_incl, label, filename))
+            continue
 
         if label == "boot_b":
             if not allow_boot_a:
@@ -1640,13 +1734,33 @@ def check_qdl_xml(
             elif count <= 0:
                 errors.append(f"XML <program #{idx} {label}>: num_sectors={count} must be > 0")
             if lun == 0 and count > 0:
-                for prev_s, prev_e, prev_lbl in lun0_ranges:
-                    if not (end_incl < prev_s or start > prev_e):
-                        errors.append(
-                            f"XML <program #{idx} {label}> LUN0 [{start}..{end_incl}] overlaps "
-                            f"earlier <program {prev_lbl}> [{prev_s}..{prev_e}]!"
-                        )
-                lun0_ranges.append((start, end_incl, label))
+                overlaps = [
+                    (prev_s, prev_e, prev_lbl, prev_fn)
+                    for prev_s, prev_e, prev_lbl, prev_fn in lun0_ranges
+                    if not (end_incl < prev_s or start > prev_e)
+                ]
+                if overlaps:
+                    # Issue #17: In --custom-gpt mode, allow ONLY the exact ordered Stage 2B
+                    # persistent-store pair `disk.sparse` -> `disk-header.sparse` on identical `macos` bounds.
+                    is_valid_store_header_pair = (
+                        len(overlaps) == 1
+                        and label == "macos"
+                        and filename == "disk-header.sparse"
+                        and overlaps[0][2] == "macos"
+                        and overlaps[0][3] == "disk.sparse"
+                        and overlaps[0][0] == start
+                        and overlaps[0][1] == end_incl
+                        and (start, end_incl) not in paired_macos_header_ranges
+                    )
+                    if is_valid_store_header_pair:
+                        paired_macos_header_ranges.add((start, end_incl))
+                    else:
+                        for prev_s, prev_e, prev_lbl, _prev_fn in overlaps:
+                            errors.append(
+                                f"XML <program #{idx} {label}> LUN0 [{start}..{end_incl}] overlaps "
+                                f"earlier <program {prev_lbl}> [{prev_s}..{prev_e}]!"
+                            )
+                lun0_ranges.append((start, end_incl, label, filename))
         else:
             if lun != spec["lun"] or start != spec["start_sector"] or count != spec["num_sectors"]:
                 errors.append(
@@ -2311,6 +2425,72 @@ def check_sensor_pack(pack_path: Path) -> tuple[list[str], dict]:
     return errors, meta
 
 
+def check_unixnu_efi(efi_path: Path) -> tuple[list[str], dict]:
+    """Verify UniXNU.efi for TB322FC ramoops (Pitfall #71), 1904x3040 FB (Pitfall #75), and SDAM2 Android action (Pitfall #85)."""
+    errors: list[str] = []
+    if not efi_path.is_file():
+        return [f"UniXNU.efi not found: {efi_path}"], {}
+    data = efi_path.read_bytes()
+    if len(data) < 64 or data[:2] != b"MZ":
+        return [f"UniXNU.efi invalid PE/COFF header: {efi_path}"], {"path": str(efi_path), "size": len(data), "passed": False}
+
+    erhai_ramoops = struct.pack("<Q", 0xAFFF00000)
+    erhai_console = struct.pack("<Q", 0xAFFFA0000)
+    elden_ramoops = struct.pack("<Q", 0xC2000000)
+    if erhai_ramoops in data or erhai_console in data:
+        errors.append("UniXNU.efi (Pitfall #71): embeds OnePlus erhai ramoops 0xAFFF00000; expected TB322FC 0xC2000000")
+    elif elden_ramoops not in data:
+        errors.append("UniXNU.efi (Pitfall #71): missing TB322FC elden ramoops 0xC2000000")
+
+    n = len(data) - (len(data) % 4)
+    insns = struct.unpack_from(f"<{n // 4}I", data, 0) if n >= 4 else ()
+    fb_wanted = {1904, 3040, 7616, 3392, 2400, 13568}
+    fb_imms = sorted({(x >> 5) & 0xFFFF for x in insns if (x & 0x7FE00000) == 0x52800000 and ((x >> 5) & 0xFFFF) in fb_wanted})
+    fb_set = set(fb_imms)
+    if {3392, 2400}.issubset(fb_set) or 13568 in fb_set:
+        errors.append(f"UniXNU.efi (Pitfall #75): embeds OnePlus 3392x2400/13568 framebuffer (imms={fb_imms})")
+    elif not {1904, 3040}.issubset(fb_set):
+        errors.append(f"UniXNU.efi (Pitfall #75): missing TB322FC 1904x3040 framebuffer immediates (found {fb_imms})")
+
+    # Pitfall #85 (Issue #16): Android menu action must implement SDAM2 write + read-back + EfiResetCold(0)
+    for marker in (b"Menu android request written", b"Menu android failed: SDAM2 read-back"):
+        if marker not in data:
+            errors.append(
+                f"UniXNU.efi (Pitfall #85): missing Android SDAM2 action marker {marker.decode()!r} "
+                f"(ErhaiBootActionAndroid compiled with ERHAI_SDAM_PPID=0)"
+            )
+    has_spmi_core = struct.pack("<I", 0x0C400000) in data or any((x & 0x7FFFFFE0) == 0x52A18800 for x in insns)
+    has_spmi_chnl = struct.pack("<I", 0x0C500000) in data or any((x & 0x7FFFFFE0) == 0x52A18A00 for x in insns)
+    has_sdam_ppid = any((x & 0x7FFFFFE0) == 0x528E2000 for x in insns)
+    if not (has_spmi_core and has_spmi_chnl and has_sdam_ppid):
+        errors.append(
+            f"UniXNU.efi (Pitfall #85): missing SM8750 SPMI SDAM2 ARM64 path "
+            f"(core={has_spmi_core}, chnl={has_spmi_chnl}, ppid71={has_sdam_ppid})"
+        )
+    cold_w0_insns = {0x2A1F03E0, 0xAA1F03E0, 0x52800000, 0xD2800000}
+    has_cold_reset = False
+    for i in range(len(insns) - 1):
+        if (insns[i] & 0xFFFFFC00) == 0xF9403400 and (insns[i + 1] & 0xFFFFFC1F) == 0xD63F0000:
+            if any(w in cold_w0_insns for w in insns[max(0, i - 8) : i]):
+                has_cold_reset = True
+                break
+    if not has_cold_reset:
+        errors.append("UniXNU.efi (Pitfall #85): missing gRT->ResetSystem(EfiResetCold=0) call sequence")
+
+    meta = {
+        "path": str(efi_path),
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "fb_imms": fb_imms,
+        "has_spmi_core": has_spmi_core,
+        "has_spmi_chnl": has_spmi_chnl,
+        "has_sdam_ppid": has_sdam_ppid,
+        "has_cold_reset": has_cold_reset,
+        "passed": not errors,
+    }
+    return errors, meta
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Hard pre-flash safety gate for Lenovo Legion Y700 Gen 4 (elden) macOS 27.3")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
@@ -2323,6 +2503,7 @@ def main() -> int:
     ap.add_argument("--match-reference", type=Path, default=None, help="Optional stock boot_a/boot_b backup to automatically inherit expected rollback_index from")
     ap.add_argument("--unlocked-bl", action="store_true", help="Route 2 unlocked bootloader: skip Green-Lock AVB pubkey/rollback checks (still enforces 96 MiB, GKI v4, and 0xC2000000 shim)")
     ap.add_argument("--esp-fat", type=Path, help="Optional esp.fat image to verify ::/EFI/DARWIN/BOOT.BIN matches --boot-bin byte-for-byte")
+    ap.add_argument("--unixnu-efi", type=Path, help="Optional UniXNU.efi to verify TB322FC ramoops, 1904x3040 FB, and SDAM2 Android cold-reset path (Pitfall #85)")
     ap.add_argument("--sensors-pack", type=Path, help="Optional EFI/DARWIN/erhai-sensors.pack (SSCPACK1) to verify for auto-rotation & ALS (Pitfall #82)")
     ap.add_argument("--disk-sparse", type=Path, help="Optional Stage 2B disk.sparse to verify UniXNU SHNGDATA persistent store layout")
     ap.add_argument("--disk-header-sparse", type=Path, help="Optional Stage 2B disk-header.sparse paired with --disk-sparse")
@@ -2335,8 +2516,8 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary")
     args = ap.parse_args()
 
-    if not any((args.boot_bin, args.project_img, args.boot_a, args.xml, args.disk_sparse, args.disk_header_sparse, args.sensors_pack)):
-        ap.error("Provide at least one of --boot-bin, --project-img, --boot-a, --sensors-pack, --disk-sparse, or --xml")
+    if not any((args.boot_bin, args.project_img, args.boot_a, args.xml, args.disk_sparse, args.disk_header_sparse, args.sensors_pack, args.unixnu_efi)):
+        ap.error("Provide at least one of --boot-bin, --project-img, --boot-a, --unixnu-efi, --sensors-pack, --disk-sparse, or --xml")
 
     with args.config.open("rb") as f:
         cfg = tomllib.load(f)
@@ -2418,6 +2599,11 @@ def main() -> int:
         all_errors.extend(sp_errs)
         report["checks"]["sensors_pack"] = sp_meta
 
+    if args.unixnu_efi:
+        ue_errs, ue_meta = check_unixnu_efi(args.unixnu_efi)
+        all_errors.extend(ue_errs)
+        report["checks"]["unixnu_efi"] = ue_meta
+
     if args.xml:
         errs, progs = check_qdl_xml(
             args.xml,
@@ -2472,6 +2658,13 @@ def main() -> int:
             print(
                 f"[sensors] {sp['path']} ({sp.get('size', 0):,} B, files={sp.get('file_count', 0)}, "
                 f"registry={sp.get('registry_file_count', 0)}) — {st_lbl}"
+            )
+        if "unixnu_efi" in report["checks"] and report["checks"]["unixnu_efi"]:
+            ue = report["checks"]["unixnu_efi"]
+            ue_lbl = "VALID SDAM2+FB ✅" if ue.get("passed") else "INVALID ❌"
+            print(
+                f"[UniXNU.efi] {ue['path']} ({ue.get('size', 0):,} B, {ue.get('sha256', '')[:12]}..., "
+                f"fb={ue.get('fb_imms')}, cold_reset={ue.get('has_cold_reset')}) — {ue_lbl}"
             )
         if "xml" in report["checks"]:
             progs = report["checks"]["xml"]["programs"]

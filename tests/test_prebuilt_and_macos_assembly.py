@@ -48,16 +48,40 @@ def _fake_uefi_fd(width: int, height: int) -> bytes:
     return b"_FVH" + b"\x00" * 60 + sec_hdr + lz
 
 
-def _fake_unixnu_efi(ramoops_base: int, width: int, height: int) -> bytes:
+def _fake_unixnu_efi(
+    ramoops_base: int,
+    width: int,
+    height: int,
+    *,
+    with_android_sdam: bool = True,
+    reset_type: int = 0,
+) -> bytes:
     stride = width * 4
-    return (
-        b"MZ\x00\x00"
-        + struct.pack("<Q", ramoops_base)
-        + _arm64_movz_w(0, width)
-        + _arm64_movz_w(1, height)
-        + _arm64_movz_w(2, stride)
-        + b"\x00" * 32
-    )
+    parts = [
+        b"MZ\x00\x00",
+        struct.pack("<Q", ramoops_base),
+        _arm64_movz_w(0, width),
+        _arm64_movz_w(1, height),
+        _arm64_movz_w(2, stride),
+    ]
+    if with_android_sdam:
+        # SM8750 SPMI core (0x0C400000), channels (0x0C500000), SDAM2 PPID<<8 (0x7100),
+        # plus ResetSystem(reset_type) via gRT+0x68 (ldr x8,[x8,#0x68]; blr x8).
+        rst_arg = 0x2A1F03E0 if reset_type == 0 else (0x52800000 | ((reset_type & 0xFFFF) << 5))
+        parts.append(
+            struct.pack(
+                "<6I",
+                0x52A18800,  # mov w0, #0x0c40, lsl #16
+                0x52A18A17,  # mov w23, #0x0c50, lsl #16
+                0x528E2017,  # mov w23, #0x7100
+                rst_arg,     # mov w0, wzr (EfiResetCold=0) or #reset_type
+                0xF9403508,  # ldr x8, [x8, #0x68]
+                0xD63F0100,  # blr x8
+            )
+        )
+        parts.append(b"Menu android request written\x00Menu android failed: SDAM2 read-back\x00")
+    parts.append(b"\x00" * 32)
+    return b"".join(parts)
 
 
 def _fake_arm64_macho() -> bytes:
@@ -297,6 +321,36 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             (out / "UniXNU.efi").write_bytes(_fake_unixnu_efi(0xC2000000, 3392, 2400))
             with self.assertRaisesRegex(ValueError, "Pitfall #75"):
                 PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+    def test_pitfall85_rejects_unixnu_without_android_sdam2_action(self) -> None:
+        """Pitfall #85 (Issue #16): UniXNU.efi missing Android SDAM2 write/read-back or EfiResetCold(0) must be blocked."""
+        # 1. Prebuilt pack gate rejects UniXNU.efi with DCE'd Android SDAM2 path (e.g. ERHAI_SDAM_PPID=0)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (out / "UniXNU.efi").write_bytes(_fake_unixnu_efi(0xC2000000, 1904, 3040, with_android_sdam=False))
+            with self.assertRaisesRegex(ValueError, "Pitfall #85"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+        # 2. Prebuilt pack gate & verify_release.py reject EfiResetShutdown(2) instead of EfiResetCold(0)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            bad_rst = _fake_unixnu_efi(0xC2000000, 1904, 3040, with_android_sdam=True, reset_type=2)
+            (out / "UniXNU.efi").write_bytes(bad_rst)
+            with self.assertRaisesRegex(ValueError, "EfiResetCold"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+            v_errs, _ = VERIFY.check_unixnu_efi(out / "UniXNU.efi")
+            self.assertTrue(any("EfiResetCold" in e for e in v_errs), v_errs)
+
+        # 3. Clean UniXNU.efi with SDAM2 + EfiResetCold(0) passes both gates
+        with tempfile.TemporaryDirectory() as td:
+            p_ok = Path(td) / "UniXNU.efi"
+            p_ok.write_bytes(_fake_unixnu_efi(0xC2000000, 1904, 3040, with_android_sdam=True, reset_type=0))
+            v_ok, meta = VERIFY.check_unixnu_efi(p_ok)
+            self.assertEqual(v_ok, [], v_ok)
+            self.assertTrue(meta["passed"])
+            self.assertTrue(meta["has_cold_reset"])
 
         # 3. boot_a carrying a 3392x2400 UEFI FD must be blocked by BOTH elden-sign-boot.py and verify_release.py
         sign_mod = _load("elden_sign_boot_p75", "scripts/elden-sign-boot.py")
