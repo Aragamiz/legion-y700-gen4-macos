@@ -61,8 +61,8 @@ usage() {
             · boot-healthy 仅在开机/登录时执行一次 clear-attempts 即退出（非常驻）；若系统自带 org.erhai.boot-healthy.plist 则不重复安装
   haptics   [系统级 CLI] elden-haptic (/usr/local/bin)
             · 无后台进程，永不自启
-  unlock    [强系统级] EldenUnlockPlugin.bundle (/Library/Security/SecurityAgentPlugins) + elden-unlockd (LaunchDaemon)
-            · 仅部署插件与守护进程，不自动修改 AuthorizationDB；卸载时自动先调用 restore_authdb.sh 还原原生锁屏
+  unlock    [强系统级] EldenUnlock.app + EldenUnlockPlugin.bundle (/Library/Security/SecurityAgentPlugins) + elden-unlockd (LaunchDaemon)
+            · 部署设置应用、插件与守护进程，不自动修改 AuthorizationDB；卸载时自动先调用 restore_authdb.sh 还原原生锁屏
 EOF
 }
 
@@ -314,9 +314,15 @@ install_tool() {
 
     unlock)
       echo "==> [unlock] 安装 EldenUnlock（强系统级锁屏插件，默认不改写 AuthorizationDB）..."
-      local bundle_src d_src ctl_src prev_src plist_src restore_src
+      local pam_src settings_src bundle_src d_src ctl_src prev_src plist_src restore_src
       bundle_src="$(find_artifact "EldenUnlock/EldenUnlockPlugin.bundle" "EldenUnlock/build/EldenUnlockPlugin.bundle")" || {
         echo "ERROR: 找不到预编译的 EldenUnlockPlugin.bundle" >&2
+        return 1
+      }
+      admin_src="$(find_artifact "EldenUnlock/EldenAdmin.bundle" "EldenUnlock/build/EldenAdmin.bundle")" || return 1
+      pam_src="$(find_artifact "EldenUnlock/pam_elden.so" "EldenUnlock/build/pam_elden.so")" || return 1
+      settings_src="$(find_artifact "EldenUnlock/EldenUnlock.app" "EldenUnlock/build/EldenUnlock.app")" || {
+        echo "ERROR: 缺少 EldenUnlock.app，请重新构建解锁工具" >&2
         return 1
       }
       d_src="$(find_artifact "EldenUnlock/elden-unlockd" "EldenUnlock/build/elden-unlockd")" || return 1
@@ -328,6 +334,14 @@ install_tool() {
       run_root mkdir -p "/Library/Application Support/org.elden.EldenUnlock" /usr/local/bin /Library/Security/SecurityAgentPlugins
       run_root chmod 0700 "/Library/Application Support/org.elden.EldenUnlock"
       run_root chown root:wheel "/Library/Application Support/org.elden.EldenUnlock"
+      run_root install -d -m 0755 -o root -g wheel /Library/Security/EldenUnlock
+      run_root install -o root -g wheel -m 0755 "$pam_src" /Library/Security/EldenUnlock/pam_elden.so
+      run_root rsync -a --delete "$admin_src/" /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle/
+      run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
+      run_root chmod -R u+rwX,go+rX,go-w /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
+      run_root rsync -a --delete "$settings_src/" /Applications/EldenUnlock.app/
+      run_root chown -R root:wheel /Applications/EldenUnlock.app
+      run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
       run_root rsync -a --delete "$bundle_src/" /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root chmod -R 755 /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
@@ -380,6 +394,54 @@ uninstall_tool() {
       run_root rm -f /usr/local/bin/elden-haptic
       ;;
     unlock)
+      # Quiesce org.elden.unlockd before privileged guard checks so concurrent
+      # configuration requests cannot re-enable admin/sudo rules mid-uninstall.
+      local unlockd_was_loaded=0
+      if [ "$DRY_RUN" -eq 0 ] && launchctl print system/org.elden.unlockd >/dev/null 2>&1; then
+        unlockd_was_loaded=1
+        run_root launchctl bootout system/org.elden.unlockd 2>/dev/null || true
+      fi
+      restore_unlockd_if_needed() {
+        if [ "$unlockd_was_loaded" -eq 1 ] && [ -f /Library/LaunchDaemons/org.elden.unlockd.plist ]; then
+          run_root launchctl enable system/org.elden.unlockd 2>/dev/null || true
+          run_root launchctl bootstrap system /Library/LaunchDaemons/org.elden.unlockd.plist 2>/dev/null || true
+        fi
+      }
+      # A simulated run prints the guard and succeeds without reading the device.
+      if ! run_root /bin/sh -c '
+        base="/Library/Application Support/org.elden.EldenUnlock"
+        if [ -d "$base" ]; then
+          cd "$base" || exit 1
+          for item in admin-*.plist admin-face.enabled; do
+            if [ -e "$item" ]; then exit 1; fi
+          done
+        fi
+        exit 0'; then
+        restore_unlockd_if_needed
+        echo "请先在 EldenUnlock 中关闭管理员快捷验证，恢复系统授权规则。" >&2
+        return 1
+      fi
+      # Check /etc/pam.d/sudo_local as root and distinguish read errors from clean absence.
+      local sudo_rc=0
+      run_root /bin/sh -c '
+        cfg="/etc/pam.d/sudo_local"
+        if [ ! -e "$cfg" ]; then exit 0; fi
+        if [ ! -r "$cfg" ]; then exit 11; fi
+        grep -q "pam_elden" "$cfg"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then exit 10; fi
+        if [ "$rc" -eq 1 ]; then exit 0; fi
+        exit 11
+      ' || sudo_rc=$?
+      if [ "$sudo_rc" -ne 0 ]; then
+        restore_unlockd_if_needed
+        if [ "$sudo_rc" -eq 10 ]; then
+          echo "请先在 EldenUnlock 中关闭终端 sudo，保留现有 PAM 模块。" >&2
+        else
+          echo "ERROR: 无法读取 /etc/pam.d/sudo_local，已中止卸载以避免留下失效 PAM 模块引用。" >&2
+        fi
+        return 1
+      fi
       echo "==> [unlock] 还原 AuthorizationDB 并卸载 EldenUnlock..."
       if [ -x "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh" ]; then
         run_root bash "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh"
@@ -387,6 +449,9 @@ uninstall_tool() {
         run_root bash "$SCRIPT_DIR/EldenUnlock/restore_authdb.sh"
       fi
       disable_system_daemon "org.elden.unlockd"
+      run_root rm -rf /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
+      run_root rm -f /Library/Security/EldenUnlock/pam_elden.so
+      run_root rm -rf /Applications/EldenUnlock.app
       run_root rm -rf /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root rm -f /usr/local/bin/elden-unlock-ctl /usr/local/bin/elden-unlock-preview
       run_root rm -rf "/Library/Application Support/org.elden.EldenUnlock"

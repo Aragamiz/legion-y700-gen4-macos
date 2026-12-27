@@ -4,9 +4,14 @@
 // socket IPC (/var/run/org.elden.unlock.sock) with strict LOCAL_PEERPID / proc_pidpath / LOCAL_PEERCRED checks.
 
 #import <Foundation/Foundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <os/log.h>
 #include <libproc.h>
+#include <atomic>
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <mach/mach_time.h>
 #include <pwd.h>
 #include <signal.h>
@@ -26,6 +31,10 @@
 
 #include "EldenAudioSpinGuard.h"
 #include "EldenUnlockCore.h"
+#include "EldenUnlockSettings.h"
+#include "Authorization/SudoPolicy.h"
+#include "Authorization/AdminPolicy.h"
+#include "Authorization/FaceKeychain.h"
 #include "EldenUnlockSystem.h"
 
 using namespace elden_unlock;
@@ -290,6 +299,7 @@ private:
 AudioSpinGuardRuntime gAudioSpinGuard;
 
 struct PeerInfo {
+    int socketFd = -1;
     pid_t pid = -1;
     uid_t uid = 65534;
     std::string path;
@@ -300,6 +310,7 @@ struct PeerInfo {
 
 PeerInfo inspectPeer(int fd) {
     PeerInfo p;
+    p.socketFd = fd;
     pid_t pid = -1;
     socklen_t plen = sizeof(pid);
     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &plen) == 0) {
@@ -328,6 +339,174 @@ PeerInfo inspectPeer(int fd) {
 
 std::string jsonBool(bool b) { return b ? "true" : "false"; }
 
+// No second persistent login credential. Only the enrolled template is stored,
+// encrypted with the existing vault format and bound to this pattern slot.
+static constexpr char kFacePath[]="/Library/Application Support/org.elden.EldenUnlock/face-v1.json";
+static constexpr char kWorker[]="/Library/Application Support/org.elden.EldenUnlock/Face/elden-face";
+static constexpr char kHelper[]="/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/XPCServices/SecurityAgentHelper-arm64.xpc/Contents/MacOS/SecurityAgentHelper-arm64";
+static std::atomic<unsigned> faceCancel{0};
+static bool faceVisible(uid_t owner=0) {
+    struct stat st{};
+    if(stat("/dev/console",&st)!=0 || st.st_uid!=owner)return false;
+    auto number=[](const char *service,CFStringRef key)->int {
+        auto s=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching(service));
+        if(!s)return -1;
+        id value=CFBridgingRelease(IORegistryEntryCreateCFProperty(s,key,nullptr,0));
+        IOObjectRelease(s);
+        return [value isKindOfClass:[NSNumber class]]?[value intValue]:-1;
+    };
+    return number("NativeGopDisplay",CFSTR("sm8750-display-power"))==1 &&
+           number("Sm8750Policy",CFSTR("sm8750-policy-power-sleep-pending"))==0;
+}
+
+// Only the installed settings application in the current desktop session may
+// change login methods. The daemon derives the account from kernel credentials.
+static std::string settingsUser(const PeerInfo &peer) {
+    constexpr char path[]="/Applications/EldenUnlock.app/Contents/MacOS/EldenUnlock";
+    struct stat binary{};
+    if (peer.uid < 501 || peer.uid == 65534 || peer.path != path ||
+        lstat(path,&binary) || !S_ISREG(binary.st_mode) || binary.st_uid != 0 ||
+        (binary.st_mode & 0022) || !faceVisible(peer.uid)) return {};
+    struct passwd entry{}, *found=nullptr;
+    char storage[16384];
+    if (getpwuid_r(peer.uid,&entry,storage,sizeof storage,&found) || !found) return {};
+    return entry.pw_name;
+}
+
+static std::string bindingFor(const VaultEnvelope &env) {
+    return env.username+"|"+toHex(env.patternSlot.salt,kSaltLen);
+}
+
+struct FaceSession {
+    bool armed=false;
+    unsigned misses=0;
+    double expiry=0;
+    std::string binding;
+    uint8_t key[kKeyLen]{};
+    uint8_t reference[512]{};
+    bool locked=false;
+    void clear(){
+        armed=false;misses=0;expiry=0;binding.clear();
+        secureZero(key,sizeof key);secureZero(reference,sizeof reference);
+    }
+    bool valid(const VaultEnvelope &env) {
+        if(!armed || !env.patternSlot.enabled || binding!=bindingFor(env) ||
+           expiry<=NSDate.date.timeIntervalSince1970 || access(kFacePath,R_OK)!=0)clear();
+        return armed;
+    }
+    bool arm(const VaultEnvelope& env,const std::string &pattern,const std::string &pass) {
+        clear();
+        if(!locked) locked=mlock(this,sizeof(*this))==0;
+        if(!locked || pattern.empty())return false;
+        std::string record,vector;
+        VaultSlot sealed;
+        if(!readTextFile(kFacePath,record) || !json_detail::parseSlot(record,sealed) ||
+           !decryptSlot(sealed,pass,bindingFor(env),getHardwareUuid(),env.version,"face-template",vector) ||
+           vector.size()!=sizeof reference) {secureZeroString(vector);return false;}
+        memcpy(reference,vector.data(),sizeof reference);
+        secureZeroString(vector);
+        const auto &slot=env.patternSlot;
+        pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(pattern.data()),pattern.size(),
+                         slot.salt,kSaltLen,slot.iterations,key,kKeyLen);
+        binding=bindingFor(env);
+        expiry=NSDate.date.timeIntervalSince1970+43200;
+        armed=true;
+        auto deadline=expiry;
+        dispatch_after(dispatch_walltime(nullptr,43200LL*NSEC_PER_SEC),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+            std::lock_guard<std::mutex> guard(gStateMutex);
+            if(armed && expiry==deadline)clear();
+        });
+        return true;
+    }
+    bool unseal(const VaultEnvelope &env,std::string &pass) {
+        if(!valid(env))return false;
+        const auto &s=env.patternSlot;
+        auto aad=makeVaultAad(env.username,getHardwareUuid(),env.version,"pattern");
+        std::vector<uint8_t> bytes;
+        bool ok=aes256GcmDecrypt(key,s.iv,reinterpret_cast<const uint8_t*>(aad.data()),aad.size(),
+                                 s.ciphertext.data(),s.ciphertext.size(),s.tag,bytes);
+        if(ok && !bytes.empty())pass.assign(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+        if(!bytes.empty())secureZero(bytes.data(),bytes.size());
+        return ok && !pass.empty();
+    }
+};
+static FaceSession faceSession;
+
+// Run the two CPU models in a separate process, with no socket descriptors,
+// bounded lifetime, and no login material. Cancel immediately on manual input.
+static bool captureActive(uid_t owner,int client) {
+    if (!faceVisible(owner)) return false;
+    if (!owner) return true;
+    // Settings keeps the request socket open until the worker returns.
+    char byte;
+    return recv(client,&byte,1,MSG_PEEK|MSG_DONTWAIT)<0 && errno==EAGAIN;
+}
+static int faceWork(bool enroll,std::string &feature,unsigned token,uid_t owner=0,int client=-1,const void *reference=nullptr) {
+    if(!captureActive(owner,client) || token!=faceCancel.load())return 26;
+    int channel[2];
+    if(socketpair(AF_UNIX,SOCK_STREAM,0,channel)!=0)return 20;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions,channel[1],STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions,channel[1],STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions,STDERR_FILENO,"/dev/null",O_WRONLY,0);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr,POSIX_SPAWN_CLOEXEC_DEFAULT);
+    char *args[]={const_cast<char*>(kWorker),const_cast<char*>(enroll?"--enroll":"--match"),nullptr};
+    char *envp[]={nullptr};
+    pid_t pid=-1;
+    int err=posix_spawn(&pid,kWorker,&actions,&attr,args,envp);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    close(channel[1]);
+    if(err){close(channel[0]);return 20;}
+    if(!enroll && write(channel[0],reference ? reference : faceSession.reference,512)!=512){kill(pid,SIGKILL);waitpid(pid,nullptr,0);close(channel[0]);return 20;}
+    shutdown(channel[0],SHUT_WR);
+    int status=0,rc=20;
+    for(int i=0;;++i){
+        auto w=waitpid(pid,&status,WNOHANG);
+        if(w<0 && errno==EINTR)continue;
+        if(w<0)break;
+        if(w>0){if(WIFEXITED(status))rc=WEXITSTATUS(status);break;}
+        if(i>=115 || faceCancel.load()!=token || !captureActive(owner,client)){
+            kill(pid,SIGKILL);while(waitpid(pid,nullptr,0)<0&&errno==EINTR){}
+            rc=i>=115?22:26;break;
+        }
+        usleep(100000);
+    }
+    if(rc==0 && enroll){
+        feature.resize(512);
+        if(recv(channel[0],feature.data(),512,MSG_WAITALL)!=512)rc=20;
+    }
+    close(channel[0]);
+    if(token!=faceCancel.load() || !captureActive(owner,client))return 26;
+    return rc;
+}
+static std::string faceError(int rc){
+    switch(rc){
+        case 21:return "face_camera";
+        case 22:return "face_missing";
+        case 23:return "face_multiple";
+        case 24:return "face_different";
+        case 25:return "face_move";
+        case 26:return "face_cancel";
+        default:return "face_unavailable";
+    }
+}
+static int addFace(const VaultEnvelope& env,const std::string &pass,unsigned token,uid_t owner,int client) {
+    if(access(kFacePath,F_OK)==0)return 20;
+    std::string feature;
+    int rc=faceWork(true,feature,token,owner,client);
+    uint8_t salt[kSaltLen],iv[kIvLen];
+    VaultSlot sealed;
+    if(!rc && !(randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv) &&
+        encryptSlot(pass,feature,bindingFor(env),getHardwareUuid(),"face-template",salt,iv,kDefaultPbkdf2Iters,sealed) &&
+        token==faceCancel.load() && captureActive(owner,client) && writeTextFileAtomic(kFacePath,json_detail::serializeSlot(sealed),0600)))rc=20;
+    secureZeroString(feature);
+    return rc;
+}
+
 std::string buildStatusJson() {
     VaultEnvelope env;
     bool vaultExists = (access(kVaultPath, F_OK) == 0);
@@ -353,6 +532,10 @@ std::string buildStatusJson() {
     resp += ",\"username\":\"" + json_detail::escape(vaultOk ? env.username : fallbackUser) + "\"";
     resp += ",\"pinEnabled\":" + jsonBool(vaultOk && env.pinSlot.enabled);
     resp += ",\"pinLength\":" + std::to_string(vaultOk && env.pinSlot.enabled ? env.pinSlot.pinLength : 4u);
+    resp += ",\"faceAvailable\":" + jsonBool(access(kWorker,X_OK)==0);
+    resp += ",\"faceEnrolled\":" + jsonBool(access(kFacePath,R_OK)==0);
+    resp += ",\"faceVisible\":" + jsonBool(faceVisible());
+    resp += ",\"faceReady\":" + jsonBool(vaultOk && faceSession.valid(env));
     resp += ",\"patternEnabled\":" + jsonBool(vaultOk && env.patternSlot.enabled);
     resp += ",\"defaultMode\":\"" + json_detail::escape(vaultOk ? env.defaultMode : "pin") + "\"";
     resp += ",\"handedness\":\"" + json_detail::escape(vaultOk ? env.handedness : "center") + "\"";
@@ -391,15 +574,556 @@ std::string errJson(const std::string &code, const std::string &detail = "") {
     return r;
 }
 
+// Changing the template or pattern invalidates this opt-in. It is independent
+// of automatic login-window matching. The identifier contains no face data.
+static constexpr char kSudoFace[]="/Library/Application Support/org.elden.EldenUnlock/sudo-face.enabled";
+static std::string faceConsentID(const VaultEnvelope &env) {
+    struct stat st{};
+    if(!env.patternSlot.enabled || stat(kFacePath,&st)!=0)return {};
+    return bindingFor(env)+"|"+std::to_string(st.st_ino)+"|"+
+           std::to_string(st.st_mtimespec.tv_sec)+"|"+std::to_string(st.st_mtimespec.tv_nsec);
+}
+// Only an explicitly enabled purpose receives an encrypted reference. The
+// system keychain holds a separate random key, never a pattern or login secret.
+static unsigned sudoMisses=0;
+static bool faceGrant(const VaultEnvelope &env,std::string *out=nullptr,
+                      const char *path=kSudoFace,const char *purpose="sudo-face-v1") {
+    std::string id=faceConsentID(env),stored;
+    VaultSlot slot;
+    if(id.empty() || !readTextFile(path,stored) || stored.find(id+"\n")!=0 ||
+       !json_detail::parseSlot(stored.substr(id.size()+1),slot) || slot.ciphertext.size()!=512)return false;
+    if(!out)return true;
+    elden_sudo::SystemKey key(strcmp(path,kSudoFace)!=0);
+    if(!key.read())return false;
+    std::string secret(reinterpret_cast<char *>(key.bytes),sizeof key.bytes);
+    bool ok=decryptSlot(slot,secret,id,getHardwareUuid(),env.version,purpose,*out) && out->size()==512;
+    secureZeroString(secret);
+    return ok;
+}
+static bool enableFaceGrant(const VaultEnvelope &env,const std::string &pass,
+                            const char *path=kSudoFace,const char *purpose="sudo-face-v1") {
+    std::string id=faceConsentID(env),data,vector;
+    VaultSlot original,wrapped;
+    if(id.empty() || !readTextFile(kFacePath,data) || !json_detail::parseSlot(data,original))return false;
+    elden_sudo::SystemKey key(strcmp(path,kSudoFace)!=0);
+    const std::string hw=getHardwareUuid();
+    uint8_t salt[kSaltLen],iv[kIvLen];
+    bool ok=!hw.empty() && decryptSlot(original,pass,bindingFor(env),hw,env.version,"face-template",vector)
+        && vector.size()==512 && randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv);
+    // A new ad-hoc build cannot necessarily read the old keychain item.
+    // Only provision a replacement after verifying the account password and
+    // opening the enrolled template. Never overwrite a disabled opt-in.
+    if(ok && !key.read(true))ok=key.erase() && key.read(true);
+    if(ok) {
+        std::string secret(reinterpret_cast<char *>(key.bytes),sizeof key.bytes);
+        ok=encryptSlot(secret,vector,id,hw,purpose,salt,iv,kDefaultPbkdf2Iters,wrapped);
+        secureZeroString(secret);
+    }
+    if(ok)ok=writeTextFileAtomic(path,id+"\n"+json_detail::serializeSlot(wrapped),0600);
+    std::string checked;
+    if(ok && !(faceGrant(env,&checked,path,purpose) && checked==vector)) {
+        unlink(path);
+        ok=false;
+    }
+    secureZeroString(checked);
+    secureZeroString(vector);
+    return ok;
+}
+static bool revokeFaceGrant() {
+    if(unlink(kSudoFace)!=0 && errno!=ENOENT)return false;
+    elden_sudo::SystemKey{}.erase();
+    sudoMisses=0;
+    return true;
+}
+
+// One foreground sudo conversation, scoped to the kernel-reported peer PID,
+// its own child process, the console account and the lifetime of the socket.
+// Only a successful slot check can complete this one pending request.
+struct SudoRequest {
+    pid_t pid=-1;
+    uid_t uid=0;
+    int fd=-1;
+    std::string tty;
+    double until=0;
+    double matchedUntil=0;
+    bool active() const {
+        if(pid<=1 || NSProcessInfo.processInfo.systemUptime>=until ||
+           !faceVisible(uid) || elden_sudo::state()!=elden_sudo::State::enabled)return false;
+        char byte;
+        return recv(fd,&byte,1,MSG_DONTWAIT|MSG_PEEK)<0 && errno==EAGAIN;
+    }
+    bool owns(const PeerInfo &peer) const {
+        if(peer.uid!=uid || !active())return false;
+        struct proc_bsdinfo info{};
+        return proc_pidinfo(peer.pid,PROC_PIDTBSDINFO,0,&info,sizeof info)==sizeof info &&
+               info.pbi_ppid==static_cast<uint32_t>(pid);
+    }
+};
+static SudoRequest pendingSudo;
+
+static std::string awaitSudo(const PeerInfo &peer,const std::string &req) {
+    uint64_t uid=0;
+    std::string tty;
+    if(peer.path!="/usr/bin/sudo" || !json_detail::findJsonU64(req,"uid",uid) ||
+       uid<501 || uid>=UINT32_MAX || (peer.uid!=0 && peer.uid!=uid) ||
+       !json_detail::findJsonString(req,"terminal",tty) || tty.size()<5 || tty.size()>12 ||
+       tty.compare(0,4,"ttys") || tty.find_first_not_of("0123456789",4)!=std::string::npos)
+        return errJson("unauthorized");
+    std::unique_lock<std::mutex> guard(gStateMutex);
+    VaultEnvelope env;
+    struct passwd pw{},*found=nullptr;
+    char buf[16384];
+    auto dec=evaluateLockout(loadLockout(),std::time(nullptr));
+    if(pendingSudo.pid!=-1 || !dec.allowed || dec.forceNativePassword ||
+       getpwuid_r(uid,&pw,buf,sizeof buf,&found) || !found || !loadVault(env) ||
+       env.username!=pw.pw_name || (!env.pinSlot.enabled && !env.patternSlot.enabled))
+        return errJson("use_password");
+    pendingSudo={peer.pid,static_cast<uid_t>(uid),peer.socketFd,tty,
+                 NSProcessInfo.processInfo.systemUptime+48};
+    if(pendingSudo.active() && write(peer.socketFd,"?",1)==1) {
+        while(pendingSudo.pid==peer.pid && pendingSudo.active()) {
+            guard.unlock();
+            usleep(150000);
+            guard.lock();
+        }
+    }
+    if(pendingSudo.pid==peer.pid)pendingSudo={};
+    return "";
+}
+
+static bool desktopPassword(const std::string &req,const std::string &user,std::string *verified=nullptr) {
+    @autoreleasepool {
+        NSData *data=[NSData dataWithBytesNoCopy:const_cast<char *>(req.data()) length:req.size() freeWhenDone:NO];
+        id obj=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if(![obj isKindOfClass:NSDictionary.class])return false;
+        NSString *pw=obj[@"password"];
+        if(![pw isKindOfClass:NSString.class] || !pw.length || pw.length>1024 ||
+           strlen(pw.UTF8String)!=[pw lengthOfBytesUsingEncoding:NSUTF8StringEncoding])return false;
+        std::string pass=pw.UTF8String;
+        bool ok=verifyMacOSPassword(user,pass);
+        if(ok && verified)*verified=pass;
+        secureZeroString(pass);
+        return ok;
+    }
+}
+
+// A settings window keeps a random key. Only this daemon has the matching
+// in-memory ciphertext. Neither half alone can change a setting. This session
+// is never accepted by the login, sudo or Authorization Services paths.
+struct SettingsSession {
+    uid_t uid=0;
+    pid_t pid=-1;
+    double until=0;
+    bool hasKeyHash=false;
+    uint8_t keyHash[CC_SHA256_DIGEST_LENGTH]{};
+    VaultSlot sealed;
+    void clear(){
+        secureZero(sealed.ciphertext.data(),sealed.ciphertext.size());
+        secureZero(keyHash,sizeof keyHash);
+        hasKeyHash=false;
+        sealed={}; pid=-1; uid=0; until=0;
+    }
+    double now() const {return NSProcessInfo.processInfo.systemUptime;}
+    void touch(){
+        until=now()+300;
+        const double expected=until;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,301LL*NSEC_PER_SEC),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+                std::lock_guard<std::mutex> guard(gStateMutex);
+                if(until==expected)clear();
+            });
+    }
+    bool open(const PeerInfo &peer,const std::string &user,const std::string &password,std::string &key){
+        clear();
+        uint8_t bytes[32],salt[kSaltLen],iv[kIvLen];
+        if(!randomBytes(bytes,sizeof bytes))return false;
+        key=toHex(bytes,sizeof bytes);
+        secureZero(bytes,sizeof bytes);
+        if(!randomBytes(salt,sizeof salt) || !randomBytes(iv,sizeof iv) ||
+           !encryptSlot(key,password,user,getHardwareUuid(),"settings",salt,iv,kMinPbkdf2Iters,sealed)){
+            secureZeroString(key);
+            clear();
+            return false;
+        }
+        CC_SHA256(key.data(),static_cast<CC_LONG>(key.size()),keyHash);
+        hasKeyHash=true;
+        pid=peer.pid; uid=peer.uid; touch();
+        return true;
+    }
+    bool matchesClose(const PeerInfo &peer,const std::string &req) const {
+        if(pid!=peer.pid || uid!=peer.uid)return false;
+        std::string key;
+        if(!json_detail::findJsonString(req,"session",key) || key.empty())return true;
+        if(!hasKeyHash)return false;
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH]{};
+        CC_SHA256(key.data(),static_cast<CC_LONG>(key.size()),digest);
+        secureZeroString(key);
+        uint8_t diff=0;
+        for(size_t i=0;i<sizeof digest;++i)diff |= static_cast<uint8_t>(digest[i] ^ keyHash[i]);
+        secureZero(digest,sizeof digest);
+        return diff==0;
+    }
+    bool verify(const PeerInfo &peer,const std::string &user,const std::string &req,std::string *out=nullptr){
+        std::string key,pw;
+        bool ok=pid==peer.pid && uid==peer.uid && now()<until && settingsUser(peer)==user &&
+            json_detail::findJsonString(req,"session",key) && key.size()==64 &&
+            decryptSlot(sealed,key,user,getHardwareUuid(),kVaultVersion,"settings",pw) &&
+            verifyMacOSPassword(user,pw);
+        secureZeroString(key);
+        if(ok){
+            touch();
+            if(out)*out=pw;
+        }else if(peer.pid==pid)clear();
+        secureZeroString(pw);
+        return ok;
+    }
+};
+static SettingsSession settingsSession;
+
+static constexpr char kAdminFace[]="/Library/Application Support/org.elden.EldenUnlock/admin-face.enabled";
+static constexpr char kAdminPurpose[]="admin-face-v1";
+static unsigned adminMisses=0;
+static bool disableAdminFace() {
+    if(unlink(kAdminFace)!=0 && errno!=ENOENT)return false;
+    elden_sudo::SystemKey(true).erase();
+    adminMisses=0;
+    return true;
+}
+static bool adminEnabled() {
+    for(NSString *group in elden_admin::groups())if(elden_admin::active(group))return true;
+    return false;
+}
+static bool needsRenewal(const VaultEnvelope &env,bool admin) {
+    const char *path=admin?kAdminFace:kSudoFace;
+    const char *purpose=admin?kAdminPurpose:"sudo-face-v1";
+    if(!faceGrant(env,nullptr,path,purpose))return false;
+    std::string feature;
+    bool valid=faceGrant(env,&feature,path,purpose);
+    secureZeroString(feature);
+    return !valid;
+}
+static void renewFaceGrants(const VaultEnvelope &env,const std::string &verified) {
+    if(elden_sudo::state()==elden_sudo::State::enabled && needsRenewal(env,false))
+        enableFaceGrant(env,verified);
+    if(adminEnabled() && needsRenewal(env,true))
+        enableFaceGrant(env,verified,kAdminFace,kAdminPurpose);
+}
+static std::string adminState(const VaultEnvelope &env) {
+    std::string status=",\"adminAvailable\":"+jsonBool(elden_admin::installed())+
+        ",\"adminFace\":"+jsonBool(faceGrant(env,nullptr,kAdminFace,kAdminPurpose))+
+        ",\"adminGroups\":{";
+    bool first=true;
+    for(NSString *group in elden_admin::groups()){
+        if(!first)status+=",";
+        first=false;
+        status+=std::string("\"")+group.UTF8String+"\":"+
+           (elden_admin::active(group) ? "1" : elden_admin::pending(group) ? "-1" : "0");
+    }
+    return status+"},\"renewSudo\":"+jsonBool(needsRenewal(env,false))+
+             ",\"renewAdmin\":"+jsonBool(needsRenewal(env,true));
+}
+static std::string adminConfigure(const std::string &cmd,const std::string &req,
+                                  const PeerInfo &peer,const VaultEnvelope &env,const std::string &user) {
+    bool enable=cmd=="admin_enable";
+    std::string group,verified;
+    if(!json_detail::findJsonString(req,"scope",group))return errJson("bad_request");
+    NSString *name=[NSString stringWithUTF8String:group.c_str()];
+    if(!name || (!elden_admin::groups()[name] && group!="face"))return errJson("bad_request");
+    if(!settingsSession.verify(peer,user,req,enable && group=="face"?&verified:nullptr) ||
+       settingsUser(peer)!=user || !elden_admin::account(peer.uid,user)){
+        secureZeroString(verified);
+        return errJson("session_expired");
+    }
+    if(group=="face"){
+        bool ok=enable ? adminEnabled() && enableFaceGrant(env,verified,kAdminFace,kAdminPurpose)
+                       : disableAdminFace();
+        secureZeroString(verified);
+        if(!ok)return errJson("face_setup");
+        adminMisses=0;
+    } else {
+        if(enable && !(env.pinSlot.enabled || env.patternSlot.enabled))return errJson("vault_missing");
+        if(!elden_admin::configure(name,enable))return errJson("admin_config");
+        if(!enable && !adminEnabled() && !disableAdminFace())return errJson("save_failed");
+    }
+    return R"({"ok":true})";
+}
+
+// Short-lived, single-use interactive session. The UI supplies neither a
+// username nor a target UID. The kernel identifies the console account.
+struct ActiveAdminScan {
+    std::mutex mu;
+    pid_t helper=-1;
+    std::string id;
+    std::string scope;
+    void begin(pid_t h,const std::string &i,const std::string &s){
+        std::lock_guard<std::mutex> g(mu);
+        helper=h; id=i; scope=s;
+    }
+    void end(pid_t h,const std::string &i,const std::string &s){
+        std::lock_guard<std::mutex> g(mu);
+        if(helper==h && id==i && scope==s){ helper=-1; id.clear(); scope.clear(); }
+    }
+    bool matches(pid_t h,const std::string &i,const std::string &s){
+        std::lock_guard<std::mutex> g(mu);
+        return helper==h && !id.empty() && id==i && scope==s;
+    }
+};
+static ActiveAdminScan activeAdminScan;
+
+struct AdminSession {
+    pid_t helper=-1;
+    uid_t uid=0;
+    std::string nonce,right;
+    double expiry=0;
+    bool live() const {
+        return helper>1 && expiry>NSProcessInfo.processInfo.systemUptime && faceVisible(uid);
+    }
+    bool owns(const PeerInfo &peer,const std::string &id,const std::string &scope) const {
+        return live() && helper==peer.pid && nonce==id && right==scope;
+    }
+};
+static AdminSession adminSession;
+static std::string finishAdmin(const PeerInfo &peer,const VaultEnvelope &env,
+                               LockoutState &state,int64_t now,unsigned token) {
+    auto request=adminSession;
+    adminSession={};
+    if(request.helper!=peer.pid || token!=faceCancel.load() || !request.live() ||
+       !elden_admin::managed([NSString stringWithUTF8String:request.right.c_str()]) ||
+       !elden_admin::account(request.uid,env.username) ||
+       !captureActive(request.uid,peer.socketFd))return errJson("expired");
+    adminMisses=0;
+    recordSuccessfulAuth(state,now);
+    saveLockout(state);
+    return "{\"ok\":true,\"verifiedUID\":"+std::to_string(request.uid)+"}";
+}
+
+static std::string configureLogin(const std::string &req, const PeerInfo &peer,
+                                  const std::string &user, bool pin) {
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytesNoCopy:const_cast<char *>(req.data()) length:req.size() freeWhenDone:NO];
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![obj isKindOfClass:NSDictionary.class]) return errJson("bad_request");
+        NSString *value = obj[@"secret"];
+        if (![value isKindOfClass:NSString.class] || !value.length || value.length > 17 ||
+            strlen(value.UTF8String) != [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+            return errJson("bad_request");
+        VaultEnvelope env;
+        if (!loadVault(env)) {
+            if (access(kVaultPath,F_OK)==0 || errno!=ENOENT) return errJson("vault_corrupt");
+            env = VaultEnvelope{};
+        }
+        if (!env.username.empty() && env.username != user) return errJson("wrong_user");
+        const bool hasFace = access(kFacePath,F_OK)==0;
+        if (!pin && hasFace) return errJson("remove_face_first");
+        std::string password, secret(value.UTF8String);
+        uint8_t salt[kSaltLen], iv[kIvLen];
+        bool authenticated = settingsSession.verify(peer,user,req,&password);
+        bool ok = authenticated && randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv) &&
+            replaceLoginSlot(env,pin,hasFace,user,getHardwareUuid(),password,secret,salt,iv);
+        secureZeroString(secret);
+        secureZeroString(password);
+        if (!authenticated) return errJson("session_expired");
+        if (!ok || settingsUser(peer)!=user || !saveVault(env)) return errJson("save_failed");
+        if (!pin) faceSession.clear();
+        auto state = loadLockout();
+        recordSuccessfulAuth(state,static_cast<int64_t>(std::time(nullptr)));
+        saveLockout(state);
+        return R"({"ok":true})";
+    }
+}
+
 std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     std::string cmd;
     if (!json_detail::findJsonString(req, "cmd", cmd)) {
         return errJson("bad_request", "missing cmd");
     }
 
+    const bool login=peer.isSecurityAgentHelper && peer.path==kHelper;
+    const bool setup = cmd=="setup_pin" || cmd=="setup_pattern";
+    if(cmd=="sudo_begin")return awaitSudo(peer,req);
+    const bool sudoAuth=cmd=="sudo_pin" || cmd=="sudo_pattern";
+    const bool sudoFace=cmd=="sudo_face_scan" || cmd=="sudo_face_confirm";
+    const bool sudoFaceToggle=cmd=="sudo_face_enable" || cmd=="sudo_face_disable";
+    const bool sudoUI=sudoFace || sudoAuth || cmd=="sudo_status" || cmd=="sudo_cancel";
+    const bool sudoToggle=sudoFaceToggle || cmd=="sudo_enable" || cmd=="sudo_disable";
+    const bool adminToggle=cmd=="admin_enable" || cmd=="admin_disable";
+    const bool adminAuth=cmd=="admin_pin" || cmd=="admin_pattern";
+    const bool adminUI=adminAuth || cmd=="admin_status" || cmd=="admin_scan" || cmd=="admin_cancel";
+    if(adminUI && !login)return errJson("unauthorized");
+    if(cmd=="admin_cancel" && login){
+        std::string cancelScope,cancelId;
+        if(json_detail::findJsonString(req,"scope",cancelScope) &&
+           json_detail::findJsonString(req,"session",cancelId) &&
+           activeAdminScan.matches(peer.pid,cancelId,cancelScope)){
+            ++faceCancel;
+        }
+    }
+    if(cmd=="settings_close"){
+        std::lock_guard<std::mutex> guard(gStateMutex);
+        if(settingsSession.matchesClose(peer,req))settingsSession.clear();
+        return R"({"ok":true})";
+    }
+    const bool management = cmd=="settings_open" || adminToggle || setup || sudoUI || sudoToggle || cmd=="settings_status" || cmd=="settings_cancel" ||
+                            cmd=="settings_enroll" || cmd=="settings_remove";
+    const std::string user = management ? settingsUser(peer) : std::string();
+    if (management && user.empty()) return errJson("unauthorized");
+    if (cmd=="settings_cancel") {
+        ++faceCancel;
+        return R"({"ok":true})";
+    }
+    if(cmd=="face_cancel"){
+        if(!login)return errJson("unauthorized");
+        ++faceCancel;
+        return "{\"ok\":true}";
+    }
+    const bool enroll=cmd=="settings_enroll";
+    const bool remove=cmd=="settings_remove";
+    if(cmd=="verify_face"){
+        if(!login)return errJson("unauthorized");
+        if(!faceVisible())return errJson("face_cancel");
+    }
+    if(login && (cmd=="verify_pattern"||cmd=="verify_pin"||cmd=="verify_native"||cmd=="touch_release"))++faceCancel;
+    const unsigned token=faceCancel.load();
     std::lock_guard<std::mutex> lock(gStateMutex);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
+    if(login && !adminUI && (cmd=="touch_acquire" || cmd=="verify_face" || cmd=="verify_pattern" ||
+                             cmd=="verify_pin" || cmd=="verify_native")) settingsSession.clear();
+    if(adminUI) {
+        std::string scope,id;
+        VaultEnvelope env;
+        struct stat st{};
+        auto state=loadLockout();
+        auto dec=evaluateLockout(state,now);
+        if(!json_detail::findJsonString(req,"scope",scope) ||
+           !json_detail::findJsonString(req,"session",id) || id.size()!=36 ||
+           !loadVault(env) || stat("/dev/console",&st) || !faceVisible(st.st_uid) ||
+           !dec.allowed || dec.forceNativePassword)return errJson("use_password");
+        NSString *right=[NSString stringWithUTF8String:scope.c_str()];
+        if(!right || (!elden_admin::category(right) && ![right isEqual:elden_admin::testRight()]) ||
+           !elden_admin::managed(right) || !elden_admin::account(st.st_uid,env.username))
+            return errJson("use_password");
+        if(cmd=="admin_status"){
+            if(adminSession.live() && adminSession.helper!=peer.pid &&
+                kill(adminSession.helper,0)==0)return errJson("busy");
+            adminSession={peer.pid,st.st_uid,id,scope,NSProcessInfo.processInfo.systemUptime+55};
+            return "{\"ok\":true,\"pinEnabled\":"+jsonBool(env.pinSlot.enabled)+
+                ",\"patternEnabled\":"+jsonBool(env.patternSlot.enabled)+
+                ",\"adminFace\":"+jsonBool(adminMisses<3 && faceGrant(env,nullptr,kAdminFace,kAdminPurpose))+"}";
+        }
+        if(!adminSession.owns(peer,id,scope))return errJson("expired");
+        if(cmd=="admin_cancel"){adminSession={};return R"({"ok":true})";}
+        if(cmd=="admin_scan"){
+            std::string reference,unused;
+            if(adminMisses>=3 || !faceGrant(env,&reference,kAdminFace,kAdminPurpose)){
+                secureZeroString(reference);
+                return errJson("face_setup");
+            }
+            activeAdminScan.begin(peer.pid,id,scope);
+            int rc=faceWork(false,unused,token,st.st_uid,peer.socketFd,reference.data());
+            activeAdminScan.end(peer.pid,id,scope);
+            secureZeroString(reference);
+            if(rc==24 && ++adminMisses>=3)return errJson("face_manual");
+            if(rc)return errJson(faceError(rc));
+            return finishAdmin(peer,env,state,now,token);
+        }
+    }
+    if (management) {
+        if (settingsUser(peer)!=user) return errJson("unauthorized");
+        if (setup) return configureLogin(req,peer,user,cmd=="setup_pin");
+        VaultEnvelope current;
+        if (loadVault(current) && current.username!=user) return errJson("wrong_user");
+        if(cmd=="settings_open"){
+            std::string password,key;
+            if(!desktopPassword(req,user,&password) || settingsUser(peer)!=user){
+                secureZeroString(password);
+                return errJson("wrong_password");
+            }
+            bool ok=settingsSession.open(peer,user,password,key);
+            if(ok)renewFaceGrants(current,password);
+            secureZeroString(password);
+            if(!ok)return errJson("save_failed");
+            auto result="{\"ok\":true,\"settingsKey\":\""+key+"\"}";
+            secureZeroString(key);
+            return result;
+        }
+        if(adminToggle)return adminConfigure(cmd,req,peer,current,user);
+        if (cmd=="settings_status") {
+            auto result=buildStatusJson();
+            result.pop_back();
+            auto state=elden_sudo::state();
+            return result+adminState(current)+R"(,"sudoFaceEnabled":)"+jsonBool(faceGrant(current))+
+                    ",\"sudoEnabled\":"+jsonBool(state==elden_sudo::State::enabled)+
+                    ",\"sudoAvailable\":"+jsonBool(elden_sudo::available())+
+                    ",\"sudoConflict\":"+jsonBool(state==elden_sudo::State::foreign)+"}";
+        }
+        if (sudoToggle) {
+            const bool enable=cmd=="sudo_enable";
+            std::string verified;
+            if (!settingsSession.verify(peer,user,req,cmd=="sudo_face_enable" ? &verified : nullptr) || settingsUser(peer)!=user) {
+                secureZeroString(verified);
+                return errJson("session_expired");
+            }
+            if(sudoFaceToggle) {
+                if(cmd=="sudo_face_disable") {
+                    pendingSudo.matchedUntil=0;
+                    if(!revokeFaceGrant())return errJson("save_failed");
+                } else {
+                    bool ok=elden_sudo::state()==elden_sudo::State::enabled && enableFaceGrant(current,verified);
+                    secureZeroString(verified);
+                    if(!ok)return errJson("face_setup");
+                    sudoMisses=0;
+                }
+                return R"({"ok":true})";
+            }
+            if (enable && !(current.patternSlot.enabled || current.pinSlot.enabled)) return errJson("vault_missing");
+            if (!elden_sudo::configure(enable)) return errJson("sudo_config");
+            if (!enable) { pendingSudo={}; revokeFaceGrant(); }
+            return R"({"ok":true})";
+        }
+        if(sudoUI) {
+            if(!pendingSudo.owns(peer))return errJson("expired");
+            if(cmd=="sudo_cancel"){pendingSudo={};return R"({"ok":true})";}
+            if(sudoFace) {
+                auto state=loadLockout();
+                auto dec=evaluateLockout(state,now);
+                if(!dec.allowed || dec.forceNativePassword || !faceGrant(current) ||
+                   sudoMisses>=3)return errJson("face_manual");
+                if(cmd=="sudo_face_scan") {
+                    pendingSudo.matchedUntil=0;
+                    std::string unused;
+                    std::string reference;
+                    if(!faceGrant(current,&reference)){secureZeroString(reference);return errJson("face_setup");}
+                    int rc=faceWork(false,unused,token,peer.uid,peer.socketFd,reference.data());
+                    secureZeroString(reference);
+                    if(rc==24 && ++sudoMisses>=3) {
+                        return errJson("face_manual");
+                    }
+                    if(rc)return errJson(faceError(rc));
+                    if(!pendingSudo.owns(peer) || sudoMisses>=3)return errJson("expired");
+                    pendingSudo.matchedUntil=NSProcessInfo.processInfo.systemUptime+8;
+                    return R"({"ok":true})";
+                }
+                const double deadline=pendingSudo.matchedUntil;
+                pendingSudo.matchedUntil=0;
+                if(deadline<=NSProcessInfo.processInfo.systemUptime)return errJson("expired");
+                if(!pendingSudo.owns(peer) || !faceGrant(current) || sudoMisses>=3 ||
+                   deadline<=NSProcessInfo.processInfo.systemUptime)return errJson("expired");
+                sudoMisses=0;
+                recordSuccessfulAuth(state,now);
+                saveLockout(state);
+                bool sent=write(pendingSudo.fd,"Y",1)==1;
+                pendingSudo={};
+                return sent ? R"({"ok":true})" : errJson("expired");
+            }
+            if(sudoAuth) pendingSudo.matchedUntil=0;
+            if(cmd=="sudo_status") {
+                return "{\"ok\":true,\"terminal\":\""+pendingSudo.tty+"\",\"pinEnabled\":"+
+                    jsonBool(current.pinSlot.enabled)+R"(,"sudoFaceEnabled":)"+jsonBool(faceGrant(current))+
+                    R"(,"faceReady":)"+jsonBool(sudoMisses<3 && faceGrant(current))+",\"patternEnabled\":"+jsonBool(current.patternSlot.enabled)+"}";
+            }
+        }
+    }
     if (cmd == "status") return buildStatusJson();
     if (cmd == "get_display_state") return buildDisplayStateJson();
 
@@ -463,7 +1187,32 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return "{\"ok\":true,\"restoredMode\":" + std::to_string(restored) + "}";
     }
 
-    if (cmd == "verify_pin" || cmd == "verify_pattern") {
+    if(cmd=="verify_face"){
+        VaultEnvelope env;
+        auto lst=loadLockout();
+        auto dec=evaluateLockout(lst,now);
+        if(!dec.allowed || dec.forceNativePassword || !loadVault(env) || !faceSession.valid(env))return errJson("face_manual");
+        std::string unused;
+        int rc=faceWork(false,unused,token);
+        if(rc){
+            if(rc==24 && ++faceSession.misses>=3){faceSession.clear();return errJson("face_manual");}
+            return errJson(faceError(rc));
+        }
+        std::string pass;
+        if(!faceSession.unseal(env,pass) || !verifyMacOSPassword(env.username,pass) ||
+           token!=faceCancel.load() || !faceVisible()){
+            secureZeroString(pass);
+            faceSession.clear();
+            return errJson("face_manual");
+        }
+        faceSession.misses=0;
+        recordSuccessfulAuth(lst,now);
+        saveLockout(lst);
+        std::string reply="{\"ok\":true,\"username\":\""+json_detail::escape(env.username)+"\",\"password\":\""+json_detail::escape(pass)+"\"}";
+        secureZeroString(pass);
+        return reply;
+    }
+    if (cmd == "verify_pin" || cmd == "verify_pattern" || sudoAuth || adminAuth || enroll || remove) {
         std::string rawSecret;
         if (!json_detail::findJsonString(req, "secret", rawSecret)) return errJson("bad_request", "missing secret");
         LockoutState lst = loadLockout();
@@ -491,7 +1240,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         std::string canonical;
         const VaultSlot *slot = nullptr;
         const char *slotName = nullptr;
-        if (cmd == "verify_pin") {
+        if (cmd == "verify_pin" || cmd=="sudo_pin" || cmd=="admin_pin") {
             if (!normalizePin(rawSecret, canonical)) {
                 secureZeroString(rawSecret);
                 return errJson("invalid_pin_format");
@@ -512,8 +1261,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
         std::string plainPass;
         bool decOk = decryptSlot(*slot, canonical, env.username, hwUuid, env.version, slotName, plainPass);
-        secureZeroString(canonical);
         if (!decOk) {
+            secureZeroString(canonical);
             LockoutDecision after = recordFailedAttempt(lst, now);
             saveLockout(lst);
             std::string r = "{\"ok\":false,\"error\":\"wrong_secret\"";
@@ -524,13 +1273,55 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return r;
         }
         if (!verifyMacOSPassword(env.username, plainPass)) {
+            secureZeroString(canonical);
             secureZeroString(plainPass);
             return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true}";
         }
+        if(management && (env.username!=user || settingsUser(peer)!=user)){
+            secureZeroString(canonical);
+            secureZeroString(plainPass);
+            return errJson("unauthorized");
+        }
+        if(adminAuth){
+            secureZeroString(canonical);
+            secureZeroString(plainPass);
+            return finishAdmin(peer,env,lst,now,token);
+        }
+        if(sudoAuth) {
+            secureZeroString(canonical);
+            secureZeroString(plainPass);
+            if(!pendingSudo.owns(peer))return errJson("expired");
+            sudoMisses=0;
+            recordSuccessfulAuth(lst,now);
+            saveLockout(lst);
+            bool sent=write(pendingSudo.fd,"Y",1)==1;
+            pendingSudo={};
+            return sent ? R"({"ok":true})" : errJson("expired");
+        }
+        if((login || management) && slot==&env.patternSlot){
+            int rc=0;
+            if(remove) {
+                faceSession.clear();
+                if(!disableAdminFace() || !revokeFaceGrant() || (unlink(kFacePath)!=0 && errno!=ENOENT))rc=20;
+            } else {
+                if(enroll)rc=addFace(env,plainPass,token,peer.uid,peer.socketFd);
+                if(rc==0 && access(kFacePath,R_OK)==0 && !faceSession.arm(env,canonical,plainPass) && enroll)rc=20;
+            }
+            if(rc){
+                secureZeroString(canonical);
+                secureZeroString(plainPass);
+                return errJson(faceError(rc));
+            }
+        }
+        secureZeroString(canonical);
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
 
         std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(env.username) + "\"";
+        if (management) {
+            secureZeroString(plainPass);
+            return R"({"ok":true})";
+        }
         // Strictly release decrypted password ONLY to verified SecurityAgentHelper
         if (peer.isSecurityAgentHelper) {
             resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";

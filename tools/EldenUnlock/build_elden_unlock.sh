@@ -51,6 +51,15 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     "$SCRIPT_DIR/tests/test_elden_unlock_core.cpp" \
     -o "$OUT_DIR/test_elden_unlock_core"
   "$OUT_DIR/test_elden_unlock_core"
+  clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$SCRIPT_DIR" "$SCRIPT_DIR/tests/test_admin_policy.mm" -lpam \
+    -framework Foundation -framework Security -framework OpenDirectory -framework IOKit \
+    -o "$OUT_DIR/test_admin_policy"
+  "$OUT_DIR/test_admin_policy"
+  swiftc -parse-as-library -target arm64-apple-macos26.0 -sdk "$SDK" "${PLUGIN_ARGS[@]}" \
+    "$SCRIPT_DIR/Settings/SettingsSession.swift" "$SCRIPT_DIR/tests/test_settings_session.swift" \
+    -o "$OUT_DIR/test_settings_session"
+  "$OUT_DIR/test_settings_session"
 fi
 
 rm -rf "$BUNDLE"
@@ -68,7 +77,7 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -I"$SCRIPT_DIR" \
   "$SCRIPT_DIR/elden-unlockd.mm" \
-  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit -framework SystemConfiguration \
+  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit -framework SystemConfiguration -lpam \
   -o "$OUT_DIR/elden-unlockd"
 
 echo "==> [2/5] Compiling EldenUnlockPlugin (ObjC++ mechanism + Liquid Glass SwiftUI)..."
@@ -81,7 +90,7 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
 swiftc -parse-as-library -whole-module-optimization -target arm64-apple-macos26.0 -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -module-name EldenUnlockPlugin \
   -emit-object \
-  "$SCRIPT_DIR/Plugin/EldenPatternGridView.swift" \
+  "$SCRIPT_DIR/../EldenLockBackdrop.swift" "$SCRIPT_DIR/Plugin/EldenFaceIndicator.swift" "$SCRIPT_DIR/Plugin/EldenPatternGridView.swift" \
   "$SCRIPT_DIR/Plugin/EldenPinPadView.swift" \
   -o "$OUT_DIR/EldenUnlockSwiftUI.o"
 
@@ -140,12 +149,19 @@ codesign --force --sign "$SIGN_ID" "$OUT_DIR/elden-unlockd"
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/elden-unlock-preview"
 codesign --force --sign "$SIGN_ID" "$BUNDLE"
 
-echo "PASS: Built EldenUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')), elden-unlockd, elden-unlock-ctl, elden-unlock-preview"
+clang -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" -Wall -Wextra -Werror -O2 -bundle \
+  "$SCRIPT_DIR/Authorization/pam_elden.c" -lpam -o "$OUT_DIR/pam_elden.so"
+codesign --force --sign "$SIGN_ID" "$OUT_DIR/pam_elden.so"
+
+bash "$SCRIPT_DIR/Authorization/build.sh" "$OUT_DIR"
+bash "$SCRIPT_DIR/Settings/build.sh" "$OUT_DIR"
+
+echo "PASS: Built EldenUnlock.app, EldenUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')), elden-unlockd, elden-unlock-ctl, elden-unlock-preview"
 
 if [ -n "$DEPLOY_TARGET" ]; then
   echo "==> [5/5] Deploying EldenUnlock safely to $DEPLOY_TARGET (AuthorizationDB remains stock until user enables)..."
   COPYFILE_DISABLE=1 tar -cf - -C "$OUT_DIR" \
-    EldenUnlockPlugin.bundle elden-unlockd elden-unlock-ctl elden-unlock-preview \
+    EldenUnlock.app EldenUnlockPlugin.bundle EldenAdmin.bundle pam_elden.so elden-unlockd elden-unlock-ctl elden-unlock-preview \
     -C "$SCRIPT_DIR" org.elden.unlockd.plist restore_authdb.sh | \
   ssh "$DEPLOY_TARGET" '
     set -euo pipefail
@@ -158,6 +174,14 @@ if [ -n "$DEPLOY_TARGET" ]; then
       chmod 0700 \"/Library/Application Support/org.elden.EldenUnlock\"
       chown root:wheel \"/Library/Application Support/org.elden.EldenUnlock\"
 
+      install -d -m 0755 -o root -g wheel /Library/Security/EldenUnlock
+      install -m 0755 -o root -g wheel /tmp/elden_unlock_stage/pam_elden.so /Library/Security/EldenUnlock/pam_elden.so
+      rsync -a --delete /tmp/elden_unlock_stage/EldenAdmin.bundle/ /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle/
+      chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
+      chmod -R u+rwX,go+rX,go-w /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
+      rsync -a --delete /tmp/elden_unlock_stage/EldenUnlock.app/ /Applications/EldenUnlock.app/
+      chown -R root:wheel /Applications/EldenUnlock.app
+      chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
       rm -rf /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       cp -R /tmp/elden_unlock_stage/EldenUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
       chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle

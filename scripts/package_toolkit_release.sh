@@ -52,7 +52,11 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   rm -rf \
     "$STAGE/tools/EldenUnlock/"*.o \
     "$STAGE/tools/EldenUnlock/test_elden_unlock_core" \
-    "$STAGE/tools/EldenUnlock/test_elden_unlock_core.dSYM"
+    "$STAGE/tools/EldenUnlock/test_elden_unlock_core.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_admin_policy" \
+    "$STAGE/tools/EldenUnlock/test_admin_policy.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_settings_session" \
+    "$STAGE/tools/EldenUnlock/test_settings_session.dSYM"
 fi
 
 echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnostics, board & subsystem patches..."

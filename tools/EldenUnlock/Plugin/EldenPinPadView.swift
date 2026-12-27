@@ -33,6 +33,9 @@ struct EldenUnlockStatusModel {
     var username: String = "erhai"
     var pinEnabled: Bool = true
     var pinLength: Int = 4
+    var faceAvailable = false
+    var faceEnrolled = false
+    var faceReady = false
     var patternEnabled: Bool = false
     var defaultMode: String = "pin"
     var handedness: String = "center"
@@ -54,6 +57,9 @@ struct EldenUnlockStatusModel {
         if let u = dict["username"] as? String, !u.isEmpty { m.username = u }
         if let v = dict["pinEnabled"] as? Bool { m.pinEnabled = v }
         if let v = dict["pinLength"] as? Int, v >= 4 && v <= 8 { m.pinLength = v }
+        m.faceAvailable = dict["faceAvailable"] as? Bool ?? false
+        m.faceEnrolled = dict["faceEnrolled"] as? Bool ?? false
+        m.faceReady = dict["faceReady"] as? Bool ?? false
         if let v = dict["patternEnabled"] as? Bool { m.patternEnabled = v }
         if let v = dict["defaultMode"] as? String { m.defaultMode = v }
         if let v = dict["handedness"] as? String { m.handedness = v }
@@ -65,28 +71,6 @@ struct EldenUnlockStatusModel {
         if let v = dict["vaultCorrupt"] as? Bool { m.vaultCorrupt = v }
         return m
     }
-}
-
-private func loadLockscreenBackdrop() -> NSImage? {
-    let candidates = [
-        "/System/Library/Desktop Pictures/.wallpapers/Sonoma Horizon/Sonoma Horizon.heic",
-        "/System/Library/Desktop Pictures/Sonoma.heic",
-        "/System/Library/Desktop Pictures/Mac Blue.heic",
-        "/System/Library/Desktop Pictures/Radial Sky Blue.heic",
-    ]
-    for path in candidates {
-        let url = URL(fileURLWithPath: path)
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { continue }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1904,
-        ]
-        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        }
-    }
-    return nil
 }
 
 struct EldenShakeEffect: GeometryEffect {
@@ -248,7 +232,13 @@ struct EldenUnlockRootView: View {
     let onUpdatePrefs: (String, String, Bool) -> Void
     let onFetchStatus: (@escaping (String) -> Void) -> Void
 
-    @State private var backdrop: NSImage? = loadLockscreenBackdrop()
+    @State private var leaving = false
+
+    private func handleTransition(_ event: String?) -> Bool {
+        guard event == "unlock_fade" else { return false }
+        withAnimation(.easeInOut(duration: 0.18)) { leaving = true }
+        return true
+    }
     @State private var now: Date = Date()
     @State private var status: EldenUnlockStatusModel
     @State private var mode: EldenUnlockMode
@@ -295,7 +285,7 @@ struct EldenUnlockRootView: View {
             } else if initialStatus.forceNativePassword {
                 initBanner = "错误次数过多，请使用系统密码登录以重置"
             }
-        } else if initialStatus.defaultMode == "pattern" && initialStatus.patternEnabled {
+        } else if (initialStatus.faceReady || initialStatus.defaultMode == "pattern") && initialStatus.patternEnabled {
             initMode = .pattern
         } else if initialStatus.pinEnabled {
             initMode = .pin
@@ -353,6 +343,7 @@ struct EldenUnlockRootView: View {
     private func submitPin(_ pin: String) {
         isVerifying = true
         onVerifyPin(pin) { ok, errCode, failCnt, cdRem, triesLeft, forceNat in
+            if handleTransition(errCode) { return }
             isVerifying = false
             if ok { isUnlocked = true; bannerMessage = ""; return }
             enteredPin = ""
@@ -361,14 +352,129 @@ struct EldenUnlockRootView: View {
         }
     }
 
+    @State private var faceResultAt: Date?
+    @State private var faceMatched = false
+    @State private var faceScanning = false
+    @State private var faceInfo = ""
+    @State private var faceTried = false
+    @State private var faceEpoch = 0
+
+    private func cancelFace() {
+        faceResultAt = nil
+        faceMatched = false
+        faceTried = true
+        if faceScanning {
+            leaving = false
+            faceEpoch += 1
+            faceScanning = false
+            faceInfo = ""
+            onVerifyPattern("face:cancel") { _,_,_,_,_,_ in }
+        }
+    }
+
+    private func faceFailure(_ code:String?) {
+        switch code {
+        case "face_camera": faceInfo = "前摄不可用，请使用图案"
+        case "face_missing", "face_move": faceInfo = ""
+        case "face_multiple": faceInfo = "请保持画面中只有一人"
+        case "face_different": faceInfo = "人脸不匹配，可改用图案"
+        case "face_manual": faceInfo = "请先画一次图案"; status.faceReady = false
+        case "face_cancel": faceInfo = ""; faceTried = false
+        default: faceInfo = "人脸服务暂不可用，仍可使用图案"
+        }
+    }
+
+    private func tryFace() {
+        guard status.faceReady, !faceScanning, !isVerifying, !isUnlocked, cooldownSec == 0,
+              !forceNative, mode == .pattern else { return }
+        faceTried = true
+        faceScanning = true
+        faceInfo = ""
+        faceResultAt = nil
+        faceMatched = false
+        faceEpoch += 1
+        let current = faceEpoch
+        onVerifyPattern("face:match") { ok,err,_,_,_,_ in
+            guard current == faceEpoch else { return }
+            if handleTransition(err) { return }
+            if err == "face_matched" {
+                faceMatched = true
+                faceResultAt = Date()
+                return
+            }
+            faceScanning = false
+            if ok {
+                isUnlocked = true
+                faceInfo = ""
+                return
+            }
+            faceMatched = false
+            faceResultAt = nil
+            leaving = false
+            faceFailure(err)
+            guard err != "face_cancel" else { return }
+            faceResultAt = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.82) {
+                if current == faceEpoch && !faceMatched { faceResultAt = nil }
+            }
+        }
+    }
+
+    @State private var watchingFace = false
+    @State private var facePollPending = false
+
+    // Quick second power presses may restore the panel without a workspace wake.
+    private func checkDisplay() {
+        guard watchingFace, status.faceReady, !facePollPending, !faceScanning, !isVerifying, !isUnlocked else {return}
+        facePollPending = true
+        onFetchStatus { json in
+            facePollPending = false
+            guard watchingFace, !faceScanning, !isVerifying, !isUnlocked,
+                  let data = json.data(using:.utf8),
+                  let values = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+                  let lit = values["faceVisible"] as? Bool else {return}
+            if values["faceReady"] as? Bool == false {
+                status.faceReady = false
+                faceInfo = "请先画一次图案以启用人脸解锁"
+                return
+            }
+            if !lit { faceTried = false }
+            if lit && !faceTried { tryFace() }
+        }
+    }
+
+    private func wakeForFace() {
+        guard status.faceReady else {return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.65) {
+            checkDisplay()
+        }
+    }
+
+    @ViewBuilder
+    private var faceControls: some View {
+        if status.faceAvailable && mode == .pattern && !forceNative && !isUnlocked {
+            HStack(spacing:10) {
+                if faceScanning {
+                    pillButton(symbol:"xmark",title:"停止识别") { cancelFace() }
+                } else if status.faceReady {
+                    pillButton(symbol:"faceid",title:"人脸解锁") { tryFace() }
+                }
+            }.disabled(isVerifying || cooldownSec>0)
+        }
+    }
+
     private func submitPattern(_ nodes: [Int]) {
         guard !isVerifying, !isUnlocked, cooldownSec <= 0, !forceNative else { return }
         if nodes.count < 4 { triggerErrorShake("至少连接 4 个点"); return }
         let patStr = nodes.map(String.init).joined(separator: "-")
         isVerifying = true
+        cancelFace()
         onVerifyPattern(patStr) { ok, errCode, failCnt, cdRem, triesLeft, forceNat in
+            if handleTransition(errCode) { return }
             isVerifying = false
             if ok { isUnlocked = true; bannerMessage = ""; return }
+            faceInfo = ""
+            if errCode?.hasPrefix("face_") == true { faceFailure(errCode); return }
             handleAuthFailure(errCode: errCode, failCnt: Int(failCnt), cdRem: Int(cdRem),
                               triesLeft: Int(triesLeft), forceNat: forceNat)
         }
@@ -378,7 +484,8 @@ struct EldenUnlockRootView: View {
         guard !isVerifying, !nativePassword.isEmpty else { return }
         isVerifying = true
         let pw = nativePassword
-        onVerifyNative(status.username, pw) { ok, _, _, _, _, _ in
+        onVerifyNative(status.username, pw) { ok, errCode, _, _, _, _ in
+            if handleTransition(errCode) { return }
             isVerifying = false
             if ok {
                 isUnlocked = true
@@ -424,6 +531,15 @@ struct EldenUnlockRootView: View {
         }
     }
 
+    private func indicatorSide(_ size: CGSize) -> CGFloat {
+        let landscape = size.width > size.height
+        return min(104, max(54, min(size.width, size.height) * (landscape ? 0.12 : 0.085)))
+    }
+
+    private func indicatorInset(_ size: CGSize) -> CGFloat {
+        min(32, max(14, size.height * 0.032))
+    }
+
     var body: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
@@ -431,33 +547,41 @@ struct EldenUnlockRootView: View {
             let keyGap: CGFloat = isLandscape ? 16 : 20
 
             ZStack {
-                if let img = backdrop {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                        .blur(radius: 14)
-                        .overlay(Color.black.opacity(0.34))
-                } else {
-                    LinearGradient(
-                        colors: [Color(red: 0.06, green: 0.09, blue: 0.16), Color(red: 0.02, green: 0.03, blue: 0.07)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
+                EldenLockBackdrop()
+                Group {
+                    if isLandscape {
+                        landscapeLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    } else {
+                        portraitLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    }
                 }
-
-                if isLandscape {
-                    landscapeLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
-                } else {
-                    portraitLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
-                }
+                .opacity(leaving ? 0 : 1)
+                .allowsHitTesting(!leaving)
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .overlay(alignment: .top) {
+                if mode == .pattern && !forceNative &&
+                    (faceScanning || faceResultAt != nil) {
+                    EldenFaceIndicator(side: indicatorSide(geo.size), inset: indicatorInset(geo.size),
+                                       resultAt: faceResultAt, matched: faceMatched)
+                        .padding(.top, indicatorInset(geo.size))
+                        .opacity(leaving ? 0 : 1)
+                        .allowsHitTesting(false)
+                }
+            }
         }
         .ignoresSafeArea()
+        .onAppear {
+            if status.faceEnrolled && !status.faceReady { faceInfo = "请先画一次图案以启用人脸解锁" }
+            watchingFace = true
+            wakeForFace()
+        }
+        .onDisappear { watchingFace = false; cancelFace() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in cancelFace(); faceTried = false; faceInfo = "" }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidWakeNotification)) { _ in wakeForFace() }
         .onReceive(clockTimer) { t in
             now = t
+            checkDisplay()
             if cooldownSec > 0 {
                 cooldownSec -= 1
                 bannerMessage = cooldownSec > 0 ? "已锁定，请 \(cooldownSec) 秒后重试" : ""
@@ -469,7 +593,10 @@ struct EldenUnlockRootView: View {
     private func portraitLayout(geo: GeometryProxy, btnDia: CGFloat, keyGap: CGFloat) -> some View {
         VStack(spacing: 0) {
             clockHeader(compact: false)
-                .padding(.top, max(44, geo.size.height * 0.055))
+                // A stable inset keeps the date clear and the grid stationary during a drag.
+                .padding(.top, status.faceAvailable && status.patternEnabled
+                    ? indicatorInset(geo.size) + indicatorSide(geo.size) + 12
+                    : max(44, geo.size.height * 0.055))
             Spacer(minLength: 14)
             HStack(spacing: 0) {
                 if handedness == .right || handedness == .center { Spacer(minLength: 0) }
@@ -478,7 +605,7 @@ struct EldenUnlockRootView: View {
             }
             .padding(.horizontal, handedness == .center ? 24 : 30)
             Spacer(minLength: 18)
-            bottomActionBar
+            bottomActionBar.disabled(isVerifying)
                 .padding(.bottom, max(28, geo.size.height * 0.035))
         }
     }
@@ -503,7 +630,7 @@ struct EldenUnlockRootView: View {
             }
             .padding(.horizontal, 32)
             Spacer(minLength: 12)
-            bottomActionBar.padding(.bottom, 22)
+            bottomActionBar.disabled(isVerifying).padding(.bottom, 22)
         }
     }
 
@@ -660,7 +787,9 @@ struct EldenUnlockRootView: View {
         let gridSz = isLandscape ? min(physicalGrid, geo.size.height - 230.0) : min(physicalGrid, geo.size.width - 76.0)
 
         VStack(spacing: 14) {
-            Text(hidePattern ? "绘制手势（隐私模式）" : "绘制手势解锁")
+            Text(faceScanning ? "" : faceInfo.isEmpty ? (hidePattern ? "绘制手势（隐私模式）" : "绘制手势解锁") : faceInfo)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth:gridSz+30, minHeight: 21)
                 .font(.system(size: 16, weight: .medium, design: .rounded))
                 .foregroundStyle(.white.opacity(0.88))
 
@@ -668,10 +797,12 @@ struct EldenUnlockRootView: View {
                 gridSize: gridSz,
                 hideTrail: hidePattern,
                 isDisabled: isVerifying || cooldownSec > 0 || forceNative,
-                isError: isErrorState
+                isError: isErrorState,
+                onBegin: { cancelFace() }
             ) { nodes in submitPattern(nodes) }
             .padding(14)
             .glassEffect(.clear.tint(.black.opacity(0.18)), in: RoundedRectangle(cornerRadius: 32, style: .continuous))
+            faceControls
         }
     }
 
@@ -719,6 +850,7 @@ struct EldenUnlockRootView: View {
                     }
                 } else if mode == .pattern && status.pinEnabled {
                     pillButton(symbol: "circle.grid.3x3.fill", title: "PIN 解锁") {
+                        cancelFace(); faceInfo = ""
                         mode = .pin
                     }
                 }
@@ -757,6 +889,7 @@ struct EldenUnlockRootView: View {
             } else {
                 pillButton(symbol: "keyboard", title: "使用系统密码") {
                     enteredPin = ""
+                    cancelFace(); faceInfo = ""
                     mode = .nativePassword
                 }
             }
