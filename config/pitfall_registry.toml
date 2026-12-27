@@ -1147,3 +1147,16 @@ guards = [
   "test_verify_release.py::test_issue17_custom_gpt_metadata_and_stage2b_sparse_header_pair",
   "test_multiboot_toolkit.py::test_full_cli_stage_and_doctor_with_negative_counterexamples",
 ]
+
+[[pitfalls]]
+id = 87
+workspace_ids = []
+severity = "P1"
+subsystem = "hidpi_250_ubwc_12kb_shortfall_and_ws_hz_sync"
+summary = "Two live-measured display frame-pacing regressions on TB322FC: (1) 250% portrait HiDPI (1524x2432, 1216x762 logical) has height 2432 % 64 == 0, so macOS Apple AGX '&BGA' allocates 15,007,744 B (6144x2432 + 64 KiB metadata), falling 12,288 B short of SM8750 UBWC 5.0's SurfacePixels.h requirement (77,824 B flags + 14,942,208 B tiles = 15,020,032 B) and silently falling back to plain rows (0% sm8750-dpu-compressed-flips, 112.8 fps / 2.20% long frames vs 118.8 fps / 0.42% on native 1904x3040 with +56% more pixels); (2) EldenStatus/elden-refreshd switched machdep.sm8750_dpu_mode without syncing WindowServer CGDisplayMode Hz, leaving CVDisplayLink at 144/165 Hz over a 120 Hz panel. Fix: nudge any UBWC-overflowing HiDPI backing height to align(h, 64) + 2 (1524x2432 -> 1524x2434 / 1217x762, +272 KiB UBWC headroom) in both desktop.py and elden-assemble-macos.py; sync internal-panel CGDisplayMode Hz in EldenStatus (DisplayRefreshSync); elevate EldenPad HID forwarding QoS; add clean-room narrow-key crash-quarantined elden-shader-warmup."
+enforcement = "automated_guard"
+guards = [
+  "patch_invariants.py::check_hidpi_ubwc_override_patch",
+  "run_upstream_host_tests.sh::suite:dpu_flip_host",
+  "test_verify_release.py::test_pitfall87_ubwc_hidpi_refresh_sync_and_warmup_guard",
+]

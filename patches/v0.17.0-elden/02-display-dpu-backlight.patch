@@ -2695,10 +2695,18 @@ index 68167232..a6cd8da8 100644
  
  struct Sm8750DpuCursorRequest {
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
-index 627ddaa3..ff12c6bd 100644
+index 627ddaa..46fc2ca 100644
 --- a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
-@@ -1226,15 +1226,16 @@ static void testCompressedOddCursor()
+@@ -15,6 +15,7 @@
+ // the rate-limited summary.
+ //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dpu_flip_host.cpp -o /tmp/dpu_flip_host && /tmp/dpu_flip_host
+ #include "flip_rig.h"
++#include "SurfacePixels.h"
+ 
+ static int failures;
+ #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+@@ -1226,15 +1227,16 @@ static void testCompressedOddCursor()
  
  static void testCursorPlane()
  {
@@ -2718,6 +2726,73 @@ index 627ddaa3..ff12c6bd 100644
    }
  
    // 4-LM Erhai topology: DMA4 on LM0+LM1 (left 0..1695), DMA5 on LM2+LM3 (right 1696..3391), stage 6.
+@@ -1425,6 +1427,58 @@ static void testCursorOnlyMoves()
+   CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0);
+ }
+ 
++// Pitfall #87: TB322FC 250% portrait HiDPI (1524x2432, h % 64 == 0) gets 15,007,744 B from macOS AGX,
++// falling 12 KiB short of UBWC 5.0's 15,020,032 B and silently dropping to plain rows. Nudging height to
++// 1524x2434 (+2 px, 1217x762 HiDPI) enters the next 64-row AGX band (15,400,960 B) and restores UBWC + QSEED4.
++static void testScaledUbwc250()
++{
++  const SurfacePixels plain2432 = surfacePixels({0, 1524, 2432, 6144, 4, 1, SurfaceCompressionAgx, 1, 15007744});
++  CHECK(plain2432.flagsBytesPerRow == 0 && plain2432.flagsBytes == 0);
++
++  const SurfacePixels ubwc2434 = surfacePixels({0, 1524, 2434, 6144, 4, 1, SurfaceCompressionAgx, 1, 15400960});
++  CHECK(ubwc2434.flagsBytesPerRow == 128 && ubwc2434.flagsBytes == 81920 &&
++        ubwc2434.bytesPerRow == 6144 && ubwc2434.offset == 81920);
++
++  // Verify QSEED4 axis math for TB322FC's exact 2-LM source-split (1524x2434 -> 1904x3040 across 2x952).
++  scale::Axis axL{}, axR{}, axV{};
++  CHECK(scale::axis(1524, 1904, 0, 952, scale::kHalfSupportH, axL) &&
++        scale::axis(1524, 1904, 952, 952, scale::kHalfSupportH, axR) &&
++        scale::axis(2434, 3040, 0, 3040, scale::kHalfSupportV, axV) &&
++        axL.first == 0 && axL.count + axR.count == 1524 && axV.count == 2434);
++
++  Rig r2(0);   // 2-LM VIG0+VIG1 source-split topology with QSEED4 present on both VIG pipes
++  r2.dpu.regs[kMdp + kPipes[0].base + 0xa00] = scale::kQseed4Version;
++  r2.dpu.regs[kMdp + kPipes[1].base + 0xa00] = scale::kQseed4Version;
++  r2.hw.attachIrq();
++  CHECK(r2.ready() && r2.f.scaleReady && r2.f.ubwcReady);
++  FakeSurface surf(0x900000000ull, 15400960);
++  Sm8750DpuFlipRequest q{};
++  q.size = sizeof q;
++  q.version = kSm8750DpuFlipVersion;
++  q.surface = &surf;
++  q.memory = &surf.md;
++  q.offset = ubwc2434.offset - ubwc2434.flagsBytes;
++  q.rowBytes = ubwc2434.bytesPerRow;
++  q.flagsBytes = ubwc2434.flagsBytes;
++  q.flagsRowBytes = ubwc2434.flagsBytesPerRow;
++  q.width = 1524;
++  q.height = 2434;
++  q.sourceWidth = 1524;
++  q.sourceHeight = 2434;
++  q.format = kFourccBgra;
++  q.planes = 1;
++  CHECK(checkSurface(q).result == kSm8750DpuFlipShown);
++  CHECK(r2.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r2.f.st.compressedFlips == 1);
++  for (unsigned i = 0; i < r2.f.path.count; ++i) {
++    const uint64_t b = kMdp + kPipes[r2.f.path.pipe[i].pipe].base;
++    const uint32_t op = r2.dpu.rd(b + kOpMode);
++    CHECK((op & ubwc::kOpModeDecompress) != 0 && (op & scale::kPixelExtension) != 0);
++    CHECK(r2.dpu.rd(b + kYStride0) == 6144 && r2.dpu.rd(b + kYStride1) == 128);
++  }
++  r2.letGo();
++  CHECK(r2.dpu.refusedStores == 0 && r2.hw.liveCookies == 0 && surf.refs == 0);
++}
++
+ int main(int argc, char **argv)
+ {
+   if (argc > 1) {   // dpu_flip_host N: step N against the model, its log lines as the kernel prints them (docs/drivers/dpu.md §8)
+@@ -1468,6 +1522,7 @@ int main(int argc, char **argv)
+   testVblankOffDelay();
+   testCursorPlane();
+   testCursorOnlyMoves();
++  testScaledUbwc250();
+   if (failures) {
+     std::printf("%d failures\n", failures);
+     return 1;
 diff --git a/drivers/soc/display/dpu/board-header.py b/drivers/soc/display/dpu/board-header.py
 index 166fd47d..5dc18b6e 100644
 --- a/drivers/soc/display/dpu/board-header.py

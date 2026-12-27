@@ -168,8 +168,11 @@ struct EldenSnapshot {
     var skinTempC: Double = 0
     var brightnessNits: Double = 0
 
-    // Refresh Rate
+    // Refresh Rate & Display Pipeline Telemetry
     var refreshHz: Int = 165
+    var wsRefreshHz: Int = 0
+    var dpuFlips: Int64 = 0
+    var dpuCompressedFlips: Int64 = 0
     var refreshReason: String = ""
     var powerProfile = ""
     var powerNote = ""
@@ -418,12 +421,98 @@ struct EldenSnapshot {
             }
         }
 
-        if let hzNum = IOKitReader.property(ofClass: "Sm8750Dpu", key: "sm8750-dpu-mode-hz") as? NSNumber,
-           hzNum.int64Value > 0 {
-            s.refreshHz = Int(hzNum.int64Value)
+        if let dpu = IOKitReader.properties(ofClass: "Sm8750Dpu") {
+            if let hzVal = IOKitReader.int64(dpu, "sm8750-dpu-mode-hz"), hzVal > 0 {
+                s.refreshHz = Int(hzVal)
+            }
+            s.dpuFlips = max(0, IOKitReader.int64(dpu, "sm8750-dpu-flips") ?? 0)
+            s.dpuCompressedFlips = max(0, IOKitReader.int64(dpu, "sm8750-dpu-compressed-flips") ?? 0)
         }
+        s.wsRefreshHz = DisplayRefreshSync.currentInternalPanelHz() ?? 0
         readRefreshStateCached(into: &s)
         return s
+    }
+}
+
+// MARK: - WindowServer Refresh-Rate Sync (Internal TB322FC Panel Only, Pitfall #83/#87)
+
+enum DisplayRefreshSync {
+    private static let kEldenVendor: UInt32 = 0x0610
+    private static let kEldenModel: UInt32 = 0x8750
+
+    /// Pure decision helper: returns the WindowServer CGDisplayMode Hz to switch to, or nil if no change is needed.
+    /// - Fixed mode ("60".."165"): sync whenever WindowServer Hz differs from target.
+    /// - Auto mode: sync to dailyHz (90/120) only when WindowServer is at a non-integer-mismatch rate
+    ///   (e.g. 144/165 Hz vs 120 Hz, which causes beat-frequency judder). Never fires on 120 <-> 60 idle drops.
+    static func targetWsHz(configMode: String, dailyHz: Int, currentWsHz: Int) -> Int? {
+        guard currentWsHz > 0 else { return nil }
+        switch configMode {
+        case "60", "90", "120", "144", "165":
+            guard let fixed = Int(configMode), currentWsHz != fixed else { return nil }
+            return fixed
+        default: // "auto"
+            let ceiling = (dailyHz == 90) ? 90 : 120
+            if currentWsHz == ceiling { return nil }
+            // Avoid non-integer beat frequencies (e.g. 144/165 Hz WindowServer vs 120 Hz DPU).
+            if currentWsHz > ceiling || (ceiling % currentWsHz != 0) {
+                return ceiling
+            }
+            return nil
+        }
+    }
+
+    static func internalPanelDisplayID() -> CGDirectDisplayID? {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
+        var list = Array(repeating: CGDirectDisplayID(0), count: Int(count))
+        guard CGGetActiveDisplayList(count, &list, &count) == .success else { return nil }
+        let active = list.prefix(Int(count))
+        if let builtin = active.first(where: { CGDisplayIsBuiltin($0) != 0 }) {
+            return builtin
+        }
+        if let matched = active.first(where: { CGDisplayVendorNumber($0) == kEldenVendor && CGDisplayModelNumber($0) == kEldenModel }) {
+            return matched
+        }
+        return active.count == 1 ? active.first : nil
+    }
+
+    static func currentInternalPanelHz() -> Int? {
+        guard let id = internalPanelDisplayID(),
+              let mode = CGDisplayCopyDisplayMode(id) else { return nil }
+        let hz = Int(llround(mode.refreshRate))
+        return hz > 0 ? hz : nil
+    }
+
+    @discardableResult
+    static func syncInternalPanel(toHz targetHz: Int) -> Bool {
+        guard targetHz > 0,
+              let id = internalPanelDisplayID(),
+              let current = CGDisplayCopyDisplayMode(id) else { return false }
+        if Int(llround(current.refreshRate)) == targetHz { return true }
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode] else { return false }
+        let w = current.width, h = current.height, pw = current.pixelWidth, ph = current.pixelHeight
+        guard let desired = modes.first(where: {
+            $0.width == w && $0.height == h &&
+            $0.pixelWidth == pw && $0.pixelHeight == ph &&
+            Int(llround($0.refreshRate)) == targetHz
+        }) else { return false }
+        var cfg: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&cfg) == .success, let cfg else { return false }
+        guard CGConfigureDisplayWithDisplayMode(cfg, id, desired, nil) == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(cfg, .permanently) == .success
+    }
+
+    @discardableResult
+    static func syncIfNeeded(configMode: String, dailyHz: Int) -> Bool {
+        guard let cur = currentInternalPanelHz(),
+              let target = targetWsHz(configMode: configMode, dailyHz: dailyHz, currentWsHz: cur) else {
+            return false
+        }
+        return syncInternalPanel(toHz: target)
     }
 }
 
@@ -986,6 +1075,8 @@ final class StatusPopoverController: NSViewController {
         var dict = loadRefreshConfigDict()
         dict["mode"] = mode
         saveRefreshConfigDict(dict)
+        let daily = (dict["daily_hz"] as? Int) ?? 120
+        DisplayRefreshSync.syncIfNeeded(configMode: mode, dailyHz: daily)
         let hideAuto = (mode != "auto")
         autoSubRow.isHidden = hideAuto
         autoSmartRow.isHidden = hideAuto
@@ -997,11 +1088,14 @@ final class StatusPopoverController: NSViewController {
 
     @objc private func refreshAutoOptionChanged(_ sender: Any?) {
         var dict = loadRefreshConfigDict()
-        dict["daily_hz"] = (dailySeg.selectedSegment == 0) ? 90 : 120
+        let daily = (dailySeg.selectedSegment == 0) ? 90 : 120
+        dict["daily_hz"] = daily
         dict["idle_drop"] = (idleDrop.state == .on)
         dict["thermal_cap"] = (thermalCap.state == .on)
         dict["battery_smart"] = (batterySmart.state == .on)
         saveRefreshConfigDict(dict)
+        let mode = (dict["mode"] as? String) ?? "auto"
+        DisplayRefreshSync.syncIfNeeded(configMode: mode, dailyHz: daily)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
         }
@@ -1056,7 +1150,20 @@ final class StatusPopoverController: NSViewController {
         brightness.update(String(format: "%.0f nit", s.brightnessNits))
 
         refreshRate.stringValue = "\(s.refreshHz) Hz"
-        refreshRate.toolTip = s.refreshReason.isEmpty ? nil : s.refreshReason
+        var refreshParts: [String] = []
+        if !s.refreshReason.isEmpty { refreshParts.append(s.refreshReason) }
+        if s.wsRefreshHz > 0 {
+            if s.wsRefreshHz != s.refreshHz && (s.wsRefreshHz > s.refreshHz || s.wsRefreshHz % max(1, s.refreshHz) != 0) {
+                refreshParts.append("系统显示 \(s.wsRefreshHz) Hz / DPU \(s.refreshHz) Hz")
+            } else {
+                refreshParts.append("系统显示 \(s.wsRefreshHz) Hz")
+            }
+        }
+        if s.dpuFlips > 0 {
+            let pct = Int(round(Double(s.dpuCompressedFlips) * 100.0 / Double(s.dpuFlips)))
+            refreshParts.append("UBWC 5.0 压缩直出 \(pct)% (\(s.dpuCompressedFlips)/\(s.dpuFlips))")
+        }
+        refreshRate.toolTip = refreshParts.isEmpty ? nil : refreshParts.joined(separator: "\n")
         syncRefreshControlsFromDisk()
 
         profileNote.stringValue = s.powerProfile.isEmpty ? "等待功耗服务" :
@@ -2473,6 +2580,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             name: NSNotification.Name.NSProcessInfoPowerStateDidChange, object: nil
         )
         writeRefreshHint()
+        let refreshCfg = (try? Data(contentsOf: URL(fileURLWithPath: "/Users/Shared/elden-refresh.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let bootRefreshMode = (refreshCfg?["mode"] as? String) ?? "auto"
+        let bootDailyHz = (refreshCfg?["daily_hz"] as? Int) ?? 120
+        DisplayRefreshSync.syncIfNeeded(configMode: bootRefreshMode, dailyHz: bootDailyHz)
 
         refresh()
         rescheduleTimer()

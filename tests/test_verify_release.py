@@ -3105,6 +3105,59 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 errs_bad, _ = vr.check_qdl_xml(p_bad, self.cfg, custom_gpt=True)
                 self.assertTrue(any("overlaps earlier" in e for e in errs_bad), f"{name} should fail overlap: {errs_bad}")
 
+    def test_pitfall87_ubwc_hidpi_refresh_sync_and_warmup_guard(self) -> None:
+        """Pitfall #87: every TB322FC HiDPI scale must fit SM8750 UBWC 5.0 inside macOS AGX '&BGA',
+        desktop.py/dpu_flip_host.cpp must guard it, and EldenStatus must sync internal Hz."""
+        import struct
+        import tomllib
+
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")
+        self.assertEqual(vr.check_hidpi_ubwc_override_patch(patch_text), [])
+
+        bad_dp = patch_text.replace("_ubwc_safe_hidpi_backing", "_plain_hidpi_backing")
+        errs = vr.check_hidpi_ubwc_override_patch(bad_dp)
+        self.assertTrue(any("_ubwc_safe_hidpi_backing" in e for e in errs), errs)
+
+        asm_spec = importlib.util.spec_from_file_location(
+            "elden_assemble_macos_p87", REPO_ROOT / "scripts/elden-assemble-macos.py"
+        )
+        assert asm_spec and asm_spec.loader
+        asm = importlib.util.module_from_spec(asm_spec)
+        asm_spec.loader.exec_module(asm)
+
+        # Counterexample: raw 1524x2432 overflows Apple AGX minimum by 12,288 bytes.
+        self.assertEqual(asm.ubwc_required_bytes(1524, 2432) - asm.agx_min_alloc_bytes(1524, 2432), 12288)
+        self.assertEqual(asm.ubwc_safe_hidpi_backing(1524, 2432), (1524, 2434))
+
+        board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+        display = board_cfg["display"]
+        scales = display["hidpi"]["scales_percent"]
+        for orientation_name, (w, h) in (
+            ("portrait", display["panel"]["active"]),
+            ("landscape", display["hidpi"]["native_active"]),
+        ):
+            packed = asm.build_hidpi_scale_resolutions(w, h, scales)
+            self.assertEqual(len(packed), len(scales))
+            for pct, blob in zip(scales, packed):
+                bw, bh = struct.unpack(">II", blob)
+                self.assertEqual(bw % 2, 0, f"{orientation_name} {pct}% width {bw} must be even")
+                self.assertEqual(bh % 2, 0, f"{orientation_name} {pct}% height {bh} must be even")
+                self.assertLessEqual(
+                    asm.ubwc_required_bytes(bw, bh),
+                    asm.agx_min_alloc_bytes(bw, bh),
+                    f"{orientation_name} {pct}% ({bw}x{bh}) overflows macOS AGX '&BGA' UBWC 5.0 budget",
+                )
+
+        # Verify DisplayRefreshSync, EldenPad QoS, and EldenShaderWarmup presence.
+        status_src = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text()
+        self.assertIn("enum DisplayRefreshSync", status_src)
+        self.assertIn("sm8750-dpu-compressed-flips", status_src)
+        pad_src = (REPO_ROOT / "tools/EldenStatus/EldenPad.swift").read_text()
+        self.assertIn("QOS_CLASS_USER_INTERACTIVE", pad_src)
+        warmup_src = (REPO_ROOT / "tools/EldenStatus/EldenShaderWarmup.swift").read_text()
+        for tok in ("compiler.identity", "recoverCrashMarker", "QOS_CLASS_BACKGROUND", "setpriority(PRIO_PROCESS, 0, 10)"):
+            self.assertIn(tok, warmup_src)
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

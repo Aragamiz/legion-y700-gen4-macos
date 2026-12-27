@@ -239,6 +239,11 @@ install_tool() {
       run_cmd rsync -a --delete "$app_src/" /Applications/EldenStatus.app/
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
+      local warmup_src
+      warmup_src="$(find_artifact "EldenStatus/elden-shader-warmup" "EldenStatus/build/elden-shader-warmup")" || true
+      if [ -n "${warmup_src:-}" ] && [ -e "$warmup_src" ]; then
+        run_root install -o root -g wheel -m 755 "$warmup_src" /usr/local/bin/elden-shader-warmup
+      fi
       install_system_daemon_btm_safe "org.elden.refreshd" "$plist_src"
 
       if [ "$AUTOSTART_MODE" = "on" ]; then
@@ -372,7 +377,7 @@ uninstall_tool() {
       # Restore default CPU frequency ceilings in case daemon termination bypassed its exit handler.
       run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
       run_cmd rm -rf /Applications/EldenStatus.app
-      run_root rm -f /usr/local/bin/elden-refreshd
+      run_root rm -f /usr/local/bin/elden-refreshd /usr/local/bin/elden-shader-warmup
       ;;
     keyboard)
       echo "==> [keyboard] 卸载 EldenKeyboard.app..."

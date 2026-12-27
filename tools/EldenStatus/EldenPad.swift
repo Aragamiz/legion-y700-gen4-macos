@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // For the Y700's own 49-byte, 8-slot direct digitizer reports only.
 import AppKit
+import Darwin
 import IOKit.hid
 import ApplicationServices
 
@@ -142,6 +143,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ n:Notification) {
+        // XNU AMP 2P+6E placement: elevate HID forwarding thread QoS without hard-pinning onto 2 Prime cores.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
         guard allowed() else { stop(); return }
         guard padCanPostEvents(requestIfNeeded: true) else {
             permissionLost()
