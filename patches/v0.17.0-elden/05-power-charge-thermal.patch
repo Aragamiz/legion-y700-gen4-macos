@@ -1,128 +1,11 @@
-diff --git a/drivers/common/platform/ARMPlatformStandIn.cpp b/drivers/common/platform/ARMPlatformStandIn.cpp
-index 674902f..6ea168b 100644
---- a/drivers/common/platform/ARMPlatformStandIn.cpp
-+++ b/drivers/common/platform/ARMPlatformStandIn.cpp
-@@ -3,13 +3,10 @@
- // needs (IOAVFamily, AppleM2ScalerCSCDriver, IODARTFamily) link against them, but they are Apple SoC drivers this platform does not
- // have (ArmDTPlatform publishes the devices), and the source-built kernel's larger __TEXT covers AppleARMPlatform's in the
- // collection. The kept kexts only look up optional platform functions and type-check providers, so the stand-in gives them
--// what an absent function or a provider of another class gives: no function, and classes no object belongs to.
--#include <IOKit/IOService.h>
-+// what an absent function or a provider of another class gives: no function, and classes no object of theirs belongs to.
-+#include "AppleARMIODevice.h"
- #include <libkern/c++/OSSymbol.h>
- 
--class AppleARMIODevice : public IOService {
--    OSDeclareDefaultStructors(AppleARMIODevice)
--};
- OSDefineMetaClassAndStructors(AppleARMIODevice, IOService)
- 
- class AppleARMIISDevice : public IOService {
 diff --git a/drivers/common/platform/KeyStoreStandIn.cpp b/drivers/common/platform/KeyStoreStandIn.cpp
-index 615717c..dfe092c 100644
+index 5d226cb0..cef37293 100644
 --- a/drivers/common/platform/KeyStoreStandIn.cpp
 +++ b/drivers/common/platform/KeyStoreStandIn.cpp
-@@ -15,7 +15,7 @@
- // password-less unlock succeeds. The configuration (30, 31) holds only the screen-lock grace period.
- // Software FileVault / SecureToken operations (selectors 74..78, 84, 85) wrap per-user verifiers and volume
- // access tokens using PBKDF2-HMAC-SHA512 and HMAC-SHA256 keyed from /chosen/unique-chip-id, gated on
--// com.apple.keystore.filevault (root); verified aks_fv_verify_user_opts calls carrying a 16-byte ACM handle
-+// com.apple.keystore.filevault; verified aks_fv_verify_user_opts calls carrying a 16-byte ACM handle
- // add context-scoped passphrase (type 1) and FileVault/SecureToken (type 10, BootPolicy) credentials to
- // AppleCredentialManager (performCommandV3, callerPid -2); device ownership queries return kIOReturnUnsupportedMode.
- // Software reference keys (selector 43: oc/osgn/ock/okd/oke/odel/ovk/oskc, P-256/P-384 and Kyber/ML-KEM via
-@@ -162,7 +162,8 @@ struct ClientRule {
- //   - BluetoothServices (root): bluetoothd
- //   - device: the tasks AppleSEPKeyStore lets lock and unlock the device keybag (client flag 0x10)
- //   - config.set: loginwindow
--//   - filevault (root): opendirectoryd, storagekitd, authd, coreauthd, keybagd, applekeystored, syspolicyd
-+//   - filevault: opendirectoryd, storagekitd, authd, coreauthd, keybagd, applekeystored, syspolicyd, and coreautha, which
-+//     draws the password dialogs as the user; handle_filevault asks for the entitlement alone
- //   - domain.select (root): opendirectoryd, applekeystored (console domain opts & 2 in aks_fv_verify_user_opts)
- //   - info: AppleKeyStore read-only internal-state query (selector 142)
- //   - device.uuid: sharingd (device keybag UUID query via selector 23)
-@@ -173,7 +174,7 @@ constexpr ClientRule kClientPolicy[] = {
-     {"com.apple.BluetoothServices", nullptr, true, kCapState},
-     {"com.apple.keystore.device", nullptr, false, kCapDevice},
-     {"com.apple.keystore.config.set", nullptr, false, kCapConfig},
--    {"com.apple.keystore.filevault", nullptr, true, kCapFileVault},
-+    {"com.apple.keystore.filevault", nullptr, false, kCapFileVault},
-     {"com.apple.keystore.domain.select", nullptr, true, kCapDomainSelect},
-     {"com.apple.keystore.info", nullptr, false, kCapInfo},
-     {"com.apple.keystore.device.uuid", nullptr, false, kCapBagUuid},
-@@ -861,8 +862,10 @@ class InstallationSecret {
-         constexpr int kMode = FREAD | FWRITE;
-         vfs_context_t ctx = vfs_context_kernel();
-         vnode_t vp = NULLVP;
--        if (vnode_open(kInstallationSecretPath, kMode | O_CREAT, 0600, VNODE_LOOKUP_NOFOLLOW, &vp, ctx))
-+        if (const int error = vnode_open(kInstallationSecretPath, kMode | O_CREAT, 0600, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
-+            IOLog("AppleKeyStore: installation secret not opened: %d\n", error);
-             return false;
-+        }
-         uint64_t size = 0;
-         bool ok = rootFileSize(vp, 077, size, ctx);
-         if (ok && size == 0) {
-@@ -871,6 +874,8 @@ class InstallationSecret {
-         } else if (ok) {
-             ok = size == sizeof(fBytes) && transferFile(UIO_READ, vp, fBytes, sizeof(fBytes), ctx);
-         }
-+        if (!ok)
-+            IOLog("AppleKeyStore: installation secret unusable, %llu bytes on disk\n", size);
-         vnode_close(vp, kMode, ctx);
-         return ok;
-     }
-@@ -1605,6 +1610,9 @@ bool parseConfigChange(const uint8_t *p, size_t n, ConfigChange &change)
- constexpr uint32_t kFvTypeAccessToken = 1, kFvTypeVerifier = 2;
- constexpr uint32_t kFvOpBindAccessToken = 3, kFvOpGrantOwnership = 16, kFvOpOwnersExist = 17;
- constexpr uint32_t kFvFlagUnbound = 1u << 27;
-+// Volume owner, which LACADMUser.isDeviceOwner reads. A Mac grants it with the SecureToken of an account set up on it;
-+// without it LocalAuthentication checks an application's password dialog with PAM, which adds no credential.
-+constexpr uint32_t kFvStateOwner = 1u << 12;
- constexpr uint32_t kFvVerifyOptConsoleDomain = 1u << 1;
- constexpr uint32_t kFvBlobVersion = 1;
- constexpr size_t kFvUuidBytes = 16, kFvSaltBytes = 16, kFvSrBytes = 8, kFvKeyBytes = 32, kFvMacBytes = 16;
-@@ -1929,11 +1937,13 @@ IOReturn fvBindAccessToken(const uint8_t devKey[SHA256_DIGEST_LENGTH], const uin
- // Encodes decode_fv_blob_state's DER SET dictionary for a validated FileVault blob.
- size_t encodeFvBlobState(const uint8_t blob[kFvBlobBytes], uint8_t *out, size_t cap)
- {
-+    const uint32_t type = getLe32(blob + 4);
-+    const uint32_t flags = getLe32(blob + 8) | (type == kFvTypeVerifier ? kFvStateOwner : 0);
-     const DerEntry entries[] = {
--        {"kt", static_cast<int64_t>(getLe32(blob + 4))},
-+        {"kt", static_cast<int64_t>(type)},
-         {"kid", 0, blob + kFvKidOff, kFvUuidBytes},
-         {"id", 0, blob + kFvIdOff, kFvUuidBytes},
--        {"f", static_cast<int64_t>(getLe32(blob + 8))},
-+        {"f", static_cast<int64_t>(flags)},
-         {"kv", static_cast<int64_t>(getLe32(blob + 12))},
-         {"sr", 0, blob + kFvSaltOff, kFvSrBytes},
-         {"sfa", 0}, {"sfao", 0}, {"mua", 0}, {"sb", 0}, {"sbo", 0}, {"vgsg", 0},
-@@ -2109,7 +2119,8 @@ bool derDictLookup(const uint8_t *p, size_t n, const char *wantKey,
-     return at && at == n;
- }
- 
--// CryptoTokenKit keeps a key's SecAccessControl in its external data: { "acl": { operation: true or constraint, ... } }.
-+// A key's external data is a dictionary (aks_params_set_data() takes nothing else for it), in which CryptoTokenKit keeps the
-+// key's SecAccessControl: { "acl": { operation: true or constraint, ... } }.
- // The Secure Enclave checks a constraint (passcode, biometrics, application password "prp") at every use; nothing does
- // here. False for an ACL that asks for one, so that the key is refused rather than usable without it.
- bool refKeyUseIsUnconstrained(const DerSlice &external)
-@@ -2117,8 +2128,6 @@ bool refKeyUseIsUnconstrained(const DerSlice &external)
-     bool found = false;
-     uint8_t tag = 0;
-     DerSlice body{}, acl{};
--    if (!external.len || external.data[0] != 0x31)
--        return true;  // no dictionary: the caller's own data
-     if (!derDictLookup(external.data, external.len, "acl", found, tag, body, acl))
-         return false;
-     if (!found)
-@@ -2607,6 +2616,27 @@ class AppleKeyStoreUserClient final : public IOUserClient {
-                       found ? "the password does not match" : "no usable password record");
-                 return kIOReturnNotPermitted;
-             }
-+            // applekeystored loads the account's keybag locked, and at login this request alone carries the password.
-+            if (fStore)
-+                fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(uid)), true);
+@@ -2619,6 +2619,24 @@ class AppleKeyStoreUserClient final : public IOUserClient {
+             // applekeystored loads the account's keybag locked, and at login this request alone carries the password.
+             if (fStore)
+                 fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(uid)), true);
 +        } else {
 +            // Fast path: already unlocked or within screen-lock grace period (no VFS/PBKDF2 work).
 +            const IOReturn rc = fDevice->unlock(false);
@@ -144,31 +27,8 @@ index 615717c..dfe092c 100644
          }
          return fDevice->unlock(matched);
      }
-@@ -2708,7 +2738,9 @@ class AppleKeyStoreUserClient final : public IOUserClient {
- 
-     bool resolveCryptoKey(uint64_t handle, uint64_t keyclass, uint8_t key[SHA256_DIGEST_LENGTH]) const
-     {
--        if (isSystemBag(handle))
-+        int32_t h = 0;
-+        // -6: the device bag, which effective_bag_handle_actual gives every holder of access-keychain-keys (securityd_system).
-+        if (isSystemBag(handle) || (normHandle(handle, h) && h == kAnyCallerDeviceHandle))
-             return deviceKey(key);
-         uint32_t uid = 0;
-         int32_t canon = 0;
-@@ -3203,9 +3235,9 @@ class AppleKeyStoreUserClient final : public IOUserClient {
-             !hasBc || !reqInt(inDer, "rko", meta.hasRko, meta.rko) ||
-             !derDictLookup(inDer.data, inDer.len, "ed", hasEd, edTag, edBody, meta.edTlv))
-             return kIOReturnBadArgument;
--        if (hasEd && (edTag != 0x04 || meta.edTlv.len > kMaxRefKeyEdBytes))
-+        if (hasEd && (edTag != 0x31 || meta.edTlv.len > kMaxRefKeyEdBytes))
-             return kIOReturnBadArgument;
--        if (hasEd && !refKeyUseIsUnconstrained(edBody))
-+        if (hasEd && !refKeyUseIsUnconstrained(meta.edTlv))
-             return kAksUnsupported;
-         ccec_const_cp_t cp = nullptr;
-         size_t primeSize = 0, kemPubLen = 0, kemPrivLen = 0, kemEncLen = 0, kemSharedLen = 0;
 diff --git a/drivers/common/platform/tests/ShadowHashSamples.h b/drivers/common/platform/tests/ShadowHashSamples.h
-index 702b474..cc69566 100644
+index 702b4746..cc695662 100644
 --- a/drivers/common/platform/tests/ShadowHashSamples.h
 +++ b/drivers/common/platform/tests/ShadowHashSamples.h
 @@ -136,6 +136,20 @@ const Sample kSamples[] = {
@@ -193,7 +53,7 @@ index 702b474..cc69566 100644
       "62706c6973743030d90102030405060708090a0d0f11131517181a5f101861757468656e7469636174696f6e5f617574686f72697479"
       "5c67656e6572617465647569645367696454686f6d65546e616d6556706173737764587265616c6e616d65557368656c6c53756964a2"
 diff --git a/drivers/common/platform/tests/keystore.cpp b/drivers/common/platform/tests/keystore.cpp
-index 6d1e20a..b5c9301 100644
+index e6c34e3d..7db7543c 100644
 --- a/drivers/common/platform/tests/keystore.cpp
 +++ b/drivers/common/platform/tests/keystore.cpp
 @@ -198,6 +198,7 @@ const std::map<std::string, std::string> kSamplePins = {
@@ -204,133 +64,7 @@ index 6d1e20a..b5c9301 100644
      {"NoShadow", "047bca812ce46c362ef53af9ec5f0d7cc8f75c05f060e35322b1e2f3501e0465"},
      {"Truncated", "e49ea3a6aab51ddbcf20f000dca2cd10de98853023620c7946407eef238ab576"},
      {"Magic", "5eb5c0d154f2ff98e8fa3814f5e65dbc36b2c943dcea64105b771e9f1501842e"},
-@@ -813,6 +814,11 @@ int main()
-         IOExternalMethodArguments w{wrapIn, 2, &wrapOut, 1, blob, sizeof(blob), nullptr, 0, plain40, sizeof(plain40)};
-         assert(secd->externalMethod(10, &w) == kIOReturnSuccess && w.structureOutputSize == 48 && wrapOut == 7);
-         assert(hex(blob, 48) == kExpectedBlob);
-+        // securityd_system names the same bag -6.
-+        uint64_t anyIn[2] = {static_cast<uint64_t>(int64_t(-6)), wrapIn[1]};
-+        uint8_t blobAny[48]{};
-+        IOExternalMethodArguments wa{anyIn, 2, &wrapOut, 1, blobAny, sizeof(blobAny), nullptr, 0, plain40, sizeof(plain40)};
-+        assert(secd->externalMethod(10, &wa) == kIOReturnSuccess && std::memcmp(blobAny, blob, 48) == 0);
- 
-         IOExternalMethodArguments u{wrapIn, 2, nullptr, 0, back, sizeof(back), nullptr, 0, blob, 48};
-         assert(secd->externalMethod(11, &u) == kIOReturnSuccess && u.structureOutputSize == 40);
-@@ -1109,7 +1115,7 @@ int main()
-         assert(aksd2->externalMethod(5, &cs) == kAksError);
-     }
- 
--    // 7. FileVault / SecureToken (selectors 74..78, 84, 85): gated on root + com.apple.keystore.filevault
-+    // 7. FileVault / SecureToken (selectors 74..78, 84, 85): gated on com.apple.keystore.filevault
-     //    (plus com.apple.keystore.domain.select for selector 75 console-domain verification opts & 2).
-     {
-         auto fvSeq = [](std::initializer_list<std::vector<uint8_t>> items) {
-@@ -1144,10 +1150,9 @@ int main()
-         const std::vector<uint8_t> pwB = bytesOf("user-beta-pass");
-         const std::vector<uint8_t> pwWrong = bytesOf("wrong-password");
- 
--        // Non-root laRemote has com.apple.keystore.filevault without admin privilege -> refused on all 7 selectors.
--        IOUserClient *nonRootFv = openAs(rebooted, laRemote, 501);
-+        // Root without com.apple.keystore.filevault is refused on all 7 selectors.
-         IOUserClient *noEntFv = openAs(rebooted, loginwindow, 0);
--        for (IOUserClient *denied : {nonRootFv, noEntFv}) {
-+        for (IOUserClient *denied : {noEntFv}) {
-             uint64_t sIn[4]{}, sOut = 0;
-             uint8_t oBuf[256]{};
-             for (uint32_t sel : {74u, 75u, 76u, 77u, 78u, 84u, 85u}) {
-@@ -1155,7 +1160,6 @@ int main()
-                 assert(denied->externalMethod(sel, &a) == kIOReturnNotPermitted);
-             }
-         }
--        nonRootFv->release();
-         noEntFv->release();
- 
-         IOUserClient *od = openAs(rebooted, opendirectoryd, 0);
-@@ -1316,9 +1320,13 @@ int main()
-             assert(octs["id"] == wantId && octs["kid"].size() == 16 && octs["sr"].size() == 8);
-             assert(std::memcmp(octs["sr"].data(), b.data() + kFvSaltOff, kFvSrBytes) == 0);
-         };
--        checkBlobState(od, verifierA, 2, 0, uuidA);
-+        checkBlobState(od, verifierA, 2, kFvStateOwner, uuidA);
-         checkBlobState(od, boundToken, 1, 0, uuidTok);
-         checkBlobState(od, unboundToken, 1, static_cast<int64_t>(kFvFlagUnbound), uuidTok);
-+        // coreautha asks as the user before it takes a password; refused, it falls back to PAM and no policy is satisfied.
-+        IOUserClient *dialog = openAs(rebooted, laRemote, 501);
-+        checkBlobState(dialog, boundToken, 1, 0, uuidTok);
-+        dialog->release();
-         {
-             const std::vector<uint8_t> inDer = fvSeq({zeroParams, verifierA});
-             IOMemoryDescriptor inDesc, outDesc;
-@@ -1545,7 +1553,7 @@ int main()
-         assert(verifyUser(od, pwA2, verifierA2, boundToken) == kIOReturnSuccess);
-         assert(verifyUser(od, pwB, verifierB, boundToken) == kIOReturnSuccess);
-         assert(verifyUser(od, pwWrong, verifierB, boundToken) == kIOReturnNotReadable);
--        checkBlobState(od, verifierB, 2, 0, uuidB);
-+        checkBlobState(od, verifierB, 2, kFvStateOwner, uuidB);
- 
-         // Tampering any byte of verifier or access token is rejected; even if an attacker recomputes the outer
-         // device MAC using public unique-chip-id, the Encrypt-then-MAC inner tag still rejects tampered ciphertext.
-@@ -1726,7 +1734,7 @@ int main()
-         // The ACL of a key that asks for nothing but private key use, as SecAccessControlCreateWithFlags() makes it.
-         const std::vector<uint8_t> yes = {0x01, 0x01, 0x01};
-         auto withAcl = [&](const std::vector<std::pair<std::string, std::vector<uint8_t>>> &acl) {
--            return derOct(refDict({{"acl", refDict(acl)}}));
-+            return refDict({{"acl", refDict(acl)}});
-         };
-         const std::vector<uint8_t> edAcl =
-             withAcl({{"osgn", yes}, {"ock", yes}, {"okd", yes}, {"oa", yes}, {"odel", yes}});
-@@ -2021,6 +2029,20 @@ int main()
-             assert(callSel43(ctkd501, 0, signReq, out) == kIOReturnSuccess);
-         }
- 
-+        // A login's order: applekeystored loads the bag locked and registers it, then only the device unlock (selector 9)
-+        // carries the password. The right one opens the account's bag with the device; a wrong one does not.
-+        {
-+            IOUserClient *login = openAs(rebooted, loginwindow, 501);
-+            IOExternalMethodArguments lk{&h501, 1};
-+            assert(aksd2->externalMethod(13, &lk) == kIOReturnSuccess);
-+            assert(unlockDevice(login, -3, "wrong") == kIOReturnNotPermitted);
-+            assert(callSel43(ctkd501, -3, signReq, out) == kAksError);
-+            assert(unlockDevice(login, -3, "secret") == kIOReturnSuccess);
-+            assert(callSel43(ctkd501, -3, signReq, out) == kIOReturnSuccess);
-+            assert(callSel43(ctkd501, -501, signReq, out) == kIOReturnSuccess);
-+            login->release();
-+        }
-+
-         // An ACL that asks for more than use is refused, for every kind of key.
-         for (int64_t kt : {4, 7, 10, 14}) {
-             auto create = [&](const std::vector<uint8_t> &ed) {
-@@ -2028,23 +2050,22 @@ int main()
-                                  refDict({{"o", derUtf8("oc")}, {"kt", derInt(kt)}, {"bc", derInt(7)}, {"ed", ed}}), out);
-             };
-             assert(create(withAcl({{"dacl", yes}})) == kIOReturnSuccess);
--            assert(create(derOct({})) == kIOReturnSuccess);
-+            assert(create(refDict({})) == kIOReturnSuccess);
-             // .userPresence, .biometryAny, .applicationPassword, an operation switched off, a malformed ACL.
-             const std::vector<uint8_t> presence = refDict({{"cpo", derUtf8("DeviceOwnerAuthentication")}});
-             assert(create(withAcl({{"osgn", presence}, {"ock", presence}, {"odel", yes}})) == kIOReturnUnsupportedMode);
-             assert(create(withAcl({{"osgn", refDict({{"cbio", refDict({})}})}})) == kIOReturnUnsupportedMode);
-             assert(create(withAcl({{"osgn", yes}, {"prp", yes}})) == kIOReturnUnsupportedMode);
-             assert(create(withAcl({{"osgn", {0x01, 0x01, 0x00}}})) == kIOReturnUnsupportedMode);
--            assert(create(derOct(refDict({{"acl", yes}}))) == kIOReturnUnsupportedMode);
--            assert(create(derOct(refDict({{"acl", refDict({})}, {"acl", refDict({{"prp", yes}})}}))) == kIOReturnUnsupportedMode);
--            assert(create(refDict({{"acl", refDict({{"osgn", yes}})}})) == kIOReturnBadArgument);
-+            assert(create(refDict({{"acl", yes}})) == kIOReturnUnsupportedMode);
-+            assert(create(refDict({{"acl", refDict({})}, {"acl", refDict({{"prp", yes}})}})) == kIOReturnUnsupportedMode);
-+            assert(create(derOct(withAcl({{"osgn", yes}}))) == kIOReturnBadArgument);
-         }
- 
-         // Boundary inputs: ed at 4096 B (accepted) vs 4097 B (rejected), digest len 0 / 129, off-curve / wrong-curve peer.
-         {
--            // 0x04 0x82 0x0f 0xfc + 4092 bytes = exact 4096-byte TLV; + 4093 bytes = 4097-byte TLV.
--            std::vector<uint8_t> ed4096 = derOct(std::vector<uint8_t>(4092, 0x42));
--            std::vector<uint8_t> ed4097 = derOct(std::vector<uint8_t>(4093, 0x42));
-+            std::vector<uint8_t> ed4096 = refDict({{"x", derOct(std::vector<uint8_t>(4081, 0x42))}});
-+            std::vector<uint8_t> ed4097 = refDict({{"x", derOct(std::vector<uint8_t>(4082, 0x42))}});
-             assert(ed4096.size() == 4096 && ed4097.size() == 4097);
-             std::vector<uint8_t> bigBlob;
-             assert(callSel43(ctkd501, -501,
-@@ -2333,5 +2354,64 @@ int main()
+@@ -2353,5 +2354,64 @@ int main()
      secd501r->release();
      aksd2->release();
      destroyService(rebooted);
@@ -396,7 +130,7 @@ index 6d1e20a..b5c9301 100644
      return 0;
  }
 diff --git a/drivers/common/platform/tests/make-shadowhash-samples.py b/drivers/common/platform/tests/make-shadowhash-samples.py
-index 0f946f4..a2b53df 100644
+index 0f946f4f..a2b53dff 100644
 --- a/drivers/common/platform/tests/make-shadowhash-samples.py
 +++ b/drivers/common/platform/tests/make-shadowhash-samples.py
 @@ -64,6 +64,7 @@ samples = {
@@ -408,7 +142,7 @@ index 0f946f4..a2b53df 100644
  }
  good = samples['User']
 diff --git a/drivers/common/policy/Sm8750Policy/Policy.h b/drivers/common/policy/Sm8750Policy/Policy.h
-index 917802e..a78c02a 100644
+index 529767bb..3b62124b 100644
 --- a/drivers/common/policy/Sm8750Policy/Policy.h
 +++ b/drivers/common/policy/Sm8750Policy/Policy.h
 @@ -57,6 +57,15 @@ constexpr const char *kDisplayMessagesKey = "sm8750-display-power-messages";
@@ -427,7 +161,7 @@ index 917802e..a78c02a 100644
  
  // Power Saver's GPU ceiling: the same tablet's Ubuntu power-saver profile caps the GPU devfreq at 342 MHz (erhai-power-saver
  // tuned.conf). Sm8750Gpu applies the lowest of its ceiling slots.
-@@ -87,6 +96,7 @@ struct Inputs {
+@@ -86,6 +95,7 @@ struct Inputs {
    uint32_t wakeMask = 0;         // its "wake mask"
    Thermal thermal = Thermal::unknown;   // Sm8750Thermal's sm8750_thermal_state (with thermalOwnsGpu, only while the slot is shared)
    uint32_t gpuClients = 0;       // Sm8750Gpu's sm8750-gpu-ceiling-clients (0: no Sm8750Gpu seen yet, or one without the slots)
@@ -435,7 +169,7 @@ index 917802e..a78c02a 100644
  };
  
  // What one set of inputs means (no history but whether the cover was ever seen open).
-@@ -137,7 +147,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
+@@ -135,7 +145,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
    return v;
  }
  
@@ -444,7 +178,7 @@ index 917802e..a78c02a 100644
  struct Action {
    Kind kind;
    uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: unused
-@@ -167,6 +177,7 @@ class Engine {
+@@ -165,6 +175,7 @@ class Engine {
    // Sm8750Gpu keeps a slot for us (seen in an input or in the slot a write went to); once seen, for the rest of the boot.
    bool gpuOwnSlot() const { return ownSlot_; }
    bool profileUnsupported() const { return profileUnsupported_; }
@@ -452,7 +186,7 @@ index 917802e..a78c02a 100644
  
    // After any input change (and on the tick): brings what IOPMrootDomain, Sm8750Thermal and Sm8750Gpu were told in line with the
    // inputs. Each action is sent (or, at level 1, logged) in order; then gpuDone / profileDone for the calls to other drivers.
-@@ -177,8 +188,18 @@ class Engine {
+@@ -175,8 +186,18 @@ class Engine {
      if (in.screen != screen_) {
        if (in.screen == Screen::off) screenOffMs_ = nowMs;
        else keyboardWoke_ = false;
@@ -471,7 +205,7 @@ index 917802e..a78c02a 100644
      const View v = view(c_, in, seenOpen_);
      if (sm8750policy::gpuOwnSlot(in.gpuClients)) ownSlotSeen();
      const bool allow = v.close == Close::sleep;
-@@ -255,20 +276,63 @@ class Engine {
+@@ -248,20 +269,63 @@ class Engine {
  
    // The power key's short press (ErhaiButtons's "sm8750-policy-power-key"): sleep now with the display on (or not known), a display
    // wake with it off; without system sleep, or at level 1, or for a long press, macOS's own power key (ErhaiButtons's HID usage).
@@ -537,7 +271,7 @@ index 917802e..a78c02a 100644
    // gpio95 went high (ErhaiKeyboard's erhai-keyboard-status 0 -> 1). One display wake per display-off period.
    bool keyboardRise(const Inputs &in, uint64_t nowMs, Actions &out, const char **why)
    {
-@@ -299,7 +363,19 @@ class Engine {
+@@ -292,7 +356,19 @@ class Engine {
      if (c_.thermalOwnsGpu && !ownSlot_ && (gpuWritten_ || gpuHeld_)) return Tick::gpuShared;
      return Tick::none;
    }
@@ -558,7 +292,7 @@ index 917802e..a78c02a 100644
  
   private:
    void ownSlotSeen()
-@@ -341,6 +417,10 @@ class Engine {
+@@ -333,6 +409,10 @@ class Engine {
    bool ownSlot_ = false;                        // Sm8750Gpu's slot 1 is ours (kGpuClientPolicy)
    Screen screen_ = Screen::unknown;
    uint64_t screenOffMs_ = 0;
@@ -570,10 +304,10 @@ index 917802e..a78c02a 100644
  };
  
 diff --git a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
-index 482cca3..afe16aa 100644
+index cc9a0f4d..00222def 100644
 --- a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
 +++ b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
-@@ -54,6 +54,7 @@
+@@ -57,6 +57,7 @@
  #include <IOKit/pwr_mgt/IOPM.h>
  #include <IOKit/pwr_mgt/IOPMPrivate.h>
  #include <IOKit/pwr_mgt/RootDomain.h>
@@ -581,7 +315,7 @@ index 482cca3..afe16aa 100644
  #include <libkern/c++/OSBoolean.h>
  #include <libkern/c++/OSNumber.h>
  #include <libkern/c++/OSString.h>
-@@ -160,6 +161,8 @@ int numberProperty(IOService *s, const char *key)
+@@ -162,6 +163,8 @@ int numberProperty(IOService *s, const char *key)
  // ---------------------------------------------------------------------------------------------------------------- sysctls
  volatile uint32_t gLidArm;
  volatile uint32_t gLpm;                 // machdep.sm8750_policy_lpm
@@ -590,7 +324,7 @@ index 482cca3..afe16aa 100644
  IOLock *gStatusLock;
  char gStatus[640] = "starting\n";
  void kickFromSysctl();
-@@ -198,7 +201,33 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+@@ -200,7 +203,33 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
  
  // machdep.sm8750_policy (read only) and machdep.sm8750_policy_lpm (root writes), registered at start. Filled in at run time rather
  // than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e.
@@ -625,7 +359,7 @@ index 482cca3..afe16aa 100644
  
  }  // namespace
  
-@@ -232,13 +261,15 @@ class Sm8750Policy : public IOService {
+@@ -234,13 +263,15 @@ class Sm8750Policy : public IOService {
   public:
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
@@ -643,7 +377,7 @@ index 482cca3..afe16aa 100644
  
    static void threadMain(void *self, wait_result_t);
    static bool published(void *target, void *ref, IOService *service, IONotifier *notifier);
-@@ -253,10 +284,15 @@ class Sm8750Policy : public IOService {
+@@ -256,11 +287,16 @@ class Sm8750Policy : public IOService {
    Result gpuCall(uint32_t khz, uint32_t *client);
    void describe(const Inputs &in, const View &v);
    void publishView(const View &v, const Inputs &in);
@@ -652,6 +386,7 @@ index 482cca3..afe16aa 100644
    Config fConfig;
    Engine fEngine{Config()};
    IOLock *fLock = nullptr;
+   OSObject *fWakeDates = nullptr;   // the root domain's handle
 +  IOLock *fEngineLock = nullptr;
 +  IOLock *fUsbHoldLock = nullptr;
 +  IOPMDriverAssertionID fUsbSleepHold = 0;
@@ -659,7 +394,7 @@ index 482cca3..afe16aa 100644
    uint32_t fPending = 0;
    IOService *fKeyboard = nullptr, *fPowerSource = nullptr, *fGpu = nullptr;   // retained once found
    // NativeGopDisplay (the panel's): retained once found, its messages listened to; one with sm8750-display-power-messages replaces
-@@ -273,6 +309,7 @@ class Sm8750Policy : public IOService {
+@@ -277,6 +313,7 @@ class Sm8750Policy : public IOService {
    uint32_t fWakeMask = 0;
    // Counters.
    uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fChanges = 0;
@@ -667,7 +402,7 @@ index 482cca3..afe16aa 100644
    Inputs fLast;
    bool fHaveLast = false;
    View fLastView;
-@@ -301,9 +338,11 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -317,9 +354,11 @@ bool Sm8750Policy::start(IOService *provider)
  {
    if (!IOService::start(provider)) return false;
    fLock = IOLockAlloc();
@@ -680,7 +415,7 @@ index 482cca3..afe16aa 100644
      note("FAILED: no lock");
      return false;
    }
-@@ -363,21 +402,30 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -377,17 +416,24 @@ bool Sm8750Policy::start(IOService *provider)
    fillOid(gOidLpm, "sm8750_policy_lpm", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlLpm, "I",
            "Sm8750Policy: macOS Low Power Mode (0/1), mirrored by erhai-thermald");
    fillOid(gOidLidArm,"sm8750_policy_lid_arm",CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,sysctlLidArm,"I","Explicit lid sleep gate; physical polarity observation first");
@@ -694,26 +429,29 @@ index 482cca3..afe16aa 100644
 +  sysctl_register_oid(&gOidSleepDefer);
 +  sysctl_register_oid(&gOidSleepAck);
    setProperty("sm8750-policy", gArgs.level, 32);
-   // The services watched: their appearance (now or later) is an event; ErhaiKeyboard, the power source and NativeGopDisplay are also
+   // The services watched: their appearance (now or later) is an event; the board's keyboard, the power source and NativeGopDisplay are also
    // listened to (each change of theirs a message: no polling).
--  static const char *const kWatched[] = {"ErhaiKeyboard", "IOPMPowerSource", "NativeGopDisplay", "Sm8750Thermal", "Sm8750Gpu"};
-+  static const char *const kWatched[] = {"ErhaiKeyboard", "IOPMPowerSource", "NativeGopDisplay", "Sm8750Thermal", "Sm8750Gpu",
+-  static const char *const kWatched[] = {SM8750_KEYBOARD_SERVICE, "IOPMPowerSource", "NativeGopDisplay", "Sm8750Thermal", "Sm8750Gpu"};
++  static const char *const kWatched[] = {SM8750_KEYBOARD_SERVICE, "IOPMPowerSource", "NativeGopDisplay", "Sm8750Thermal", "Sm8750Gpu",
 +                                         "Sm8750UsbHost", "Sm8750Dp"};
    for (unsigned i = 0; i < sizeof kWatched / sizeof kWatched[0]; ++i) {
-     OSDictionary *match = IOService::serviceMatching(kWatched[i]);
+     OSDictionary *match = i == 0 ? IOService::nameMatching(kWatched[i]) : IOService::serviceMatching(kWatched[i]);
      if (!match) continue;
 -    const uintptr_t ref = i == 0 ? kRefKeyboard : i == 1 ? kRefPower : i == 2 ? kRefDisplay : kRefOther;
 +    const uintptr_t ref = i == 0 ? kRefKeyboard : i == 1 ? kRefPower : i == 2 ? kRefDisplay : i >= 5 ? kRefUsbDp : kRefOther;
      IOService::addMatchingNotification(gIOPublishNotification, match, &Sm8750Policy::published, this, reinterpret_cast<void *>(ref));
      match->release();
    }
-   if (IOPMrootDomain *root = getPMRootDomain()) root->registerInterest(gIOGeneralInterest, &Sm8750Policy::rootInterest, this, nullptr);
+@@ -399,6 +445,8 @@ bool Sm8750Policy::start(IOService *provider)
+     if (r != kIOReturnSuccess) note("scheduled wakes: not registered (%#x)", r);
+     OSSafeReleaseNULL(settings[0]);
+   }
 +  fPmJoined = sm8750power::join(this) == kIOReturnSuccess;
 +  setProperty("sm8750-policy-usb-sleep-hold", kOSBooleanFalse);
    registerService();
    kick(kService);   // the first turn, whatever is published yet
    thread_t t = nullptr;
-@@ -407,6 +455,12 @@ bool Sm8750Policy::published(void *target, void *ref, IOService *service, IONoti
+@@ -428,6 +476,12 @@ bool Sm8750Policy::published(void *target, void *ref, IOService *service, IONoti
      self->kick(kDisplay);
      return true;
    }
@@ -726,7 +464,7 @@ index 482cca3..afe16aa 100644
    IOService **slot = which == kRefKeyboard ? &self->fKeyboard : which == kRefPower ? &self->fPowerSource : nullptr;
    if (slot && !*slot) {
      service->retain();
-@@ -443,6 +497,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService
+@@ -464,6 +518,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService
      self->kick(kPower);
      return kIOReturnSuccess;
    }
@@ -737,7 +475,7 @@ index 482cca3..afe16aa 100644
    return kIOReturnUnsupported;
  }
  
-@@ -528,6 +586,7 @@ Inputs Sm8750Policy::gather(bool readProfiles)
+@@ -549,6 +607,7 @@ Inputs Sm8750Policy::gather(bool readProfiles)
    in.displayEvents = displayEvents(marked, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE));
    in.sleepOn = fSleepOn;
    in.wakeMask = fWakeMask;
@@ -745,7 +483,7 @@ index 482cca3..afe16aa 100644
    if (!readProfiles) return in;
    in.lpm = __atomic_load_n(&gLpm, __ATOMIC_ACQUIRE) != 0;
    // Sm8750Gpu's slots (published before its service is: a service found has the property, or never will).
-@@ -571,6 +630,103 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
+@@ -592,6 +651,103 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
    return r == kIOReturnSuccess ? Result::taken : Result::unsupported;
  }
  
@@ -849,7 +587,7 @@ index 482cca3..afe16aa 100644
  void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
  {
    IOPMrootDomain *root = getPMRootDomain();
-@@ -579,6 +735,22 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+@@ -600,6 +756,22 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
      const sm8750policy::Action &x = a.a[i];
      switch (x.kind) {
        case Kind::root:
@@ -872,7 +610,7 @@ index 482cca3..afe16aa 100644
          __atomic_add_fetch(&fRootSent, 1u, __ATOMIC_RELAXED);
          if (fConfig.act && root) root->receivePowerNotification(x.value);
          note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
-@@ -588,6 +760,32 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+@@ -609,6 +781,32 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
          if (fConfig.act && root) root->requestUserActive(this, x.why);
          note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
          break;
@@ -905,7 +643,7 @@ index 482cca3..afe16aa 100644
        case Kind::thermalProfile: {
          ++fProfileCalls;
          const Result r = fConfig.act ? call("Sm8750Thermal", "sm8750-thermal-profile", x.value) : Result::taken;
-@@ -718,7 +916,26 @@ void Sm8750Policy::run()
+@@ -739,7 +937,26 @@ void Sm8750Policy::run()
          note("Sm8750Gpu publishes no sm8750-gpu-ceiling-clients (one shared slot): Power Saver's ceiling is never written over "
               "Sm8750Thermal's passive one (breadcrumb read, a 5 s tick while ours is in, put back after a race)");
      }
@@ -932,7 +670,7 @@ index 482cca3..afe16aa 100644
      perform(a, in, true);
      // gpio95 rising since the last turn: a display wake if the rules allow it.
      const uint32_t rises = __atomic_load_n(&fStatusRises, __ATOMIC_ACQUIRE);
-@@ -747,9 +964,13 @@ void Sm8750Policy::run()
+@@ -768,9 +985,13 @@ void Sm8750Policy::run()
               v.keyboardLatch ? "on" : "off");
      publishView(v, in);
      describe(in, v);
@@ -947,7 +685,7 @@ index 482cca3..afe16aa 100644
      if (fEngine.tickWhy(in) == Engine::Tick::displayPoll && !fConfig.displayTick && !fDisplayPollLogged) {
        fDisplayPollLogged = true;   // once a boot
        note("keyboard wake: NativeGopDisplay sends no display-power messages (%s): its sm8750-display-power is read every %u ms while "
-@@ -769,7 +990,16 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
+@@ -790,7 +1011,16 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
      Actions out;
      const char *why = "";
      const uint32_t held = uint32_t(uintptr_t(param1));
@@ -966,7 +704,7 @@ index 482cca3..afe16aa 100644
      if (logged(n))
        note("power key: short press (%u ms), display %s: %s%s", held, screenName(in.screen), why,
 diff --git a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
-index 7a2315b..ac4e3a4 100644
+index f47a60fe..c9c6f79a 100644
 --- a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
 +++ b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
 @@ -1,3 +1,4 @@
@@ -994,7 +732,7 @@ index 7a2315b..ac4e3a4 100644
                      else CHECK(k == Key::sleep && str(out) == "root:kIOPMSleepNow");
                      Actions longPress;
                      CHECK(e.powerKey(in, 1500, longPress, &why) == Key::passThrough && longPress.n == 0);
-@@ -740,5 +743,100 @@ int main()
+@@ -719,5 +722,100 @@ int main()
      return 1;
    }
    std::printf("policy_host: all %d checks passed\n", checks);
@@ -1096,7 +834,7 @@ index 7a2315b..ac4e3a4 100644
    return 0;
  }
 diff --git a/drivers/soc/power/BatteryWire.h b/drivers/soc/power/BatteryWire.h
-index a413e7c..970dfe3 100644
+index a413e7ce..970dfe35 100644
 --- a/drivers/soc/power/BatteryWire.h
 +++ b/drivers/soc/power/BatteryWire.h
 @@ -22,7 +22,8 @@ static inline int erhai_battery_receive(PbmState *state, const uint8_t *data, ui
@@ -1109,22 +847,9 @@ index a413e7c..970dfe3 100644
                  return pagani_bm_receive(state, data, length);
              if ((op == PBM_OP_BATTERY_SET || op == PBM_OP_USB_SET) &&
                  state->set_in_flight && pbat_le32(data + 12) == state->flight.property)
-diff --git a/drivers/soc/power/ChargeCell.h b/drivers/soc/power/ChargeCell.h
-index 52222b5..463d9a1 100644
---- a/drivers/soc/power/ChargeCell.h
-+++ b/drivers/soc/power/ChargeCell.h
-@@ -265,7 +265,7 @@ struct Cell {
-     // It runs from plug-in, is not checked while full and restarts at each
-     // recharge. True once, when it runs out; charging then stays off until
-     // the cable is removed.
--    static constexpr unsigned capacityMah = 12140;
-+    static constexpr unsigned capacityMah = 7600;
-     static constexpr uint64_t maxChargeMs = uint64_t(capacityMah / 250 * 3600) * 1000;
- 
-     bool chargeTime(uint64_t now) {
 diff --git a/drivers/soc/power/EldenChargeLimit.h b/drivers/soc/power/EldenChargeLimit.h
 new file mode 100644
-index 0000000..fe00013
+index 00000000..fe000131
 --- /dev/null
 +++ b/drivers/soc/power/EldenChargeLimit.h
 @@ -0,0 +1,517 @@
@@ -1646,23 +1371,24 @@ index 0000000..fe00013
 +
 +} // namespace erhaipower
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
-index 1287eca..45a96c4 100644
+index 13384d43..33e922b2 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
 +++ b/drivers/soc/power/ErhaiPower.cpp
-@@ -14,6 +14,8 @@
- #include "PumpLink.h"
- #include "PenLink.h"
- #include "UsbcWake.h"
+@@ -16,6 +16,8 @@
+ #include <Sm8750PowerContract.h>
+ #include "ErhaiGauge.h"
+ #include "Sm8750TlmmPins.h"
 +#include "EldenChargeLimit.h"
 +#include <IOKit/pwr_mgt/IOPM.h>
  #include <libkern/c++/OSData.h>
  #include <libkern/c++/OSNumber.h>
  #include <libkern/c++/OSDictionary.h>
-@@ -41,6 +43,12 @@ struct Runtime {
+@@ -43,17 +45,28 @@ struct Runtime {
+     Frame inbox[slots];
  };
  static Runtime runtime;
- static bool portEvents;
-+static bool ucsiObserve;
++static bool portEvents = true;
++static bool ucsiObserve = true;
 +static uint8_t ucsiConnector = ERHAI_UCSI_CONNECTOR;
 +static bool eldenChargeCtrl;
 +static uint32_t eldenChargeMode;
@@ -1671,27 +1397,42 @@ index 1287eca..45a96c4 100644
  // Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
  // keeps the SMC pair in one snapshot.
  static uint64_t chargeState;
-@@ -53,6 +61,8 @@ static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
+ static bool inputSuspend;
+ static bool pdStop;
+ static bool refreshNow;
++#ifndef ELDEN_POWER_READONLY
+ static IOPMDriverAssertionID awake; // held while the AP supervises a charge
++#endif
+ static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
  static uint32_t relinks;
  static IOLock *snapshotLock;
  static Sm8750UsbcObservation observation;
 +static Sm8750UsbcObservation observationOther;
-+static uint32_t observationOtherPresence;
++static uint32_t otherPresenceWord;
  static uint32_t observationGeneration;
  static uint32_t observationPD;
  // The charge pump driver's side (PumpLink.h). The wake-up is set without a lock, so the pump can attach before this
-@@ -80,6 +90,7 @@ struct PenLinkState {
+@@ -81,13 +94,16 @@ struct PenLinkState {
  static PenLinkState penLink;
  static erhaipower::UsbcWakeSlot usbcWake;
  static erhaipower::UsbcWakeTracker usbcWakeTracker;
 +static erhaipower::UsbcWakeTracker usbcWakeTrackerOther;
+ // The fuel gauge the AP reads itself (ErhaiGauge.h), at the I2C address DarwinLoader found in the live device tree;
+ // 0 where the charger firmware reads the gauge. Only the worker uses the bus once start() has taken it.
++#ifndef ELDEN_POWER_READONLY
+ static uint8_t gaugeAddress;
+ static bool gaugeReady;
+ static erhaipower::GaugeRate gaugeRate;
+ static sm8750tlmm::I2cBus gaugeBus;
+ static erhaipower::GaugeAuth gaugeAuth;   // OPLUS battery properties 30 and 40 (ErhaiGauge.h)
++#endif
  // While a pump session is wanted or closing the battery manager is read this often: the session takes the gauge
  // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
  constexpr uint64_t pumpPeriodMs = 250;
-@@ -95,6 +106,21 @@ extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
+@@ -105,6 +121,19 @@ extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
+     if (runtime.up && pd == observationPD) *out = observation;
      IOLockUnlock(lock);
  }
- 
 +extern "C" void sm8750_usbc_observation_other(Sm8750UsbcObservation *out) {
 +    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
 +    *out = {};
@@ -1702,23 +1443,21 @@ index 1287eca..45a96c4 100644
 +    if (runtime.up && pd == observationPD) *out = observationOther;
 +    IOLockUnlock(lock);
 +}
-+
 +extern "C" uint32_t sm8750_usbc_other_presence(void) {
-+    return __atomic_load_n(&observationOtherPresence, __ATOMIC_ACQUIRE);
++    return __atomic_load_n(&otherPresenceWord, __ATOMIC_ACQUIRE);
 +}
-+
+ 
  // Every field, so a change of any reaches the other side: a field added to ChargePump.h is added here too.
  static void wakePump() {
-     __atomic_add_fetch(&pumpLink.calls, 1, __ATOMIC_SEQ_CST);
-@@ -248,6 +274,7 @@ struct Session {
+@@ -287,6 +316,7 @@ struct Session {
      Sm8750ChargeContract contract;
-     UsbcPanState port;
+     UsbcPan port;
      ChargeModel model;
 +    EldenChargeLimit eldenCharge;
  };
  static Session session;
  static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
-@@ -263,19 +290,29 @@ static void connector(uint64_t now);
+@@ -302,23 +332,37 @@ static void connector(uint64_t now);
  static Facts facts(uint64_t now);
  static void reset(uint32_t epoch, uint32_t pd, bool ready) {
      ChargeModel model = session.model;
@@ -1739,6 +1478,13 @@ index 1287eca..45a96c4 100644
      relinkAt = 0;
      session.epoch = epoch; session.pd = pd; session.ready = ready;
      erhai_battery_init(&session.battery);
++#if defined(ERHAI_GAUGE_PINS) && !defined(ELDEN_POWER_READONLY)
+     session.battery.external = gaugeAddress ? gaugeFields() : 0;
+     if (gaugeAddress) session.battery.external |= gaugeAuthFields();
+     gaugeAuth.publish(session.battery);
++#else
++    session.battery.external = 0;
++#endif
      sm8750_contract_init(&session.contract);
 +#ifdef ELDEN_POWER_READONLY
 +    sm8750_contract_allow_firmware_pdos(&session.contract, 0);
@@ -1747,11 +1493,13 @@ index 1287eca..45a96c4 100644
 +#endif
      sm8750_contract_link(&session.contract, ready);
 -    session.contract.connector = ERHAI_UCSI_CONNECTOR;
+-    session.port.enable = ready;
 +    session.contract.connector = ucsiConnector;
-     session.port.enable = ready && portEvents;
++    session.port.enable = ready && portEvents;
      ++observationGeneration;
      session.subscribe = ready; session.firstQuery = true;
-@@ -321,11 +358,28 @@ static const struct { const char *name; int id; bool signedValue; } measurements
+     flag("ChargerServiceReady", ready);
+@@ -363,11 +407,28 @@ static const struct { const char *name; int id; bool signedValue; } measurements
      {"FirmwareChargeLimitUA", PbmChargeLimit, false},
      {"PPSStatusRaw", PbmUsbPpsStatus, false},
      {"PPSGrantMA", PbmUsbPpsMax, false},
@@ -1780,7 +1528,7 @@ index 1287eca..45a96c4 100644
  }
  // USB property 33, the PPS source's status as PD reports it: output voltage in 20 mV (bits 15:0) and current in
  // 50 mA (bits 23:16), all ones when the source does not report it.
-@@ -344,6 +398,7 @@ static void connector(uint64_t now) {
+@@ -386,6 +447,7 @@ static void connector(uint64_t now) {
      flag("ConnectorStatusKnown", status); flag("AdapterContractKnown", known);
      number("SourcePDOOrigin", c.pdo_origin); number("UCSIStage", c.stage); number("UCSIError", (uint32_t)c.last_error);
      number("UCSITimeouts", c.timeouts); number("UCSIReadReplies", c.read_replies);
@@ -1788,7 +1536,7 @@ index 1287eca..45a96c4 100644
      number("UCSIStatusUptimeMS", c.updated_ms, 64);
      if (status) {
          flag("USBConnected", c.connected); flag("USBSink", c.connected && c.sink);
-@@ -383,7 +438,39 @@ static void sample(uint64_t now) {
+@@ -425,7 +487,39 @@ static void sample(uint64_t now) {
      view.modelKnown = usbDecided;
      view.online = m.online;
      view.holding = m.holdSince;
@@ -1828,19 +1576,20 @@ index 1287eca..45a96c4 100644
      static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
                    uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
                    uint8_t(Supply::Qc9) == PathQc9, "ChargePath matches Supply::Path");
-@@ -603,7 +690,7 @@ static void keepAwake(bool want) {
- 
- /* One decision per finished battery manager cycle, never with a write in
-  * flight, and only on a cycle that started after the last write ended. */
--static void charge(uint64_t now) {
-+[[maybe_unused]] static void charge(uint64_t now) {
-     Session &s = session;
-     PbmState &b = s.battery;
-     ChargeModel &m = s.model;
-@@ -633,6 +720,131 @@ static void charge(uint64_t now) {
-     telemetry(clock);
+@@ -561,6 +655,7 @@ static Facts facts(uint64_t now) {
+     return f;
  }
  
++#ifndef ELDEN_POWER_READONLY
+ static void applied(OSDictionary *d, const char *key, Lever lever) {
+     const Levers::Applied &a = session.model.levers.applied[lever];
+     if (!a.known) return;
+@@ -702,6 +797,132 @@ static void readGauge(uint64_t now) {
+     gaugeAuth.publish(b);
+     number("BatteryGaugeErrors", gaugeBus.errors);
+ }
++#endif
++
 +#ifdef ELDEN_POWER_READONLY
 +static void publishEldenChargeTelemetry() {
 +    const EldenChargeLimit &ec = session.eldenCharge;
@@ -1965,33 +1714,28 @@ index 1287eca..45a96c4 100644
 +    return kIOReturnSuccess;
 +}
 +#endif
-+
+ 
  static void pump(uint64_t now) {
      Session &s = session;
-     PbmState &b = s.battery;
-@@ -644,7 +856,10 @@ static void pump(uint64_t now) {
-     pumpLink.recheck = false;
-     refreshNow = false;
+@@ -716,9 +937,14 @@ static void pump(uint64_t now) {
      IOLockUnlock(runtime.lock);
+     if (s.notified && s.refreshed + notifiedPeriodMs < s.refresh) s.refresh = s.refreshed + notifiedPeriodMs;
+     s.notified = false;
 -    if (recheck) s.refresh = 0;
+-    if (__atomic_exchange_n(&portOwner.done, false, __ATOMIC_ACQ_REL)) s.port.acknowledge(0);
+-    if (s.port.next(now, bytes) && sm8750_adsp_send(runtime.channel, bytes, UsbcPan::kRequestBytes)) s.port.unsent();
 +    if (recheck) {
 +        s.refresh = 0;
 +        s.slowRefresh = 0;
 +    }
-     if (portEvents) {
-         uint8_t pending = s.port.pending;
-         uint8_t enable = s.port.enable;
-@@ -674,7 +889,8 @@ static void pump(uint64_t now) {
-         if (slow) s.slowRefresh = now + 60000;
-     }
-     if (now >= s.contractRefresh) {
--        sm8750_contract_refresh(&c); s.contractRefresh = now + 5000;
-+        sm8750_contract_refresh(&c);
-+        s.contractRefresh = now + (c.status_valid && c.stage == Sm8750ContractIdle ? 10000u : 5000u);
-     }
-     /* One UCSI transport timeout quarantines the contract until the link is
-      * rebuilt. Rebuild it 30 s later, then at doubling intervals up to 8 min
-@@ -686,7 +902,7 @@ static void pump(uint64_t now) {
++    if (portEvents) {
++        if (__atomic_exchange_n(&portOwner.done, false, __ATOMIC_ACQ_REL)) s.port.acknowledge(0);
++        if (s.port.next(now, bytes) && sm8750_adsp_send(runtime.channel, bytes, UsbcPan::kRequestBytes)) s.port.unsent();
++    }
+     if (s.subscribe) {
+         unsigned size = pagani_bm_enable_request(bytes);
+         if (sm8750_adsp_send(runtime.channel, bytes, size)) return;
+@@ -754,7 +980,7 @@ static void pump(uint64_t now) {
          }
          if (now >= relinkAt) {
              sm8750_contract_link(&c, true);
@@ -2000,12 +1744,12 @@ index 1287eca..45a96c4 100644
              ++relinks; relinkAt = 0;
          }
      } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
-@@ -697,6 +913,17 @@ static void pump(uint64_t now) {
+@@ -765,6 +991,17 @@ static void pump(uint64_t now) {
      // Decide first, so what is published is what was decided on this cycle.
      const bool completed = b.cycles_done != s.completed;
      s.completed = b.cycles_done;
 +#ifdef ELDEN_POWER_READONLY
-+    /* Strict elden power path: never emit OPlus ChargeModel SETs or ERHAI_READ_PDOS (0x10004).
++    /* Strict elden power path: never emit OPlus ChargeModel SETs, ERHAI_READ_PDOS (0x10004), or bq27z561 I2C reads.
 +     * Standard BATTMGR 0x31 prop=10 FCC limit is strictly opt-in via elden-charge-ctrl=1. */
 +    const bool verify = false;
 +    eldenChargeStep(now);
@@ -2015,10 +1759,10 @@ index 1287eca..45a96c4 100644
 +        if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
 +    }
 +#else
+     if (completed && gaugeAddress) readGauge(now);
      charge(now);
      if (completed) sample(now);
-     /* If UCSI lacks GET_PDOS, read the board's source objects between two
-@@ -715,6 +942,7 @@ static void pump(uint64_t now) {
+@@ -784,6 +1021,7 @@ static void pump(uint64_t now) {
          unsigned n = sm8750_contract_next(&c, now, bytes);
          if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
      }
@@ -2026,30 +1770,46 @@ index 1287eca..45a96c4 100644
      if (!s.readingPdos && (!verify || s.attemptedPdos)) {
          unsigned n = pagani_bm_next(&b, bytes);
          if (n) {
-@@ -733,7 +961,7 @@ static void pump(uint64_t now) {
+@@ -802,6 +1040,7 @@ static void pump(uint64_t now) {
   * percent, the temperature rounded to 0.1 C; no voltage, an impossible
   * capacity or the firmware's invalid current is no reading). A changed want
   * wakes the pump thread, outside the lock. */
--static void feedPump(uint64_t now) {
-+[[maybe_unused]] static void feedPump(uint64_t now) {
++#ifndef ELDEN_POWER_READONLY
+ static void feedPump(uint64_t now) {
      const PbmState &b = session.battery;
      const int32_t *v = b.value;
-     auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
-@@ -774,9 +1002,12 @@ static void publishPresence() {
+@@ -828,6 +1067,7 @@ static void feedPump(uint64_t now) {
+     IOLockUnlock(runtime.lock);
+     if (changed) wakePump();
+ }
++#endif
+ 
+ // The port for Sm8750Dwc3 (UsbcPresence), after each pass: a committed status stands until a failure, a link change or a change
+ // indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
+@@ -843,8 +1083,14 @@ static void publishPresence() {
      }
      const Sm8750ChargeContract &c = session.contract;
      port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
-+    const uint32_t curOther = __atomic_load_n(&observationOtherPresence, __ATOMIC_RELAXED);
-+    const uint32_t nextOther = UsbcPresence::next(curOther, c.other_valid != 0, c.other_connected != 0);
-+    __atomic_store_n(&observationOtherPresence, nextOther, __ATOMIC_RELEASE);
++    if (c.cap_connectors > 1) {
++        const uint32_t prev = __atomic_load_n(&otherPresenceWord, __ATOMIC_RELAXED);
++        const uint32_t next = UsbcPresence::next(prev, c.other_valid, c.other_connected);
++        __atomic_store_n(&otherPresenceWord, next, __ATOMIC_RELEASE);
++    }
  }
  
--static void pumpPen(bool ready, uint64_t now) {
-+[[maybe_unused]] static void pumpPen(bool ready, uint64_t now) {
++#ifndef ELDEN_POWER_READONLY
+ static void pumpPen(bool ready, uint64_t now) {
      IOLockLock(runtime.lock);
      const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
-     IOLockUnlock(runtime.lock);
-@@ -832,27 +1063,58 @@ static void worker(void *, wait_result_t) {
+@@ -862,6 +1108,7 @@ static void pumpPen(bool ready, uint64_t now) {
+     }
+     if (notify) wakePen();
+ }
++#endif
+ 
+ static void worker(void *, wait_result_t) {
+     IOLockLock(runtime.lock);
+@@ -901,27 +1148,59 @@ static void worker(void *, wait_result_t) {
          }
          uint64_t now = uptimeMs();
          if (ready) pump(now);
@@ -2060,11 +1820,12 @@ index 1287eca..45a96c4 100644
          publishPresence();
          IOLockLock(runtime.lock);
          bool notifyUsbc = false;
--        if (portEvents && runtime.epoch == session.epoch) {
+-        if (runtime.epoch == session.epoch) {
 +        if ((portEvents || ucsiObserve) && runtime.epoch == session.epoch) {
              observation = sm8750_usbc_observe(&session.contract, true, ready, now);
              observation.generation = observationGeneration;
 +            observationOther = sm8750_usbc_observe_other(&session.contract, true, ready, now);
++            observationOther.generation = observationGeneration;
              observationPD = session.pd;
 -            erhaipower::UsbcWakeKey key = {
 -                observation.ready != 0,
@@ -2121,8 +1882,8 @@ index 1287eca..45a96c4 100644
          }
          if (notifyUsbc) {
              IOLockUnlock(runtime.lock);
-@@ -861,7 +1123,9 @@ static void worker(void *, wait_result_t) {
-         }
+@@ -931,7 +1210,9 @@ static void worker(void *, wait_result_t) {
+         bool plugged = false;
          if (!runtime.count && !runtime.wake) {
              uint64_t deadline;
 -            unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
@@ -2132,8 +1893,8 @@ index 1287eca..45a96c4 100644
              const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
              if (penWait && penWait < delay) delay = penWait;
              const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
-@@ -896,7 +1160,7 @@ static void worker(void *, wait_result_t) {
-                 if (c.reset_ms) c.reset_ms += slept;
+@@ -953,7 +1234,7 @@ static void worker(void *, wait_result_t) {
+                 Sm8750ChargeContract &c = session.contract;
                  if (ready && c.quarantined) {
                      sm8750_contract_link(&c, true);
 -                    c.connector = ERHAI_UCSI_CONNECTOR;
@@ -2141,11 +1902,39 @@ index 1287eca..45a96c4 100644
                  }
                  session.refresh = 0;
                  session.slowRefresh = 0;
-@@ -915,6 +1179,18 @@ static bool start(IOService *service) {
-     uint32_t events = 1;
-     PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
-     portEvents = events != 0;
-+    uint32_t ucsiObs = 0;
+@@ -964,13 +1245,18 @@ static void worker(void *, wait_result_t) {
+         runtime.wake = false;
+         IOLockUnlock(runtime.lock);
+         // A charger plugged in asleep woke the tablet, maybe with its cover closed: no sleep before charge() has decided about it.
++#ifndef ELDEN_POWER_READONLY
+         if (plugged) keepAwake(true);
++#else
++        (void)plugged;
++#endif
+         if (dropped) number("DroppedMessages", dropped);
+     }
+ }
+ // A board whose live device tree has the gauge: DarwinLoader's /chosen/erhai-battery-gauge, its 7-bit address. Its
+ // fields are the gauge's from then on, unknown when the bus cannot be taken.
+ static void gaugeStart() {
++#if defined(ERHAI_GAUGE_PINS) && !defined(ELDEN_POWER_READONLY)
+     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+     OSData *d = chosen ? OSDynamicCast(OSData, chosen->getProperty("erhai-battery-gauge")) : nullptr;
+     uint32_t address = 0;
+@@ -984,11 +1270,27 @@ static void gaugeStart() {
+     if (gaugeReady) gaugeBus.take(sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs, kGaugeStretchNs));
+     else IOLog("ErhaiPower: battery gauge at %#x: the I2C pins do not map; the battery stays unknown\n", address);
+     number("BatteryGaugeAddress", address);
++#endif
+ }
+ static bool start(IOService *service) {
+     if (runtime.service) return false;
+     runtime.lock = IOLockAlloc();
+     if (!runtime.lock) return false;
++    uint32_t events = 1;
++    PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
++    portEvents = events != 0;
++    uint32_t ucsiObs = 1;
 +    PE_parse_boot_argn("erhai-ucsi-observe", &ucsiObs, sizeof(ucsiObs));
 +    ucsiObserve = ucsiObs != 0;
 +    uint32_t ucsiConn = ERHAI_UCSI_CONNECTOR;
@@ -2160,15 +1949,13 @@ index 1287eca..45a96c4 100644
      unsigned bootLimit = 0;
      PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
      chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
-@@ -944,6 +1220,15 @@ static bool start(IOService *service) {
+@@ -1019,6 +1321,13 @@ static bool start(IOService *service) {
      service->registerService();
      if (!erhai_smc_start(service))
          IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
 +#ifdef ELDEN_POWER_READONLY
 +    if (eldenChargeCtrl) {
-+        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
-+            powerNotifier = root->registerInterest(gIOGeneralInterest, powerNotificationHandler, service, nullptr);
-+        }
++        powerNotifier = registerPrioritySleepWakeInterest(powerNotificationHandler, nullptr, nullptr);
 +        IOLog("EldenChargeLimit: enabled (mode=%s, stock_fcc=%u uA, hold_fcc=%u uA)\n",
 +              eldenChargeModeName(EldenChargeMode(eldenChargeMode)), kEldenFccStockUA, kEldenFccHoldUA);
 +    }
@@ -2176,7 +1963,7 @@ index 1287eca..45a96c4 100644
      return true;
  }
  }
-@@ -960,11 +1245,69 @@ class ErhaiPower : public IOService {
+@@ -1035,6 +1344,13 @@ class ErhaiPower : public IOService {
      OSDeclareDefaultStructors(ErhaiPower)
  public:
      void stop(IOService *provider) override {
@@ -2186,29 +1973,31 @@ index 1287eca..45a96c4 100644
 +            erhaipower::powerNotifier->remove();
 +            erhaipower::powerNotifier = nullptr;
 +        }
-+#else
++#endif
          // The worker returns to 5 V and drops its sleep assertion on its next decision.
          __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
-+#endif
          IOService::stop(provider);
-     }
+@@ -1042,6 +1358,57 @@ public:
      IOReturn setProperties(OSObject *properties) override {
+         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+         if (!dict) return kIOReturnBadArgument;
 +#ifdef ELDEN_POWER_READONLY
-+        OSDictionary *ed = OSDynamicCast(OSDictionary, properties);
-+        if (!ed) return kIOReturnBadArgument;
-+        OSObject *modeObj = ed->getObject("elden-charge-mode");
-+        OSObject *limObj = ed->getObject("erhai-charge-limit");
-+        OSObject *clearFwObj = ed->getObject("elden-clear-fw-charge-ctrl");
-+        OSObject *suspObj = ed->getObject("erhai-input-suspend");
++        OSObject *modeObj = dict->getObject("elden-charge-mode");
++        OSObject *limObj = dict->getObject("erhai-charge-limit");
++        OSObject *clearFwObj = dict->getObject("elden-clear-fw-charge-ctrl");
++        OSObject *suspObj = dict->getObject("erhai-input-suspend");
 +        OSNumber *modeNum = OSDynamicCast(OSNumber, modeObj);
 +        OSNumber *limNum = OSDynamicCast(OSNumber, limObj);
 +        OSNumber *clearFwNum = OSDynamicCast(OSNumber, clearFwObj);
 +        erhaipower::EldenChargeControlRequest req;
-+        req.hasMode = modeObj != nullptr; req.modeNumber = modeNum != nullptr;
++        req.hasMode = modeObj != nullptr;
++        req.modeNumber = modeNum != nullptr;
 +        req.modeValue = modeNum ? modeNum->unsigned64BitValue() : 0;
-+        req.hasLimit = limObj != nullptr; req.limitNumber = limNum != nullptr;
++        req.hasLimit = limObj != nullptr;
++        req.limitNumber = limNum != nullptr;
 +        req.limitValue = limNum ? limNum->unsigned64BitValue() : 0;
-+        req.hasClearFwCtrl = clearFwObj != nullptr; req.clearFwCtrlNumber = clearFwNum != nullptr;
++        req.hasClearFwCtrl = clearFwObj != nullptr;
++        req.clearFwCtrlNumber = clearFwNum != nullptr;
 +        req.clearFwCtrlValue = clearFwNum ? clearFwNum->unsigned64BitValue() : 0;
 +        req.hasSuspend = suspObj != nullptr;
 +        const bool priv = callerPrivilege(current_task()) != CallerPrivilege::None;
@@ -2232,22 +2021,30 @@ index 1287eca..45a96c4 100644
 +        const unsigned curLim = erhaipower::chargeLimitNow();
 +        const bool unrestrictedStock = (curMode == erhaipower::EldenChargeMode::Stock) &&
 +                                       (curLim == 0u || curLim == erhaipower::ChargeModel::kLimitMax);
-+        const bool explicitStockAction = req.hasClearFwCtrl ||
-+                                         (req.hasMode && curMode == erhaipower::EldenChargeMode::Stock) ||
-+                                         (req.hasLimit && (req.limitValue == 0u || req.limitValue == erhaipower::ChargeModel::kLimitMax));
-+        if (explicitStockAction && unrestrictedStock) {
++        const bool explicitStockClear = (req.hasClearFwCtrl && req.clearFwCtrlValue == 1u) ||
++                                        (req.hasMode && curMode == erhaipower::EldenChargeMode::Stock) ||
++                                        (req.hasLimit && (req.limitValue == 0u || req.limitValue == erhaipower::ChargeModel::kLimitMax));
++        if (unrestrictedStock && explicitStockClear) {
 +            __atomic_store_n(&erhaipower::eldenFwCtrlClearReq, true, __ATOMIC_RELEASE);
-+        } else {
++        } else if (!unrestrictedStock) {
 +            __atomic_store_n(&erhaipower::eldenFwCtrlClearReq, false, __ATOMIC_RELEASE);
 +        }
 +        erhaipower::wakeWorker();
 +        return kIOReturnSuccess;
-+#endif
-         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
-         if (!dict) return kIOReturnBadArgument;
++#else
          OSObject *limitObj = dict->getObject("erhai-charge-limit");
+         OSObject *suspendObj = dict->getObject("erhai-input-suspend");
+         OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *suspend = OSDynamicCast(OSNumber, suspendObj);
+@@ -1057,6 +1424,7 @@ public:
+         if (r.limit) erhaipower::storeChargeLimit(unsigned(r.limitValue));
+         erhaipower::wakeWorker();
+         return kIOReturnSuccess;
++#endif
+     }
+     bool start(IOService *provider) override {
+         return IOService::start(provider) && erhaipower::start(this);
 diff --git a/drivers/soc/power/PowerSource.cpp b/drivers/soc/power/PowerSource.cpp
-index 96ee023..cc3c050 100644
+index 849a3aef..9f80b528 100644
 --- a/drivers/soc/power/PowerSource.cpp
 +++ b/drivers/soc/power/PowerSource.cpp
 @@ -33,6 +33,7 @@ class AppleSmartBattery : public IOPMPowerSource {
@@ -2256,9 +2053,9 @@ index 96ee023..cc3c050 100644
      erhaipower::Reserve reserveState;
 +    erhaipower::AdapterPublishCache adapterCache;
      erhaipower::ReserveView reported = {true, false, false, 65535};
-     void property(const char *name, OSObject *value) {
-         const OSSymbol *key = OSSymbol::withCString(name);
-@@ -86,6 +87,7 @@ public:
+     uint64_t updated = 0;
+     int64_t updatedPercent = -1;
+@@ -89,6 +90,7 @@ public:
          }
      }
      void adapter(const erhaipower::PowerValues &p) {
@@ -2266,7 +2063,7 @@ index 96ee023..cc3c050 100644
          OSDictionary *details = OSDictionary::withCapacity(10);
          if (!details) return;
          if (p.online) {
-@@ -161,13 +163,20 @@ public:
+@@ -164,13 +166,20 @@ public:
          setExternalConnected(r.external);
          setExternalChargeCapable(online && ((pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
              || (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
@@ -2287,8 +2084,8 @@ index 96ee023..cc3c050 100644
          property("DeviceName", device); property("Manufacturer", manufacturer);
          if (packSerial) property("Serial", packSerial);
          OSSafeReleaseNULL(device); OSSafeReleaseNULL(manufacturer);
-@@ -249,6 +258,7 @@ public:
-     void stale() {
+@@ -263,6 +272,7 @@ public:
+         updated = 0;
          property("TelemetryValid", kOSBooleanFalse);
          chargeReason(0);
 +        adapterCache.reset();
@@ -2296,10 +2093,10 @@ index 96ee023..cc3c050 100644
          powerTelemetry({});
          updateStatus();
 diff --git a/drivers/soc/power/PowerSourceMap.h b/drivers/soc/power/PowerSourceMap.h
-index 9da0fc9..9483981 100644
+index ae6179d6..a2701a23 100644
 --- a/drivers/soc/power/PowerSourceMap.h
 +++ b/drivers/soc/power/PowerSourceMap.h
-@@ -57,7 +57,9 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
+@@ -58,8 +58,11 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
      p.valid = p.percent >= 0 && p.percent <= 100 && p.fullMah >= 4000 && p.fullMah <= 20000 &&
          p.designMah >= 4000 && p.designMah <= 20000 && p.rawMah >= 0 &&
          p.rawMah <= p.fullMah + p.fullMah / 20 && p.voltageMv >= 2500 && p.voltageMv <= 5000;
@@ -2307,10 +2104,12 @@ index 9da0fc9..9483981 100644
 +    const bool usbOnline = pagani_bm_has(&b, PbmUsbOnline) ? v[PbmUsbOnline] != 0 : v[PbmUsbOnline] != 0;
 +    const bool wlsOnline = pagani_bm_has(&b, PbmWlsOnline) && v[PbmWlsOnline] != 0;
 +    p.online = view.modelKnown ? view.online : (usbOnline || wlsOnline);
-     p.amperageMa = int(-int64_t(v[PbmCurrent]) / 1000);
+     // The gauge's voltage is one cell's and its capacity that of all cells, but the current passes through the cells in series.
++    // On Lenovo TB322FC (single-cell parallel), kCell.series == 1.
+     p.amperageMa = int(-int64_t(v[PbmCurrent]) * kCell.series / 1000);
      p.full = p.online && (view.supervised ? view.full : v[PbmStatus] == 4 || p.percent >= 100);
      p.charging = p.online && !p.full && view.enabled && !view.limitHeld && (view.holding ||
-@@ -83,19 +85,67 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
+@@ -85,19 +88,67 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
          p.mv = view.mv; p.ma = view.ma;
          p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
      } else if (p.online) {
@@ -2387,7 +2186,7 @@ index 9da0fc9..9483981 100644
      p.systemLoadMw = loadMw > 0 ? uint64_t(loadMw) : 0;
      return p;
 diff --git a/drivers/soc/power/PowerValues.h b/drivers/soc/power/PowerValues.h
-index 9108915..6af5b21 100644
+index 91089152..6af5b212 100644
 --- a/drivers/soc/power/PowerValues.h
 +++ b/drivers/soc/power/PowerValues.h
 @@ -147,7 +147,7 @@ inline ReserveView reserve(Reserve &r, const PowerValues &p, uint64_t now) {
@@ -2484,7 +2283,7 @@ index 9108915..6af5b21 100644
 +};
  }
 diff --git a/drivers/soc/power/Sm8750Power/ChargeContract.h b/drivers/soc/power/Sm8750Power/ChargeContract.h
-index 40203f8..ab163b5 100644
+index 40203f84..ab163b5b 100644
 --- a/drivers/soc/power/Sm8750Power/ChargeContract.h
 +++ b/drivers/soc/power/Sm8750Power/ChargeContract.h
 @@ -105,7 +105,7 @@ enum {
@@ -2685,7 +2484,7 @@ index 40203f8..ab163b5 100644
          if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
          flags = sm8750_contract_u32(message); rdo = sm8750_contract_u32(message + 4);
 diff --git a/drivers/soc/power/Sm8750Power/UsbcObservation.h b/drivers/soc/power/Sm8750Power/UsbcObservation.h
-index 48d3faa..a38e054 100644
+index 48d3faa2..a38e054e 100644
 --- a/drivers/soc/power/Sm8750Power/UsbcObservation.h
 +++ b/drivers/soc/power/Sm8750Power/UsbcObservation.h
 @@ -23,3 +23,22 @@ static inline Sm8750UsbcObservation sm8750_usbc_observe(const Sm8750ChargeContra
@@ -2712,7 +2511,7 @@ index 48d3faa..a38e054 100644
 +    return s;
 +}
 diff --git a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-index 7f482ec..d371f21 100644
+index 7f482ec7..d371f219 100644
 --- a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 +++ b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 @@ -1,6 +1,7 @@
@@ -2803,7 +2602,7 @@ index 7f482ec..d371f21 100644
 +int main() {
 +    dualConnectorDrain(); pdWithoutPdosRefreshSkipsProbe(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
 diff --git a/drivers/soc/power/UsbcWake.h b/drivers/soc/power/UsbcWake.h
-index 066ad13..2317e9a 100644
+index 066ad137..2317e9a2 100644
 --- a/drivers/soc/power/UsbcWake.h
 +++ b/drivers/soc/power/UsbcWake.h
 @@ -95,6 +95,25 @@ struct UsbcWakeTracker {
@@ -2833,24 +2632,87 @@ index 066ad13..2317e9a 100644
      uint32_t claimed = 0;
      void (*wake)(void *) = nullptr;
 diff --git a/drivers/soc/power/compile.py b/drivers/soc/power/compile.py
-index 66dba9b..4480d5e 100644
+index 754fbf82..8d0414a1 100644
 --- a/drivers/soc/power/compile.py
 +++ b/drivers/soc/power/compile.py
-@@ -21,9 +21,12 @@ if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127
-     f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}\n'
-     f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}\n'
-     f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}\n')
-+import os
-+power_defs = ['ELDEN_POWER_READONLY=1'] if os.environ.get('ERHAI_BOARD') == 'elden' else []
- drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
- drivers['compile_driver']('ErhaiPower',
-     [here/'ErhaiPower.cpp', here/'AppleSMCBridge.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
-      here/'Sm8750Power/PortEvents.c'],
-     [here, here/'protocol', work, here/'Sm8750Power'],
-+    defines=power_defs,
-     descriptor=here/'ErhaiPower.json')
+@@ -26,29 +26,43 @@ def constant(kind, name, table, fields):
+ 
+ def write_board_header(board_toml, output):
+     board = tomllib.loads(board_toml.read_text())['power']
+-    if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127:
+-        raise ValueError('Unsupported battery layout or UCSI connector')
++    layout = board['battery_layout']
++    ucsi_conn = board.get('ucsi_connector', 1)
++    if layout not in ('oplus', 'lenovo-elden') or not 1 <= ucsi_conn <= 127:
++        raise ValueError(f'Unsupported battery layout {layout!r} or UCSI connector {ucsi_conn}')
+     gauge = board.get('gauge')
+     if gauge and len(gauge['pins']) != 2:
+         raise ValueError('[power.gauge] pins must be SDA and SCL')
+-    output.write_text('\n'.join([
++    lines = [
+         '// SPDX-License-Identifier: BSD-2-Clause-Patent',
+         '// Generated from board.toml [power].',
+         '#pragma once',
+         '#include "ChargeBoard.h"',
+         f'#define ERHAI_PMIC_CHANNEL {json.dumps(board["glink_channel"])}',
+-        f'#define ERHAI_UCSI_CONNECTOR {board["ucsi_connector"]}',
+-        f'#define ERHAI_FIXED_PD_MV {board["fixed_pd_mv"]}',
+-        f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}',
+-        f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}',
+-        f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}',
+-        # ErhaiPower needs them; the charge model's host tests build from board files without them.
+-        *([f'#define ERHAI_GAUGE_TLMM {gauge["tlmm"]:#x}ULL',
+-           f'#define ERHAI_GAUGE_PINS {{{gauge["pins"][0]}, {gauge["pins"][1]}}}'] if gauge else []),
+-        'namespace erhaipower {',
+-        *constant('CellData', 'kCell', board['cell'], CELL),
+-        *(constant('WiredData', 'kWired', board['wired'], WIRED) if 'wired' in board else []),
+-        '}', '']))
++        f'#define ERHAI_UCSI_CONNECTOR {ucsi_conn}',
++        f'#define ERHAI_FIXED_PD_MV {board.get("fixed_pd_mv", 9000)}',
++        f'#define ERHAI_PD_INPUT_MAX_UA {board.get("fixed_pd_max_input_ua", 3000000)}',
++        f'#define ERHAI_PUMP_SOURCE_5V_UA {board.get("pump_source_5v_input_ua", 2000000)}',
++        f'#define ERHAI_OTG_BOOST_MA {board.get("otg_boost_ma", 1500)}',
++    ]
++    if gauge and layout != 'lenovo-elden':
++        lines.append(f'#define ERHAI_GAUGE_TLMM {gauge["tlmm"]:#x}ULL')
++        lines.append(f'#define ERHAI_GAUGE_PINS {{{gauge["pins"][0]}, {gauge["pins"][1]}}}')
++    lines.append('namespace erhaipower {')
++    if layout == 'lenovo-elden':
++        # TB322FC runs strictly in ELDEN_POWER_READONLY mode (autonomous ADSP charging);
++        # never embed OnePlus dual-cell charge curves. Only series=1 and capacityMah=7600 apply.
++        series = int(board.get('series', 1))
++        cap_mah = int(board.get('capacity_mah', 7600))
++        lines.append(f'constexpr CellData kCell = {{ .series = {series}, .capacityMah = {cap_mah}, }};')
++        lines.append('constexpr WiredData kWired = {};')
++    else:
++        lines.extend(constant('CellData', 'kCell', board['cell'], CELL))
++        if 'wired' in board:
++            lines.extend(constant('WiredData', 'kWired', board['wired'], WIRED))
++    lines.append('}')
++    lines.append('')
++    output.write_text('\n'.join(lines))
+     return board
+ 
+ 
+@@ -61,12 +75,15 @@ def main():
+     here = Path(__file__).resolve().parent
+     drivers = runpy.run_path('/project/tools/build-support/drivers.py')
+     board = write_board_header(drivers['BOARD']['TOML'], work / 'ErhaiPowerBoard.h')
++    is_elden = (board['battery_layout'] == 'lenovo-elden') or (drivers['BOARD']['DIR'].name == 'elden')
++    power_defs = ['ELDEN_POWER_READONLY=1'] if is_elden else []
+     # BatteryLimit.h: by the pumps' charge curves, or by the stock table of a board that charges through the PMIC alone.
+-    limit = drivers['BOARD']['DRIVERS'] / 'charge' if 'pump' in board else here / 'wired'
++    limit = drivers['BOARD']['DRIVERS'] / 'charge' if ('pump' in board and not is_elden) else here / 'wired'
+     drivers['compile_driver'](
+         'ErhaiPower',
+         [here / 'ErhaiPower.cpp', here / 'AppleSMCBridge.cpp', here / 'PowerSource.cpp', here / 'protocol/BatteryBattmgr.c'],
+         [here, here / 'protocol', work, here / 'Sm8750Power', limit, here.parents[1] / 'common/tlmm'],
++        defines=power_defs,
+         descriptor=here / 'ErhaiPower.json')
+ 
+ 
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.c b/drivers/soc/power/protocol/BatteryBattmgr.c
-index f4b2352..a5cab12 100644
+index 19f97781..5c3251dc 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.c
 +++ b/drivers/soc/power/protocol/BatteryBattmgr.c
 @@ -11,6 +11,7 @@
@@ -2916,7 +2778,7 @@ index f4b2352..a5cab12 100644
  };
  
  static void header(uint8_t *out, uint32_t type, uint32_t opcode)
-@@ -191,6 +226,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
+@@ -192,6 +227,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
                            property == PbmPropOplusOtgVbus || property == PbmPropOplusOtgCurrent));
      if (opcode != PBM_OP_BATTERY_SET) return 0;
      if (property == PbmPropFloatVoltage || property == PbmPropChargeControlLimit) return 1;
@@ -2927,7 +2789,7 @@ index f4b2352..a5cab12 100644
      return oplus && (property == PbmPropOplusChargeEnable || property == PbmPropOplusSetPdo ||
                       property == PbmPropOplusFullPara || property == PbmPropOplusSetFull ||
                       property == PbmPropOplusSetQc || property == PbmPropOplusFastchgAllow);
-@@ -199,6 +238,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
+@@ -200,6 +239,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
  int pagani_bm_set(PbmState *b, uint32_t opcode, uint32_t property, uint32_t value, uint32_t tag)
  {
      if (!set_allowed(b, opcode, property)) return -2;
@@ -2949,7 +2811,7 @@ index f4b2352..a5cab12 100644
      } else {
          b->value[b->cursor] = (int32_t)value;
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.h b/drivers/soc/power/protocol/BatteryBattmgr.h
-index 57a98f6..07b0e75 100644
+index d277319c..8f8b8bbe 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.h
 +++ b/drivers/soc/power/protocol/BatteryBattmgr.h
 @@ -33,6 +33,8 @@ extern "C" {
@@ -2979,10 +2841,10 @@ index 57a98f6..07b0e75 100644
      PbmFields
  };
  
-@@ -87,7 +93,7 @@ typedef struct {
-     uint64_t valid;                 /* bit per field: answered without error in the last cycle that read it */
+@@ -89,7 +95,7 @@ typedef struct {
+     uint64_t external;              /* bit per field another reader owns: never asked of the firmware */
      uint8_t cursor, in_flight, slow_due, layout, layout_assumed, enabled;
-     uint32_t refresh_wanted;        /* a notification or a set asked for a new cycle while one ran (2: a slow one) */
+     uint32_t refresh_wanted;        /* a set or the owner asked for a new cycle while one ran (2: a slow one) */
 -    uint32_t cycles_done, responses, notifications, errors, timeouts, ignored, undecided_cycles;
 +    uint32_t cycles_done, responses, notifications, errors, optional_errors, timeouts, ignored, undecided_cycles;
      int last_timeout;               /* the field the last timeout skipped, -1 none */
@@ -2990,7 +2852,7 @@ index 57a98f6..07b0e75 100644
      /* writes: queued, then one in flight (fields wait meanwhile) */
 diff --git a/drivers/soc/power/tests/elden_charge_limit.cpp b/drivers/soc/power/tests/elden_charge_limit.cpp
 new file mode 100644
-index 0000000..80f0a37
+index 00000000..80f0a37e
 --- /dev/null
 +++ b/drivers/soc/power/tests/elden_charge_limit.cpp
 @@ -0,0 +1,530 @@
@@ -3525,14 +3387,14 @@ index 0000000..80f0a37
 +    return 0;
 +}
 diff --git a/drivers/soc/power/tests/power-source/power_source.cpp b/drivers/soc/power/tests/power-source/power_source.cpp
-index 9f500fd..bac3628 100644
+index 1609a4ad..a737eaff 100644
 --- a/drivers/soc/power/tests/power-source/power_source.cpp
 +++ b/drivers/soc/power/tests/power-source/power_source.cpp
-@@ -76,6 +76,54 @@ int main() {
-     assert(published->isCharging() == false);
-     checkReason(0);
+@@ -182,6 +182,54 @@ int main() {
+     valid = dynamic_cast<const OSBoolean *>(published->psProperty("TelemetryValid"));
+     assert(valid && valid->getValue() == true && published->statusUpdates == staleBase + 2);
  
--    puts("PowerSource: ChargerData NotChargingReason is 64-bit and resets on release/stale");
+-    puts("PowerSource: ChargerData NotChargingReason is 64-bit, resets on release/stale, and announces at bounded rate");
 +    // AdapterDetails ripple deadband: live VBUS mV noise (4910 -> 4904 -> 5183 mV) must NOT
 +    // rewrite AdapterDetails (preventing 4 s powerd poweradapter broadcasts), while
 +    // PowerTelemetryData still reports raw instantaneous SystemVoltageIn every poll, and real
@@ -3542,16 +3404,16 @@ index 9f500fd..bac3628 100644
 +    PbmState pd5v = makeBattery(4162000, -1800000, true);
 +    pd5v.value[PbmUsbVoltage] = 4910000;
 +    pd5v.value[PbmUsbCurrentMax] = 3000000;
-+    assert(publish(&owner, pd5v, contract, view, 20000));
++    assert(publish(&owner, pd5v, contract, view, 120000));
 +    const OSObject *firstDetails = published->psProperty("AdapterDetails");
 +    assert(firstDetails != nullptr);
 +    auto *firstDict = dynamic_cast<const OSDictionary *>(firstDetails);
 +    auto *firstVolt = firstDict ? dynamic_cast<const OSNumber *>(firstDict->getObject("AdapterVoltage")) : nullptr;
 +    assert(firstVolt && firstVolt->value() == 4910u);
 +
-+    // 4 s later: 4910 -> 4904 mV ripple (exact #72 live capture): AdapterDetails object must stay untouched.
++    // 4 s later: 4910 -> 4904 mV ripple: AdapterDetails object must stay untouched.
 +    pd5v.value[PbmUsbVoltage] = 4904000;
-+    assert(publish(&owner, pd5v, contract, view, 24000));
++    assert(publish(&owner, pd5v, contract, view, 124000));
 +    assert(published->psProperty("AdapterDetails") == firstDetails);
 +    auto *telem = dynamic_cast<const OSDictionary *>(published->psProperty("PowerTelemetryData"));
 +    auto *sysV = telem ? dynamic_cast<const OSNumber *>(telem->getObject("SystemVoltageIn")) : nullptr;
@@ -3559,14 +3421,14 @@ index 9f500fd..bac3628 100644
 +
 +    // Within deadband (4910 -> 5183 mV, delta 273 mV < 500 mV, watts 15 -> 16 delta 1 < 3): still untouched.
 +    pd5v.value[PbmUsbVoltage] = 5183000;
-+    assert(publish(&owner, pd5v, contract, view, 28000));
++    assert(publish(&owner, pd5v, contract, view, 128000));
 +    assert(published->psProperty("AdapterDetails") == firstDetails);
 +
 +    // Real rail transition (5 V -> 9.1 V PD PPS): immediately publishes new AdapterDetails.
 +    PbmState pd9v = pd5v;
 +    pd9v.value[PbmUsbVoltage] = 9112000;
 +    pd9v.value[PbmUsbAdapter] = 8;
-+    assert(publish(&owner, pd9v, contract, view, 32000));
++    assert(publish(&owner, pd9v, contract, view, 132000));
 +    const OSObject *secondDetails = published->psProperty("AdapterDetails");
 +    assert(secondDetails != nullptr && secondDetails != firstDetails);
 +    auto *secondDict = dynamic_cast<const OSDictionary *>(secondDetails);
@@ -3575,17 +3437,17 @@ index 9f500fd..bac3628 100644
 +
 +    // Unplug immediately clears AdapterDetails; stale() also resets cache and clears AdapterDetails.
 +    view.online = false;
-+    assert(publish(&owner, offline, contract, view, 36000));
++    assert(publish(&owner, offline, contract, view, 136000));
 +    const OSObject *offDetails = published->psProperty("AdapterDetails");
 +    assert(offDetails != nullptr && offDetails != secondDetails);
 +    auto *offDict = dynamic_cast<const OSDictionary *>(offDetails);
 +    assert(offDict && offDict->getObject("AdapterVoltage") == nullptr);
 +
-+    puts("PowerSource: ChargerData NotChargingReason & AdapterDetails deadband PASS");
++    puts("PowerSource: ChargerData NotChargingReason is 64-bit, rate-bounded, and AdapterDetails deadband PASS");
      return 0;
  }
 diff --git a/drivers/soc/power/tests/reserve.cpp b/drivers/soc/power/tests/reserve.cpp
-index 942c499..51a505c 100644
+index 942c4999..51a505c8 100644
 --- a/drivers/soc/power/tests/reserve.cpp
 +++ b/drivers/soc/power/tests/reserve.cpp
 @@ -130,11 +130,11 @@ static void usbHvcMenu() {
@@ -3603,7 +3465,7 @@ index 942c499..51a505c 100644
      PackCycles c;
      assert(!c.known && c.count == 0);
 diff --git a/drivers/soc/power/tests/telemetry.cpp b/drivers/soc/power/tests/telemetry.cpp
-index 750618d..83c70f2 100644
+index 750618d2..83c70f2e 100644
 --- a/drivers/soc/power/tests/telemetry.cpp
 +++ b/drivers/soc/power/tests/telemetry.cpp
 @@ -317,7 +317,89 @@ static void testLimitHeld() {
@@ -3697,7 +3559,7 @@ index 750618d..83c70f2 100644
      testSupervoocPump();
      testPpsPump();
 diff --git a/drivers/soc/power/tests/wire.c b/drivers/soc/power/tests/wire.c
-index d67be22..d88b2f7 100644
+index d67be223..d88b2f7b 100644
 --- a/drivers/soc/power/tests/wire.c
 +++ b/drivers/soc/power/tests/wire.c
 @@ -54,5 +54,95 @@ int main(void)
@@ -3797,7 +3659,7 @@ index d67be22..d88b2f7 100644
      return 0;
  }
 diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c b/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
-index ff1055d..300909e 100644
+index 79209c09..7aa4dcdc 100644
 --- a/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
 +++ b/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
 @@ -57,7 +57,7 @@ uint32_t sl_contents(const SspPack *pack)
@@ -3810,7 +3672,7 @@ index ff1055d..300909e 100644
      if (ssp_find(pack, "/sys/devices/soc0/soc_id") >= 0) bits |= SL_HAS_SOC0;
      return bits;
 diff --git a/drivers/soc/thermal/ErhaiThermalBoard.h b/drivers/soc/thermal/ErhaiThermalBoard.h
-index 5b42ea5..b36294a 100644
+index 5b42ea56..b36294a3 100644
 --- a/drivers/soc/thermal/ErhaiThermalBoard.h
 +++ b/drivers/soc/thermal/ErhaiThermalBoard.h
 @@ -16,8 +16,9 @@ constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,
@@ -3826,10 +3688,10 @@ index 5b42ea5..b36294a 100644
  // polling-delay-passive: sm8750-erhai.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
  constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;
 diff --git a/drivers/soc/thermal/Governor.h b/drivers/soc/thermal/Governor.h
-index 6bec499..2991b71 100644
+index a84ce5c6..f680d0dd 100644
 --- a/drivers/soc/thermal/Governor.h
 +++ b/drivers/soc/thermal/Governor.h
-@@ -326,6 +326,15 @@ class Tracker {
+@@ -330,6 +330,15 @@ class Tracker {
      return req > maxKhz ? maxKhz : req;
    }
  
@@ -3845,7 +3707,7 @@ index 6bec499..2991b71 100644
    uint32_t coreInteractiveFloorKhz(unsigned cpu, uint64_t now) const
    {
      if (cpu >= kCores || !halfLife) return 0;
-@@ -399,17 +408,41 @@ constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
+@@ -404,17 +413,41 @@ constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
  
  // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
  struct SchedutilDomain {
@@ -3890,7 +3752,7 @@ index 6bec499..2991b71 100644
    unsigned clampLevel(unsigned target) const
    {
      const uint32_t cap = __atomic_load_n(&maxLevel, __ATOMIC_ACQUIRE);
-@@ -420,13 +453,14 @@ struct SchedutilDomain {
+@@ -425,13 +458,14 @@ struct SchedutilDomain {
    // register/doorbell write, even when the load sample originated much earlier.
    template <typename Clock>
    int commitFast(const scmi::FastChannel &fc, const scmi::Domain &dom, unsigned target,
@@ -3908,7 +3770,7 @@ index 6bec499..2991b71 100644
      __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
      __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
 diff --git a/drivers/soc/thermal/SchedulerCallbacks.inc b/drivers/soc/thermal/SchedulerCallbacks.inc
-index a987f5b..2499873 100644
+index dcae9c03..83655e82 100644
 --- a/drivers/soc/thermal/SchedulerCallbacks.inc
 +++ b/drivers/soc/thermal/SchedulerCallbacks.inc
 @@ -52,10 +52,19 @@ governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
@@ -3965,7 +3827,7 @@ index a987f5b..2499873 100644
              setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz);
              __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
 diff --git a/drivers/soc/thermal/Sm8750Thermal.cpp b/drivers/soc/thermal/Sm8750Thermal.cpp
-index ea1d9a5..fa43736 100644
+index f795032c..efe4a8db 100644
 --- a/drivers/soc/thermal/Sm8750Thermal.cpp
 +++ b/drivers/soc/thermal/Sm8750Thermal.cpp
 @@ -48,6 +48,12 @@ constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) ==
@@ -4026,7 +3888,7 @@ index ea1d9a5..fa43736 100644
      return 0;
  }
  void setArray(IOService *service, const char *name, const uint64_t *values, unsigned count) {
-@@ -194,6 +221,7 @@ class Sm8750Thermal : public IOService {
+@@ -195,6 +222,7 @@ class Sm8750Thermal : public IOService {
      envelope::Zones zones{};
      int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
      envelope::GpuVote gpuVote{};
@@ -4034,7 +3896,7 @@ index ea1d9a5..fa43736 100644
      int publishedThermalState = -1;
      uint32_t publishedWarningLevel = UINT32_MAX;
      uint32_t publishedSpeedLimitPct = 0;
-@@ -539,10 +567,12 @@ void Sm8750Thermal::poll() {
+@@ -540,10 +568,12 @@ void Sm8750Thermal::poll() {
      const bool doLog = shouldLog(tickNum);
      const uint64_t nowMs = nowUs(nullptr) / 1000;
      applyClassPolicy();
@@ -4047,7 +3909,7 @@ index ea1d9a5..fa43736 100644
      bool critical = false;
      for (unsigned c = 0; c < 4; ++c) {
          if (!tm[c].base) continue;
-@@ -577,6 +607,7 @@ void Sm8750Thermal::poll() {
+@@ -578,6 +608,7 @@ void Sm8750Thermal::poll() {
          }
      }
      if (critical) {
@@ -4055,7 +3917,7 @@ index ea1d9a5..fa43736 100644
          const uint64_t critNow = mach_absolute_time();
          uint32_t speedPct = 100u;
          for (unsigned d = 0; d < 2; ++d) {
-@@ -587,7 +618,9 @@ void Sm8750Thermal::poll() {
+@@ -588,7 +619,9 @@ void Sm8750Thermal::poll() {
                  if (pct < speedPct) speedPct = pct;
              }
          }
@@ -4066,7 +3928,7 @@ index ea1d9a5..fa43736 100644
          adreno830_dcvs_park();
          if (!halting) {
              halting = true;
-@@ -619,6 +652,7 @@ void Sm8750Thermal::poll() {
+@@ -620,6 +653,7 @@ void Sm8750Thermal::poll() {
          }
          readConnectors();
      }
@@ -4074,7 +3936,7 @@ index ea1d9a5..fa43736 100644
      const uint64_t now = mach_absolute_time();
      uint32_t speedPct = 100u;
      for (unsigned d = 0; d < 2; ++d) {
-@@ -638,10 +672,17 @@ void Sm8750Thermal::poll() {
+@@ -639,10 +673,17 @@ void Sm8750Thermal::poll() {
      if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
      const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
      setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
@@ -4095,7 +3957,7 @@ index ea1d9a5..fa43736 100644
                hottestDeciC[2], gpuState, gpuCap);
      timer->setTimeoutMS(kThermalPeriodMs);
  }
-@@ -711,6 +752,13 @@ bool Sm8750Thermal::prepareHardware() {
+@@ -712,6 +753,13 @@ bool Sm8750Thermal::prepareHardware() {
          __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(domains[d].count - 1), __ATOMIC_RELEASE);
          const uint32_t rlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
          nanoseconds_to_absolutetime(uint64_t(rlUs) * 1000ULL, &schedState.sched[d].rateLimitAbs);
@@ -4109,7 +3971,7 @@ index ea1d9a5..fa43736 100644
          char name[48];
          snprintf(name, sizeof(name), "cpu%u-rate-limit-us", d);
          setProperty(name, rlUs, 32);
-@@ -786,6 +834,7 @@ void Sm8750Thermal::stop(IOService *provider) {
+@@ -787,6 +835,7 @@ void Sm8750Thermal::stop(IOService *provider) {
          setFrequency(d, domains[d].levels[saved[d]].khz);
      }
      if (gpuVote.acceptedKhz) gpuCeiling(0);
@@ -4118,7 +3980,7 @@ index ea1d9a5..fa43736 100644
      cleanup();
      IOService::stop(provider);
 diff --git a/drivers/soc/thermal/ThermalEnvelope.h b/drivers/soc/thermal/ThermalEnvelope.h
-index 48d74da..bd4f009 100644
+index 48d74da5..bd4f0098 100644
 --- a/drivers/soc/thermal/ThermalEnvelope.h
 +++ b/drivers/soc/thermal/ThermalEnvelope.h
 @@ -30,10 +30,18 @@ struct Instance {
@@ -4377,7 +4239,7 @@ index 48d74da..bd4f009 100644
  }  // namespace sm8750thermal::envelope
 diff --git a/drivers/soc/thermal/tests/pressure_filter.cpp b/drivers/soc/thermal/tests/pressure_filter.cpp
 new file mode 100644
-index 0000000..b774c3c
+index 00000000..b774c3c5
 --- /dev/null
 +++ b/drivers/soc/thermal/tests/pressure_filter.cpp
 @@ -0,0 +1,189 @@
@@ -4571,7 +4433,7 @@ index 0000000..b774c3c
 +    return 0;
 +}
 diff --git a/drivers/soc/thermal/tests/registered_callbacks.inc b/drivers/soc/thermal/tests/registered_callbacks.inc
-index c87044b..1361256 100644
+index 36d1d4b7..729b627e 100644
 --- a/drivers/soc/thermal/tests/registered_callbacks.inc
 +++ b/drivers/soc/thermal/tests/registered_callbacks.inc
 @@ -12,6 +12,7 @@ enum {
@@ -4592,7 +4454,7 @@ index c87044b..1361256 100644
  #include "../SchedulerCallbacks.inc"
 diff --git a/drivers/soc/thermal/tests/thermal_tuning.cpp b/drivers/soc/thermal/tests/thermal_tuning.cpp
 new file mode 100644
-index 0000000..58ca7f3
+index 00000000..58ca7f3e
 --- /dev/null
 +++ b/drivers/soc/thermal/tests/thermal_tuning.cpp
 @@ -0,0 +1,469 @@

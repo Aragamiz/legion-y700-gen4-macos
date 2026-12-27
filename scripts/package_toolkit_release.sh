@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.15.0-elden-toolkit4.6"
+VERSION="v0.17.0-elden-toolkit5.0"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -90,10 +90,8 @@ cp "$REPO_ROOT/scripts/installer/"*.py "$STAGE/scripts/installer/"
 cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"
 
 cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
-cp "$REPO_ROOT/boards/elden/board.toml" "$STAGE/boards/elden/"
-cp "$REPO_ROOT/boards/elden/elden.dts" "$STAGE/boards/elden/"
-cp "$REPO_ROOT/boards/elden/gop.toml" "$STAGE/boards/elden/"
-cp -R "$REPO_ROOT/patches/v0.15.0-elden" "$STAGE/patches/"
+cp -R "$REPO_ROOT/boards/elden/"* "$STAGE/boards/elden/"
+cp -R "$REPO_ROOT/patches/v0.17.0-elden" "$STAGE/patches/"
 cp "$REPO_ROOT/docs/FIRST_INSTALL.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/MULTI_OS_COEXISTENCE_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/PREBUILT_AND_INSTALLER_SPEC.md" "$STAGE/docs/"
@@ -104,9 +102,9 @@ cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/SECURITY.md" "$STAGE/"
 cat > "$STAGE/README-TOOLKIT.md" <<EOF
 # Legion Y700 Gen 4 (TB322FC / elden) 配套工具包 / Companion Toolkit (${VERSION})
 
-> **零专有文件声明 / Zero Proprietary Binaries**：本压缩包仅包含 \`BSD-2-Clause-Patent\` 开源协议的 macOS arm64 配套工具、只读刷前体检脚本、板级配置与基于上游 \`onepluspad-2pro-macos\` \`v0.15.0\` (\`c5dee36\`) 的纯文本补丁集；**不含**任何苹果 macOS 系统镜像或联想/高通专有固件。
+> **零专有文件声明 / Zero Proprietary Binaries**：本压缩包仅包含 \`BSD-2-Clause-Patent\` 开源协议的 macOS arm64 配套工具、只读刷前体检脚本、板级配置与基于上游 \`onepluspad-2pro-macos\` \`v0.17.0\` (\`8ba1bacd\`) 的纯文本补丁集；**不含**任何苹果 macOS 系统镜像或联想/高通专有固件。
 >
-> This archive ships **ONLY** open-source (\`BSD-2-Clause-Patent\`) macOS arm64 utilities, read-only pre-flight scripts, board metadata, and pure-text patches on top of upstream \`v0.15.0\` (\`c5dee36\`). It contains **NO** Apple macOS binaries, **NO** Lenovo/Qualcomm firmware blobs, and **NO** Firehose programmers.
+> This archive ships **ONLY** open-source (\`BSD-2-Clause-Patent\`) macOS arm64 utilities, read-only pre-flight scripts, board metadata, and pure-text patches on top of upstream \`v0.17.0\` (\`8ba1bacd\`). It contains **NO** Apple macOS binaries, **NO** Lenovo/Qualcomm firmware blobs, and **NO** Firehose programmers.
 
 ---
 
@@ -133,11 +131,11 @@ python3 scripts/elden-sign-boot.py verify <原厂boot_a.img>
 python3 scripts/check_firmware_pins.py --fw-root <本机提取的固件目录> --require-video --require-audio
 \`\`\`
 
-### 3. 应用 \`v0.15.0-elden\` 子系统补丁集
+### 3. 应用 \`v0.17.0-elden\` 子系统补丁集
 \`\`\`bash
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-git checkout c5dee36
-git apply <本工具包目录>/patches/v0.15.0-elden/*.patch
+git checkout 8ba1bacd
+git apply <本工具包目录>/patches/v0.17.0-elden/*.patch
 cp -r <本工具包目录>/boards/elden boards/
 \`\`\`
 
@@ -166,11 +164,11 @@ python3 scripts/elden-sign-boot.py verify <your-stock-boot_a.img>
 python3 scripts/check_firmware_pins.py --fw-root <your-extracted-fw-dir> --require-video --require-audio
 \`\`\`
 
-### 3. Apply the \`v0.15.0-elden\` Patch Series
+### 3. Apply the \`v0.17.0-elden\` Patch Series
 \`\`\`bash
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-git checkout c5dee36
-git apply <this-bundle>/patches/v0.15.0-elden/*.patch
+git checkout 8ba1bacd
+git apply <this-bundle>/patches/v0.17.0-elden/*.patch
 cp -r <this-bundle>/boards/elden boards/
 \`\`\`
 EOF
@@ -218,16 +216,22 @@ COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
   shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
 )
 
-PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.15.0-elden/*.patch | awk -F: '{s+=$2} END{print s}')"
+PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.17.0-elden/*.patch | awk -F: '{s+=$2} END{print s}')"
 
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代 (\`TB322FC\` / \`elden\`) 工具包发布 — \`${VERSION}\`
 
-基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–19 + Issue #5/#6 + 方案 A 零 Linux 预编译与 macOS 原生组装 + Pitfall #69 纯 PD 充电器深睡修复）** 构建，实机验收基线 **\`f600f13c\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
+基于上游 \`onepluspad-2pro-macos\` **\`v0.17.0\`（\`8ba1bacd\` + 2 项上游热修 · Metal 4 TurnipMetal + 联想专属 \`boards/elden/pins/\` + 三层联想 PIL ELF 证书链校验 + Pitfall #72/#73 门禁）** 构建，实机验收基线 **\`b8cef017\`**（\`gpu_touch_wifi_usb_v017_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
 
-> **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置、纯文本补丁以及零专有固件的自研开源预编译三件套（\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`，约 13.1 MB），**不含**任何苹果 macOS 镜像或联想/高通专有固件。
+> **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、纯联想板级配置、纯文本补丁以及零专有固件的自研开源 \`v0.17.0\` 预编译三件套（\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`，约 13.1 MB），**不含**任何苹果 macOS 镜像或联想/高通专有固件。
 
-### 相比 \`v0.15.0-elden-toolkit4.5\` 的增量更新
+### \`v0.17.0-elden-toolkit5.0\` 主线升级重点（相比 \`v0.15.0-elden-toolkit4.6\`）
+- **全面切换至上游 \`v0.17.0\`（\`8ba1bacd\`）主线，晋升新 \`KNOWN_GOOD\` 基线 \`b8cef017\`（\`gpu_touch_wifi_usb_v017_dpuflip\`）**：
+  - 完整合入 Metal 4 TurnipMetal、上游 \`v0.17.0\` \`timing::change\` 60–165 Hz 刷新率切换桥接、\`sm8750-backlight\` / \`sm8750-touch\` 标准服务名对齐（彻底消除休眠背光延迟与唤醒时序错位，Pitfall #73）、GPU 双环抢占 \`sm8750-gpu-ifpc=0\` 安全基线（Pitfall #72，6,719 次提交 0 recovery / 0 watchdog）、WLS/PPS 功率遥测恢复及 2-LM 单对硬件光标；
+  - 新增纯联想板级锁文件 \`boards/elden/pins/{vendor-firmware,audio}.lock.toml\`（0 条一加项），并在 \`Sm8750Gpu\` 与 \`Sm8750Video\` 落地**三层联想 PIL ELF 认证**（① \`volatile\` XOR-0x5A 永久封杀一加固件且不落 \`.rodata\`；② 优先命中已登记的 \`.096\` / \`.063\` / \`.096_ST_260201\` 哈希；③ 对未来未登记的新 ZUXOS 批次校核 32-bit LE ELF + \`Elden Attestation CA1\` / \`Elden Root CA1\` 证书链并由硬件 QTEE PAS 验签），彻底告别每次 ZUXOS 更新都要等登记哈希的痛点；
+  - 同步发布 \`v0.17.0\` 零专有固件预编译三件套（\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`，含 \`b8cef017\` 实机验收同源驱动与 Metal 4 用户态）与 8 模块纯文本 \`patches/v0.17.0-elden/\`（${PATCH_FILE_COUNT} 个改动文件 + 7 个 \`boards/elden/\` 顶层文件，100% 字节一致）。
+
+### 此前 \`v0.15.0-elden-toolkit4.6\` 包含的重点更新
 - **多版 ZUXOS PIL 固件扩展（Issue #10 \`.096_ST_260201\` + 通用联想校验）与门禁去硬编码**：
   - \`Sm8750Gpu\`（\`StockFirmware.h\`）与 \`Sm8750Video\`（\`pins/vendor-firmware.lock.toml\`）同步合入 Issue #10（\`ZUXOS 1.5.10.096_ST_260201\`）ZAP（\`3ee30cc1...\`）与 VPU35（\`10ead4ea...\`）哈希并刷新 \`elden-prebuilt-kernel.tar.zst\`（现原生通吃 \`.096\` + \`.063\` + \`.096_ST_260201\` 三批次，继续硬拦一加固件）；
   - \`verify_release.py\`、\`check_firmware_pins.py\`、\`elden-pack-boot.sh\` 与 \`elden-ota\`（同步重编 arm64 二进制）解除会误拦实际用户的硬编码：\`check_boot_a_avb\` 默认放行 \`rollback_index ∈ {0, 1738713600}\` 并支持 \`--expected-rollback-index\` / Route 2 \`--unlocked-bl\`；\`check_qdl_xml\` 新增 \`--custom-gpt\` 支持 12+256 / 1 TB 自定义分区；\`check_boot_bin\` 对国家码、音频衰减（\`107..255\`）、显存预留、DP/SDHC/DPU 档位改为安全范围校验并新增 \`--allow-unlisted-lenovo-mbn\`；\`elden-ota\` 补齐 Pitfall #63/#66/#69/#72/#73 离线二进制门禁；\`elden_gpt_carve.py\` 对齐 \`macos_nvram\` 分区类型 GUID 为 \`7E0056A9-C6BC-4A77-BDBA-D5535F1C827B\`。
@@ -272,18 +276,24 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ### 压缩包内容
 - **6 套预编译 macOS arm64 配套工具**：\`EldenStatus.app\` + \`elden-refreshd\`、\`EldenKeyboard.app\` v3.4、\`elden-ota\`、\`elden-haptic\`、\`EldenUnlock\`、\`elden-powerkey-sleep\`
-- **\`v0.15.0-elden\` 8 模块纯文本补丁集**（${PATCH_FILE_COUNT} 个文件，含 \`boards/elden/elden.dts\`，零二进制占位）+ **\`docs/FIRST_INSTALL.md\`** + **\`docs/TROUBLESHOOTING.md\`** + \`docs/USB_HOST_DEBUG_SPEC.md\` + 双语 \`README-TOOLKIT.md\`
+- **\`v0.17.0-elden\` 8 模块纯文本补丁集**（${PATCH_FILE_COUNT} 个文件 + 7 个 \`boards/elden/\` 顶层文件，零二进制占位）+ **\`docs/FIRST_INSTALL.md\`** + **\`docs/MULTI_OS_COEXISTENCE_SPEC.md\`** + **\`docs/TROUBLESHOOTING.md\`** + \`docs/USB_HOST_DEBUG_SPEC.md\` + 双语 \`README-TOOLKIT.md\`
 - **升级版首次安装、刷前只读体检与无损还原脚本**：\`elden_gpt_carve.py\`、\`prepare_stage2b.py\`、\`elden-sign-boot.py\`、\`elden_resign_testkey_chain.py\`、\`elden_avb_downgrade_diag.py\`、\`check_firmware_pins.py\`、\`patch_invariants.py\`、\`verify_release.py\`、\`restore_android_boot.sh\`
 
 ---
 
 ## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
 
-Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–19 + Issue #5/#6 + Plan A zero-Linux prebuilt & macOS native assembly + Pitfall #69 PD charger \`s2idle\` fix)** and verified against hardware baseline **\`f600f13c\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
+Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.17.0\` (\`8ba1bacd\` + 2 dev hotfixes · Metal 4 TurnipMetal + pure Lenovo \`boards/elden/pins/\` + 3-tier Lenovo PIL ELF verification + Pitfall #72/#73 gates)** and verified against hardware baseline **\`b8cef017\`** (**\`gpu_touch_wifi_usb_v017_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
 
-> **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, pure-text subsystem patches, and zero-proprietary-firmware open-source prebuilt archives (\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`, ~13.1 MB). It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
+> **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, pure Lenovo board metadata, pure-text subsystem patches, and zero-proprietary-firmware open-source \`v0.17.0\` prebuilt archives (\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`, ~13.1 MB). It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
-### What's New Since \`v0.15.0-elden-toolkit4.5\`
+### What's New in \`v0.17.0-elden-toolkit5.0\` (Since \`v0.15.0-elden-toolkit4.6\`)
+- **Full Mainline Cutover to Upstream \`v0.17.0\` (\`8ba1bacd\`) & New \`KNOWN_GOOD\` Baseline \`b8cef017\` (\`gpu_touch_wifi_usb_v017_dpuflip\`)**:
+  - Rebases all \`elden\` drivers onto upstream \`v0.17.0\` with Metal 4 TurnipMetal, \`timing::change\` 60–165 Hz switching bridge, canonical \`sm8750-backlight\`/\`sm8750-touch\` IOReg service names (fixing sleep/wake backlight sync, Pitfall #73), 2-ring GPU preemption safety (\`sm8750-gpu-ifpc=0\`, Pitfall #72, 0 recoveries / 0 watchdogs across 6,719 submits), WLS/PPS power telemetry, and 2-LM single-pair hardware cursor;
+  - Adds pure Lenovo board pin lockfiles (\`boards/elden/pins/{vendor-firmware,audio}.lock.toml\`, 0 OnePlus entries) and **3-tier Lenovo PIL ELF verification** in \`Sm8750Gpu\` & \`Sm8750Video\` (XOR-0x5A OnePlus ban with zero raw literals in \`.rodata\` -> registered \`.096\`/\`.063\`/\`.096_ST_260201\` hashes -> 32-bit LE ELF + \`Elden Attestation CA1\`/\`Elden Root CA1\` cert-chain + QTEE PAS hardware auth for future ZUXOS updates);
+  - Ships freshly built \`v0.17.0\` zero-proprietary-firmware prebuilt archives (\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`) and the 8-module pure-text \`patches/v0.17.0-elden/\` series (${PATCH_FILE_COUNT} patched files + 7 top-level \`boards/elden/\` files, 100% byte-identical).
+
+### Previous Highlights from \`v0.15.0-elden-toolkit4.6\`
 - **Multi-ZUXOS Firmware Expansion (Issue #10 \`.096_ST_260201\`) & Real-User Verification De-Hardcoding**:
   - Added Issue #10 (\`ZUXOS 1.5.10.096_ST_260201\`) ZAP (\`3ee30cc1...\`) and VPU35 (\`10ead4ea...\`) SHA-256 hashes to \`Sm8750Gpu\` and \`Sm8750Video\` and rebuilt \`elden-prebuilt-kernel.tar.zst\` (now natively supporting \`.096\` + \`.063\` + \`.096_ST_260201\` while still hard-blocking OnePlus firmware);
   - Removed real-user false-positive hardcoding in \`verify_release.py\`, \`check_firmware_pins.py\`, \`elden-pack-boot.sh\`, and rebuilt \`elden-ota\`: \`check_boot_a_avb\` accepts \`rollback_index ∈ {0, 1738713600}\` + \`--expected-rollback-index\` / \`--unlocked-bl\`, \`check_qdl_xml\` adds \`--custom-gpt\` (256 GB / 1 TB / custom layouts while still locking \`sda1..sda15\`), \`check_boot_bin\` validates tunable boot-args by safe ranges and adds \`--allow-unlisted-lenovo-mbn\`, \`elden-ota\` adds Pitfall #63/#66/#69/#72/#73 checks, and \`elden_gpt_carve.py\` aligns \`macos_nvram\` partition type GUID to \`7E0056A9-C6BC-4A77-BDBA-D5535F1C827B\`.
@@ -328,7 +338,7 @@ Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-
 
 ### What's Included
 - **6 Pre-built macOS arm64 Companion Utilities** (ad-hoc signed): \`EldenStatus.app\` + \`elden-refreshd\`, \`EldenKeyboard.app\` v3.4, \`elden-ota\`, \`elden-haptic\`, \`EldenUnlock\`, and \`elden-powerkey-sleep\`
-- **Subsystem-Split \`v0.15.0\` Patch Series** (\`patches/v0.15.0-elden/01..08\`, ${PATCH_FILE_COUNT} files + \`boards/elden/elden.dts\`, pure text) + **\`docs/FIRST_INSTALL.md\`** + **\`docs/TROUBLESHOOTING.md\`** + \`docs/USB_HOST_DEBUG_SPEC.md\` + bilingual \`README-TOOLKIT.md\`
+- **Subsystem-Split \`v0.17.0\` Patch Series** (\`patches/v0.17.0-elden/01..08\`, ${PATCH_FILE_COUNT} files + 7 \`boards/elden/\` files, pure text) + **\`docs/FIRST_INSTALL.md\`** + **\`docs/MULTI_OS_COEXISTENCE_SPEC.md\`** + **\`docs/TROUBLESHOOTING.md\`** + \`docs/USB_HOST_DEBUG_SPEC.md\` + bilingual \`README-TOOLKIT.md\`
 - **Upgraded First-Install, Pre-Flight & Restore Suite**: \`elden_gpt_carve.py\`, \`prepare_stage2b.py\`, \`elden-sign-boot.py\`, \`elden_resign_testkey_chain.py\`, \`elden_avb_downgrade_diag.py\`, \`check_firmware_pins.py\`, \`patch_invariants.py\`, \`verify_release.py\`, \`restore_android_boot.sh\`
 
 ### Call for \`TB322FC 12+256\` Data / 征集 12+256 分区体检数据 ([Issue #1](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/1))

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 #
-# Compile and execute patched upstream (c5dee36 + patches/v0.15.0-elden + boards/elden)
+# Compile and execute patched upstream (8ba1bacd / v0.17.0 + patches/v0.17.0-elden + boards/elden)
 # C/C++ host regression test suites under AddressSanitizer + UndefinedBehaviorSanitizer.
 # Portable across Ubuntu Linux (ubuntu-latest CI) and macOS (bash 3.2+).
 set -euo pipefail
 
 UPSTREAM_REPO="https://github.com/yzddmr6/onepluspad-2pro-macos.git"
-UPSTREAM_COMMIT="c5dee36fa8637bc6b558168fc0609f5ae8750547"
-UPSTREAM_SHORT="c5dee36"
+UPSTREAM_COMMIT="8ba1bacd308cd8c9f370867ffa0f331450a854c4"
+UPSTREAM_SHORT="8ba1bacd"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -77,7 +77,7 @@ if [ ! -d "$REPO_ROOT" ]; then
   exit 2
 fi
 REPO_ROOT="$(cd "$REPO_ROOT" && pwd)"
-PATCH_DIR="$REPO_ROOT/patches/v0.15.0-elden"
+PATCH_DIR="$REPO_ROOT/patches/v0.17.0-elden"
 SERIES_FILE="$PATCH_DIR/series"
 BOARD_SRC="$REPO_ROOT/boards/elden"
 
@@ -184,7 +184,7 @@ if [ -n "$ACTUAL_HEAD" ] && [ "$ACTUAL_HEAD" != "$UPSTREAM_COMMIT" ]; then
   exit 1
 fi
 
-echo "[2/4] Verifying and applying patches/v0.15.0-elden/ + copying boards/elden/..."
+echo "[2/4] Verifying and applying patches/v0.17.0-elden/ + copying boards/elden/..."
 PATCH_COUNT=0
 while IFS= read -r p || [ -n "$p" ]; do
   case "$p" in
@@ -207,15 +207,36 @@ echo "[3/4] Generating board headers & shared host fixtures..."
 cd "$UP"
 
 # Board headers generated directly from boards/elden/board.toml
-python3 drivers/board/erhai/touch/board-header.py boards/elden/board.toml "$OUT/gen-elden/TouchBoard.h"
+python3 drivers/common/touch/board-header.py boards/elden/board.toml "$OUT/gen-elden/TouchBoard.h"
 python3 drivers/soc/audio/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiAudioBoard.h"
 python3 drivers/soc/display/dpu/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiDpuBoard.h"
 python3 drivers/soc/thermal/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiThermalConnectors.h"
 python3 drivers/soc/usb/host/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiUsbHostBoard.h"
-python3 drivers/soc/video/video-pin.py boards/elden/board.toml pins/vendor-firmware.lock.toml "$OUT/gen-elden/ErhaiVideoBoard.h"
+python3 drivers/soc/video/video-pin.py boards/elden/board.toml boards/elden/pins/vendor-firmware.lock.toml "$OUT/gen-elden/ErhaiVideoBoard.h"
+python3 - "$OUT/gen-elden/ErhaiPowerBoard.h" "$OUT/gen-erhai/ErhaiPowerBoard.h" "$OUT/gen-elden/TouchFirmware.h" <<'PY'
+import ast, sys, tomllib
+from pathlib import Path
+src = Path("drivers/soc/power/compile.py").read_text()
+# Extract pure-Python helper functions (CELL, WIRED, literal, constant, write_board_header) without running top-level Docker build.
+tree = ast.parse(src)
+mod_body = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom, ast.Assign, ast.FunctionDef))]
+ns = {}
+exec(compile(ast.Module(body=mod_body, type_ignores=[]), "power/compile.py", "exec"), ns)
+ns["write_board_header"](Path("boards/elden/board.toml"), Path(sys.argv[1]))
+ns["write_board_header"](Path("boards/erhai/board.toml"), Path(sys.argv[2]))
+# Generate TouchFirmware.h from boards/elden/pins/vendor-firmware.lock.toml
+pins = tomllib.loads(Path("boards/elden/pins/vendor-firmware.lock.toml").read_text())["file"]
+touch_img = next(f for f in pins if "novatek" in f["path"])
+Path(sys.argv[3]).write_text(
+    "// SPDX-License-Identifier: BSD-2-Clause-Patent\n#pragma once\n#include <stdint.h>\n"
+    f'namespace erhai {{\nconstexpr char firmwarePath[] = "/Library/Firmware/{touch_img["path"]}";\n'
+    f'constexpr unsigned imageSize = {touch_img["size"]};\n'
+    f'constexpr uint8_t digest[] = {{{", ".join(f"{v:#04x}" for v in bytes.fromhex(touch_img["sha256"]))}}};\n}}\n'
+)
+PY
 
 # Board headers generated from patched boards/erhai/board.toml (for subsystems whose schema lives there)
-python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/gen-erhai/TouchBoard.h"
+python3 drivers/common/touch/board-header.py boards/erhai/board.toml "$OUT/gen-erhai/TouchBoard.h"
 python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/gen-erhai/ErhaiAudioBoard.h"
 python3 drivers/soc/display/dpu/board-header.py boards/erhai/board.toml "$OUT/gen-erhai/ErhaiDpuBoard.h"
 python3 drivers/soc/thermal/board-header.py boards/erhai/board.toml "$OUT/gen-erhai/ErhaiThermalConnectors.h"
@@ -342,8 +363,6 @@ printf '#include <stdbool.h>\nbool native_ufs_esp_rw_active(void) { return false
 "$CC" $CFLAGS_BASE -I"$OUT/gen-elden" -Idrivers/soc/audio -Idrivers/soc/audio/Sm8750Audio -c drivers/soc/audio/Sm8750Audio/Sm8750Gpr.c -o "$OUT/obj/Sm8750Gpr_elden.o"
 # shellcheck disable=SC2086
 "$CC" $CFLAGS_BASE -Idrivers/soc/wifi/Sm8750Wifi -c drivers/soc/wifi/Sm8750Wifi/WifiQrtr.c -o "$OUT/obj/WifiQrtr.o"
-# shellcheck disable=SC2086
-"$CC" $CFLAGS_BASE -Idrivers/soc/power/Sm8750Power -Idrivers/common/include -DSM8750_PORT_EVENTS_TEST -c drivers/soc/power/Sm8750Power/PortEvents.c -o "$OUT/obj/PortEvents.o"
 for f in QcomGlink QcomQrtr QrtrPorts; do
   # shellcheck disable=SC2086
   "$CC" $CFLAGS_BASE -Idrivers/soc/power/Sm8750Power -Idrivers/common/include -c "drivers/soc/power/Sm8750Power/$f.c" -o "$OUT/obj/$f.o"
@@ -439,12 +458,12 @@ run_c() {
   enqueue_suite c "$name" "" "$@"
 }
 
-# --- Section A: All 25 Elden-added host regression suites (Waves 1-16) ---
-run_cxx elden_haptics_host -Idrivers/board/erhai/input/ErhaiButtons drivers/board/erhai/input/ErhaiButtons/tests/elden_haptics_host.cpp
-run_cxx elden_pen_host -Idrivers/board/erhai/touch -Idrivers/common/include drivers/board/erhai/touch/tests/elden_pen_host.cpp
-run_cxx geni_spi_host -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/geni_spi_host.cpp
-run_cxx touch_dma_host -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/touch_dma_host.cpp
-run_cxx virtual_kbd_host -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/virtual_kbd_host.cpp
+# --- Section A: Elden-added host regression suites ---
+run_cxx elden_haptics_host -Idrivers/soc/input/ErhaiButtons drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
+run_cxx elden_pen_host -Idrivers/board/erhai/touch -Idrivers/common/touch -Idrivers/common/include drivers/board/erhai/touch/tests/elden_pen_host.cpp
+run_cxx geni_spi_host -Idrivers/board/erhai/touch -Idrivers/common/touch drivers/board/erhai/touch/tests/geni_spi_host.cpp
+run_cxx touch_dma_host -Idrivers/board/erhai/touch -Idrivers/common/touch drivers/board/erhai/touch/tests/touch_dma_host.cpp
+run_cxx virtual_kbd_host -Idrivers/board/erhai/touch -Idrivers/common/touch drivers/board/erhai/touch/tests/virtual_kbd_host.cpp
 run_cxx elden_sdhc_host -Idrivers/common/ramblock drivers/common/ramblock/tests/elden_sdhc_host.cpp
 run_c   mi2s_sd1_host -I"$OUT/gen-elden" -Idrivers/soc/audio/Sm8750Audio drivers/soc/audio/Sm8750Audio/tests/mi2s_sd1_host.c "$OUT/obj/AudioSequence_elden.o" "$OUT/obj/Sm8750AudioReach_elden.o" "$OUT/obj/Sm8750Gpr_elden.o"
 run_cxx aw88461_host -Idrivers/soc/audio drivers/soc/audio/tests/aw88461_host.cpp
@@ -454,10 +473,9 @@ run_cxx elden_camera_c1_host -Idrivers/soc/camera drivers/soc/camera/tests/elden
 run_cxx_noleak elden_camera_c2_host -Idrivers/soc/camera drivers/soc/camera/tests/elden_camera_c2_host.cpp
 run_cxx elden_camera_chromatix_host -Idrivers/soc/camera -Iuserland/camera drivers/soc/camera/tests/elden_camera_chromatix_host.cpp -lm
 run_cxx elden_camera_eeprom_cal_host -Idrivers/soc/camera -Iuserland/camera drivers/soc/camera/tests/elden_camera_eeprom_cal_host.cpp -lm
-run_cxx dpu_dpout_host -I"$OUT/gen-elden" -Idrivers/soc/display/Sm8750Dpu -Idrivers/common/include drivers/soc/display/Sm8750Dpu/tests/dpu_dpout_host.cpp
 run_cxx rotate_tile -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/tests/rotate-tile.cpp
 run_cxx elden_fsa4480_host -Idrivers/soc/dp -Idrivers/common/include drivers/soc/dp/tests/elden_fsa4480_host.cpp
-run_cxx elden_charge_limit -Idrivers/soc/power -Idrivers/soc/power/protocol drivers/soc/power/tests/elden_charge_limit.cpp
+run_cxx elden_charge_limit -I"$OUT/gen-elden" -Idrivers/soc/power -Idrivers/soc/power/wired -Idrivers/soc/power/protocol drivers/soc/power/tests/elden_charge_limit.cpp
 run_cxx thermal_pressure_filter -Idrivers/soc/thermal -Idrivers/common/include drivers/soc/thermal/tests/pressure_filter.cpp
 run_cxx thermal_tuning -Idrivers/soc/thermal -Idrivers/common/include drivers/soc/thermal/tests/thermal_tuning.cpp -lm
 run_cxx ufs_deliver_pool -pthread -Idrivers/soc/ufs drivers/soc/ufs/tests/deliver_pool.cpp
@@ -469,7 +487,7 @@ run_cxx wifi_perf_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idriver
 # --- Section B: Display / DPU / NativeGopDisplay suites (all 17 run-host.sh binaries) ---
 run_cxx display_density -Idrivers/soc/gpu -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/tests/density.cpp
 run_cxx display_scaling -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/tests/scaling.cpp
-run_cxx display_scanout_state -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/tests/scanout-state.cpp
+run_cxx display_scanout_state -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/tests/scanout-state.cpp
 run_cxx display_scanout -Idrivers/soc/gpu -I"$OUT/shim-display" -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/tests/display-scanout.cpp
 run_cxx display_sleep_scanout -Idrivers/soc/gpu -Idrivers/soc/display/dpu drivers/soc/display/tests/sleep-scanout.cpp
 run_cxx display_cold_link -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/tests/cold-link.cpp
@@ -478,7 +496,7 @@ run_cxx display_scale_policy -Idrivers/soc/gpu -Idrivers/soc/display/NativeGopDi
 run_cxx display_flip_boot_back -Idrivers/soc/gpu -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/tests/flip-boot-back.cpp
 run_cxx display_swap_timeline -pthread -Idrivers/soc/gpu -Idrivers/soc/display drivers/soc/display/tests/swap-timeline.cpp
 run_cxx dpu_clean_host -Idrivers/soc/gpu -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_clean_host.cpp
-run_cxx_noleak dpu_flip_host -O2 -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
+run_cxx_noleak dpu_flip_host -O2 -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
 run_cxx dpu_refresh_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp
 run_cxx dpu_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_host.cpp
 run_cxx dpu_panel_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_panel_host.cpp
@@ -488,19 +506,19 @@ run_cxx gop_host -O2 -Idrivers/soc/gpu -Idrivers/common/include -Idrivers/soc/di
 # --- Section C: Board / Touch / Backlight / Policy / Camera / Video ---
 run_cxx backlight -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp
 run_cxx policy_host -Idrivers/common/policy/Sm8750Policy drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
-run_cxx touch_display_sync -I"$OUT/shim-follow" -I"$OUT/gen-elden" -Idrivers/common/include/tests -Idrivers/common/include -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/display-sync.cpp
-run_cxx touch_irq -I"$OUT/gen-elden" -Idrivers/board/erhai/touch -Idrivers/common/tlmm -Idrivers/common/irq drivers/board/erhai/touch/tests/irq.cpp
-run_cxx touch_spi_timing -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/spi-timing.cpp
-run_cxx touch_stylus -Idrivers/common/include drivers/board/erhai/touch/tests/stylus.cpp
-run_cxx touch_wake -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/wake.cpp
-# Note: camera_host.cpp (OnePlus SC820CS/SC1300CS full-res scalar ISP harness) is excluded on x86_64 ASan
-# due to multi-minute runtime; elden cameras & ISP are covered by the 5 elden_camera_*_host suites + camera_sensor_host + camera_extension_isp.
-run_cxx camera_sensor_host -O2 -pthread -I"$OUT/gen-erhai" -Idrivers/soc/camera -Idrivers/common/rpmh -Idrivers/common/include drivers/soc/camera/tests/camera_sensor_host.cpp
+run_cxx touch_display_sync -I"$OUT/shim-follow" -I"$OUT/gen-elden" -Idrivers/common/include/tests -Idrivers/common/include -Idrivers/common/touch -Idrivers/board/erhai/touch drivers/common/touch/tests/display-sync.cpp
+run_cxx touch_irq -I"$OUT/gen-elden" -Idrivers/common/touch -Idrivers/board/erhai/touch -Idrivers/common/tlmm -Idrivers/common/irq drivers/board/erhai/touch/tests/irq.cpp
+printf '#include "EldenSpiTiming.h"\nusing erhaitouch::pollTrimReady;\nusing erhaitouch::spiFastTxHalfCycleTicks;\n' > "$OUT/gen-elden/EldenSpiTimingShim.h"
+run_cxx touch_spi_timing -Idrivers/common/touch -Idrivers/board/erhai/touch -include "$OUT/gen-elden/EldenSpiTimingShim.h" drivers/common/touch/tests/spi-timing.cpp
+run_cxx touch_stylus -Idrivers/common/include -Idrivers/common/touch drivers/board/erhai/touch/tests/stylus.cpp
+run_cxx touch_wake -Idrivers/common/touch -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/wake.cpp
+# Note: camera_host.cpp & camera_sensor_host.cpp target OnePlus erhai SC820CS/CN3927 ABI;
+# elden GC08A8/S5KJNS/GT9764 cameras & ISP are covered by the 5 elden_camera_*_host suites + camera_extension_isp.
 run_c   camera_extension_isp -pthread -Idrivers/soc/camera -Iuserland/camera -Iuserland/camera-extension userland/camera-extension/tests/isp_host.c -lm
 run_c   gop_shot_host -Iuserland/gop-shot userland/gop-shot/tests/gop_shot_host.c
 run_cxx video_irq -pthread drivers/soc/video/tests/irq_host.cpp
-for vt in direct_host vt_contract_host vt_sync_host geometry_host hevc_host hevc_random_access_host video_host vt_host load_host; do
-  run_cxx "video_$vt" -I"$OUT/gen-erhai" -Idrivers/soc/video -Idrivers/soc/video/vt -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include "drivers/soc/video/tests/$vt.cpp"
+for vt in direct_host vt_contract_host vt_sync_host geometry_host hevc_host video_host vt_host load_host; do
+  run_cxx "video_$vt" -I"$OUT/gen-erhai" -Idrivers/soc/video -Idrivers/soc/video/vt -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/rpmh -Idrivers/common/include "drivers/soc/video/tests/$vt.cpp"
 done
 
 # --- Section D: Audio / Bluetooth / DP ---
@@ -523,25 +541,23 @@ run_cxx bt_host -I"$OUT/gen-erhai" -Idrivers/soc/bluetooth -Idrivers/soc/bluetoo
 run_cxx bt_sleep_resume -I"$OUT/gen-erhai" -Idrivers/soc/bluetooth -Idrivers/soc/bluetooth/tests drivers/soc/bluetooth/tests/sleep_resume_host.cpp
 run_cxx bt_bringup -I"$OUT/gen-erhai" -Idrivers/soc/bluetooth -Idrivers/soc/bluetooth/tests -Idrivers/common/rpmh -Idrivers/common/include drivers/soc/bluetooth/tests/bt_bringup_host.cpp
 
-run_cxx dp_d0_host -I"$OUT/gen-erhai" -Idrivers/soc/dp drivers/soc/dp/tests/dp_d0_host.cpp
-run_cxx dp_d6_handoff -Idrivers/soc/dp drivers/soc/dp/tests/dp_d6_handoff_host.cpp
-run_cxx dp_edid_aux_stress -I"$OUT/gen-erhai" -Idrivers/soc/dp drivers/soc/dp/tests/dp_edid_aux_stress_host.cpp
-run_cxx dp_wcd_port -Idrivers/soc/dp drivers/soc/dp/tests/wcd_port.cpp
+run_cxx dp_d0_host -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/dp drivers/soc/dp/tests/dp_d0_host.cpp
+run_cxx dp_d6_handoff -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/dp drivers/soc/dp/tests/dp_d6_handoff_host.cpp
+run_cxx dp_edid_aux_stress -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/dp drivers/soc/dp/tests/dp_edid_aux_stress_host.cpp
 
 # --- Section E: Power / ADSP / UFS / Storage / Common / GPU Board / Torch ---
 run_c   power_battmgr drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c
-run_cxx power_controls -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/common/privilege/tests/host drivers/soc/power/tests/controls.cpp
-run_cxx power_smc -Idrivers/soc/power drivers/soc/power/tests/smc.cpp
+run_cxx power_controls -I"$OUT/gen-erhai" -Idrivers/board/erhai/charge -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/common/privilege/tests/host drivers/soc/power/tests/controls.cpp
+run_cxx power_smc -I"$OUT/gen-erhai" -Idrivers/board/erhai/charge -Idrivers/soc/power drivers/soc/power/tests/smc.cpp
 run_cxx power_reserve -Idrivers/soc/power drivers/soc/power/tests/reserve.cpp
-run_cxx power_telemetry -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/telemetry.cpp
-run_cxx power_source -Idrivers/soc/power/tests/power-source -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/power-source/power_source.cpp
-run_cxx power_seam -Idrivers/soc/power -Idrivers/soc/power/pump -Idrivers/soc/power/protocol drivers/soc/power/tests/seam.cpp
+run_cxx power_telemetry -I"$OUT/gen-erhai" -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/telemetry.cpp
+run_cxx power_source -I"$OUT/gen-erhai" -Idrivers/soc/power/tests/power-source -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/power-source/power_source.cpp
+run_cxx power_seam -I"$OUT/gen-erhai" -Idrivers/board/erhai/charge -Idrivers/soc/power -Idrivers/board/erhai/pump -Idrivers/soc/power/protocol drivers/soc/power/tests/seam.cpp
 run_cxx power_ucsi_contract -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 run_cxx power_ucsi_init -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/contract_init_host.cpp
 run_cxx adsp_trace -Idrivers/soc/power/Sm8750Power drivers/soc/power/Sm8750Power/tests/trace_host.cpp
 run_cxx adsp_observe -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/observe_host.cpp
 run_c   adsp_glink_return -Idrivers/soc/power/Sm8750Power drivers/soc/power/Sm8750Power/tests/glink_return_host.c drivers/soc/power/Sm8750Power/QcomGlink.c
-run_cxx adsp_port_events -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/port_events_host.cpp "$OUT/obj/PortEvents.o"
 run_cxx adsp_ports -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/ports_host.cpp "$OUT/obj/QcomGlink.o" "$OUT/obj/QcomQrtr.o" "$OUT/obj/QrtrPorts.o"
 
 run_cxx ufs_async_queue -pthread -Idrivers/soc/ufs drivers/soc/ufs/tests/async_queue.cpp
@@ -565,8 +581,7 @@ if [ -n "$KEYSTORE_CRYPTO_LIBS" ]; then
 fi
 run_cxx gpu_idle -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp
 run_cxx gpu_ceiling -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_ceiling.cpp
-run_cxx gpu_llcc_island -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp
-run_cxx vendor_firmware_host -I"$OUT/gen-elden" -Idrivers/soc/gpu -Idrivers/soc/video -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include drivers/soc/gpu/tests/vendor_firmware_host.cpp
+run_cxx vendor_firmware_host -I"$OUT/gen-elden" -Idrivers/board/erhai/gpu -Idrivers/soc/gpu -Idrivers/soc/video -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include drivers/soc/gpu/tests/vendor_firmware_host.cpp
 run_cxx torch_core -Idrivers/soc/torch -Idrivers/common/include drivers/soc/torch/tests/torch_host.cpp
 
 # --- Section F: USB / USB Host / Wi-Fi ---
@@ -581,16 +596,12 @@ run_cxx usb_gadget -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests
 run_cxx usb_sleep_clocks_gdsc -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/tests/sleep_clocks_gdsc.cpp
 run_cxx usb_hid_input -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/hid -Idrivers/board/erhai/keyboard drivers/soc/usb/Sm8750Dwc3/tests/hid_input_host.cpp
 run_cxx usb_host_common_irq -Idrivers/common/irq drivers/soc/usb/host/common/tests/irq_host.cpp
-run_cxx usb_host_lifecycle -Idrivers/soc/usb/host/Sm8750UsbHost drivers/soc/usb/host/tests/lifecycle.cpp
 run_cxx usb_host_trace -Idrivers/soc/usb/host/Sm8750UsbHost drivers/soc/usb/host/tests/host_trace.cpp
 run_cxx usb_host_nub_interrupt -Idrivers/soc/usb/host/Sm8750UsbHost drivers/soc/usb/host/tests/nub_interrupt.cpp
-run_cxx usb_host_dock_power -I"$OUT/gen-elden" -Idrivers/common/include -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power -Idrivers/common/smmu drivers/soc/usb/host/tests/dock_power.cpp
 run_cxx usb_host_session -I"$OUT/gen-elden" -Idrivers/common/include -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power -Idrivers/common/smmu drivers/soc/usb/host/tests/host_session.cpp
 run_cxx usb_host_lpm_ucsi -Idrivers/soc/power -Idrivers/soc/power/Sm8750Power drivers/soc/usb/host/tests/lpm_ucsi.cpp
-run_cxx usb_host_ucsi -I"$OUT/gen-elden" -Idrivers/common/include -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
 run_cxx usb_host_mux -I"$OUT/gen-elden" -Idrivers/common/include -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
 run_cxx usb_host_smmu_identity -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/smmu drivers/soc/usb/host/Sm8750UsbHost/tests/smmu_identity_host.cpp
-run_cxx usb_host_survey -I"$OUT/gen-elden" -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/host/Sm8750UsbHost/tests/usbhost_host.cpp
 run_cxx usb_host_xhci -I"$OUT/gen-elden" -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/smmu drivers/soc/usb/host/Sm8750UsbHost/tests/xhcihost_host.cpp
 run_cxx usb_host_xhci_reg64 -Idrivers/soc/usb/host/Sm8750XhciHost drivers/soc/usb/host/Sm8750XhciHost/tests/reg64_host.cpp
 

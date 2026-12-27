@@ -29,7 +29,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
 VERIFY_SCRIPT = SCRIPT_DIR / "verify_release.py"
-PATCH_PATH = REPO_ROOT / "patches/v0.15.0-elden"
+PATCH_PATH = REPO_ROOT / "patches/v0.17.0-elden"
 DEFAULT_DBG3_DEV = os.environ.get("ELDEN_DBG3_DEV", "/dev/cu.usbmodemERHAIDBG3")
 
 
@@ -191,7 +191,7 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
             rel_name = kg.resolve().parent.name
             kg_prof = next(
                 (p for p in sorted(cfg.get("profiles", {}).keys(), key=len, reverse=True) if p in rel_name),
-                "gpu_touch_wifi_usb_s4b6b_dpuflip",
+                "gpu_touch_wifi_usb_v017_dpuflip",
             )
             proc = subprocess.run(
                 [sys.executable, str(VERIFY_SCRIPT), "--config", str(cfg_path),

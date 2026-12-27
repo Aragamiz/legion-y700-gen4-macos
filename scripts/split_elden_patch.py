@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Split or verify the monolithic elden v0.15.0 patch into subsystem-ordered patches.
+"""Split or verify the monolithic elden v0.17.0 patch into subsystem-ordered patches.
 
 Guarantees 100% byte-for-byte per-file equivalence between a monolithic diff
-(e.g. z2_elden_v0.15.0.patch) and the subsystem patch series under patches/v0.15.0-elden/.
+(e.g. z2_elden_v0.17.0.patch) and the subsystem patch series under patches/v0.17.0-elden/.
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "userland/gop-shot/",
         ),
     ),
-    ("03-touch-pen-vkbd.patch", ("drivers/board/erhai/touch/",)),
+    ("03-touch-pen-vkbd.patch", ("drivers/board/erhai/touch/", "drivers/common/touch/")),
     (
         "04-audio-aw88461-mic.patch",
         ("drivers/soc/audio/", "drivers/soc/audio-input/", "drivers/soc/audio-output/"),
@@ -48,6 +48,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "06-wifi-bt-usb-dp-gpu.patch",
         (
+            "drivers/board/erhai/gpu/",
             "drivers/soc/wifi/",
             "drivers/soc/bluetooth/",
             "drivers/soc/usb/",
@@ -62,6 +63,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "07-haptics-camera-ota-ufs.patch",
         (
             "drivers/board/erhai/input/",
+            "drivers/soc/input/",
             "drivers/soc/camera/",
             "userland/camera/",
             "userland/camera-extension/",
@@ -70,7 +72,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "drivers/soc/ufs/",
         ),
     ),
-    ("08-build-tools-and-signing.patch", ("tools/",)),
+    ("08-build-tools-and-signing.patch", ("tools/", "kernel/patches/", "tests/")),
 )
 
 
@@ -219,7 +221,11 @@ def check_parity(mono_patch: Path, patch_dir: Path, *, board_dir: Path | None = 
 
     resolved_board_dir = board_dir if board_dir is not None else _default_board_dir(patch_dir)
     if board_sections and resolved_board_dir is not None:
-        disk_files = {f"{EXCLUDED_BOARD_PREFIX}{p.name}": p for p in resolved_board_dir.iterdir() if p.is_file()}
+        disk_files = {
+            f"{EXCLUDED_BOARD_PREFIX}{p.relative_to(resolved_board_dir).as_posix()}": p
+            for p in resolved_board_dir.rglob("*")
+            if p.is_file()
+        }
         if set(board_sections.keys()) != set(disk_files.keys()):
             raise AssertionError(
                 f"boards/elden/ file set mismatch: patch={sorted(board_sections)} vs disk={sorted(disk_files)}"
@@ -240,7 +246,7 @@ def check_parity(mono_patch: Path, patch_dir: Path, *, board_dir: Path | None = 
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Split or verify elden v0.15.0 subsystem patches")
+    ap = argparse.ArgumentParser(description="Split or verify elden v0.17.0 subsystem patches")
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--split", type=Path, help="Monolithic patch file to split")
     group.add_argument("--check", type=Path, help="Monolithic patch file to verify parity against")
@@ -249,7 +255,7 @@ def main() -> int:
         "--patch-dir",
         dest="patch_dir",
         type=Path,
-        default=Path(__file__).resolve().parent.parent / "patches/v0.15.0-elden",
+        default=Path(__file__).resolve().parent.parent / "patches/v0.17.0-elden",
         help="Target subsystem patch directory",
     )
     args = ap.parse_args()

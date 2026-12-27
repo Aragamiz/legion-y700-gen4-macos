@@ -15,3 +15,8 @@ panel-height-mm = 189
 [arm-io.gop-display.u64]
 framebuffer-base = 0xfc800000
 framebuffer-size = 0x2b00000
+
+# Without this CoreBrightness assumes a colour sensor and enables True Tone with fixed warm tint.
+# TB322FC ambient light sensor reports lux only; keep als-supports-color = 0.
+[arm-io.aop.iop-aop-nub.als.u32]
+als-supports-color = 0

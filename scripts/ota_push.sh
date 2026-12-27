@@ -5,14 +5,14 @@
 # and invokes `sudo /usr/local/bin/elden-ota apply ...` (leased macos_esp RW -> atomic rename -> fsck_msdos -> RO).
 #
 # Usage:
-#   ELDEN_WORKDIR=/path/to/work ./scripts/ota_push.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip [--host <user@host>] [--dbg3] [--reboot]
+#   ELDEN_WORKDIR=/path/to/work ./scripts/ota_push.sh --profile gpu_touch_wifi_usb_v017_dpuflip [--host <user@host>] [--dbg3] [--reboot]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKDIR="${ELDEN_WORKDIR:-$REPO_ROOT/work}"
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
-PROFILE="gpu_touch_wifi_usb_s4b6b_dpuflip"
+PROFILE="gpu_touch_wifi_usb_v017_dpuflip"
 HOST="${ELDEN_OTA_HOST:-erhai@Lenovo-Legion-Y700-Gen-4.local}"
 BOOT_BIN=""
 REBOOT_FLAG=""

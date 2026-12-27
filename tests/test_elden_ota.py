@@ -129,7 +129,7 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
         assert _spec and _spec.loader
         _vr = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(_vr)
-        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")
         self.assertNotIn(
             "const_cast<uint64_t *> (&dl)",
             patch_text,
@@ -144,12 +144,12 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
         assert _spec and _spec.loader
         _vr = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(_vr)
-        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")
         self.assertIn("singlePair", patch_text, "DpuCursor must support 2-LM source-split singlePair mode")
-        self.assertIn("lms[1].opMode", patch_text, "DpuCursor must detect LM1 source-split bit 31 via lms[1].opMode")
+        self.assertIn("lmMask == 0x3u", patch_text, "DpuCursor must detect 2-LM source-split mask 0x3u")
         import tomllib
         cfg = tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text())
-        dpu_args = cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_dpuflip"]["extra_boot_args"]
+        dpu_args = cfg["profiles"]["gpu_touch_wifi_usb_v017_dpuflip"]["extra_boot_args"]
         self.assertIn("sm8750-sensors-axes=a-x+y-z", dpu_args)
         self.assertNotIn("sm8750-sensors-axes=a+x-y-z", dpu_args)
 

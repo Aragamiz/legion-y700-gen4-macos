@@ -27,7 +27,7 @@
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="系统设置关于本机实机截图" width="88%" /><br/>
-  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · 当前稳定版 <code>f600f13c</code></sub>
+  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · 当前稳定版 <code>b8cef017</code></sub>
 </p>
 
 </div>
@@ -92,7 +92,7 @@
 在用 **Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI**？直接把下面这段话发给它，它会先只读体检你的设备和版本，再根据你的容量与系统情况一步步引导你备份、构建或更新：
 
 ```text
-请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.15.0 / f600f13c）。
+请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.17.0 / b8cef017）。
 先阅读 docs/FIRST_INSTALL.md、docs/TROUBLESHOOTING.md、SECURITY.md、docs/DEVELOPERS.zh.md 和 config/elden_config.toml，先对我的设备做只读体检：
 - python3 scripts/elden-sign-boot.py inspect <boot_a.img>
 - python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
@@ -112,18 +112,18 @@
    python3 scripts/elden-sign-boot.py inspect <原厂boot_a.img>
    python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video --require-audio
    ```
-2. **拉取上游源码（`v0.15.0`）、打入 `elden` 补丁并打包**：
+2. **拉取上游源码（`v0.17.0`）、打入 `elden` 补丁并打包**：
    ```bash
    git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-   git checkout c5dee36
-   git apply <本仓库>/patches/v0.15.0-elden/*.patch
+   git checkout 8ba1bacd
+   git apply <本仓库>/patches/v0.17.0-elden/*.patch
    cp -r <本仓库>/boards/elden boards/
-   <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project
+   <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip --rebuild-project
    ```
 3. **自动体检并写入启动分区**（约 6 秒；装好后日常升级直接用 `scripts/ota_push.sh` 免 9008 更新）：
    ```bash
-   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
-   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
+   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
+   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
    ```
    > 进 9008 方法：长按「电源 + 音量减」彻底关机后，**只按住音量加键**，插上长边 USB-C 数据线 3～5 秒。
 4. **随时一键无损还原原厂安卓**（`.073` 加 `--expected-rollback-index 1738713600`；`.259`/`.358` OEM 备份加 `--allow-stock-oem`）：

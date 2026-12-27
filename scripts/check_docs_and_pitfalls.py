@@ -242,8 +242,8 @@ def count_repo_unit_tests(repo_root: Path) -> int:
 
 
 def count_patch_files(repo_root: Path) -> int:
-    """Count total patched files across patches/v0.15.0-elden/series."""
-    pdir = repo_root / "patches/v0.15.0-elden"
+    """Count total patched files across patches/v0.17.0-elden/series."""
+    pdir = repo_root / "patches/v0.17.0-elden"
     series_file = pdir / "series"
     if not series_file.is_file():
         return 0
@@ -293,7 +293,7 @@ def check_cross_doc_consistency(
         if latest_kg:
             if latest_kg not in rz:
                 errors.append(f"CROSS-DOC DRIFT in README.md: missing latest KNOWN_GOOD '{latest_kg}'")
-            m_rz_ai = re.search(r"v0\.15\.0\s*/\s*([0-9a-f]{8})", rz)
+            m_rz_ai = re.search(r"v0\.1[57]\.0\s*/\s*([0-9a-f]{8})", rz)
             if m_rz_ai and m_rz_ai.group(1) != latest_kg:
                 errors.append(
                     f"CROSS-DOC DRIFT in README.md: AI-agent prompt KNOWN_GOOD '{m_rz_ai.group(1)}' != '{latest_kg}'"
@@ -307,7 +307,7 @@ def check_cross_doc_consistency(
         if latest_kg:
             if latest_kg not in re_txt:
                 errors.append(f"CROSS-DOC DRIFT in README.en.md: missing latest KNOWN_GOOD '{latest_kg}'")
-            m_re_ai = re.search(r"v0\.15\.0\s*/\s*([0-9a-f]{8})", re_txt)
+            m_re_ai = re.search(r"v0\.1[57]\.0\s*/\s*([0-9a-f]{8})", re_txt)
             if m_re_ai and m_re_ai.group(1) != latest_kg:
                 errors.append(
                     f"CROSS-DOC DRIFT in README.en.md: AI-agent prompt KNOWN_GOOD '{m_re_ai.group(1)}' != '{latest_kg}'"
@@ -661,7 +661,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             cfg_boot_tokens.extend(prof.get("extra_boot_args", []))
         errors.extend(_vr.check_boot_arg_keys(cfg_boot_tokens))
 
-        pub_patch_dir_static = repo_root / "patches/v0.15.0-elden"
+        pub_patch_dir_static = repo_root / "patches/v0.17.0-elden"
         if pub_patch_dir_static.is_dir():
             if pi_path.is_file():
                 _pi_spec = importlib.util.spec_from_file_location("check_patch_invariants", pi_path)
@@ -754,8 +754,8 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                 errors.append(f"KNOWN_GOOD.BOOT.BIN symlink ({target_name}) != experiments.jsonl latest KNOWN_GOOD ({latest_kg})")
 
         # Dual-repo patch & tool parity (subsystem patch series vs monolithic z2 snapshot)
-        ws_patch = ws_root / "elden-9008/patches/z2_elden_v0.15.0.patch"
-        pub_patch_dir = repo_root / "patches/v0.15.0-elden"
+        ws_patch = ws_root / "elden-9008/patches/z2_elden_v0.17.0.patch"
+        pub_patch_dir = repo_root / "patches/v0.17.0-elden"
         if ws_patch.is_file() and pub_patch_dir.is_dir():
             import importlib.util
             _sp_path = repo_root / "scripts/split_elden_patch.py"
@@ -766,9 +766,9 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             try:
                 _sp.check_parity(ws_patch, pub_patch_dir)
             except (AssertionError, ValueError, FileNotFoundError) as exc:
-                errors.append(f"DRIFT: elden-9008/patches/z2_elden_v0.15.0.patch != public patches/v0.15.0-elden/: {exc}")
+                errors.append(f"DRIFT: elden-9008/patches/z2_elden_v0.17.0.patch != public patches/v0.17.0-elden/: {exc}")
         elif ws_patch.is_file():
-            errors.append("DRIFT: missing public subsystem patch directory patches/v0.15.0-elden/")
+            errors.append("DRIFT: missing public subsystem patch directory patches/v0.17.0-elden/")
 
         for rel_ws, rel_pub in (
             ("elden-9008/scripts/patch_invariants.py", "scripts/patch_invariants.py"),

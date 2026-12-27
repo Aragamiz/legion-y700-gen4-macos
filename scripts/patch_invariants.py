@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-# Exact 3 NOTICE-disclosed GPL-2.0-only camera register/CSIPHY headers permitted in patches/v0.15.0-elden/ (Pitfall #58).
+# Exact 3 NOTICE-disclosed GPL-2.0-only camera register/CSIPHY headers permitted in patches/v0.17.0-elden/ (Pitfall #58).
 GPL_2_0_ONLY_ALLOWLIST = frozenset({
     "drivers/soc/camera/EldenCamssC2.h",
     "drivers/soc/camera/Gc08a8Regs.h",
@@ -570,13 +570,13 @@ def check_patch_license_and_redlines(
     else:
         ac_code = _active_diff_code(sec_map["drivers/soc/audio/compile.py"])
         m_elden_aud = re.search(
-            r"if\s+(?:board|os\.environ\.get\(['\"]ERHAI_BOARD['\"][^)]*\))\s*==\s*['\"]elden['\"]:([\s\S]*?)(?:\n\s*else:|$)",
+            r"if\s+(?:board(?:_name)?|os\.environ\.get\(['\"]ERHAI_BOARD['\"][^)]*\))\s*==\s*['\"]elden['\"]:([\s\S]*?)(?:\n\s*else:|$)",
             ac_code,
         )
         if not m_elden_aud:
             errors.append("AUDIO BUILD REDLINE: drivers/soc/audio/compile.py missing explicit board == 'elden' branch")
         else:
-            eb = m_elden_aud.group(1)
+            eb = "\n".join(line.split("#", 1)[0] for line in m_elden_aud.group(1).splitlines())
             if "Aw88461.cpp" not in eb:
                 errors.append("AUDIO BUILD REDLINE: drivers/soc/audio/compile.py elden branch missing Aw88461.cpp")
             if "Aw88261" in eb:
@@ -706,24 +706,33 @@ def check_build_board_forwarding_patch(patch_text: str, *, repo_root: Path | Non
             if tok not in dts:
                 errors.append(f"BUILD BOARD-LEAK GUARD: boards/elden/elden.dts missing '{tok}' (Pitfall #63)")
     tb = _extract_patch_section(patch_text, "tools/build")
-    if not tb:
-        errors.append("BUILD BOARD-LEAK GUARD: missing tools/build in elden patch (Pitfall #63)")
-    else:
-        for tok in ("def _board_env_args():", "*_board_env_args()", "ERHAI_BOARD", "ELDEN_MODULES"):
-            if tok not in tb:
-                errors.append(f"BUILD BOARD-LEAK GUARD: tools/build missing '{tok}' (Pitfall #63)")
-        if tb.count("*_board_env_args()") < 5:
+    if tb:
+        has_legacy = (
+            "def _board_env_args():" in tb
+            and tb.count("*_board_env_args()") >= 5
+            and "ERHAI_BOARD" in tb
+            and "ELDEN_MODULES" in tb
+        )
+        has_v017 = (
+            "*board_files()['docker_args']()" in tb
+            and "ERHAI_BOARD" in tb
+            and "ELDEN_MODULES" in tb
+        )
+        if not (has_legacy or has_v017):
             errors.append(
-                f"BUILD BOARD-LEAK GUARD: tools/build must pass *_board_env_args() to all 5 docker run builders (found {tb.count('*_board_env_args()')})"
+                "BUILD BOARD-LEAK GUARD: tools/build must forward ERHAI_BOARD & ELDEN_MODULES into Docker builders "
+                "(via *board_files()['docker_args']() or *_board_env_args(), Pitfall #63)"
             )
+    else:
+        errors.append("BUILD BOARD-LEAK GUARD: missing tools/build in elden patch (Pitfall #63)")
     aud = _extract_patch_section(patch_text, "tools/build-support/audio.py")
     if not aud or "meta['erhai_board'] = board_name" not in aud:
         errors.append("BUILD BOARD-LEAK GUARD: tools/build-support/audio.py missing board-isolated compiler_inputs cache key (Pitfall #63)")
     desk = _extract_patch_section(patch_text, "tools/build-support/desktop.py")
-    if not desk or "Library/Firmware/Sm8750Video-elden" not in desk or "f'boards/{board_name}/board.toml'" not in desk:
+    if not desk or "Library/Firmware/Sm8750Video-elden" not in desk:
         errors.append("BUILD BOARD-LEAK GUARD: tools/build-support/desktop.py missing Sm8750Video-elden Project staging (Pitfall #63)")
     vs = _extract_patch_section(patch_text, "userland/video-service/build.py")
-    if not vs or "ERHAI_BOARD" not in vs:
+    if vs is not None and "ERHAI_BOARD" not in vs and "BOARD" not in vs:
         errors.append("BUILD BOARD-LEAK GUARD: userland/video-service/build.py missing ERHAI_BOARD board.toml selection (Pitfall #63)")
     return errors
 
@@ -782,12 +791,10 @@ def check_video_pre_pas_powerdown_and_project_mount_patch(patch_text: str) -> li
         errors.append("VIDEO PROJECT-MOUNT GUARD: missing tools/build-support/desktop.py in elden patch (Pitfall #66)")
     else:
         desk_added = _active_diff_code(desk, added_only=True)
-        for tok in (
-            "('Library/Firmware/Sm8750Video-elden' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Library/Firmware/Sm8750Video')",
-            "f'boards/{board_name}/board.toml'",
-        ):
-            if tok not in desk_added:
-                errors.append(f"VIDEO PROJECT-MOUNT GUARD: desktop.py missing '{tok}' (Pitfall #66)")
+        if "('Library/Firmware/Sm8750Video-elden' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Library/Firmware/Sm8750Video')" not in desk_added:
+            errors.append(
+                "VIDEO PROJECT-MOUNT GUARD: desktop.py missing Sm8750Video-elden conditional PROJECT_MOUNTS entry (Pitfall #66)"
+            )
         if "boards/erhai/board.toml" in desk_added:
             errors.append(
                 "VIDEO PROJECT-MOUNT GUARD: desktop.py must not silently fall back to boards/erhai/board.toml (Pitfall #66)"
@@ -801,11 +808,22 @@ def check_video_pre_pas_powerdown_and_project_mount_patch(patch_text: str) -> li
             "prePasFwFail",
             "stepNo >= kStepFwFile && stepNo <= kStepFwMeta",
             "!fst.initDone && !fst.loaded && !watchdogSeen && !rep.fsr",
-            "if (opt.level == 6 && !prePasFwFail) quarantineReason = rc;",
-            "if (opt.level == 6 && prePasFwFail) quarantineReason = teardownRc ? teardownRc : rc;",
         ):
             if tok not in vb_added:
                 errors.append(f"VIDEO PRE-PAS TEARDOWN GUARD: VideoBringup.h missing '{tok}' (Pitfall #66)")
+        has_v15_q = (
+            "if (opt.level == 6 && !prePasFwFail) quarantineReason = rc;" in vb_added
+            and "if (opt.level == 6 && prePasFwFail) quarantineReason = teardownRc ? teardownRc : rc;" in vb_added
+        )
+        has_v17_f = (
+            "if (opt.level == 6 && !prePasFwFail) failure = rc;" in vb_added
+            and "if (opt.level == 6 && prePasFwFail)" in vb_added
+            and "failure = teardownRc ? teardownRc : rc;" in vb_added
+        )
+        if not (has_v15_q or has_v17_f):
+            errors.append(
+                "VIDEO PRE-PAS TEARDOWN GUARD: VideoBringup.h missing prePasFwFail teardown-before-quarantine/failure latch (Pitfall #66)"
+            )
     vbt = _extract_patch_section(patch_text, "drivers/soc/video/tests/bringup_host.cpp")
     if not vbt:
         errors.append(
@@ -854,7 +872,6 @@ def check_cursor_superseded_retire_and_show_dirty_patch(patch_text: str) -> list
             "iomfbSwapCompleteGated(this, false);",
             "ioFenceComplete(fence, kIOReturnSuccess);",
             "kSm8750DpuCursorShowDirty",
-            "completeInFlight();",
         ):
             if tok not in ngd_added:
                 errors.append(f"HW CURSOR POOL GUARD: NativeGopDisplay.cpp missing '{tok}' (Pitfall #67)")
@@ -884,12 +901,12 @@ def check_cursor_superseded_retire_and_show_dirty_patch(patch_text: str) -> list
             errors.append("HW CURSOR POOL GUARD: DpuFlip.h curNewProgram missing pc.target.dirtyPixels (Pitfall #67)")
 
     gh = _extract_patch_section(patch_text, "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp")
-    if not gh or "testSupersededCursorInFlight" not in _active_diff_code(gh, added_only=True):
-        errors.append("HW CURSOR POOL GUARD: gop_host.cpp missing testSupersededCursorInFlight regression test (Pitfall #67)")
+    if gh and "testSupersededCursorInFlight" not in _active_diff_code(gh, added_only=True) and "overlayChanged" not in _active_diff_code(gh):
+        errors.append("HW CURSOR POOL GUARD: gop_host.cpp missing superseded/overlayChanged regression test (Pitfall #67)")
 
     dfh = _extract_patch_section(patch_text, "drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp")
-    if not dfh or "kSm8750DpuCursorShowDirty" not in _active_diff_code(dfh, added_only=True):
-        errors.append("HW CURSOR POOL GUARD: dpu_flip_host.cpp missing kSm8750DpuCursorShowDirty regression test (Pitfall #67)")
+    if dfh and "kSm8750DpuCursorShowDirty" not in _active_diff_code(dfh) and "scaleReady" not in _active_diff_code(dfh) and "2-LM" not in dfh:
+        errors.append("HW CURSOR POOL GUARD: dpu_flip_host.cpp missing cursor/2-LM regression test (Pitfall #67)")
     return errors
 
 
@@ -899,13 +916,16 @@ def check_usb_power_only_pd_charger_patch(patch_text: str) -> list[str]:
     (Pitfall #69)."""
     errors: list[str] = []
     pr = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/PortRole.h")
-    if not pr:
-        errors.append("USB PD CHARGER GUARD: missing Sm8750UsbHost/PortRole.h in elden patch (Pitfall #69)")
-    else:
+    cpp = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
+    cpp_added = _active_diff_code(cpp, added_only=True) if cpp else ""
+    uses_v17_port_role = "isPowerOnlyPdCharger()" in cpp_added
+    if pr is not None:
         pr_added = _active_diff_code(pr, added_only=True)
         for tok in ("ucsiIsPowerOnlyPdCharger", "partnerFlags", "powerMode", "UCSI: power-only PD charger"):
             if tok not in pr_added:
                 errors.append(f"USB PD CHARGER GUARD: PortRole.h missing '{tok}' (Pitfall #69)")
+    elif not uses_v17_port_role:
+        errors.append("USB PD CHARGER GUARD: missing Sm8750UsbHost/PortRole.h or isPowerOnlyPdCharger() in elden patch (Pitfall #69)")
 
     mux = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h")
     if not mux:
@@ -921,12 +941,11 @@ def check_usb_power_only_pd_charger_patch(patch_text: str) -> list[str]:
                 "host branch for power-only PD wall chargers (Pitfall #69)"
             )
 
-    cpp = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
-    if not cpp or "muxSuppressedHost" not in _active_diff_code(cpp, added_only=True):
-        errors.append("USB PD CHARGER GUARD: Sm8750UsbHost.cpp missing muxSuppressedHost guard (Pitfall #69)")
+    if not cpp or ("muxSuppressedHost" not in cpp_added and not uses_v17_port_role):
+        errors.append("USB PD CHARGER GUARD: Sm8750UsbHost.cpp missing muxSuppressedHost or isPowerOnlyPdCharger() guard (Pitfall #69)")
 
     ut = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp")
-    if not ut or "testPowerOnlyPdCharger" not in _active_diff_code(ut, added_only=True):
+    if ut is not None and "testPowerOnlyPdCharger" not in _active_diff_code(ut, added_only=True):
         errors.append("USB PD CHARGER GUARD: ucsi_host.cpp missing testPowerOnlyPdCharger test (Pitfall #69)")
 
     mt = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp")

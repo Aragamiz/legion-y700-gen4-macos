@@ -113,8 +113,8 @@ if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.15.0}"
-OUT="${ELDEN_OUT:-/data/elden-macos/out-v0.15.0}"
+REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.17.0}"
+OUT="${ELDEN_OUT:-/data/elden-macos/out-v0.17.0}"
 INP="${ELDEN_INP:-/data/elden-macos/inputs}"
 DOCKER_IMG="${ELDEN_DOCKER_IMG:-erhai-macos-build:72bd104aabefd5bd}"
 BOARD="${ERHAI_BOARD:-elden}"

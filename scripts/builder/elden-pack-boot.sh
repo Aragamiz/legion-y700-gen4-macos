@@ -5,13 +5,13 @@
 # NEVER silently falls back to full erhai modules and NEVER modifies disk.img.
 #
 # Usage:
-#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip [--rebuild-project] [--verbose]
+#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip [--rebuild-project] [--verbose]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-PROFILE="gpu_touch_wifi_usb_s4b6b_dpuflip"
+PROFILE="gpu_touch_wifi_usb_v017_dpuflip"
 REBUILD_PROJECT=0
 VERBOSE_BOOT=0
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
@@ -35,10 +35,10 @@ done
 
 [[ -f "$CONFIG" ]] || { echo "ERROR: config not found: $CONFIG" >&2; exit 1; }
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.15.0}"
-OUT="${ELDEN_OUT:-/data/elden-macos/out-v0.15.0}"
+REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.17.0}"
+OUT="${ELDEN_OUT:-/data/elden-macos/out-v0.17.0}"
 INP="${ELDEN_INP:-/data/elden-macos/inputs}"
-REL="${ELDEN_REL:-/data/elden-macos/elden-v0.15.0-release}"
+REL="${ELDEN_REL:-/data/elden-macos/elden-v0.17.0-release}"
 ROOT_UUID="${ELDEN_ROOT_UUID:-}"
 if [[ -z "$ROOT_UUID" && -f "$OUT/desktop/volumes/disk.json" ]]; then
   ROOT_UUID="$(python3 -c 'import json, sys; d = json.loads(open(sys.argv[1]).read()); print(next(v["uuid"] for v in d["main"]["volumes"] if v["role"] == 1))' "$OUT/desktop/volumes/disk.json")"

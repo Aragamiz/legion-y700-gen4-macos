@@ -128,7 +128,7 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cfg = tomllib.loads(CFG_PATH.read_text())
-        cls.profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
+        cls.profile = "gpu_touch_wifi_usb_v017_dpuflip"
 
     def test_pack_verify_and_hydrate_clean_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -274,7 +274,7 @@ class TestMacOSAssemblerAndRuntimeAcfGuards(unittest.TestCase):
 
     def test_compute_boot_args_active_profile(self) -> None:
         boot_args, mods, allow_aw, hidpi_portrait = ASSEMBLER.compute_boot_args(
-            self.cfg, "gpu_touch_wifi_usb_s4b6b_dpuflip"
+            self.cfg, "gpu_touch_wifi_usb_v017_dpuflip"
         )
         self.assertTrue(allow_aw)
         self.assertTrue(hidpi_portrait)
@@ -363,7 +363,7 @@ class TestMacOSAssemblerAndRuntimeAcfGuards(unittest.TestCase):
         self.assertTrue(any("elden_aw88461_profile" in e for e in errs), errs)
 
     def test_pitfall69_power_only_pd_charger_guards(self) -> None:
-        patch_dir = REPO_ROOT / "patches/v0.15.0-elden"
+        patch_dir = REPO_ROOT / "patches/v0.17.0-elden"
         patch_all = VERIFY.load_elden_patch_text(patch_dir)
         self.assertEqual(VERIFY.check_usb_power_only_pd_charger_patch(patch_all), [])
 

@@ -1,172 +1,176 @@
-diff --git a/tools/boot-build-kc.py b/tools/boot-build-kc.py
-index a838400..df87924 100644
---- a/tools/boot-build-kc.py
-+++ b/tools/boot-build-kc.py
-@@ -16,7 +16,8 @@ import tomllib
- from types import SimpleNamespace
+diff --git a/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch b/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch
+index eb8921a1..e70b7752 100644
+--- a/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch
++++ b/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch
+@@ -51,7 +51,7 @@ diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+ index 72f6039..8b27322 100644
+ --- a/osfmk/arm64/sm8750_pm_policy.h
+ +++ b/osfmk/arm64/sm8750_pm_policy.h
+-@@ -117,17 +117,29 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
++@@ -117,17 +117,31 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+  #define SM8750_PON_KPDPWR        0x80    /* PMK8550 PON INT_RT_STS: the power key */
+  #define SM8750_PON_RESIN         0x40    /* volume-down */
+  #define SM8750_TLMM_RAW_STATUS   0x10    /* INTR_CFG: edges latched into INTR_STATUS */
+@@ -76,14 +76,16 @@ index 72f6039..8b27322 100644
+ +static inline void
+ +sm8750_pm_wake_usb(struct sm8750_pm_wake *b, uint8_t typec_misc)
+ +{
+-+	b->power_in = (typec_misc & (SM8750_TYPEC_VBUS | SM8750_TYPEC_SOURCE)) == SM8750_TYPEC_VBUS;
+-+	b->power_out = (typec_misc & SM8750_TYPEC_SOURCE) != 0 && (typec_misc & SM8750_TYPEC_ATTACHED) != 0;
+++	/* A port with nothing in it changes its role all the time: the other bits are of an attached partner. */
+++	const bool attached = (typec_misc & SM8750_TYPEC_ATTACHED) != 0, source = (typec_misc & SM8750_TYPEC_SOURCE) != 0;
+++	b->power_in = attached && !source && (typec_misc & SM8750_TYPEC_VBUS) != 0;
+++	b->power_out = attached && source;
+ +}
+ +
+  static inline void
+  sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
+      bool kbd_ok, uint32_t kbd_cfg, bool usb_ok, uint8_t typec_misc)
+-@@ -137,7 +149,7 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
++@@ -137,7 +151,7 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
+  	b->pon_known = pon_ok;
+  	b->power_down = pon_ok && (pon & SM8750_PON_KPDPWR) != 0;
+  	b->volume_down = pon_ok && (pon & SM8750_PON_RESIN) != 0;
+@@ -92,7 +94,7 @@ index 72f6039..8b27322 100644
+  	if (!pon_present) {
+  		b->src &= ~(uint32_t)(SM8750_SRC_POWER | SM8750_SRC_VOLUME_DOWN);
+  	}
+-@@ -192,8 +204,12 @@ sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_
++@@ -192,8 +206,12 @@ sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_
+  	if ((b->src & SM8750_SRC_KEYBOARD) && (kbd_status & 1)) {
+  		return SM8750_PM_WAKE_KEYBOARD;
+  	}
+diff --git a/tests/image/test_state_reporter.py b/tests/image/test_state_reporter.py
+index 095626b2..2d82f523 100644
+--- a/tests/image/test_state_reporter.py
++++ b/tests/image/test_state_reporter.py
+@@ -75,6 +75,7 @@ def rewrite_script(stub, root, console_path):
+         ('/usr/sbin/sysctl', str(stub / 'sysctl')),
+         ('/bin/ps', str(stub / 'ps')),
+         ('/usr/bin/log', str(stub / 'log')),
++        ('/usr/bin/sample', str(stub / 'sample')),
+         ('/Users/*/Library/Logs/DiagnosticReports', str(root / 'users/*/diag')),
+         ('/Library/Logs/DiagnosticReports', str(root / 'lib-diag')),
+         ('/private/var/db', str(root / 'db')),
+@@ -117,6 +118,8 @@ echo "kern.maxvnodes: 1000"
+     (stub / 'ps').chmod(0o755)
+     (stub / 'log').write_text('#!/bin/sh\necho "stub windowserver exit log"\n', encoding='utf-8')
+     (stub / 'log').chmod(0o755)
++    (stub / 'sample').write_text('#!/bin/sh\necho "sampled $1" > "$4"\n', encoding='utf-8')
++    (stub / 'sample').chmod(0o755)
  
- ROOT = Path(__file__).resolve().parents[1]
--BOARD = ROOT / "boards/erhai"
-+BOARD_NAME = os.environ.get("ERHAI_BOARD", "erhai")
-+BOARD = ROOT / f"boards/{BOARD_NAME}"
- ADT = ROOT / "boot/adt"
- BASE_ARGS = "-v pstore-console=0xAFFFA0000 pstore-console-size=0x40000"
- # The build carries no tablet's identity. XNU derives the hardware UUID (and the Bluetooth address) from
-@@ -40,7 +41,7 @@ def abl_dtb(path, work, splash_region):
- def board_dts():
-     """The board DTS with a placeholder memory node: DarwinLoader sets the RAM properties of /chosen from ABL's live
-     device tree at boot."""
--    template = (BOARD / "erhai.dts").read_text()
-+    template = (BOARD / f"{BOARD_NAME}.dts").read_text()
-     marker = "/* XNU_RAM_REG */"
-     node = re.search(r'\bmemory@([\da-fA-F]+)\s*\{[^}]*?' + re.escape(marker), template)
-     if node is None or template.count(marker) != 1:
-@@ -60,7 +61,7 @@ def board_dtb(work, output):
- def loader_shim(work, fd_size, appended_bytes):
-     """The loader that starts the FD; it encodes the FD's size and that of a payload appended to it."""
-     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
--    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())["erhai"]
-+    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())[BOARD_NAME]
-     watchdog = SimpleNamespace(ramoops_base=config["ramoops_base"], bark=30000, bite=32000,
-                                sequence="bark,bite,control,ping")
-     return tools["shim"](work, fd_size, config, watchdog, main=ROOT / "boot/darwin/shim.c", appended_bytes=appended_bytes)
+     script = root / 'erhai-state.sh'
+     script.write_text(rewrite_script(stub, root, console), encoding='utf-8')
+@@ -164,6 +167,25 @@ class StateReporterTests(unittest.TestCase):
+             # Pass 1 reports crash (resets healthy_passes), passes 2 and 3 settle.
+             self.assertEqual(len(re.findall(r'^ERHAI-STATE uptime_s=', out, re.M)), 3)
+ 
++    def test_account_updater_that_hangs_is_sampled_and_ended(self):
++        for passes, hung in ((20, False), (21, True)):
++            with self.subTest(passes=passes), tempfile.TemporaryDirectory() as tmp:
++                root = Path(tmp)
++                with subprocess.Popen(['sleep', '60']) as updater:
++                    try:
++                        ps = f"echo '  {updater.pid} /System/Library/CoreServices/UserAccountUpdater'"
++                        rc, err, out = run_reporter(root, ['--watch'], ps, max_passes=passes)
++                        self.assertEqual(rc, 0, err)
++                        self.assertEqual(f'account updater {updater.pid} hung' in out, hung)
++                        report = root / 'lib-diag/UserAccountUpdater-hang.txt'
++                        self.assertEqual(report.exists() and report.read_text(), hung and f'sampled {updater.pid}\n')
++                        if hung:
++                            self.assertEqual(updater.wait(5), -9)
++                        else:
++                            self.assertIsNone(updater.poll())
++                    finally:
++                        updater.kill()
++
+     def test_non_crash_ips_is_cached_and_not_reparsed(self):
+         with tempfile.TemporaryDirectory() as tmp:
+             root = Path(tmp)
+diff --git a/tests/kernel/test_pm_wake_and_cancel.c b/tests/kernel/test_pm_wake_and_cancel.c
+index 94d5541c..294bd0ce 100644
+--- a/tests/kernel/test_pm_wake_and_cancel.c
++++ b/tests/kernel/test_pm_wake_and_cancel.c
+@@ -113,6 +113,14 @@ test_usb_power_wake(void)
+ 	/* No reading before the suspend: not a source. */
+ 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, false, 0u);
+ 	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == 0);
++
++	/* A port with nothing in it goes from one role to the other: that is no power. */
++	static const uint8_t open_port[] = { 0x60u, 0x20u, 0x40u, 0x00u };
++	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 0u, false, 0u, true, open_port[0]);
++	for (unsigned i = 0; i < 8; i++) {
++		assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, open_port[i % 4]) == 0);
++	}
++	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+ }
+ 
+ /* The hall line: 0 closed, 1 open. */
+diff --git a/tools/board.py b/tools/board.py
+index 356c5ea4..0dcc0222 100644
+--- a/tools/board.py
++++ b/tools/board.py
+@@ -11,7 +11,12 @@ import tomllib
+ 
+ REPO = Path(__file__).resolve().parents[1]
+ DEFAULT = REPO / 'boards/erhai'
+-DIR = Path(os.environ.get('BOARD_DIR', DEFAULT))   # tools/build --board-dir sets it for the steps it runs
++_board_env = os.environ.get('BOARD_DIR')
++if not _board_env and os.environ.get('ERHAI_BOARD'):
++    _cand = REPO / 'boards' / os.environ['ERHAI_BOARD']
++    if _cand.is_dir():
++        _board_env = str(_cand)
++DIR = Path(_board_env) if _board_env else DEFAULT   # tools/build --board-dir or ERHAI_BOARD sets it
+ TOML, GOP = DIR / 'board.toml', DIR / 'gop.toml'
+ DTS, = DIR.glob('*.dts')
+ UEFI_PATCHES = [REPO / 'firmware/erhai/uefi-erhai.patch', *DIR.glob('uefi.patch')]
+@@ -33,7 +38,12 @@ def container_path(path):
+ 
+ def docker_args():
+     """What a container run with this repository at /project needs to find the board."""
++    extra = []
++    if os.environ.get('ERHAI_BOARD'):
++        extra += ['-e', f'ERHAI_BOARD={os.environ["ERHAI_BOARD"]}']
+     if not _OUTSIDE:
+-        return []
++        if DIR != DEFAULT:
++            extra += ['-e', f'BOARD_DIR={container_path(DIR)}']
++        return extra
+     mounts = [arg for path in PATHS for arg in ('-v', f'{path}:{container_path(path)}:ro')]
+-    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}']
++    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}', *extra]
 diff --git a/tools/build b/tools/build
-index 5eca805..452f23a 100755
+index ffe9e05c..be45b37b 100755
 --- a/tools/build
 +++ b/tools/build
-@@ -122,6 +122,19 @@ def build_jobs(requested=None):
-     return str(requested)
- 
- 
-+def _active_board_name():
-+    return os.environ.get('ERHAI_BOARD', 'erhai')
-+
-+
-+def _board_env_args():
-+    extras = []
-+    for k in ('ERHAI_BOARD', 'ELDEN_MODULES', 'ELDEN_AUDIO_AW88461', 'ELDEN_HIDPI_PORTRAIT', 'ELDEN_ALLOW_HAZARD'):
-+        val = os.environ.get(k)
-+        if val is not None:
-+            extras.extend(['-e', f'{k}={val}'])
-+    return extras
-+
-+
- def in_container(output, inputs, image, script, *args):
-     jobs = build_jobs()
-     extra_mounts = []
-@@ -136,7 +149,8 @@ def in_container(output, inputs, image, script, *args):
-         '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs,
-         '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *extra_mounts, *compile_cache_args(inputs),
-         '-w', workdir, '-e', 'HOME=/build', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'SOURCE_DATE_EPOCH=1794009600',
--        '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', image, 'python3', str(Path('/project/tools/build-support') / script), *args)
-+        '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', *_board_env_args(),
-+        image, 'python3', str(Path('/project/tools/build-support') / script), *args)
- 
- 
- def display_abi_version():
-@@ -580,6 +594,10 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
+@@ -493,6 +493,8 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
+         'container': PIN['container'],
          'desktop_collection': PIN['desktop_collection'],
          'mac17j_segments': PIN['mac17j_segments'],
++        'elden_modules': os.environ.get('ELDEN_MODULES', ''),
++        'elden_audio_aw88461': os.environ.get('ELDEN_AUDIO_AW88461', ''),
      }
-+    if _active_board_name() != 'erhai' or os.environ.get('ELDEN_MODULES'):
-+        meta['erhai_board'] = _active_board_name()
-+        meta['elden_modules'] = os.environ.get('ELDEN_MODULES', '')
-+        meta['elden_audio_aw88461'] = os.environ.get('ELDEN_AUDIO_AW88461', '')
-     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
-     files = [
-         REPO / 'tools/build-support/collection.py',
-@@ -940,7 +958,8 @@ def _layout_names():
- 
- 
- def firmware_version(esp, board_config=None):
--    board_config = board_config or REPO / 'boards/erhai/board.toml'
-+    bname = _active_board_name()
-+    board_config = board_config or (REPO / f'boards/{bname}/board.toml')
-     board_cfg = tomllib.loads(board_config.read_text())
-     layout = _layout_names()
-     fw_board = {
-@@ -952,8 +971,11 @@ def firmware_version(esp, board_config=None):
-         'esp_name': layout['ESP_NAME'],
-         'linux_rootfs_name': layout.get('LINUX_ROOTFS_NAME') if esp else None,
-     }
-+    if bname != 'erhai':
-+        fw_board['board_name'] = bname
-     version = hashlib.sha256(json.dumps([esp, PIN['container'], fw_board], sort_keys=True).encode())
--    files = ['pins/firmware.lock.toml', 'firmware/vendor/erhai/SecParti.cfg', 'boards/erhai/erhai.dts',
-+    board_dts_rel = f'boards/{bname}/{bname}.dts' if (REPO / f'boards/{bname}/{bname}.dts').is_file() else 'boards/erhai/erhai.dts'
-+    files = ['pins/firmware.lock.toml', 'firmware/vendor/erhai/SecParti.cfg', board_dts_rel,
-              'tools/fw-prepare-diagnostic.py', 'tools/fw-stage-profile.py', 'tools/boot-stage-darwin.py',
-              'tools/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
-              'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'boot/guard/boot_guard.h',
-@@ -977,7 +999,8 @@ def firmware_version(esp, board_config=None):
-     return version.hexdigest()
- 
- 
--def firmware(output, inputs, esp=False, board_config=REPO / 'boards/erhai/board.toml'):
-+def firmware(output, inputs, esp=False, board_config=None):
-+    board_config = board_config or (REPO / f'boards/{_active_board_name()}/board.toml')
-     src = output / 'firmware-inputs'
-     src.mkdir(parents=True, exist_ok=True)
-     # Both FD variants share the pinned source checkouts.
-@@ -1053,7 +1076,7 @@ def build_firmware(output, inputs, src, esp, board_config):
+     return product_key(
+         meta, REPO / 'tools/build-support/collection.py', REPO / 'tools/build-support/normalize-bluetooth-codeless.py',
+@@ -931,7 +933,7 @@ def build_firmware(output, inputs, src, esp):
      jobs = build_jobs()
      run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
          '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{build}:/build',
 -        '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
-+        '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'JOBS={jobs}', *_board_env_args(), image,
++        '-v', f'{REPO}:/project:ro', *board_files()['docker_args'](), '-w', '/build', '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
          'bash', '/project/tools/fw-compile-diagnostic.sh')
      with tempfile.TemporaryDirectory(dir=output) as publication:
          for path, built in products:
-@@ -1126,11 +1149,18 @@ def merge_boot_args(args, extra):
- 
- def boot_parts_version():
-     """What the ESP loader and the board DTB are compiled from, including the ESP firmware the loader is sized for."""
--    state = hashlib.sha256(json.dumps([PIN['container']['image'], firmware_version(True)]).encode())
-+    bname = _active_board_name()
-+    meta = [PIN['container']['image'], firmware_version(True)] + ([bname] if bname != 'erhai' else [])
-+    state = hashlib.sha256(json.dumps(meta).encode())
-+    board_paths = [REPO / 'boards/erhai/erhai.dts', REPO / 'boards/erhai/PanelReset.h']
-+    if bname != 'erhai':
-+        for extra in (REPO / f'boards/{bname}/{bname}.dts', REPO / f'boards/{bname}/board.toml', REPO / f'boards/{bname}/gop.toml'):
-+            if extra.is_file():
-+                board_paths.append(extra)
-     product_cache_tools()['hash_paths'](state, REPO, [
-         REPO / 'tools/boot-build-kc.py', REPO / 'tools/boot-build-diagnostics.py', REPO / 'boot/darwin/shim.c',
-         REPO / 'boot/diagnostic', REPO / 'firmware/diagnostic', REPO / 'pins/firmware.lock.toml',
--        REPO / 'boards/erhai/erhai.dts', REPO / 'boards/erhai/PanelReset.h', REPO / 'boot/adt/dts'])
-+        *board_paths, REPO / 'boot/adt/dts'])
-     return state.hexdigest()
- 
- 
-@@ -1149,7 +1179,7 @@ def boot_parts(output, inputs):
-     run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
-         '-v', f'{output / "erhai-esp.fd"}:/firmware.fd:ro', '-v', f'{directory}:/parts', '-v', f'{REPO}:/project:ro',
-         '-e', 'HOME=/parts', '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', '-e', 'PYTHONDONTWRITEBYTECODE=1',
--        container_image(inputs, directory), 'python3', '-c',
-+        *_board_env_args(), container_image(inputs, directory), 'python3', '-c',
-         'import runpy, sys; from pathlib import Path; '
-         'runpy.run_path("/project/tools/boot-build-kc.py")["compile_esp_parts"](Path(sys.argv[1]), Path(sys.argv[2]))',
-         '/firmware.fd', '/parts')
-@@ -1298,7 +1328,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
-                 '--memory', '14g', '--memory-swap', '20g', '--cpus', build_jobs(), '-v', f'{output}:{output}:ro',
+@@ -1176,6 +1178,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  '-v', f'{stage}:{stage}', '-v', f'{REPO}:{REPO}:ro', *mounts, '-w', output, '-e', f'HOME={stage}',
                  '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', '-e', f'PROJECT_REVISION={revision}',
--                '-e', 'PYTHONDONTWRITEBYTECODE=1', container_image(inputs, directory), 'python3', *command)
-+                '-e', 'PYTHONDONTWRITEBYTECODE=1', *_board_env_args(), container_image(inputs, directory), 'python3', *command)
+                 '-e', f'BOARD_DIR={board["DIR"]}',
++                *(['-e', f'ERHAI_BOARD={os.environ["ERHAI_BOARD"]}'] if os.environ.get('ERHAI_BOARD') else []),
+                 '-e', 'PYTHONDONTWRITEBYTECODE=1', container_image(inputs, directory), 'python3', *command)
          published = publish_boot(stage, output, filename, esp)
      print(published)
- 
-@@ -1329,7 +1359,7 @@ def graphics_compile(output, inputs, script, image):
-         *compile_cache_args(inputs), '-w', '/build', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
-         '-e', 'MACOS_SDK=/macos-sdk', '-e', f'TOOLCHAIN={image} {PIN["mac_sdk"]["settings_sha256"]}',
-         '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
--        image, 'python3', str(Path('/project/tools/build-support') / script))
-+        *_board_env_args(), image, 'python3', str(Path('/project/tools/build-support') / script))
- 
- 
- def graphics_versions(*, image=''):
 diff --git a/tools/build-support/audio.py b/tools/build-support/audio.py
-index 057cdfe..a3a4e4c 100644
+index 9f252cb2..29bebe2a 100644
 --- a/tools/build-support/audio.py
 +++ b/tools/build-support/audio.py
 @@ -4,6 +4,7 @@
@@ -177,7 +181,7 @@ index 057cdfe..a3a4e4c 100644
  import re
  import runpy
  import sys
-@@ -108,9 +109,18 @@ def compiler_inputs(group=None):
+@@ -105,9 +106,18 @@ def compiler_inputs(group=None):
      # the macOS/iOS SDK headers, the desktop collection display ABI, and shared driver headers.
      pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
      meta = {k: pin[k] for k in KERNEL_BUILD_KEYS}
@@ -196,39 +200,37 @@ index 057cdfe..a3a4e4c 100644
          PROJECT / 'pins/kernel.lock.toml',
          PROJECT / 'tools/build-support/kernel.py',
          PROJECT / 'tools/build-support/kdk-headers.py',
-@@ -140,7 +150,8 @@ def version():
-     board = tomllib.loads((PROJECT/'boards/erhai/board.toml').read_text())
-     digest = hashlib.sha256(repr((board['audio'], board['adsp'])).encode())
+@@ -138,7 +148,9 @@ def version():
+     digest = hashlib.sha256(json.dumps(board['CONFIG']['audio'], sort_keys=True).encode())
      digest.update(compiler_inputs('audio'))
--    files = [LOCK, Path(__file__), PROJECT/'firmware/vendor/erhai/audio/aw88261_acf.bin',
-+    files = [LOCK, Path(__file__),
-+             *([] if os.environ.get('ERHAI_BOARD') == 'elden' else [PROJECT/'firmware/vendor/erhai/audio/aw88261_acf.bin']),
-              PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h']
-     power = PROJECT/'drivers/soc/power'
-     sources = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))['sources']
+     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
++    is_elden = board['DIR'].name == 'elden' or os.environ.get('ERHAI_BOARD') == 'elden'
+     return pc['hash_paths'](digest, PROJECT, [
+-        board['PINS']/'audio.lock.toml', Path(__file__), board['FIRMWARE']/'audio/aw88261_acf.bin',
++        board['PINS']/'audio.lock.toml', Path(__file__),
++        *([] if is_elden else [board['FIRMWARE']/'audio/aw88261_acf.bin']),
+         PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', AUDIO, CAPTURE, PROJECT/'drivers/soc/audio-output',
+         PROJECT/'drivers/soc/power/Sm8750Power']).hexdigest()
 diff --git a/tools/build-support/collection.py b/tools/build-support/collection.py
-index cce3f9f..4729411 100644
+index daaf6b68..968c4d28 100644
 --- a/tools/build-support/collection.py
 +++ b/tools/build-support/collection.py
-@@ -28,6 +28,36 @@ MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDispla
-            'ErhaiBacklight',
-            'ErhaiKeyboard', 'Sm8750Sensors', 'Sm8750UsbHost', 'Sm8750UsbHostStackA2', 'Sm8750XhciHost', 'Sm8750Torch',
-            'Sm8750Dp', 'Sm8750Camera')
+@@ -24,6 +24,33 @@ BLUETOOTH = REPO / 'drivers/soc/bluetooth/Sm8750Bluetooth.json'
+ CONTAINER_BUILD = Path('/build')
+ BOARD = runpy.run_path(str(REPO / 'tools/board.py'))
+ MODULES = BOARD['MODULES']
 +# ELDEN_SAFETY_GUARD_V2
 +_ELDEN_BANNED = frozenset({'ErhaiPump', 'ErhaiPenCharger', 'ErhaiKeyboard'})
 +_ELDEN_AUDIO_MODS = frozenset({'ErhaiAudio', 'ErhaiAudioOutput'})
-+if os.environ.get('ERHAI_BOARD') == 'elden':
++_IS_ELDEN = BOARD['DIR'].name == 'elden' or os.environ.get('ERHAI_BOARD') == 'elden'
++if _IS_ELDEN:
 +    _raw_mods = os.environ.get('ELDEN_MODULES', '').strip()
-+    if not _raw_mods:
-+        raise RuntimeError(
-+            "REFUSING TO LINK: ERHAI_BOARD=elden requires explicit ELDEN_MODULES "
-+            "(silent fallback to full erhai MODULES is disabled to prevent leaking ErhaiPump/ErhaiAudio)."
-+        )
-+    MODULES = tuple(m.strip() for m in _raw_mods.split(',') if m.strip())
++    if _raw_mods:
++        MODULES = tuple(m.strip() for m in _raw_mods.split(',') if m.strip())
 +    if os.environ.get('ELDEN_ALLOW_HAZARD') != '1':
 +        _leaked = sorted(_ELDEN_BANNED.intersection(MODULES))
 +        if _leaked:
-+            raise RuntimeError(f"REFUSING TO LINK: banned erhai hazard module(s) in ELDEN_MODULES: {_leaked}")
++            raise RuntimeError(f"REFUSING TO LINK: banned erhai hazard module(s) in MODULES: {_leaked}")
 +        _audio_req = sorted(_ELDEN_AUDIO_MODS.intersection(MODULES))
 +        if _audio_req:
 +            if os.environ.get('ELDEN_AUDIO_AW88461') != '1':
@@ -245,19 +247,18 @@ index cce3f9f..4729411 100644
 +elif os.environ.get('ELDEN_MODULES'):
 +    MODULES = tuple(m.strip() for m in os.environ['ELDEN_MODULES'].split(',') if m.strip())
  
- 
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
+ MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
 diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
-index 7bd8339..8be9268 100644
+index 4b316173..2f74e1e5 100644
 --- a/tools/build-support/desktop.py
 +++ b/tools/build-support/desktop.py
-@@ -23,10 +23,11 @@ BUNDLE = 'TurnipMetal.bundle'
- # Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
- # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed.
+@@ -25,9 +25,10 @@ BUNDLE = 'TurnipMetal.bundle'
+ # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed. The directory of
+ # project_identity.py is one more.
  PROJECT_MOUNTS = (
 -    'Library/Application Support/ErhaiStatus',
 +    *(() if os.environ.get('ERHAI_BOARD') == 'elden' else ('Library/Application Support/ErhaiStatus',)),
-     'Library/Application Support/onepluspad-2pro-macos',
      'Library/Firmware/Adreno830',
 -    'Library/Firmware/Sm8750Video',
 +    *(() if os.environ.get('ERHAI_BOARD') != 'elden' else ('Library/Firmware/EldenAudio',)),
@@ -265,10 +266,10 @@ index 7bd8339..8be9268 100644
      'Library/Firmware/WCN7860',
      'Library/Firmware/novatek',
      'System/Library/Extensions',
-@@ -100,13 +101,17 @@ def save_private(path, text):
- 
+@@ -117,13 +118,17 @@ def save_private(path, text):
  def firmware_entries():
-     specs = PROJECT / 'drivers/soc/gpu/erhai/StockFirmware.h'
+     board = runpy.run_path(str(PROJECT / 'tools/board.py'))
+     specs = board['DRIVERS'] / 'gpu/StockFirmware.h'
 -    records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', specs.read_text())
 +    text = specs.read_text()
 +    records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', text)
@@ -278,7 +279,7 @@ index 7bd8339..8be9268 100644
 +    for aname, avals in re.findall(r'\{"([^"]+)",\s*\{([^}]*)\}\}', text):
 +        alt_map.setdefault(aname, set()).add(bytes(int(v, 0) for v in avals.split(',')))
      for name, length, values in records:
-         src = PROJECT / 'firmware/vendor/erhai/Adreno830' / name
+         src = board['FIRMWARE'] / 'Adreno830' / name
 -        digest = bytes(int(v, 0) for v in values.split(','))
 -        if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() != digest:
 +        allowed = {bytes(int(v, 0) for v in values.split(','))} | alt_map.get(name, set())
@@ -286,26 +287,15 @@ index 7bd8339..8be9268 100644
              raise ValueError(f'GPU firmware differs from the board pin: {src}')
          yield src, 'Library/Firmware/Adreno830/' + name
  
-@@ -127,22 +132,40 @@ def touch_firmware():
- 
- def video_firmware():
-     """The Iris VPU firmware at the path Sm8750Video reads, checked against its stock pin."""
--    member = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['video']['firmware_path']
-+    board_name = os.environ.get('ERHAI_BOARD', 'erhai')
-+    member = tomllib.loads((PROJECT / f'boards/{board_name}/board.toml').read_text())['video']['firmware_path']
-     pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
-     pin, = [f for f in pins['file'] if f['path'] == member]
-     src = PROJECT / 'firmware/vendor/erhai' / member
-+    if not src.is_file() and board_name != 'erhai':
-+        alt = PROJECT / 'firmware/vendor' / board_name / member
-+        if alt.is_file():
-+            src = alt
-     data = src.read_bytes()
--    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
-+    allowed_vpu = {pin['sha256'], *pin.get('alt_sha256', [])}
-+    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() not in allowed_vpu:
-         raise ValueError(f'Video firmware differs from its pin: {src}')
-     return src, 'Library/Firmware/' + member
+@@ -137,17 +142,29 @@ def driver_firmware():
+         pin, = [f for f in pins['file'] if f['path'] == member]
+         src = board['FIRMWARE'] / member
+         data = src.read_bytes()
+-        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
++        allowed = {pin['sha256'], *pin.get('alt_sha256', [])}
++        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() not in allowed:
+             raise ValueError(f'Vendor firmware differs from its pin: {src}')
+         yield src, 'Library/Firmware/' + member
  
  
 +def audio_firmware():
@@ -322,165 +312,95 @@ index 7bd8339..8be9268 100644
  def display_override(work):
      """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
      driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
--    display = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['display']
+     display = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']
 -    width, height = display['panel']['active']
-+    board_name = os.environ.get('ERHAI_BOARD', 'erhai')
-+    display = tomllib.loads((PROJECT / f'boards/{board_name}/board.toml').read_text())['display']
      hidpi = display['hidpi']
 +    width, height = display['panel']['active'] if os.environ.get('ELDEN_HIDPI_PORTRAIT') == '1' else (hidpi.get('native_active') or display['panel']['active'])
      vendor, product = hidpi['vendor_id'], hidpi['product_id']
      modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
               for pct in hidpi['scales_percent']]
-@@ -180,12 +203,21 @@ def desktop_recipe(output, recipe, work, development=False):
-     for file, mode in rot_entries:
-         add(file, str(file.relative_to(rot)), mode=mode)
+@@ -186,12 +203,21 @@ def desktop_recipe(output, recipe, work, development=False):
+         for file, mode in runpy.run_path(str(SUPPORT / 'rotate.py'))['install_entries'](rot):
+             add(file, str(file.relative_to(rot)), mode=mode)
      utilities = output / 'utilities/install'
 +    elden_skip = {
 +        'Library/LaunchAgents/org.erhai.osk.plist',
 +        'Library/LaunchAgents/org.erhai.status.plist',
++        'Library/LaunchAgents/org.erhai.panel-rate.plist',
 +    } if os.environ.get('ERHAI_BOARD') == 'elden' else set()
      for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
--        add(file, str(file.relative_to(utilities)), mode=mode)
-+        rel_util = str(file.relative_to(utilities))
-+        if rel_util in elden_skip:
+         target = str(file.relative_to(utilities))
++        if target in elden_skip:
 +            continue
-+        add(file, rel_util, mode=mode)
-     for src, target in firmware_entries():
+         if has_hardware(target, linked):
+             add(file, target, mode=mode)
+     for src, target in [*firmware_entries(), *driver_firmware()]:
          add(src, target)
-     add(*touch_firmware())
-     add(*video_firmware())
 +    if os.environ.get('ERHAI_BOARD') == 'elden':
 +        add(*audio_firmware())
      for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
          target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
          add(src, str(target), mode=src.stat().st_mode & 0o777)
-@@ -199,9 +231,10 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -205,9 +231,10 @@ def desktop_recipe(output, recipe, work, development=False):
      add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
      add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
      add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
 -    # ErhaiStatus reads its device profile from this fixed path; the image starts the app, so the profile sets manages_app.
--    add(PROJECT / 'boards/erhai/status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
+-    add(runpy.run_path(str(PROJECT / 'tools/board.py'))['DIR'] / 'status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
 -    add(PROJECT / 'image/org.erhai.status.plist', 'Library/LaunchAgents/org.erhai.status.plist')
 +    if os.environ.get('ERHAI_BOARD') != 'elden':
 +        # ErhaiStatus reads its device profile from this fixed path; the image starts the app, so the profile sets manages_app.
-+        add(PROJECT / 'boards/erhai/status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
++        add(runpy.run_path(str(PROJECT / 'tools/board.py'))['DIR'] / 'status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
 +        add(PROJECT / 'image/org.erhai.status.plist', 'Library/LaunchAgents/org.erhai.status.plist')
      # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
      add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
      add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index 0d6c6fd..969dfc1 100644
+index d9bd9818..fb1c710c 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
-@@ -197,12 +197,12 @@ def compile_graphics(root):
- 
- def backlight():
-     panel = DRIVERS / 'board/erhai/backlight'
--    run(sys.executable, panel / 'generate.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiBacklightBoard.h')
-+    run(sys.executable, panel / 'generate.py', PROJECT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml", INCLUDE / 'ErhaiBacklightBoard.h')
-     compile_driver('ErhaiBacklight', [panel / 'Backlight.cpp'], [INCLUDE],
-                    descriptor=panel / 'ErhaiBacklight.json')
-     display = DRIVERS / 'soc/display'
-     adapter = display / 'dpu'
--    run(sys.executable, adapter / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiDpuBoard.h')
-+    run(sys.executable, adapter / 'board-header.py', PROJECT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml", INCLUDE / 'ErhaiDpuBoard.h')
-     dpu = display / 'Sm8750Dpu'
-     compile_driver('Sm8750Dpu', [dpu / n for n in ('Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
-                    [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'Sm8750Dpu.json')
-@@ -225,7 +225,7 @@ def storage_driver(persistent=False):
+@@ -206,11 +206,12 @@ def display_driver():
+     sources = ['Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp']
+     if 'brightness' in BOARD['CONFIG']['display']['panel']:   # the panel's brightness is a DCS command
+         sources.append('DpuBacklight.cpp')
++    elden_defs = ['ERHAI_BOARD_ELDEN=1'] if (BOARD['DIR'].name == 'elden' or os.environ.get('ERHAI_BOARD') == 'elden') else []
+     compile_driver('Sm8750Dpu', [dpu / n for n in sources],
+-                   [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'Sm8750Dpu.json')
++                   [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1', *elden_defs], descriptor=adapter / 'Sm8750Dpu.json')
+     # GopShot.h, the frame capture layout, is the one of userland/gop-shot.
+     compile_driver('NativeGopDisplay', [display / 'NativeGopDisplay/NativeGopDisplay.cpp'],
+-                   [INCLUDE, display, PROJECT / 'userland/gop-shot'], ['NATIVE_GOP_IOMFB_ABI=2'],
++                   [INCLUDE, display, PROJECT / 'userland/gop-shot'], ['NATIVE_GOP_IOMFB_ABI=2', *elden_defs],
+                    descriptor=display / 'gop/NativeGopDisplay.json')
  
  
- def usb_host():
--    board = PROJECT / 'boards/erhai/board.toml'
-+    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
-     host = DRIVERS / 'soc/usb/host'
-     power = DRIVERS / 'soc/power'
-     run(sys.executable, host / 'board-header.py', board, INCLUDE / 'ErhaiUsbHostBoard.h')
-@@ -314,14 +314,15 @@ def bluetooth_driver():
+@@ -316,7 +317,10 @@ def bluetooth_driver():
      includes = [work, bt, DRIVERS / 'soc/power/Sm8750Power', INCLUDE]
      sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
                 DRIVERS / 'common/fat/FatVolume.c']
 -    compile_driver('Sm8750Bluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-+    bt_defs = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'] + (['ELDEN_BT_WCN7861=1'] if os.environ.get('ERHAI_BOARD') == 'elden' else [])
++    bt_defs = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1']
++    if (BOARD['DIR'].name == 'elden' or os.environ.get('ERHAI_BOARD') == 'elden'):
++        bt_defs.append('ELDEN_BT_WCN7861=1')
 +    compile_driver('Sm8750Bluetooth', sources, includes, bt_defs,
                     descriptor=bt / 'Sm8750Bluetooth.json')
  
  
- def video_driver():
-     video = DRIVERS / 'soc/video'
-     stage_common_headers()
--    run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
-+    run(sys.executable, video / 'video-pin.py', PROJECT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml",
-         PROJECT / 'pins/vendor-firmware.lock.toml', INCLUDE / 'ErhaiVideoBoard.h')
-     sources = [video / name for name in ('Sm8750Video.cpp',
-                'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp',
-@@ -335,7 +336,8 @@ def sensors_driver():
-     sdk_headers()
-     folder = DRIVERS / 'soc/sensors'
-     sensors, auto = folder / 'Sm8750Sensors', folder / 'Sm8750Rotate'
--    run(sys.executable, folder / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiSensorsBoard.h')
-+    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
-+    run(sys.executable, folder / 'board-header.py', board, INCLUDE / 'ErhaiSensorsBoard.h')
-     sources = [sensors / 'Sm8750Sensors.cpp', *sorted(sensors.glob('*.c')), auto / 'AutoStream.c',
-                DRIVERS / 'common/fat/FatVolume.c']
-     compile_driver('Sm8750Sensors', sources, [sensors, auto, INCLUDE],
-@@ -346,7 +348,8 @@ def touch_driver():
-     common = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1']
-     touch = DRIVERS / 'board/erhai/touch'
-     stage_common_headers()
--    run(sys.executable, touch / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'TouchBoard.h')
-+    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
-+    run(sys.executable, touch / 'board-header.py', board, INCLUDE / 'TouchBoard.h')
-     compile_driver('ErhaiTouch', [touch / 'Nt36536.cpp'], [INCLUDE], common, touch / 'ErhaiTouch.json')
- 
- 
-@@ -357,7 +360,8 @@ def extra_driver(name):
+@@ -351,7 +355,8 @@ def extra_driver(name):
      root = Path('/build/camera')
      root.mkdir(parents=True, exist_ok=True)
      shutil.rmtree(OUTPUT / 'Sm8750Camera', ignore_errors=True)
--    run(sys.executable, DRIVERS / 'soc/camera/board-header.py', PROJECT / 'boards/erhai/board.toml', root / 'ErhaiCameraBoard.h')
-+    if os.environ.get('ERHAI_BOARD') != 'elden':
-+        run(sys.executable, DRIVERS / 'soc/camera/board-header.py', PROJECT / 'boards/erhai/board.toml', root / 'ErhaiCameraBoard.h')
+-    run(sys.executable, DRIVERS / 'soc/camera/board-header.py', BOARD['TOML'], root / 'ErhaiCameraBoard.h')
++    if BOARD['DIR'].name != 'elden' and os.environ.get('ERHAI_BOARD') != 'elden':
++        run(sys.executable, DRIVERS / 'soc/camera/board-header.py', BOARD['TOML'], root / 'ErhaiCameraBoard.h')
      run(sys.executable, DRIVERS / 'soc/camera/build-kext.py',
          WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
          DRIVERS / 'soc/power', DRIVERS / 'common/kext/NativeKextGlue.cpp', root, OUTPUT / 'Sm8750Camera')
-@@ -370,7 +374,8 @@ def extra_driver(name):
- def thermal_driver():
-     thermal = DRIVERS / 'soc/thermal'
-     stage_common_headers()
--    run(sys.executable, thermal / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiThermalConnectors.h')
-+    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
-+    run(sys.executable, thermal / 'board-header.py', board, INCLUDE / 'ErhaiThermalConnectors.h')
-     compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], [INCLUDE], descriptor=thermal / 'Sm8750Thermal.json')
- 
- 
-diff --git a/tools/build-support/rotate.py b/tools/build-support/rotate.py
-index a889d62..f3d6b6f 100644
---- a/tools/build-support/rotate.py
-+++ b/tools/build-support/rotate.py
-@@ -36,7 +36,7 @@ def version():
-         'mac_sdk': pin['mac_sdk'],
-     }
-     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
--    board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['sensors']
-+    board = tomllib.loads((PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml').read_text())['sensors']
-     state.update(json.dumps(board, sort_keys=True).encode())
-     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
-     paths = [
-@@ -89,7 +89,7 @@ def artifacts(output, inputs, build):
-             return root
-         pc['evict'](cache_root, 'rotate', key)
-     shutil.rmtree(root, ignore_errors=True)
--    subprocess.run([sys.executable, SENSORS / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
-+    subprocess.run([sys.executable, SENSORS / 'board-header.py', PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml',
-                     work / 'ErhaiSensorsBoard.h'], check=True)
-     build['graphics_compile'](output, inputs, 'rotate.py', build['container_image'](inputs, output))
-     temp = work / 'install.tar.tmp'
 diff --git a/tools/build-support/utilities.py b/tools/build-support/utilities.py
-index 9db0346..57ec49b 100644
+index fac2e6b3..319f4ce4 100644
 --- a/tools/build-support/utilities.py
 +++ b/tools/build-support/utilities.py
-@@ -88,6 +88,7 @@ def version():
+@@ -94,6 +94,7 @@ def version():
              'esp_label': board.get('boot', {}).get('menu', {}).get('esp_label') or layout['ESP_NAME'],
          },
          'erhaistatus': erhaistatus_pin(),
@@ -488,9 +408,39 @@ index 9db0346..57ec49b 100644
      }
      state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
      pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+diff --git a/tools/build-support/wifi.py b/tools/build-support/wifi.py
+index fbca7d8e..cc14adc0 100644
+--- a/tools/build-support/wifi.py
++++ b/tools/build-support/wifi.py
+@@ -28,7 +28,7 @@ def firmware(model=None):
+     own in place of those it names. The service is built once for every model, so a model's file keeps the size."""
+     config = board()['CONFIG']
+     files = {f['name']: dict(f, path=f['name']) for f in config['wifi']['firmware']}
+-    variants = {v['name']: v for v in config['variants']}
++    variants = {v['name']: v for v in config.get('variants', [])}
+     for own in variants[model].get('wifi_firmware', []) if model else []:
+         if own['name'] not in files or own['size'] != files[own['name']]['size']:
+             raise ValueError(f'{model} Wi-Fi file {own["name"]}: a model replaces a board file of the same size')
+@@ -51,7 +51,7 @@ def kext_version():
+     digest = hashlib.sha256()
+     digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']('wifi'))
+     config = board()['CONFIG']
+-    own = [f for v in config['variants'] for f in v.get('wifi_firmware', [])]
++    own = [f for v in config.get('variants', []) for f in v.get('wifi_firmware', [])]
+     digest.update(json.dumps([config['wifi'], own], sort_keys=True).encode())
+     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+     return pc['hash_paths'](digest, PROJECT, [PROJECT / 'tools/build-support/wifi-kexts.py', KEXT,
+@@ -172,6 +172,7 @@ def build_services(output, inputs, build, root):
+                     '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
+                     '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
+                     *build['compile_cache_args'](inputs),
++                    *board()['docker_args'](),
+                     '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
+                     'python3', '/project/tools/build-support/wifi.py'], check=True)
+ 
 diff --git a/tools/elden-sign-boot.py b/tools/elden-sign-boot.py
 new file mode 100755
-index 0000000..5621626
+index 00000000..56216269
 --- /dev/null
 +++ b/tools/elden-sign-boot.py
 @@ -0,0 +1,539 @@
@@ -1033,40 +983,11 @@ index 0000000..5621626
 +
 +if __name__ == "__main__":
 +    raise SystemExit(main())
-diff --git a/tools/erhai-memory.py b/tools/erhai-memory.py
-index 1d69a58..12c939c 100644
---- a/tools/erhai-memory.py
-+++ b/tools/erhai-memory.py
-@@ -3,6 +3,7 @@
- render the board reservations both sides share."""
- from pathlib import Path
- import re
-+import os
- import struct
- import tomllib
- 
-@@ -97,14 +98,14 @@ def extract(path):
- 
- def board_reserved_regions(board_cfg=None):
-     """Return (ramoops_start, ramoops_size, [(start, end), ...]) for the board."""
--    dts = (ROOT / 'boards/erhai/erhai.dts').read_text()
-+    dts = (ROOT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/{os.environ.get('ERHAI_BOARD', 'erhai')}.dts").read_text()
-     board = dts.split('reserved-memory {', 1)[1].split('\n    };', 1)[0]
-     regions = []
-     for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', board):
-         regions.extend(pairs(struct.pack('>4I', *(int(x, 0) for x in cells.split()))))
-     # Android's adspslpi reservation can end inside the image window checked by Sm8750Adsp.
-     if board_cfg is None:
--        board_cfg = tomllib.loads((ROOT / 'boards/erhai/board.toml').read_text())
-+        board_cfg = tomllib.loads((ROOT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml").read_text())
-     adsp = board_cfg['adsp']
-     regions.append((adsp['image_base'], adsp['image_base'] + adsp['image_size']))
-     match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>', dts)
 diff --git a/tools/project_identity.py b/tools/project_identity.py
-index b267f1c..222d479 100644
+index a95a8048..84a3292b 100644
 --- a/tools/project_identity.py
 +++ b/tools/project_identity.py
-@@ -55,7 +55,8 @@ def revision():
+@@ -58,7 +58,8 @@ def revision():
  def firmware():
      uefi = tomllib.loads((ROOT / 'pins/firmware.lock.toml').read_text())
      loader = f"DarwinBoot {DARWINBOOT[:12]} / UEFI {uefi['tree'][0]['commit'][:12]}"

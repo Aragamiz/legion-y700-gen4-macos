@@ -27,7 +27,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="macOS About This Mac screenshot on Lenovo Legion Y700 Gen 4" width="88%" /><br/>
-  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Stable build <code>f600f13c</code></sub>
+  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Stable build <code>b8cef017</code></sub>
 </p>
 
 </div>
@@ -92,7 +92,7 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this prompt and let it inspect your device read-only first, then guide you step by step according to your storage size and ZUXOS version:
 
 ```text
-Help me set up or update native macOS (v0.15.0 / f600f13c) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
+Help me set up or update native macOS (v0.17.0 / b8cef017) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
 Read docs/FIRST_INSTALL.md, docs/TROUBLESHOOTING.md, SECURITY.md, docs/DEVELOPERS.md, and config/elden_config.toml first, and run read-only checks first:
 - python3 scripts/elden-sign-boot.py inspect <boot_a.img>
 - python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
@@ -112,18 +112,18 @@ Confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and w
    python3 scripts/elden-sign-boot.py inspect <stock-boot_a.img>
    python3 scripts/check_firmware_pins.py --fw-root <local-fw-dir> --require-video --require-audio
    ```
-2. **Clone upstream (`v0.15.0`), apply `elden` patches, and pack `BOOT.BIN`**:
+2. **Clone upstream (`v0.17.0`), apply `elden` patches, and pack `BOOT.BIN`**:
    ```bash
    git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-   git checkout c5dee36
-   git apply <this-repo>/patches/v0.15.0-elden/*.patch
+   git checkout 8ba1bacd
+   git apply <this-repo>/patches/v0.17.0-elden/*.patch
    cp -r <this-repo>/boards/elden boards/
-   <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project
+   <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip --rebuild-project
    ```
 3. **Run pre-flash checks & write the boot partition** (~6 seconds; after initial install, use `scripts/ota_push.sh` on-device without 9008):
    ```bash
-   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
-   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
+   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
+   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
    ```
    > Enter 9008 mode: power off completely (hold Power + Vol− ~10 s), then hold **only Vol+** while plugging into the long-edge USB-C port for 3–5 s.
 4. **Restore stock Android losslessly anytime** (pass `--expected-rollback-index 1738713600` for `.073` or `--allow-stock-oem` for `.259`/`.358` OEM backups):

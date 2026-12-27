@@ -3,6 +3,10 @@
 # Every numeric value below comes from verified TB322FC DTB06/DTBO51, rawprogram0/4.xml,
 # live hardware probes, UNIXNU_elden, and elden-linux.
 
+[project]
+name = "legion-y700-gen4-macos"
+product_zh = "联想拯救者 Y700 四代"
+
 [payload.adt]
 chip_id = "6050"
 unique_chip_id = "required"
@@ -63,6 +67,8 @@ sub-product-type = "Mac17,11"
 [display.hidpi]
 vendor_id = 1552
 product_id = 34640
+manufacturer_id = "LEN"
+legacy_manufacturer_id = 0x30ae
 # Presented landscape 0-deg desktop geometry (with native-gop-display-rotate=90) so macOS DisplayProductID-8750 gets 16:10 Retina modes.
 native_active = [3040, 1904]
 scales_percent = [150, 175, 200, 225, 250]
@@ -71,6 +77,8 @@ scales_percent = [150, 175, 200, 225, 250]
 model = "CSOT PP8807HB1-1"
 size_mm = [118, 189]
 active = [1904, 3040]
+links = 2
+mode = "video"
 on_commands = [
     [0xff, 0x20], [0xfb, 0x01], [0x30, 0x50],
     [0xff, 0x23], [0xfb, 0x01], [0x89, 0xa4],
@@ -143,6 +151,9 @@ hz = 60
 horizontal_per_link = [138, 16, 16]
 vertical = [3426, 4, 330]
 
+[display.external]
+mixers = [4, 5]
+
 [display.backlight]
 # Verified from UNIXNU_elden EldenBacklightResources.h + live I2C node 4-0076:
 # AW99706 on QUPv3 wrapper2 SE2 (I2C10, 0x00888000), SDA=GPIO8, SCL=GPIO9, HWEN=GPIO88.
@@ -156,9 +167,119 @@ address = 0x76
 [touch]
 # Verified from dtbo_51.dts novatek@0 (novatek,NVT-ts-spi) + live spi0.0 + NVTCapacitivePen.
 controller = "novatek,NVT-ts-spi"
+tlmm = 0x0f100000
+spi_pins = [48, 49, 50, 51]
+irq = 162
 irq_gpio = 162
+spi_max_hz = 16000000
 pen_support = true
 # Verified: novatek_ts_csot_3k_fw.bin (253,952 B, SPI4 GPIO48..51, IRQ=162, RST=98).
+
+[tlmm]
+reserved_ranges = [[36, 4], [74, 1]]
+
+[wifi]
+wlan_en = 16
+sw_ctrl = 18
+perst = 102
+clkreq = 103
+wake = 104
+bt_en = [5, 3]
+
+[[wifi.rails]]
+supply = "vddio"
+regulator = "vreg_l3f_1p8"
+resource = "ldof3"
+initial_mode = "hpm"
+min_mv = 1800
+max_mv = 1800
+
+[[wifi.rails]]
+supply = "vddio1p2"
+regulator = "vreg_l2f_1p2"
+resource = "ldof2"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1200
+
+[[wifi.rails]]
+supply = "vddaon"
+regulator = "vreg_s4d_0p85"
+resource = "smpd4"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1036
+
+[[wifi.rails]]
+supply = "vdddig"
+regulator = "vreg_s5f_0p85"
+resource = "smpf5"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1000
+
+[[wifi.rails]]
+supply = "vddrfa1p2"
+regulator = "vreg_s7i_1p2"
+resource = "smpi7"
+initial_mode = "hpm"
+min_mv = 1312
+max_mv = 1340
+
+[[wifi.rails]]
+supply = "vddrfa1p8"
+regulator = "vreg_s3g_1p8"
+resource = "smpg3"
+initial_mode = "lpm"
+min_mv = 1864
+max_mv = 2000
+
+[[wifi.rails]]
+supply = "vdda-phy"
+regulator = "vreg_l1f_0p88"
+resource = "ldof1"
+initial_mode = "hpm"
+min_mv = 880
+max_mv = 920
+
+[[wifi.rails]]
+supply = "vdda-pll"
+regulator = "vreg_l3g_1p2"
+resource = "ldog3"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1256
+
+[[wifi.firmware]]
+name = "amss20.bin"
+size = 6959168
+sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
+sbl_sha256 = "6e8eaa6ac576a867a1d2bbed4cfb9592f3bcdc27108d894f0204247ac50ead2e"
+
+[[wifi.firmware]]
+name = "phy_ucode20.elf"
+size = 290816
+sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
+
+[[wifi.firmware]]
+name = "aux_ucode20.elf"
+size = 61440
+sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
+
+[[wifi.firmware]]
+name = "bdwlan.elf"
+size = 125420
+sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
+
+[[wifi.firmware]]
+name = "regdb.bin"
+size = 24278
+sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
+
+[[wifi.firmware]]
+name = "qdss_trace_config_v2.cfg"
+size = 6237
+sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
 
 [adsp]
 # Verified from TB322FC vendor_dtb_06.dts (note: adspslpi size is 0x3a80000, NOT erhai 0x5080000).
@@ -236,10 +357,17 @@ ldo_ppids = [0x14e, 0x1cf]
 
 [power]
 # Dual USB-C UCSI ports verified via /sys/class/power_supply/ucsi1 & ucsi2.
-# OPlus SC8547A charge pump MUST remain disabled on elden.
+# OPlus SC8547A charge pump MUST remain disabled on elden; single-cell parallel 7600 mAh pack (series = 1).
 battery_layout = "lenovo-elden"
 glink_channel = "PMIC_RTR_ADSP_APPS"
+ucsi_connector = 1
 ucsi_connectors = [1, 2]
+series = 1
+capacity_mah = 7600
+fixed_pd_mv = 9000
+fixed_pd_max_input_ua = 3000000
+pump_source_5v_input_ua = 2000000
+otg_boost_ma = 1500
 pump_enabled = false
 
 [thermal]
@@ -320,6 +448,8 @@ reserved = [
 [installer]
 disk = "/dev/sda"
 sector_bytes = 4096
+disk_sectors = 123871232
+last_usable_lba = 123871226
 userdata_first_lba = 5972392
 alignment_bytes = 8388608
 android_gib = 16
@@ -423,6 +553,12 @@ boot_bytes = 0x6000000
 sdam_ppid = 0x071
 sdam_offset = 0x50
 sdam_stage_offset = 0x70
+sdam_of_suffix = "pmic@0/nvram@7100"
+sdam_header_offset = 0x44
+sdam_header_value = 0x04
+kernel_load = 0x80008000
+initrd_top = 0xa0000000
+dtb_window = 0x00400000
 
 [sleep]
 sdam_poll_offset = 0x68
@@ -432,10 +568,15 @@ sdam_poll_offset = 0x68
 tuning = []
 
 [usb.host]
-# elden has NO WCD9395 SBU switch; dual Type-C ports share usb@a600000 via TLMM GPIO29 mux.
-sbu_mux = "none-elden-ptn3222"
-sbu_i2c_bus = 0
-sbu_i2c_address = 0x0
+# Verified TB322FC stock-elden.dts + DP-0/DP-1 live probes:
+# Long-edge connector@0 SBU/AUX switch is ON Semi FSA4480 @0x43 on QUPv3 SE5 (GPIO 52 SDA, GPIO 53 SCL).
+# NO OnePlus WCD9395 USBSS switch (GPIO 44/45 MUST NOT be touched).
+# Dual Type-C ports share usb@a600000 via external PTN3222 (@0x4f) + TLMM GPIO 29 HS mux.
+sbu_mux = "fsa4480"
+sbu_i2c_bus = 5
+sbu_i2c_address = 0x43
+sbu_i2c_pins = [52, 53]
+orientation_gpio = -1
 hs_mux_gpio = 29
 trace_sdam_offset = 0x72
 pon_log_ppids = [0x074, 0x075]
@@ -473,6 +614,14 @@ pon_vol_down_bit = 0x40
 gpio_ppid = 0x18d
 gpio_vol_down_bit = 0x00
 gpio_vol_up_bit = 0x01
+
+[boot.firmware]
+base = 0xA7000000
+size = 0x2A8000
+ramoops_base = 0xC2000000
+console_offset = 0x0
+console_size = 0x200000
+secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
 
 [boot.menu]
 reboot_reason_ppid = 0x071
@@ -546,3 +695,14 @@ raw_bits = 10
 bayer = "GRBG"
 rotation_deg = 90
 active_4in1 = [4080, 3072]
+
+[desktop]
+# Mark ErhaiStylusHID (0x5055:0x1af4 = 20565-6900-0) and EldenVirtualKbdHID (0x4b42:0x1af4 = 19266-6900-0)
+# as ANSI (40) so macOS Keyboard Setup Assistant never prompts. Zero OnePlus keyboard IDs.
+keyboard_types = { "20565-6900-0" = 40, "19266-6900-0" = 40 }
+
+# Lenovo Legion Y700 Gen 4 (TB322FC) — single variant, zero OnePlus overrides.
+[[variants]]
+name = "tb322fc"
+product = "Lenovo Legion Y700 Gen 4"
+project_ids = ["TB322FC"]

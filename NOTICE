@@ -24,16 +24,15 @@ Upstream & Community Attribution
 --------------------------------
 This work stands on the shoulders of the SM8750 open-source & UniXNU community:
 
-1. yzddmr6/onepluspad-2pro-macos (pinned baseline: v0.15.0, commit c5dee36;
-   prior bring-up history on v0.14.0 commit 190aa67ffd30 and v0.14.1 commit
-   f28ed30 preserved in git history)
+1. yzddmr6/onepluspad-2pro-macos (pinned baseline: v0.17.0, commit 8ba1bacd;
+   prior bring-up history on v0.14.0/v0.14.1/v0.15.0 preserved in git history)
    License: BSD-2-Clause-Patent (plus component licenses listed in upstream NOTICE)
    Role: Core SM8750 bare-metal macOS 27.3 kernel collection linker, TurnipMetal,
    drivers (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750UsbHost,
    Sm8750XhciHost, Sm8750Wifi, Sm8750Dpu, Sm8750Camera, NativeUfs, etc.),
    Sm8750DisplayFollow.h / TouchDisplaySync.h / ControllerLoan.h, and build pipeline.
-   The subsystem patch series in patches/v0.15.0-elden/ (8 patches, 237 files)
-   applies cleanly on top of v0.15.0 (c5dee36) and preserves all upstream SPDX
+   The subsystem patch series in patches/v0.17.0-elden/ (8 patches, 213 files)
+   applies cleanly on top of v0.17.0 (8ba1bacd) and preserves all upstream SPDX
    headers and attribution.
 
 2. xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux

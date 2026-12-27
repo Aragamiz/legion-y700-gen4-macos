@@ -1,631 +1,6 @@
-diff --git a/drivers/board/erhai/input/ErhaiButtons/EldenHaptics.h b/drivers/board/erhai/input/ErhaiButtons/EldenHaptics.h
-new file mode 100644
-index 0000000..041106c
---- /dev/null
-+++ b/drivers/board/erhai/input/ErhaiButtons/EldenHaptics.h
-@@ -0,0 +1,273 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// Clean-room Dual Awinic AW86937 (ID 0x9370) Linear Haptics driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
-+// Hardware contract (dtbo_51.dts fragment@31 + vendor_dtb_06.dts):
-+//   I2C bus : QUPv3 SE6 (TLMM GPIO 56 SDA / GPIO 57 SCL), open-drain bit-bang with RAII pin restore
-+//   Left    : 0x5A, reset GPIO 127, irq GPIO 99 (170 Hz LRA)
-+//   Right   : 0x5B, reset GPIO 119, irq GPIO 95 (170 Hz LRA)
-+// Safety invariants:
-+//   - Boost voltage hard-capped at 7.0 V (PLAYCFG1[4:0] = 0x09, strictly <= stock 8.5 V)
-+//   - Gain hard-capped at kMaxGain = 0x60 (75% full scale)
-+//   - Single-shot SRAM playback ONLY (WAVCFG9 SEQ1LOOP = 0 -> auto-stops cleanly into hardware STANDBY)
-+//   - Explicit standby() on s2idle sleep and shutdown (zero sleep drain)
-+#pragma once
-+#include <stdint.h>
-+#include <stddef.h>
-+
-+namespace eldenhaptics {
-+
-+constexpr uint32_t kTlmmBase = 0x0f100000u;
-+constexpr unsigned kSdaGpio = 56u;
-+constexpr unsigned kSclGpio = 57u;
-+constexpr unsigned kResetLeftGpio = 127u;
-+constexpr unsigned kResetRightGpio = 119u;
-+constexpr uint8_t kAddrLeft = 0x5au;
-+constexpr uint8_t kAddrRight = 0x5bu;
-+constexpr uint16_t kExpectedChipId = 0x9370u;
-+
-+// Hard safety ceilings
-+constexpr uint8_t kBoost7000mV = 0x09u;   // AW8693x PLAYCFG1[4:0] = 7.0 V (stock DT allows 8.5 V)
-+constexpr uint8_t kMaxGain = 0x60u;       // 96 / 128 = 75% max amplitude
-+constexpr uint8_t kWaveCount = 3u;
-+constexpr uint16_t kSramBase = 0x0800u;
-+
-+// AW86937 register map
-+constexpr uint8_t kRegSysInt = 0x02u;
-+constexpr uint8_t kRegPlayCfg1 = 0x06u;
-+constexpr uint8_t kRegPlayCfg2 = 0x07u;
-+constexpr uint8_t kRegPlayCfg3 = 0x08u;
-+constexpr uint8_t kRegPlayCfg4 = 0x09u;
-+constexpr uint8_t kRegWavCfg1 = 0x0au;
-+constexpr uint8_t kRegWavCfg2 = 0x0bu;
-+constexpr uint8_t kRegWavCfg9 = 0x12u;
-+constexpr uint8_t kRegContCfg1 = 0x18u;
-+constexpr uint8_t kRegContCfg5 = 0x1cu;
-+constexpr uint8_t kRegContCfg10 = 0x21u;
-+constexpr uint8_t kRegBaseAddrH = 0x2du;
-+constexpr uint8_t kRegBaseAddrL = 0x2eu;
-+constexpr uint8_t kRegGlbRd5 = 0x3fu;
-+constexpr uint8_t kRegRamAddrH = 0x40u;
-+constexpr uint8_t kRegRamAddrL = 0x41u;
-+constexpr uint8_t kRegRamData = 0x42u;
-+constexpr uint8_t kRegSysCtrl3 = 0x45u;
-+constexpr uint8_t kRegSysCtrl4 = 0x46u;
-+constexpr uint8_t kRegPwmCfg1 = 0x48u;
-+constexpr uint8_t kRegPwmCfg3 = 0x4au;
-+constexpr uint8_t kRegPwmCfg4 = 0x4bu;
-+constexpr uint8_t kRegDetCfg1 = 0x4du;
-+constexpr uint8_t kRegChipIdH = 0x57u;
-+constexpr uint8_t kRegChipIdL = 0x58u;
-+constexpr uint8_t kRegTmCfg = 0x5eu;
-+
-+// Open-math 24 kHz 170 Hz resonant Hanning-windowed LRA SRAM table (version 1 + 3 waves: 6ms / 12ms / 18ms)
-+constexpr uint8_t kSramImage[] = {
-+    0x01, 0x08, 0x0d, 0x08, 0x99, 0x08, 0x9a, 0x09, 0xb3, 0x09, 0xb4, 0x0b, 0x5a, 0x00, 0x00, 0x00,
-+    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x02, 0x03, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09, 0x0a,
-+    0x0c, 0x0d, 0x0f, 0x11, 0x13, 0x15, 0x17, 0x19, 0x1b, 0x1d, 0x20, 0x22, 0x24, 0x27, 0x29, 0x2b,
-+    0x2d, 0x2f, 0x31, 0x33, 0x34, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3b, 0x3b, 0x3b, 0x3a, 0x3a,
-+    0x39, 0x38, 0x37, 0x35, 0x33, 0x31, 0x2f, 0x2c, 0x29, 0x27, 0x23, 0x20, 0x1d, 0x19, 0x16, 0x12,
-+    0x0e, 0x0a, 0x06, 0x02, 0xfe, 0xfa, 0xf6, 0xf2, 0xee, 0xeb, 0xe7, 0xe3, 0xe0, 0xdd, 0xda, 0xd7,
-+    0xd4, 0xd2, 0xd0, 0xce, 0xcc, 0xca, 0xc9, 0xc8, 0xc7, 0xc7, 0xc7, 0xc7, 0xc7, 0xc7, 0xc8, 0xc9,
-+    0xca, 0xcb, 0xcc, 0xce, 0xcf, 0xd1, 0xd3, 0xd5, 0xd7, 0xd9, 0xdb, 0xde, 0xe0, 0xe2, 0xe4, 0xe7,
-+    0xe9, 0xeb, 0xed, 0xef, 0xf1, 0xf2, 0xf4, 0xf6, 0xf7, 0xf8, 0xfa, 0xfb, 0xfc, 0xfd, 0xfd, 0xfe,
-+    0xfe, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-+    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x03, 0x04, 0x05,
-+    0x05, 0x06, 0x06, 0x07, 0x08, 0x09, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0e, 0x0f, 0x10, 0x11,
-+    0x12, 0x12, 0x13, 0x14, 0x15, 0x15, 0x16, 0x16, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17,
-+    0x17, 0x16, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0e, 0x0d, 0x0b, 0x09, 0x08, 0x06, 0x03,
-+    0x01, 0xff, 0xfc, 0xfa, 0xf7, 0xf4, 0xf2, 0xef, 0xec, 0xe9, 0xe6, 0xe3, 0xe0, 0xdc, 0xd9, 0xd6,
-+    0xd3, 0xd0, 0xcd, 0xca, 0xc7, 0xc4, 0xc1, 0xbe, 0xbc, 0xb9, 0xb6, 0xb4, 0xb2, 0xb0, 0xae, 0xac,
-+    0xaa, 0xa9, 0xa8, 0xa7, 0xa6, 0xa5, 0xa5, 0xa4, 0xa4, 0xa5, 0xa5, 0xa6, 0xa6, 0xa7, 0xa9, 0xaa,
-+    0xac, 0xae, 0xb0, 0xb2, 0xb5, 0xb7, 0xba, 0xbd, 0xc1, 0xc4, 0xc8, 0xcb, 0xcf, 0xd3, 0xd7, 0xdc,
-+    0xe0, 0xe4, 0xe9, 0xed, 0xf2, 0xf7, 0xfb, 0x00, 0x05, 0x09, 0x0e, 0x13, 0x17, 0x1c, 0x20, 0x24,
-+    0x29, 0x2d, 0x31, 0x34, 0x38, 0x3c, 0x3f, 0x42, 0x45, 0x48, 0x4b, 0x4d, 0x50, 0x52, 0x54, 0x55,
-+    0x57, 0x58, 0x59, 0x5a, 0x5a, 0x5b, 0x5b, 0x5b, 0x5a, 0x5a, 0x59, 0x58, 0x57, 0x56, 0x55, 0x53,
-+    0x51, 0x4f, 0x4d, 0x4b, 0x49, 0x46, 0x44, 0x41, 0x3e, 0x3b, 0x38, 0x35, 0x32, 0x2f, 0x2c, 0x29,
-+    0x26, 0x23, 0x20, 0x1d, 0x1a, 0x17, 0x14, 0x11, 0x0e, 0x0b, 0x09, 0x06, 0x04, 0x01, 0xff, 0xfd,
-+    0xfb, 0xf9, 0xf7, 0xf5, 0xf3, 0xf2, 0xf1, 0xef, 0xee, 0xed, 0xec, 0xec, 0xeb, 0xea, 0xea, 0xea,
-+    0xea, 0xe9, 0xe9, 0xea, 0xea, 0xea, 0xea, 0xeb, 0xeb, 0xec, 0xec, 0xed, 0xee, 0xee, 0xef, 0xf0,
-+    0xf1, 0xf2, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf6, 0xf7, 0xf8, 0xf9, 0xf9, 0xfa, 0xfb, 0xfb, 0xfc,
-+    0xfc, 0xfd, 0xfd, 0xfe, 0xfe, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-+    0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x04, 0x04, 0x04,
-+    0x05, 0x05, 0x06, 0x06, 0x07, 0x07, 0x07, 0x08, 0x08, 0x09, 0x09, 0x0a, 0x0a, 0x0a, 0x0b, 0x0b,
-+    0x0b, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0b, 0x0b, 0x0a,
-+    0x0a, 0x09, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0xff, 0xfe, 0xfc, 0xfb, 0xf9,
-+    0xf8, 0xf6, 0xf4, 0xf3, 0xf1, 0xef, 0xed, 0xeb, 0xe9, 0xe7, 0xe5, 0xe3, 0xe1, 0xdf, 0xdd, 0xdb,
-+    0xd9, 0xd7, 0xd6, 0xd4, 0xd2, 0xd0, 0xcf, 0xcd, 0xcc, 0xca, 0xc9, 0xc8, 0xc6, 0xc5, 0xc5, 0xc4,
-+    0xc3, 0xc3, 0xc2, 0xc2, 0xc2, 0xc2, 0xc2, 0xc2, 0xc3, 0xc3, 0xc4, 0xc5, 0xc6, 0xc8, 0xc9, 0xcb,
-+    0xcc, 0xce, 0xd0, 0xd3, 0xd5, 0xd8, 0xda, 0xdd, 0xe0, 0xe3, 0xe6, 0xea, 0xed, 0xf1, 0xf4, 0xf8,
-+    0xfc, 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x19, 0x1d, 0x21, 0x25, 0x29, 0x2e, 0x32, 0x36, 0x3a,
-+    0x3e, 0x41, 0x45, 0x49, 0x4c, 0x50, 0x53, 0x56, 0x59, 0x5c, 0x5e, 0x61, 0x63, 0x65, 0x67, 0x69,
-+    0x6a, 0x6c, 0x6d, 0x6e, 0x6e, 0x6f, 0x6f, 0x6f, 0x6e, 0x6e, 0x6d, 0x6c, 0x6b, 0x69, 0x67, 0x65,
-+    0x63, 0x61, 0x5e, 0x5b, 0x58, 0x55, 0x52, 0x4e, 0x4a, 0x46, 0x42, 0x3e, 0x39, 0x35, 0x30, 0x2b,
-+    0x27, 0x22, 0x1d, 0x17, 0x12, 0x0d, 0x08, 0x03, 0xfd, 0xf8, 0xf3, 0xee, 0xe9, 0xe3, 0xde, 0xd9,
-+    0xd5, 0xd0, 0xcb, 0xc7, 0xc2, 0xbe, 0xba, 0xb6, 0xb2, 0xaf, 0xab, 0xa8, 0xa5, 0xa2, 0x9f, 0x9d,
-+    0x9b, 0x99, 0x97, 0x96, 0x94, 0x93, 0x93, 0x92, 0x92, 0x92, 0x92, 0x92, 0x93, 0x94, 0x95, 0x96,
-+    0x98, 0x99, 0x9b, 0x9d, 0xa0, 0xa2, 0xa5, 0xa7, 0xaa, 0xae, 0xb1, 0xb4, 0xb8, 0xbb, 0xbf, 0xc3,
-+    0xc7, 0xcb, 0xcf, 0xd3, 0xd7, 0xdb, 0xdf, 0xe3, 0xe8, 0xec, 0xf0, 0xf4, 0xf8, 0xfc, 0x00, 0x04,
-+    0x08, 0x0b, 0x0f, 0x13, 0x16, 0x19, 0x1d, 0x20, 0x23, 0x25, 0x28, 0x2a, 0x2d, 0x2f, 0x31, 0x33,
-+    0x35, 0x36, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3c, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3c,
-+    0x3b, 0x3b, 0x3a, 0x39, 0x38, 0x36, 0x35, 0x34, 0x32, 0x31, 0x2f, 0x2d, 0x2b, 0x2a, 0x28, 0x26,
-+    0x24, 0x22, 0x20, 0x1e, 0x1c, 0x1a, 0x18, 0x16, 0x14, 0x13, 0x11, 0x0f, 0x0d, 0x0b, 0x0a, 0x08,
-+    0x06, 0x05, 0x03, 0x02, 0x01, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8, 0xf8, 0xf7, 0xf6,
-+    0xf6, 0xf5, 0xf5, 0xf5, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf5, 0xf5, 0xf5,
-+    0xf5, 0xf6, 0xf6, 0xf7, 0xf7, 0xf7, 0xf8, 0xf8, 0xf9, 0xf9, 0xf9, 0xfa, 0xfa, 0xfb, 0xfb, 0xfc,
-+    0xfc, 0xfc, 0xfd, 0xfd, 0xfd, 0xfe, 0xfe, 0xfe, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
-+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-+};
-+constexpr size_t kSramImageBytes = sizeof(kSramImage);
-+
-+struct PulseRequest {
-+    uint8_t motorMask = 0; // bit0=left (0x5A), bit1=right (0x5B)
-+    uint8_t wave = 0;      // 1=light 6ms, 2=medium 12ms, 3=heavy 18ms
-+    uint8_t gain = 0;      // clamped to [1..kMaxGain]
-+    bool valid = false;
-+};
-+
-+// Decodes either shorthand (1/2/3 -> preset click on both motors) or packed (mask<<16)|(gain<<8)|wave.
-+constexpr PulseRequest decodePulse(uint32_t raw) {
-+    if (raw == 0u) return {};
-+    if (raw <= kWaveCount) {
-+        const uint8_t presets[4] = {0u, 0x38u, 0x4cu, 0x60u};
-+        return {0x3u, uint8_t(raw), presets[raw], true};
-+    }
-+    const uint8_t wave = uint8_t(raw & 0xffu);
-+    uint8_t gain = uint8_t((raw >> 8) & 0xffu);
-+    uint8_t mask = uint8_t((raw >> 16) & 0x3u);
-+    if (wave < 1u || wave > kWaveCount) return {};
-+    if (mask == 0u) mask = 0x3u;
-+    if (gain == 0u) gain = 0x40u;
-+    if (gain > kMaxGain) gain = kMaxGain;
-+    return {mask, wave, gain, true};
-+}
-+
-+// Pure protocol driver parameterized on I2C + delay I/O (zero IOKit dependency for host ASan tests).
-+template <class Io>
-+class Aw86937Controller {
-+    Io &io_;
-+
-+    bool updateBits(uint8_t addr, uint8_t reg, uint8_t mask, uint8_t value) {
-+        uint8_t cur = 0;
-+        if (!io_.readReg(addr, reg, cur)) return false;
-+        const uint8_t next = uint8_t((cur & ~mask) | (value & mask));
-+        return (next == cur) || io_.writeReg(addr, reg, next);
-+    }
-+
-+    bool waitStandby(uint8_t addr) {
-+        for (unsigned i = 0; i < 40u; ++i) {
-+            uint8_t st = 0;
-+            if (!io_.readReg(addr, kRegGlbRd5, st)) return false;
-+            if ((st & 0x0fu) == 0u) return true;
-+            io_.delayUs(1000u);
-+        }
-+        return false;
-+    }
-+
-+    bool stopMotor(uint8_t addr) {
-+        // AW8693x stop sequence: PLAY_MODE=3 (STOP), PLAYCFG4_STOP, wait STANDBY
-+        if (!updateBits(addr, kRegPlayCfg3, 0x03u, 0x03u)) return false;
-+        if (!io_.writeReg(addr, kRegPlayCfg4, 0x02u)) return false;
-+        if (!waitStandby(addr)) return false;
-+        // Toggle STANDBY clean
-+        if (!updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u)) return false;
-+        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x00u);
-+    }
-+
-+public:
-+    explicit Aw86937Controller(Io &io) : io_(io) {}
-+
-+    bool readChipId(uint8_t addr, uint16_t &idOut) {
-+        uint8_t hi = 0, lo = 0;
-+        if (!io_.readReg(addr, kRegChipIdH, hi) || !io_.readReg(addr, kRegChipIdL, lo)) return false;
-+        idOut = uint16_t((uint16_t(hi) << 8) | lo);
-+        return true;
-+    }
-+
-+    bool initMotor(uint8_t addr, uint16_t &idOut) {
-+        if (!readChipId(addr, idOut) || idOut != kExpectedChipId) return false;
-+        // Zero gain first, stop any leftover state
-+        if (!io_.writeReg(addr, kRegPlayCfg2, 0x00u)) return false;
-+        if (!stopMotor(addr)) return false;
-+
-+        // Verified aw8693x_haptic_init analog + digital setup
-+        if (!updateBits(addr, kRegSysCtrl4, 0x61u, 0x01u)) return false; // 24 kHz RAM + gain bypass
-+        if (!updateBits(addr, kRegContCfg1, 0x80u, 0x00u)) return false;
-+        if (!updateBits(addr, kRegContCfg5, 0x0fu, 0x08u)) return false;
-+        if (!io_.writeReg(addr, kRegContCfg10, 0x08u)) return false;
-+        if (!updateBits(addr, kRegPwmCfg1, 0x80u, 0x00u)) return false;
-+        if (!io_.writeReg(addr, kRegPwmCfg3, 0xbfu)) return false;
-+        if (!io_.writeReg(addr, kRegPwmCfg4, 0x32u)) return false;
-+        if (!updateBits(addr, kRegDetCfg1, 0x70u, 0x30u)) return false;  // 4.2 V ref
-+
-+        // Analog trim block under TMCFG unlock/lock
-+        if (!io_.writeReg(addr, kRegTmCfg, 0x7du)) return false;
-+        bool analogOk = updateBits(addr, 0x56u, 0x03u, 0x00u) &&
-+                        io_.writeReg(addr, 0x6fu, 0x1cu) &&
-+                        io_.writeReg(addr, 0x70u, 0x0eu) &&
-+                        io_.writeReg(addr, 0x72u, 0x03u) &&
-+                        io_.writeReg(addr, 0x77u, 0x80u) &&
-+                        io_.writeReg(addr, 0x7du, 0x41u);
-+        bool lockOk = io_.writeReg(addr, kRegTmCfg, 0x00u);
-+        if (!analogOk || !lockOk) return false;
-+
-+        // Hard 7.0 V boost cap + disable continuous auto-boost at idle
-+        if (!updateBits(addr, kRegPlayCfg1, 0x1fu, kBoost7000mV)) return false;
-+        if (!updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u)) return false;
-+
-+        // Load & readback-verify 3 resonant 170 Hz click waveforms into SRAM @ 0x0800
-+        if (!updateBits(addr, kRegSysCtrl3, 0x04u, 0x04u)) return false; // EN_RAMINIT=1
-+        io_.delayUs(1200u);
-+        bool ramOk = io_.writeReg(addr, kRegBaseAddrH, uint8_t(kSramBase >> 8)) &&
-+                     io_.writeReg(addr, kRegBaseAddrL, uint8_t(kSramBase & 0xffu)) &&
-+                     io_.writeReg(addr, kRegRamAddrH, uint8_t(kSramBase >> 8)) &&
-+                     io_.writeReg(addr, kRegRamAddrL, uint8_t(kSramBase & 0xffu));
-+        for (size_t off = 0; ramOk && off < kSramImageBytes; off += 16u) {
-+            const size_t n = (kSramImageBytes - off < 16u) ? (kSramImageBytes - off) : 16u;
-+            ramOk = io_.writeBlock(addr, kRegRamData, kSramImage + off, n);
-+        }
-+        if (ramOk) {
-+            ramOk = io_.writeReg(addr, kRegRamAddrH, uint8_t(kSramBase >> 8)) &&
-+                    io_.writeReg(addr, kRegRamAddrL, uint8_t(kSramBase & 0xffu));
-+        }
-+        uint8_t rb[16];
-+        for (size_t off = 0; ramOk && off < kSramImageBytes; off += 16u) {
-+            const size_t n = (kSramImageBytes - off < 16u) ? (kSramImageBytes - off) : 16u;
-+            ramOk = io_.readBlock(addr, kRegRamData, rb, n);
-+            for (size_t j = 0; ramOk && j < n; ++j) {
-+                if (rb[j] != kSramImage[off + j]) ramOk = false;
-+            }
-+        }
-+        bool disOk = updateBits(addr, kRegSysCtrl3, 0x04u, 0x00u); // EN_RAMINIT=0
-+        if (!ramOk || !disOk) return false;
-+
-+        // Clear any latched status bits
-+        uint8_t dummy = 0;
-+        (void)io_.readReg(addr, kRegSysInt, dummy);
-+        return true;
-+    }
-+
-+    // Single-shot SRAM playback: plays wave once (SEQ1LOOP=0) and auto-returns to STANDBY.
-+    bool playOnce(uint8_t addr, uint8_t wave, uint8_t gain) {
-+        if (wave < 1u || wave > kWaveCount || gain == 0u) return false;
-+        if (gain > kMaxGain) gain = kMaxGain;
-+        // Abort any in-flight click cleanly before triggering new one
-+        if (!stopMotor(addr)) return false;
-+        // Select RAM mode (PLAY_MODE=0) + enable AUTO_BST (bit 2) for crisp 7.0V transient
-+        if (!updateBits(addr, kRegPlayCfg3, 0x07u, 0x04u)) return false;
-+        if (!updateBits(addr, kRegWavCfg1, 0x7fu, wave)) return false;
-+        if (!updateBits(addr, kRegWavCfg2, 0x7fu, 0x00u)) return false;
-+        // Single-shot ONLY (SEQ1LOOP = 0 -> 1 playback, never infinite!)
-+        if (!updateBits(addr, kRegWavCfg9, 0xf0u, 0x00u)) return false;
-+        if (!io_.writeReg(addr, kRegPlayCfg2, gain)) return false;
-+        return io_.writeReg(addr, kRegPlayCfg4, 0x01u); // GO!
-+    }
-+
-+    bool standby(uint8_t addr) {
-+        (void)io_.writeReg(addr, kRegPlayCfg2, 0x00u);
-+        (void)stopMotor(addr);
-+        (void)updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u);
-+        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u);
-+    }
-+};
-+
-+} // namespace eldenhaptics
-diff --git a/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp b/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp
-index 88cc39c..d30a064 100644
---- a/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp
-+++ b/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp
-@@ -31,6 +31,8 @@
- #include "PowerKey.h"
- #include "Sm8750PmicIrq.h"
- #include <Sm8750PowerContract.h>
-+#include <Sm8750BitI2c.h>
-+#include "EldenHaptics.h"
- 
- using namespace erhaibuttons;
- using namespace sm8750spmi;
-@@ -42,6 +44,93 @@ volatile int32_t erhai_buttons_stage = 0;
- 
- namespace {
- 
-+
-+// ---- Dual AW86937 Linear Haptics (TLMM GPIO 56/57 bit-bang I2C, elden-haptics=1) ----
-+struct HapticTlmmPin {
-+  IOMemoryMap *map = nullptr;
-+  volatile uint32_t *base = nullptr;
-+  uint32_t savedCtl = 0, savedIo = 0, relCtl = 0;
-+  bool open(uint32_t pa) {
-+    if (base) return true;
-+    IODeviceMemory *m = IODeviceMemory::withRange(pa, 4096u);
-+    map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-+    if (m) m->release();
-+    base = map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
-+    return base != nullptr;
-+  }
-+  uint32_t rd(unsigned off) const { uint32_t v = base[off >> 2]; __asm__ volatile("dsb sy" ::: "memory"); return v; }
-+  void wr(unsigned off, uint32_t v) const { base[off >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); }
-+};
-+
-+struct HapticI2cAdapter {
-+  HapticTlmmPin sda, scl, rstL, rstR;
-+  sm8750i2c::BitI2c master;
-+  bool busOpen = false;
-+  static void drive(HapticTlmmPin &p, bool rel) { p.wr(0u, rel ? p.relCtl : (p.relCtl | 0x200u)); }
-+  bool mapOnce() {
-+    return sda.open(eldenhaptics::kTlmmBase + eldenhaptics::kSdaGpio * 0x1000u) &&
-+           scl.open(eldenhaptics::kTlmmBase + eldenhaptics::kSclGpio * 0x1000u) &&
-+           rstL.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetLeftGpio * 0x1000u) &&
-+           rstR.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetRightGpio * 0x1000u);
-+  }
-+  bool resetPinsHigh(uint8_t &maskOut) {
-+    maskOut = 0;
-+    if (!mapOnce()) return false;
-+    auto checkPin = [](HapticTlmmPin &p) {
-+      const uint32_t ctl = p.rd(0u), io = p.rd(4u);
-+      return ((ctl & (15u << 2)) == 0u) && ((ctl & (1u << 9)) != 0u) && ((io & 2u) != 0u);
-+    };
-+    if (checkPin(rstL)) maskOut |= 1u;
-+    if (checkPin(rstR)) maskOut |= 2u;
-+    return maskOut != 0u;
-+  }
-+  bool acquire() {
-+    if (!mapOnce()) return false;
-+    sda.savedCtl = sda.rd(0u); sda.savedIo = sda.rd(4u) & 2u;
-+    scl.savedCtl = scl.rd(0u); scl.savedIo = scl.rd(4u) & 2u;
-+    sda.relCtl = (sda.savedCtl & ~0x3ffu) | 3u | ((sda.savedCtl & 0x800u) ? 0x1000u : 0u);
-+    scl.relCtl = (scl.savedCtl & ~0x3ffu) | 3u | ((scl.savedCtl & 0x800u) ? 0x1000u : 0u);
-+    if (!((sda.rd(4u) & 1u) && (scl.rd(4u) & 1u))) return false;
-+    drive(sda, true); sda.wr(4u, 0u);
-+    drive(scl, true); scl.wr(4u, 0u);
-+    busOpen = true;
-+    master.configure({
-+      this,
-+      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->sda, r); },
-+      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->scl, r); },
-+      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->sda.rd(4u) & 1u); },
-+      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->scl.rd(4u) & 1u); },
-+      [](void *, unsigned us) { IODelay(us); },
-+    }, 5u, 2000u);
-+    IODelay(12u);
-+    return true;
-+  }
-+  void release() {
-+    if (!busOpen) return;
-+    drive(scl, true); scl.wr(4u, scl.savedIo); scl.wr(0u, scl.savedCtl);
-+    drive(sda, true); sda.wr(4u, sda.savedIo); sda.wr(0u, sda.savedCtl);
-+    busOpen = false;
-+  }
-+  bool readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
-+    return master.writeRead(addr, &reg, 1u, &out, 1u) == sm8750i2c::I2c::ok;
-+  }
-+  bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
-+    uint8_t buf[2] = {reg, val};
-+    return master.write(addr, buf, 2u) == sm8750i2c::I2c::ok;
-+  }
-+  bool writeBlock(uint8_t addr, uint8_t reg, const uint8_t *data, size_t n) {
-+    if (n > 16u) return false;
-+    uint8_t buf[17];
-+    buf[0] = reg;
-+    memcpy(buf + 1, data, n);
-+    return master.write(addr, buf, unsigned(n + 1u)) == sm8750i2c::I2c::ok;
-+  }
-+  bool readBlock(uint8_t addr, uint8_t reg, uint8_t *data, size_t n) {
-+    return master.writeRead(addr, &reg, 1u, data, unsigned(n)) == sm8750i2c::I2c::ok;
-+  }
-+  void delayUs(unsigned us) { IODelay(us); }
-+};
-+
- struct Args {
-   uint32_t level;   // erhai-buttons
- };
-@@ -210,6 +299,15 @@ class ErhaiButtons : public IOService {
-   IOLock *fLock = nullptr;
-   bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
-   uint32_t fSleeps = 0;
-+  // Dual AW86937 linear haptics (elden-haptics=1)
-+  IOLock *fHapticsLock = nullptr;
-+  HapticI2cAdapter fHapticBus;
-+  bool fHapticsEnabled = false;
-+  uint8_t fHapticsReadyMask = 0;
-+  uint16_t fHapticsIdL = 0, fHapticsIdR = 0;
-+  uint32_t fHapticsPulses = 0, fHapticsErrors = 0;
-+  void initHaptics();
-+  void standbyHaptics();
- 
-   bool probeKeys();
-   bool publishButtons();
-@@ -229,6 +327,7 @@ public:
-   IOService *probe(IOService *provider, SInt32 *score) override;
-   bool start(IOService *provider) override;
-   IOReturn setPowerState(unsigned long state, IOService *device) override;
-+  IOReturn setProperties(OSObject *properties) override;
- };
- 
- OSDefineMetaClassAndStructors(ErhaiButtons, IOService)
-@@ -259,6 +358,7 @@ bool ErhaiButtons::start(IOService *provider)
-   }
-   thread_deallocate(thread);
-   fRunning = true;
-+  initHaptics();
-   registerService();
-   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
-   setProperty("erhai-buttons-stage", uint64_t(uint32_t(erhai_buttons_stage)), 32);
-@@ -587,6 +687,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
-     }
-     const bool parked = fParked;
-     IOLockUnlock(fLock);
-+    standbyHaptics();
-     fWentOff = true;
-     note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
-          parked ? "the key thread is parked (the kernel reads the power key while suspended)"
-@@ -600,6 +701,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
-   __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
-   IOLockWakeup(fLock, &fSleepWanted, false);
-   IOLockUnlock(fLock);
-+  if (fHapticsEnabled) initHaptics();
-   return sm8750power::kAckNow;
- }
- 
-@@ -646,3 +748,74 @@ void ErhaiButtons::describe(uint64_t seconds)
-   }
-   OSSafeReleaseNULL(interfaces);
- }
-+
-+
-+void ErhaiButtons::initHaptics()
-+{
-+  const uint32_t en = bootArg("elden-haptics", 0);
-+  fHapticsEnabled = (en == 1u);
-+  setProperty("EldenHapticsEnabled", fHapticsEnabled ? kOSBooleanTrue : kOSBooleanFalse);
-+  if (!fHapticsEnabled) return;
-+  if (!fHapticsLock) fHapticsLock = IOLockAlloc();
-+  if (!fHapticsLock) return;
-+  IOLockLock(fHapticsLock);
-+  uint8_t resetMask = 0;
-+  fHapticsReadyMask = 0;
-+  fHapticsIdL = fHapticsIdR = 0;
-+  if (fHapticBus.resetPinsHigh(resetMask) && fHapticBus.acquire()) {
-+    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
-+    if ((resetMask & 1u) && ctrl.initMotor(eldenhaptics::kAddrLeft, fHapticsIdL)) fHapticsReadyMask |= 1u;
-+    if ((resetMask & 2u) && ctrl.initMotor(eldenhaptics::kAddrRight, fHapticsIdR)) fHapticsReadyMask |= 2u;
-+    fHapticBus.release();
-+  }
-+  IOLockUnlock(fHapticsLock);
-+  setProperty("EldenHapticsResetMask", resetMask, 32);
-+  setProperty("EldenHapticsReadyMask", fHapticsReadyMask, 32);
-+  setProperty("EldenHapticsLeftID", fHapticsIdL, 32);
-+  setProperty("EldenHapticsRightID", fHapticsIdR, 32);
-+  setProperty("EldenHapticsPulses", fHapticsPulses, 32);
-+  setProperty("EldenHapticsErrors", fHapticsErrors, 32);
-+  IOLog("EldenHaptics: dual AW86937 ready mask=0x%x reset=0x%x id=0x%04x/0x%04x (7.0V cap, 3 SRAM waves)\n",
-+        fHapticsReadyMask, resetMask, fHapticsIdL, fHapticsIdR);
-+}
-+
-+void ErhaiButtons::standbyHaptics()
-+{
-+  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return;
-+  IOLockLock(fHapticsLock);
-+  if (fHapticBus.acquire()) {
-+    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
-+    if (fHapticsReadyMask & 1u) ctrl.standby(eldenhaptics::kAddrLeft);
-+    if (fHapticsReadyMask & 2u) ctrl.standby(eldenhaptics::kAddrRight);
-+    fHapticBus.release();
-+  }
-+  IOLockUnlock(fHapticsLock);
-+}
-+
-+IOReturn ErhaiButtons::setProperties(OSObject *properties)
-+{
-+  auto *dict = OSDynamicCast(OSDictionary, properties);
-+  if (!dict) return kIOReturnBadArgument;
-+  auto *num = OSDynamicCast(OSNumber, dict->getObject("elden-haptic-pulse"));
-+  if (!num) return IOService::setProperties(properties);
-+  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return kIOReturnNotReady;
-+  const auto req = eldenhaptics::decodePulse(num->unsigned32BitValue());
-+  if (!req.valid) return kIOReturnBadArgument;
-+  bool ok = false;
-+  IOLockLock(fHapticsLock);
-+  if (!fWentOff && fHapticBus.acquire()) {
-+    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
-+    const uint8_t mask = req.motorMask & fHapticsReadyMask;
-+    bool okL = true, okR = true;
-+    if (mask & 1u) okL = ctrl.playOnce(eldenhaptics::kAddrLeft, req.wave, req.gain);
-+    if (mask & 2u) okR = ctrl.playOnce(eldenhaptics::kAddrRight, req.wave, req.gain);
-+    fHapticBus.release();
-+    ok = (mask != 0u) && okL && okR;
-+  }
-+  if (ok) ++fHapticsPulses; else ++fHapticsErrors;
-+  const uint32_t pulses = fHapticsPulses, errs = fHapticsErrors;
-+  IOLockUnlock(fHapticsLock);
-+  setProperty("EldenHapticsPulses", pulses, 32);
-+  setProperty("EldenHapticsErrors", errs, 32);
-+  return ok ? kIOReturnSuccess : kIOReturnIOError;
-+}
-diff --git a/drivers/board/erhai/input/ErhaiButtons/tests/elden_haptics_host.cpp b/drivers/board/erhai/input/ErhaiButtons/tests/elden_haptics_host.cpp
-new file mode 100644
-index 0000000..9869470
---- /dev/null
-+++ b/drivers/board/erhai/input/ErhaiButtons/tests/elden_haptics_host.cpp
-@@ -0,0 +1,110 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+#include <cassert>
-+#include <cstdio>
-+#include <cstring>
-+#include <vector>
-+#include "EldenHaptics.h"
-+
-+using namespace eldenhaptics;
-+
-+struct MockMotor {
-+    uint8_t regs[128] = {};
-+    uint8_t sram[4096] = {};
-+    uint16_t ramPtr = 0;
-+    bool present = true;
-+    unsigned goCount = 0;
-+    MockMotor() {
-+        regs[kRegChipIdH] = 0x93;
-+        regs[kRegChipIdL] = 0x70;
-+    }
-+};
-+
-+struct MockBus {
-+    MockMotor left, right;
-+    MockMotor *dev(uint8_t addr) {
-+        if (addr == kAddrLeft && left.present) return &left;
-+        if (addr == kAddrRight && right.present) return &right;
-+        return nullptr;
-+    }
-+    bool readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
-+        auto *m = dev(addr);
-+        if (!m || reg >= 128) return false;
-+        out = m->regs[reg];
-+        return true;
-+    }
-+    bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
-+        auto *m = dev(addr);
-+        if (!m || reg >= 128) return false;
-+        m->regs[reg] = val;
-+        if (reg == kRegRamAddrH) m->ramPtr = uint16_t((uint16_t(val) << 8) | (m->ramPtr & 0xff));
-+        if (reg == kRegRamAddrL) m->ramPtr = uint16_t((m->ramPtr & 0xff00) | val);
-+        if (reg == kRegPlayCfg4 && (val & 1u)) ++m->goCount;
-+        return true;
-+    }
-+    bool writeBlock(uint8_t addr, uint8_t reg, const uint8_t *buf, size_t n) {
-+        auto *m = dev(addr);
-+        if (!m || reg != kRegRamData || m->ramPtr + n > sizeof(m->sram)) return false;
-+        std::memcpy(m->sram + m->ramPtr, buf, n);
-+        m->ramPtr = uint16_t(m->ramPtr + n);
-+        return true;
-+    }
-+    bool readBlock(uint8_t addr, uint8_t reg, uint8_t *buf, size_t n) {
-+        auto *m = dev(addr);
-+        if (!m || reg != kRegRamData || m->ramPtr + n > sizeof(m->sram)) return false;
-+        std::memcpy(buf, m->sram + m->ramPtr, n);
-+        m->ramPtr = uint16_t(m->ramPtr + n);
-+        return true;
-+    }
-+    void delayUs(unsigned) {}
-+};
-+
-+int main() {
-+    // 1. Pulse decode & gain ceiling enforcement
-+    {
-+        auto p1 = decodePulse(1);
-+        assert(p1.valid && p1.motorMask == 3 && p1.wave == 1 && p1.gain == 0x38);
-+        auto pOver = decodePulse((1u << 16) | (0xffu << 8) | 2u);
-+        assert(pOver.valid && pOver.motorMask == 1 && pOver.wave == 2 && pOver.gain == kMaxGain);
-+        assert(!decodePulse(0).valid);
-+        assert(!decodePulse((3u << 16) | (0x40u << 8) | 4u).valid);
-+    }
-+
-+    // 2. Init + SRAM readback verify + 7.0V boost cap + single-shot click + standby
-+    {
-+        MockBus bus;
-+        Aw86937Controller<MockBus> ctrl(bus);
-+        uint16_t idL = 0, idR = 0;
-+        assert(ctrl.initMotor(kAddrLeft, idL) && idL == kExpectedChipId);
-+        assert(ctrl.initMotor(kAddrRight, idR) && idR == kExpectedChipId);
-+        assert((bus.left.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
-+        assert((bus.right.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
-+        assert(bus.left.regs[kRegTmCfg] == 0x00u);
-+        assert((bus.left.regs[kRegSysCtrl3] & 0x04u) == 0u); // EN_RAMINIT off
-+        assert(std::memcmp(bus.left.sram + kSramBase, kSramImage, kSramImageBytes) == 0);
-+
-+        // Single-shot click with over-max gain gets clamped to kMaxGain and uses SEQ1LOOP=0
-+        assert(ctrl.playOnce(kAddrLeft, 1, 0xfe));
-+        assert(bus.left.goCount == 1);
-+        assert(bus.left.regs[kRegPlayCfg2] == kMaxGain);
-+        assert((bus.left.regs[kRegWavCfg9] & 0xf0u) == 0u);
-+        assert((bus.left.regs[kRegWavCfg1] & 0x7fu) == 1u);
-+        assert((bus.left.regs[kRegWavCfg2] & 0x7fu) == 0u);
-+
-+        // Standby zeroes gain and sets STANDBY bit
-+        assert(ctrl.standby(kAddrLeft));
-+        assert(bus.left.regs[kRegPlayCfg2] == 0u);
-+        assert((bus.left.regs[kRegSysCtrl3] & 0x20u) == 0x20u);
-+    }
-+
-+    // 3. Wrong Chip ID rejected
-+    {
-+        MockBus bus;
-+        bus.left.regs[kRegChipIdH] = 0x12;
-+        Aw86937Controller<MockBus> ctrl(bus);
-+        uint16_t id = 0;
-+        assert(!ctrl.initMotor(kAddrLeft, id));
-+    }
-+
-+    std::puts("EldenHaptics AW86937 host tests: PASSED");
-+    return 0;
-+}
 diff --git a/drivers/common/ramblock/EldenSdhc.h b/drivers/common/ramblock/EldenSdhc.h
 new file mode 100644
-index 0000000..856f774
+index 00000000..856f774a
 --- /dev/null
 +++ b/drivers/common/ramblock/EldenSdhc.h
 @@ -0,0 +1,1056 @@
@@ -1686,7 +1061,7 @@ index 0000000..856f774
 +
 +#endif  // ELDEN_SDHC_H
 diff --git a/drivers/common/ramblock/NativeRamBlock.cpp b/drivers/common/ramblock/NativeRamBlock.cpp
-index af76303..7e54c3d 100644
+index af763038..7e54c3dc 100644
 --- a/drivers/common/ramblock/NativeRamBlock.cpp
 +++ b/drivers/common/ramblock/NativeRamBlock.cpp
 @@ -36,6 +36,7 @@
@@ -2164,7 +1539,7 @@ index af76303..7e54c3d 100644
      IOLog("NativeRamBlock: resume %u: requests released (%llu waits across the sleep)\n", power.holds, powerWaits);
    }
 diff --git a/drivers/common/ramblock/NativeRamBlock.json b/drivers/common/ramblock/NativeRamBlock.json
-index 8a4cc7c..79e91a1 100644
+index 8a4cc7cf..79e91a1e 100644
 --- a/drivers/common/ramblock/NativeRamBlock.json
 +++ b/drivers/common/ramblock/NativeRamBlock.json
 @@ -25,14 +25,34 @@
@@ -2213,7 +1588,7 @@ index 8a4cc7c..79e91a1 100644
  }
 diff --git a/drivers/common/ramblock/tests/elden_sdhc_host.cpp b/drivers/common/ramblock/tests/elden_sdhc_host.cpp
 new file mode 100644
-index 0000000..3b1f560
+index 00000000..3b1f560c
 --- /dev/null
 +++ b/drivers/common/ramblock/tests/elden_sdhc_host.cpp
 @@ -0,0 +1,182 @@
@@ -2401,7 +1776,7 @@ index 0000000..3b1f560
 +}
 diff --git a/drivers/soc/camera/EldenCamera.cpp b/drivers/soc/camera/EldenCamera.cpp
 new file mode 100644
-index 0000000..f3c0eb6
+index 00000000..f3c0eb6e
 --- /dev/null
 +++ b/drivers/soc/camera/EldenCamera.cpp
 @@ -0,0 +1,1856 @@
@@ -4263,7 +3638,7 @@ index 0000000..f3c0eb6
 +}
 diff --git a/drivers/soc/camera/EldenCamssC2.h b/drivers/soc/camera/EldenCamssC2.h
 new file mode 100644
-index 0000000..3c69255
+index 00000000..3c69255e
 --- /dev/null
 +++ b/drivers/soc/camera/EldenCamssC2.h
 @@ -0,0 +1,1752 @@
@@ -6021,7 +5396,7 @@ index 0000000..3c69255
 +}  // namespace eldencamc2
 diff --git a/drivers/soc/camera/EldenEeprom.h b/drivers/soc/camera/EldenEeprom.h
 new file mode 100644
-index 0000000..34348d8
+index 00000000..34348d88
 --- /dev/null
 +++ b/drivers/soc/camera/EldenEeprom.h
 @@ -0,0 +1,137 @@
@@ -6164,7 +5539,7 @@ index 0000000..34348d8
 +}  // namespace eldeneeprom
 diff --git a/drivers/soc/camera/ErhaiCameraAf.h b/drivers/soc/camera/ErhaiCameraAf.h
 new file mode 100644
-index 0000000..29988ba
+index 00000000..29988ba0
 --- /dev/null
 +++ b/drivers/soc/camera/ErhaiCameraAf.h
 @@ -0,0 +1,278 @@
@@ -6448,7 +5823,7 @@ index 0000000..29988ba
 +#endif
 diff --git a/drivers/soc/camera/ErhaiCameraChromatix.h b/drivers/soc/camera/ErhaiCameraChromatix.h
 new file mode 100644
-index 0000000..b12616f
+index 00000000..b12616ff
 --- /dev/null
 +++ b/drivers/soc/camera/ErhaiCameraChromatix.h
 @@ -0,0 +1,683 @@
@@ -7137,7 +6512,7 @@ index 0000000..b12616f
 +#endif
 diff --git a/drivers/soc/camera/ErhaiCameraEepromCal.h b/drivers/soc/camera/ErhaiCameraEepromCal.h
 new file mode 100644
-index 0000000..b30db00
+index 00000000..b30db009
 --- /dev/null
 +++ b/drivers/soc/camera/ErhaiCameraEepromCal.h
 @@ -0,0 +1,449 @@
@@ -7591,19 +6966,27 @@ index 0000000..b30db00
 +}
 +#endif
 diff --git a/drivers/soc/camera/ErhaiCameraIsp.h b/drivers/soc/camera/ErhaiCameraIsp.h
-index a1a6e06..a80a0f5 100644
+index 8d223b11..a80a0f54 100644
 --- a/drivers/soc/camera/ErhaiCameraIsp.h
 +++ b/drivers/soc/camera/ErhaiCameraIsp.h
-@@ -7,6 +7,8 @@
+@@ -1,13 +1,14 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Steady-state zero-per-frame-allocation RAW10 Bayer ISP shared by the Erhai camera app, CLI, and CoreMediaIO extension:
+-// sensor-indexed mounting rotation, lens shading and row-normalized gain-adaptive 3x3 linear CCM,
++// sensor-indexed mounting rotation and row-normalized gain-adaptive 3x3 linear CCM,
+ // gain-adaptive 5x5 Malvar-He-Cutler / 3x3 bilinear demosaic, Q20 divide-free scaling,
+ // warm-preserving neutral-midtone AWB, C1 filmic highlight shoulder + sRGB S-curve LUT,
+ // edge-preserving 2D spatial and linear motion-adaptive 3D temporal denoising, and BT.709 420v / 32BGRA output.
  #pragma once
  
  #include "CameraIsp.h"
+-#include "ErhaiCameraShading.h"
 +#include "ErhaiCameraEepromCal.h"
 +#include "ErhaiCameraChromatix.h"
  #include "Sm8750CameraABI.h"
  
  #include <math.h>
-@@ -20,6 +22,10 @@
+@@ -21,11 +22,14 @@
  #include <dispatch/dispatch.h>
  #endif
  
@@ -7614,19 +6997,180 @@ index a1a6e06..a80a0f5 100644
  typedef struct {
    float gainR;
    float gainB;
-@@ -176,7 +182,11 @@ static inline const ErhaiIspSensorParams *erhaiIspSensorParams(uint32_t sensor)
+   float digital;
+-  float missing; // gain the picture still lacks to its brightness target, without the limits of `digital`
+   int initialized;
+ } ErhaiIspAwbState;
+ 
+@@ -162,19 +166,9 @@ static inline ErhaiIspCcm erhaiIspBuildCcm(uint32_t noiseLevel)
+   return erhaiIspAdaptCcm(base, noiseLevel);
+ }
+ 
+-typedef struct {
+-  const float (*gains)[13][17];
+-  const float (*warm)[13][17]; // under incandescent light, NULL when the stock tuning has one table for every light
+-  const float (*lux)[2];
+-  uint32_t luxCount;
+-  float lineNs;
+-  float outside; // share of the binned readout's columns on each side that the full-size mode, and so the table, leaves out
+-} ErhaiIspShadingTable;
+-
+ typedef struct {
+   int rotate180;
+   ErhaiIspCcm ccm;
+-  ErhaiIspShadingTable shading;
+ } ErhaiIspSensorParams;
+ 
+ #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+@@ -186,14 +180,14 @@ _Static_assert(kSm8750CameraRear == 1 && kSm8750CameraFront == 2, "sensor table
+ // readout in SmartSens.h.
+ static inline const ErhaiIspSensorParams *erhaiIspSensorParams(uint32_t sensor)
  {
+-  // SmartSens.h: a frame of 1/30 s is 3200 lines (rear) or 2500 (front), and the rear's binned readout is 2104 columns wide
+-  // where half of the full-size mode is 2080.
    static const ErhaiIspSensorParams kParams[3] = {
-       {0, {0, 0, 0, 0, 0, 0, 0, 0, 0}},
+-      {0, {0, 0, 0, 0, 0, 0, 0, 0, 0}, {NULL, NULL, NULL, 0u, 0.0f, 0.0f}},
+-      {1, ERHAI_ISP_DEFAULT_CCM, /* kSm8750CameraRear (1) */
+-       {kErhaiShadingRear, NULL, kErhaiShadingRearLux, 8u, 1e9f / 30.0f / 3200.0f, 12.0f / 2104.0f}},
+-      {1, ERHAI_ISP_DEFAULT_CCM, /* kSm8750CameraFront (2) */
+-       {kErhaiShadingFront, kErhaiShadingFrontWarm, kErhaiShadingFrontLux, 4u, 1e9f / 30.0f / 2500.0f, 0.0f}},
++      {0, {0, 0, 0, 0, 0, 0, 0, 0, 0}},
 +#ifdef ERHAI_BOARD_ELDEN
 +      {0, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraRear (1): TB322FC S5KJNS native 0-deg */
 +#else
-       {1, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraRear (1) */
++      {1, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraRear (1) */
 +#endif
-       {1, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraFront (2) */
++      {1, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraFront (2) */
    };
    if (sensor != kSm8750CameraRear && sensor != kSm8750CameraFront) return NULL;
-@@ -295,12 +305,36 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
+   return &kParams[sensor];
+@@ -291,115 +285,7 @@ static inline int erhaiIspCropRect(uint32_t srcW, uint32_t srcH, uint32_t dstW,
+   return 0;
+ }
+ 
+-// Lens shading gains for one frame, on a mesh four times as fine as the stock table so that straight steps follow its curve.
+-enum { kErhaiShadingCols = 65, kErhaiShadingRows = 49 };
+-typedef struct {
+-  float gain[4][kErhaiShadingRows][kErhaiShadingCols]; // by Bayer phase, in the output's orientation
+-  uint16_t pair[kErhaiShadingCols];                    // first Bayer pair of each mesh column
+-  float u0, du;                                        // mesh column of the first pair, and columns per pair
+-  float rowsPerLine;
+-} ErhaiIspShading;
+-
+-// How much of the correction the stock tuning keeps: less in dim light, where it would lift the corners' noise.
+-// `gain` is the gain that brings the picture to its brightness target at this exposure.
+-static inline float erhaiIspShadingStrength(const ErhaiIspShadingTable *t, float gain, uint32_t exposure)
+-{
+-  // The stock lux index: log base 1.03 of gain x exposure over the first entry of its exposure table, 10040 ns at 1x.
+-  const float lux = logf(gain * (float)exposure * t->lineNs / 10040.0f) / logf(1.03f);
+-  uint32_t i = 0;
+-  while (i < t->luxCount && lux >= t->lux[i][0]) ++i;
+-  if (i == 0u) return t->lux[0][1];
+-  if (i == t->luxCount) return t->lux[i - 1u][1];
+-  const float f = (lux - t->lux[i - 1u][0]) / (t->lux[i][0] - t->lux[i - 1u][0]);
+-  return t->lux[i - 1u][1] + f * (t->lux[i][1] - t->lux[i - 1u][1]);
+-}
+-
+-// A Catmull-Rom curve through n points, sampled at quarter steps; the ends continue straight.
+-static inline void erhaiIspRefine4(const float *in, uint32_t n, size_t inStep, float *out, size_t outStep)
+-{
+-  static const float kW[4][4] = {
+-      {0.0f, 1.0f, 0.0f, 0.0f},
+-      {-0.0703125f, 0.8671875f, 0.2265625f, -0.0234375f},
+-      {-0.0625f, 0.5625f, 0.5625f, -0.0625f},
+-      {-0.0234375f, 0.2265625f, 0.8671875f, -0.0703125f},
+-  };
+-  for (uint32_t i = 0; i + 1u < n; ++i) {
+-    const float b = in[i * inStep], c = in[(i + 1u) * inStep];
+-    const float a = i ? in[(i - 1u) * inStep] : 2.0f * b - c;
+-    const float d = i + 2u < n ? in[(i + 2u) * inStep] : 2.0f * c - b;
+-    for (uint32_t k = 0; k < 4u; ++k)
+-      out[(i * 4u + k) * outStep] = kW[k][0] * a + kW[k][1] * b + kW[k][2] * c + kW[k][3] * d;
+-  }
+-  out[(n - 1u) * 4u * outStep] = in[(n - 1u) * inStep];
+-}
+-
+-static inline void erhaiIspShadingPrepare(const ErhaiIspShadingTable *t, int rotate180, uint32_t w, uint32_t h,
+-                                          float sensorGain, uint32_t exposure, const ErhaiIspAwbState *awb,
+-                                          ErhaiIspShading *s)
+-{
+-  const float strength =
+-      erhaiIspShadingStrength(t, awb->initialized ? sensorGain * awb->missing : sensorGain, exposure);
+-  // The stock tuning's white points at 4000 K and at 2856 K (refPtV1) give 1.1 and 1.9 as this white balance reports them.
+-  float warm = 0.0f;
+-  if (t->warm && awb->initialized) warm = (awb->gainB / awb->gainR - 1.1f) / (1.9f - 1.1f);
+-  if (!(warm > 0.0f)) warm = 0.0f;
+-  if (warm > 1.0f) warm = 1.0f;
+-
+-  for (uint32_t c = 0; c < 4u; ++c) {
+-    float wide[13][kErhaiShadingCols];
+-    for (uint32_t j = 0; j < 13u; ++j) {
+-      float node[17];
+-      for (uint32_t i = 0; i < 17u; ++i) {
+-        const uint32_t tj = rotate180 ? 12u - j : j, ti = rotate180 ? 16u - i : i;
+-        float g = t->gains[c][tj][ti];
+-        if (warm > 0.0f) g += warm * (t->warm[c][tj][ti] - g);
+-        node[i] = 1.0f + strength * (g - 1.0f);
+-      }
+-      erhaiIspRefine4(node, 17u, 1u, wide[j], 1u);
+-    }
+-    for (uint32_t i = 0; i < kErhaiShadingCols; ++i)
+-      erhaiIspRefine4(&wide[0][i], 13u, kErhaiShadingCols, &s->gain[c][0][i], kErhaiShadingCols);
+-  }
+-
+-  const float cols = (float)(kErhaiShadingCols - 1), field = (float)w * (1.0f - 2.0f * t->outside);
+-  s->u0 = (1.0f - (float)w * t->outside) * cols / field;
+-  s->du = 2.0f * cols / field;
+-  s->rowsPerLine = (float)(kErhaiShadingRows - 1) / (float)h;
+-  s->pair[0] = 0u;
+-  for (uint32_t k = 1; k + 1u < kErhaiShadingCols; ++k)
+-    s->pair[k] = (uint16_t)ceilf(((float)k - s->u0) / s->du);
+-  s->pair[kErhaiShadingCols - 1u] = (uint16_t)(w / 2u);
+-}
+-
+-// Apply the gains to output row y, whose first site has this Bayer phase. A clipped site stays at the clipping level.
+-static inline void erhaiIspShadeRow(const ErhaiIspShading *s, uint32_t y, uint32_t phase, float full, uint16_t *row)
+-{
+-  const float v = ((float)y + 0.5f) * s->rowsPerLine;
+-  const uint32_t j = (uint32_t)v;
+-  const float fv = v - (float)j;
+-  float g[2][kErhaiShadingCols];
+-  for (uint32_t c = 0; c < 2u; ++c) {
+-    const float *a = s->gain[phase ^ c][j], *b = s->gain[phase ^ c][j + 1u];
+-    for (uint32_t i = 0; i < kErhaiShadingCols; ++i) g[c][i] = a[i] + fv * (b[i] - a[i]);
+-  }
+-  for (uint32_t k = 0; k + 1u < kErhaiShadingCols; ++k) {
+-    const uint32_t p0 = s->pair[k], n = s->pair[k + 1u] - p0;
+-    const float fu = s->u0 + s->du * (float)p0 - (float)k;
+-    const float d0 = g[0][k + 1u] - g[0][k], d1 = g[1][k + 1u] - g[1][k];
+-    const float g0 = g[0][k] + fu * d0, g1 = g[1][k] + fu * d1;
+-    const float s0 = d0 * s->du, s1 = d1 * s->du;
+-    uint16_t *px = row + (size_t)p0 * 2u;
+-    for (uint32_t i = 0; i < n; ++i) {
+-      const float x = (float)(int32_t)i;
+-      const float even = (float)px[i * 2u] * (g0 + s0 * x) + 0.5f;
+-      const float odd = (float)px[i * 2u + 1u] * (g1 + s1 * x) + 0.5f;
+-      px[i * 2u] = (uint16_t)(int32_t)(even < full ? even : full);
+-      px[i * 2u + 1u] = (uint16_t)(int32_t)(odd < full ? odd : full);
+-    }
+-  }
+-}
+-
+-// Unpack MIPI RAW10 (4 pixels in 5 bytes) into linear uint16_t minus black level, and correct the lens shading.
++// Unpack MIPI RAW10 (4 pixels in 5 bytes) into linear uint16_t minus black level.
+ // When rotate180 is non-zero, output (dx, dy) receives source (srcW-1-dx, srcH-1-dy)
+ // and the effective Bayer order flips by XOR 3 (BGGR <-> RGGB, GRBG <-> GBRG).
+ typedef struct {
+@@ -410,8 +296,6 @@ typedef struct {
+   uint32_t stride;
+   uint32_t black;
+   int rotate180;
+-  uint32_t effBayer;
+-  const ErhaiIspShading *shading; // NULL: leave the frame as it is
+   uint32_t strips;
+ } ErhaiIspUnpackJob;
+ 
+@@ -421,12 +305,36 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
    const uint32_t h = job->srcH;
    const uint32_t groups = w >> 2;
    const uint32_t blk = job->black;
@@ -7664,7 +7208,7 @@ index a1a6e06..a80a0f5 100644
          uint32_t v[4];
          sm8750Raw10Group(line + (size_t)g * 5u, v);
          dst[g * 4u + 0u] = (uint16_t)(v[0] > blk ? v[0] - blk : 0u);
-@@ -309,7 +343,23 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
+@@ -435,7 +343,23 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
          dst[g * 4u + 3u] = (uint16_t)(v[3] > blk ? v[3] - blk : 0u);
        }
      } else {
@@ -7689,7 +7233,16 @@ index a1a6e06..a80a0f5 100644
          uint32_t v[4];
          sm8750Raw10Group(line + (size_t)g * 5u, v);
          const uint32_t rx = w - 1u - g * 4u;
-@@ -333,9 +383,12 @@ static inline void erhaiIspUnpackStrip(void *ctx, size_t idx)
+@@ -445,8 +369,6 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
+         dst[rx - 3u] = (uint16_t)(v[3] > blk ? v[3] - blk : 0u);
+       }
+     }
+-    if (job->shading)
+-      erhaiIspShadeRow(job->shading, dy, sm8750BayerPhase(job->effBayer, dy, 0u), (float)(1023u - blk), dst);
+   }
+ }
+ 
+@@ -461,9 +383,12 @@ static inline void erhaiIspUnpackStrip(void *ctx, size_t idx)
  #endif
  
  // Estimate AWB gains (R, B relative to G) and center-weighted highlight-safe digital gain.
@@ -7705,7 +7258,7 @@ index a1a6e06..a80a0f5 100644
  {
    const uint32_t full = 1023u - black;
    uint32_t rRow = 0, rCol = 0;
-@@ -359,12 +412,26 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
+@@ -487,12 +412,26 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
      const uint16_t *row0 = lin + (size_t)y * srcW;
      const uint16_t *row1 = row0 + srcW;
      const int inRoiY = (y >= roiY0 && y < roiY1);
@@ -7735,10 +7288,12 @@ index a1a6e06..a80a0f5 100644
  
        sumR += r;
        sumG += g;
-@@ -395,17 +462,37 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
+@@ -522,18 +461,38 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
+     }
    }
  
-   float tR = 1.0f, tB = 1.0f, tDig = 1.0f;
+-  float tR = 1.0f, tB = 1.0f, tDig = 1.0f, tMissing = 1.0f;
++  float tR = 1.0f, tB = 1.0f, tDig = 1.0f;
 +  const int hasNeutral = (neutralN * 8u >= samples && neutralR > 0 && neutralG > 0 && neutralB > 0);
    const uint64_t useR = (neutralN * 8u >= samples && neutralR > 0) ? neutralR : sumR;
    const uint64_t useG = (neutralN * 8u >= samples && neutralG > 0) ? neutralG : sumG;
@@ -7777,7 +7332,25 @@ index a1a6e06..a80a0f5 100644
    tR *= 1.035f;
    tB *= 0.965f;
    if (tR < 0.65f) tR = 0.65f;
-@@ -453,6 +540,13 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
+@@ -563,7 +522,6 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
+     } else {
+       roiGain = hiCap;
+     }
+-    tMissing = roiGain;
+     const float maxDig = sensorGain >= 8.0f ? 2.15f : 3.00f;
+     tDig = roiGain < hiCap ? roiGain : hiCap;
+     if (tDig < 0.85f) tDig = 0.85f;
+@@ -574,16 +532,21 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
+     awb->gainR = tR;
+     awb->gainB = tB;
+     awb->digital = tDig;
+-    awb->missing = tMissing;
+     awb->initialized = 1;
+   } else {
+     awb->gainR = 0.85f * awb->gainR + 0.15f * tR;
+     awb->gainB = 0.85f * awb->gainB + 0.15f * tB;
+     awb->digital = 0.85f * awb->digital + 0.15f * tDig;
+-    awb->missing = 0.85f * awb->missing + 0.15f * tMissing;
    }
  }
  
@@ -7791,7 +7364,7 @@ index a1a6e06..a80a0f5 100644
  // Fast low-noise 3x3 bilinear demosaic used at high ISO (no high-pass Laplacian noise boost).
  static inline void erhaiIspSampleRgbBilinear(const uint16_t *lin, uint32_t srcW, uint32_t sx, uint32_t sy,
                                               uint32_t effBayer, uint32_t *outR, uint32_t *outG, uint32_t *outB)
-@@ -540,12 +634,14 @@ static inline void erhaiIspSampleRgb(const uint16_t *lin, uint32_t srcW, uint32_
+@@ -671,12 +634,14 @@ static inline void erhaiIspSampleRgb(const uint16_t *lin, uint32_t srcW, uint32_
    *outB = erhaiIspClampU32(bv, 0u, 1023u);
  }
  
@@ -7811,7 +7384,7 @@ index a1a6e06..a80a0f5 100644
  {
    int32_t ar = (int32_t)((lr * mulR) >> 10);
    int32_t ag = (int32_t)((lg * mulG) >> 10);
-@@ -554,6 +650,30 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+@@ -685,6 +650,30 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
    if (ag > 4095) ag = 4095;
    if (ab > 4095) ab = 4095;
  
@@ -7842,7 +7415,7 @@ index a1a6e06..a80a0f5 100644
    const int32_t cr = erhaiIspClampI32((ccm->rr * ar + ccm->rg * ag + ccm->rb * ab + 128) >> 8, 0, 4095);
    const int32_t cg = erhaiIspClampI32((ccm->gr * ar + ccm->gg * ag + ccm->gb * ab + 128) >> 8, 0, 4095);
    const int32_t cb = erhaiIspClampI32((ccm->br * ar + ccm->bg * ag + ccm->bb * ab + 128) >> 8, 0, 4095);
-@@ -562,6 +682,14 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+@@ -693,6 +682,14 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
    *b8 = lut[cb];
  }
  
@@ -7857,7 +7430,7 @@ index a1a6e06..a80a0f5 100644
  static inline void erhaiIspShadePixel(uint32_t lr, uint32_t lg, uint32_t lb,
                                        uint32_t mulR, uint32_t mulG, uint32_t mulB,
                                        const uint8_t *lut,
-@@ -594,9 +722,194 @@ typedef struct {
+@@ -725,9 +722,194 @@ typedef struct {
    uint32_t strips;
    int is420v;
    int useBilinear;
@@ -8053,7 +7626,7 @@ index a1a6e06..a80a0f5 100644
  {
    const uint32_t dstW = job->dstW;
    const uint32_t dstH = job->dstH;
-@@ -607,11 +920,39 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -738,11 +920,39 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
    const uint32_t mulR = job->mulR, mulG = job->mulG, mulB = job->mulB;
    const ErhaiIspCcm ccm = job->ccm;
    const int useBilinear = job->useBilinear;
@@ -8093,7 +7666,7 @@ index a1a6e06..a80a0f5 100644
    for (uint32_t by = by0; by < by1; ++by) {
      const uint32_t oy0 = by * 2u;
      const uint32_t oy1 = oy0 + 1u;
-@@ -622,6 +963,25 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -753,6 +963,25 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
      if (sy0 < minS) sy0 = minS; else if (sy0 > maxSy) sy0 = maxSy;
      if (sy1 < minS) sy1 = minS; else if (sy1 > maxSy) sy1 = maxSy;
  
@@ -8119,7 +7692,7 @@ index a1a6e06..a80a0f5 100644
      uint64_t xPos = baseX;
      if (job->is420v) {
        uint8_t *yRow0 = job->plane0 + (size_t)oy0 * job->stride0;
-@@ -631,43 +991,81 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -762,43 +991,81 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
        for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
          const uint32_t ox0 = bx * 2u;
          const uint32_t ox1 = ox0 + 1u;
@@ -8235,7 +7808,7 @@ index a1a6e06..a80a0f5 100644
          const int32_t cb = ((-26 * ra - 86 * ga + 112 * ba + 128) >> 8) + 128;
          const int32_t cr = ((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128;
          uvRow[ox0] = erhaiIspClampU8(cb, 16, 240);
-@@ -679,27 +1077,76 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -810,27 +1077,76 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
        for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
          const uint32_t ox0 = bx * 2u;
          const uint32_t ox1 = ox0 + 1u;
@@ -8331,7 +7904,7 @@ index a1a6e06..a80a0f5 100644
            dsts[k][3] = 255u;
          }
        }
-@@ -707,6 +1154,11 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -838,6 +1154,11 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
    }
  }
  
@@ -8343,7 +7916,7 @@ index a1a6e06..a80a0f5 100644
  #ifdef __APPLE__
  static inline void erhaiIspRenderStrip(void *ctx, size_t idx)
  {
-@@ -716,6 +1168,15 @@ static inline void erhaiIspRenderStrip(void *ctx, size_t idx)
+@@ -847,6 +1168,15 @@ static inline void erhaiIspRenderStrip(void *ctx, size_t idx)
    const uint32_t by1 = (uint32_t)((uint64_t)(idx + 1u) * totalBlocks / job->strips);
    erhaiIspRenderBlocks(job, by0, by1);
  }
@@ -8359,7 +7932,7 @@ index a1a6e06..a80a0f5 100644
  #endif
  
  // ----------------------------------------------------------------------------- 2D + 3D Denoise (420v)
-@@ -777,6 +1238,224 @@ static inline int32_t erhaiIspSigmaY5(const uint8_t *srcM2, const uint8_t *srcM1
+@@ -908,6 +1238,224 @@ static inline int32_t erhaiIspSigmaY5(const uint8_t *srcM2, const uint8_t *srcM1
    return (sum * (int32_t)recip[wSum] + 16384) >> 15;
  }
  
@@ -8584,7 +8157,7 @@ index a1a6e06..a80a0f5 100644
  static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t by0, uint32_t by1)
  {
    // Q15 reciprocals for 13-tap 5x5 diamond weight sums in [1..20].
-@@ -801,6 +1480,10 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
+@@ -932,6 +1480,10 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
    const int32_t ySlope = job->yBlkSlope;
    const int32_t uvSlope = job->uvBlkSlope;
    const int prevValid = job->prevValid;
@@ -8595,7 +8168,7 @@ index a1a6e06..a80a0f5 100644
  
    for (uint32_t by = by0; by < by1; ++by) {
      const uint32_t oy0 = by * 2u;
-@@ -832,6 +1515,96 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
+@@ -963,6 +1515,96 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
      const int innerY1 = (oy1 >= 2u && oy1 + 2u < h);
      const int innerUvY = (by >= 2u && by + 2u < uvH);
  
@@ -8692,7 +8265,7 @@ index a1a6e06..a80a0f5 100644
      for (uint32_t bx = 0; bx < uvW; ++bx) {
        const uint32_t ox0 = bx * 2u;
        const uint32_t ox1 = ox0 + 1u;
-@@ -946,20 +1719,27 @@ static inline void erhaiIspDenoiseStrip(void *ctx, size_t idx)
+@@ -1077,21 +1719,27 @@ static inline void erhaiIspDenoiseStrip(void *ctx, size_t idx)
  #endif
  
  // Render a MIPI RAW10 frame into 420v (is420v=1) or 32BGRA (is420v=0) with gain-adaptive
@@ -8701,6 +8274,7 @@ index a1a6e06..a80a0f5 100644
 -                                     uint32_t srcW, uint32_t srcH, uint32_t srcStride,
 -                                     uint32_t bayer, uint32_t black, int rotate180,
 -                                     ErhaiIspCcm baseCcm,
+-                                     const ErhaiIspShadingTable *table, uint32_t exposure,
 -                                     uint16_t *lin, size_t linCount,
 -                                     ErhaiIspAwbState *awb,
 -                                     float sensorGain,
@@ -8733,11 +8307,26 @@ index a1a6e06..a80a0f5 100644
    if (!raw || !lin || !awb || !plane0 || bayer > 3u || black >= 1023u) return -1;
    if (srcW < 8 || srcH < 8 || (srcW & 3u) || (srcH & 1u)) return -1;
    if (srcStride < (uint64_t)(srcW / 4u) * 5u) return -1;
-@@ -991,7 +1771,31 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
+@@ -1114,20 +1762,40 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
+   uint32_t cropX = 0, cropY = 0, cropW = 0, cropH = 0;
+   if (erhaiIspCropRect(srcW, srcH, dstW, dstH, &cropX, &cropY, &cropW, &cropH) != 0) return -1;
+ 
+-  ErhaiIspShading shading;
+-  if (table) erhaiIspShadingPrepare(table, rotate180, srcW, srcH, sensorGain, exposure, awb, &shading);
+-
+   const uint32_t strips = 6u;
+-  const uint32_t effBayer = rotate180 ? (bayer ^ 3u) : bayer;
+-  ErhaiIspUnpackJob ujob = {raw, lin, srcW, srcH, srcStride, black, rotate180, effBayer,
+-                            table ? &shading : NULL, strips};
++  ErhaiIspUnpackJob ujob = {raw, lin, srcW, srcH, srcStride, black, rotate180, strips};
+ #ifdef __APPLE__
+   dispatch_apply_f(strips, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ujob, erhaiIspUnpackStrip);
+ #else
+   erhaiIspUnpackRows(&ujob, 0, srcH);
  #endif
  
-   const uint32_t effBayer = rotate180 ? (bayer ^ 3u) : bayer;
 -  erhaiIspUpdateAwb(lin, srcW, srcH, effBayer, black, sensorGain, awb);
++  const uint32_t effBayer = rotate180 ? (bayer ^ 3u) : bayer;
 +  const ErhaiCameraCalibration *activeCal = (cal && cal->valid) ? cal : NULL;
 +
 +  // Preliminary LSC grid for AWB/exposure estimation (using analogue gain before digital settles).
@@ -8766,7 +8355,7 @@ index a1a6e06..a80a0f5 100644
  
    // Map effective total gain (analogue * digital) into noiseLevel [0..256].
    const float effGain = sensorGain * awb->digital;
-@@ -1002,6 +1806,38 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
+@@ -1138,6 +1806,38 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
      noiseLevel = (uint32_t)lrintf(norm * 256.0f);
    }
  
@@ -8805,7 +8394,7 @@ index a1a6e06..a80a0f5 100644
    const int runDenoise = (is420v && dn != NULL && noiseLevel > 0u && erhaiIspDenoiseEnsure(dn, dstW, dstH) == 0);
    if (dn && !runDenoise) {
      // Keep temporal history invalidated whenever denoise is bypassed or format is BGRA.
-@@ -1018,20 +1854,24 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
+@@ -1154,20 +1854,24 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
    const size_t rStride0 = runDenoise ? (size_t)dstW : stride0;
    const size_t rStride1 = runDenoise ? (size_t)dstW : stride1;
  
@@ -8839,7 +8428,7 @@ index a1a6e06..a80a0f5 100644
  #endif
  
    if (runDenoise) {
-@@ -1067,6 +1907,44 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
+@@ -1203,6 +1907,44 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
    return 0;
  }
  
@@ -8884,7 +8473,12 @@ index a1a6e06..a80a0f5 100644
  static inline int erhaiIspRenderEx(const uint8_t *raw, size_t rawBytes,
                                     uint32_t srcW, uint32_t srcH, uint32_t srcStride,
                                     uint32_t bayer, uint32_t black, int rotate180,
-@@ -1084,6 +1962,49 @@ static inline int erhaiIspRenderEx(const uint8_t *raw, size_t rawBytes,
+@@ -1216,28 +1958,69 @@ static inline int erhaiIspRenderEx(const uint8_t *raw, size_t rawBytes,
+                                    uint32_t dstW, uint32_t dstH)
+ {
+   const ErhaiIspCcm baseCcm = ERHAI_ISP_DEFAULT_CCM;
+-  return erhaiIspRenderCore(raw, rawBytes, srcW, srcH, srcStride, bayer, black, rotate180, baseCcm, NULL, 0u,
++  return erhaiIspRenderCore(raw, rawBytes, srcW, srcH, srcStride, bayer, black, rotate180, baseCcm,
                              lin, linCount, awb, sensorGain, dn, is420v, plane0, stride0, plane1, stride1, dstW, dstH);
  }
  
@@ -8934,13 +8528,21 @@ index a1a6e06..a80a0f5 100644
  static inline int erhaiIspRenderSensor(uint32_t sensor,
                                         const uint8_t *raw, size_t rawBytes,
                                         uint32_t srcW, uint32_t srcH, uint32_t srcStride,
-@@ -1097,10 +2018,9 @@ static inline int erhaiIspRenderSensor(uint32_t sensor,
+                                        uint32_t bayer, uint32_t black,
+                                        uint16_t *lin, size_t linCount,
+                                        ErhaiIspAwbState *awb,
+-                                       float sensorGain, uint32_t exposure,
++                                       float sensorGain,
+                                        ErhaiIspDenoiseBuf *dn,
+                                        int is420v,
+                                        uint8_t *plane0, size_t stride0,
                                         uint8_t *plane1, size_t stride1,
                                         uint32_t dstW, uint32_t dstH)
  {
 -  const ErhaiIspSensorParams *sp = erhaiIspSensorParams(sensor);
 -  if (!sp) return -1;
 -  return erhaiIspRenderCore(raw, rawBytes, srcW, srcH, srcStride, bayer, black, sp->rotate180, sp->ccm,
+-                            &sp->shading, exposure,
 -                            lin, linCount, awb, sensorGain, dn, is420v, plane0, stride0, plane1, stride1, dstW, dstH);
 +  return erhaiIspRenderSensorCal(sensor, raw, rawBytes, srcW, srcH, srcStride, bayer, black,
 +                                 NULL, lin, linCount, awb, sensorGain, dn, is420v,
@@ -8948,7 +8550,7 @@ index a1a6e06..a80a0f5 100644
  }
  
  static inline int erhaiIspRender(const uint8_t *raw, size_t rawBytes,
-@@ -1116,3 +2036,127 @@ static inline int erhaiIspRender(const uint8_t *raw, size_t rawBytes,
+@@ -1253,3 +2036,127 @@ static inline int erhaiIspRender(const uint8_t *raw, size_t rawBytes,
    return erhaiIspRenderEx(raw, rawBytes, srcW, srcH, srcStride, bayer, black, rotate180,
                            lin, linCount, awb, 1.0f, NULL, is420v, plane0, stride0, plane1, stride1, dstW, dstH);
  }
@@ -9078,7 +8680,7 @@ index a1a6e06..a80a0f5 100644
 +}
 diff --git a/drivers/soc/camera/Gc08a8.h b/drivers/soc/camera/Gc08a8.h
 new file mode 100644
-index 0000000..be89e4b
+index 00000000..be89e4bc
 --- /dev/null
 +++ b/drivers/soc/camera/Gc08a8.h
 @@ -0,0 +1,156 @@
@@ -9240,7 +8842,7 @@ index 0000000..be89e4b
 +}  // namespace eldengc08a8
 diff --git a/drivers/soc/camera/Gc08a8Regs.h b/drivers/soc/camera/Gc08a8Regs.h
 new file mode 100644
-index 0000000..0757e00
+index 00000000..0757e005
 --- /dev/null
 +++ b/drivers/soc/camera/Gc08a8Regs.h
 @@ -0,0 +1,108 @@
@@ -9354,7 +8956,7 @@ index 0000000..0757e00
 +}  // namespace eldengc08a8
 diff --git a/drivers/soc/camera/Gt9764.h b/drivers/soc/camera/Gt9764.h
 new file mode 100644
-index 0000000..5d02062
+index 00000000..5d02062a
 --- /dev/null
 +++ b/drivers/soc/camera/Gt9764.h
 @@ -0,0 +1,257 @@
@@ -9617,7 +9219,7 @@ index 0000000..5d02062
 +}  // namespace eldengt9764
 diff --git a/drivers/soc/camera/S5kjns.h b/drivers/soc/camera/S5kjns.h
 new file mode 100644
-index 0000000..f064766
+index 00000000..f0647668
 --- /dev/null
 +++ b/drivers/soc/camera/S5kjns.h
 @@ -0,0 +1,127 @@
@@ -9750,7 +9352,7 @@ index 0000000..f064766
 +}  // namespace eldens5kjns
 diff --git a/drivers/soc/camera/S5kjnsRegs.h b/drivers/soc/camera/S5kjnsRegs.h
 new file mode 100644
-index 0000000..d4c01ac
+index 00000000..d4c01ac5
 --- /dev/null
 +++ b/drivers/soc/camera/S5kjnsRegs.h
 @@ -0,0 +1,106 @@
@@ -9861,23 +9463,34 @@ index 0000000..d4c01ac
 +
 +}  // namespace eldens5kjns
 diff --git a/drivers/soc/camera/Sm8750CameraABI.h b/drivers/soc/camera/Sm8750CameraABI.h
-index 7814079..92429e8 100644
+index ba32aae6..92429e83 100644
 --- a/drivers/soc/camera/Sm8750CameraABI.h
 +++ b/drivers/soc/camera/Sm8750CameraABI.h
-@@ -20,6 +20,9 @@ enum {
+@@ -20,7 +20,9 @@ enum {
    kSm8750CameraLiveInfo,
    kSm8750CameraLiveWait,
    kSm8750CameraLiveRelease,
+-  kSm8750CameraLiveLens,
 +  kSm8750CameraLiveSetFocus,
 +  kSm8750CameraLiveFocusInfo,
 +  kSm8750CameraReadEeprom,
  };
  enum { kSm8750CameraMemoryRing = 1 };
  enum { kSm8750CameraStarting = 1, kSm8750CameraStreaming, kSm8750CameraStopped, kSm8750CameraFailed };
-@@ -43,3 +46,50 @@ typedef struct {
-   uint32_t version, sensor, state, failedStep, guardFault, smmuFault, cleanOff, aeSamples;
-   uint64_t produced, dropped, paced;
- } Sm8750CameraLiveStatus;
+@@ -40,21 +42,54 @@ typedef struct {
+   uint64_t sequence, sofTicks, drops;
+ } Sm8750CameraLiveFrame;
+ 
+-// The rear lens: 0 at rest, 1023 the highest current. LiveLens asks for a position and returns at once with the last move made;
+-// movedTicks is the host time of that move's start. Off: the stream is still starting.
+-enum { kSm8750CameraLensKeep = 0xffffffffu };   // as a position: only report
+-enum { kSm8750CameraLensOff, kSm8750CameraLensOn, kSm8750CameraLensFailed };
+ typedef struct {
+-  uint32_t version, position;
+-} Sm8750CameraLiveLensArgs;
++  uint32_t version, sensor, state, failedStep, guardFault, smmuFault, cleanOff, aeSamples;
++  uint64_t produced, dropped, paced;
++} Sm8750CameraLiveStatus;
 +
 +// Backwards-compatible ABI v2 extensions (selectors 7..9):
 +// - LiveSetFocus / LiveFocusInfo: rear VCM 10-bit DAC (0..1023) control during active live stream.
@@ -9886,14 +9499,21 @@ index 7814079..92429e8 100644
 +#define kSm8750CameraEepromChunkMax 2048u
 +#define kSm8750CameraEepromMaxBytes 16384u
 +enum { kSm8750CameraEepromFlagRefresh = 1u << 0 };
-+
-+typedef struct {
+ 
+ typedef struct {
+-  uint32_t version, state, position, moves;
+-  uint64_t movedTicks;
+-  uint8_t stored[6], reserved[2];   // the module's factory positions, as its EEPROM has them
+-} Sm8750CameraLiveLensState;
 +  uint32_t version;
 +  uint32_t dac;
 +  uint32_t flags;
 +} Sm8750CameraFocusSetArgs;
-+
-+typedef struct {
+ 
+ typedef struct {
+-  uint32_t version, sensor, state, failedStep, guardFault, smmuFault, cleanOff, aeSamples;
+-  uint64_t produced, dropped, paced;
+-} Sm8750CameraLiveStatus;
 +  uint32_t version;
 +  uint32_t supported;
 +  uint32_t enabled;
@@ -9926,7 +9546,7 @@ index 7814079..92429e8 100644
 +  uint8_t data[kSm8750CameraEepromChunkMax];
 +} Sm8750CameraEepromReadReply;
 diff --git a/drivers/soc/camera/build-kext.py b/drivers/soc/camera/build-kext.py
-index f1a9bc7..af542bd 100644
+index aa35afbf..ecc52b72 100644
 --- a/drivers/soc/camera/build-kext.py
 +++ b/drivers/soc/camera/build-kext.py
 @@ -17,7 +17,8 @@ def build(recipe, package, glue, generated, output):
@@ -9941,7 +9561,7 @@ index f1a9bc7..af542bd 100644
          for arg in args:
 diff --git a/drivers/soc/camera/tests/elden_camera_af_host.cpp b/drivers/soc/camera/tests/elden_camera_af_host.cpp
 new file mode 100644
-index 0000000..1d3b3f9
+index 00000000..1d3b3f94
 --- /dev/null
 +++ b/drivers/soc/camera/tests/elden_camera_af_host.cpp
 @@ -0,0 +1,705 @@
@@ -10652,7 +10272,7 @@ index 0000000..1d3b3f9
 +}
 diff --git a/drivers/soc/camera/tests/elden_camera_c1_host.cpp b/drivers/soc/camera/tests/elden_camera_c1_host.cpp
 new file mode 100644
-index 0000000..137be20
+index 00000000..137be207
 --- /dev/null
 +++ b/drivers/soc/camera/tests/elden_camera_c1_host.cpp
 @@ -0,0 +1,137 @@
@@ -10795,7 +10415,7 @@ index 0000000..137be20
 +}
 diff --git a/drivers/soc/camera/tests/elden_camera_c2_host.cpp b/drivers/soc/camera/tests/elden_camera_c2_host.cpp
 new file mode 100644
-index 0000000..cda1d46
+index 00000000..cda1d465
 --- /dev/null
 +++ b/drivers/soc/camera/tests/elden_camera_c2_host.cpp
 @@ -0,0 +1,324 @@
@@ -11125,7 +10745,7 @@ index 0000000..cda1d46
 +}
 diff --git a/drivers/soc/camera/tests/elden_camera_chromatix_host.cpp b/drivers/soc/camera/tests/elden_camera_chromatix_host.cpp
 new file mode 100644
-index 0000000..0701b27
+index 00000000..0701b272
 --- /dev/null
 +++ b/drivers/soc/camera/tests/elden_camera_chromatix_host.cpp
 @@ -0,0 +1,426 @@
@@ -11557,7 +11177,7 @@ index 0000000..0701b27
 +}
 diff --git a/drivers/soc/camera/tests/elden_camera_eeprom_cal_host.cpp b/drivers/soc/camera/tests/elden_camera_eeprom_cal_host.cpp
 new file mode 100644
-index 0000000..89766bc
+index 00000000..89766bc5
 --- /dev/null
 +++ b/drivers/soc/camera/tests/elden_camera_eeprom_cal_host.cpp
 @@ -0,0 +1,438 @@
@@ -11999,8 +11619,633 @@ index 0000000..89766bc
 +    puts("ELDEN_CAMERA_EEPROM_CAL_HOST_ASAN_PASS");
 +    return 0;
 +}
+diff --git a/drivers/soc/input/ErhaiButtons/EldenHaptics.h b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
+new file mode 100644
+index 00000000..041106c5
+--- /dev/null
++++ b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
+@@ -0,0 +1,273 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room Dual Awinic AW86937 (ID 0x9370) Linear Haptics driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// Hardware contract (dtbo_51.dts fragment@31 + vendor_dtb_06.dts):
++//   I2C bus : QUPv3 SE6 (TLMM GPIO 56 SDA / GPIO 57 SCL), open-drain bit-bang with RAII pin restore
++//   Left    : 0x5A, reset GPIO 127, irq GPIO 99 (170 Hz LRA)
++//   Right   : 0x5B, reset GPIO 119, irq GPIO 95 (170 Hz LRA)
++// Safety invariants:
++//   - Boost voltage hard-capped at 7.0 V (PLAYCFG1[4:0] = 0x09, strictly <= stock 8.5 V)
++//   - Gain hard-capped at kMaxGain = 0x60 (75% full scale)
++//   - Single-shot SRAM playback ONLY (WAVCFG9 SEQ1LOOP = 0 -> auto-stops cleanly into hardware STANDBY)
++//   - Explicit standby() on s2idle sleep and shutdown (zero sleep drain)
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++
++namespace eldenhaptics {
++
++constexpr uint32_t kTlmmBase = 0x0f100000u;
++constexpr unsigned kSdaGpio = 56u;
++constexpr unsigned kSclGpio = 57u;
++constexpr unsigned kResetLeftGpio = 127u;
++constexpr unsigned kResetRightGpio = 119u;
++constexpr uint8_t kAddrLeft = 0x5au;
++constexpr uint8_t kAddrRight = 0x5bu;
++constexpr uint16_t kExpectedChipId = 0x9370u;
++
++// Hard safety ceilings
++constexpr uint8_t kBoost7000mV = 0x09u;   // AW8693x PLAYCFG1[4:0] = 7.0 V (stock DT allows 8.5 V)
++constexpr uint8_t kMaxGain = 0x60u;       // 96 / 128 = 75% max amplitude
++constexpr uint8_t kWaveCount = 3u;
++constexpr uint16_t kSramBase = 0x0800u;
++
++// AW86937 register map
++constexpr uint8_t kRegSysInt = 0x02u;
++constexpr uint8_t kRegPlayCfg1 = 0x06u;
++constexpr uint8_t kRegPlayCfg2 = 0x07u;
++constexpr uint8_t kRegPlayCfg3 = 0x08u;
++constexpr uint8_t kRegPlayCfg4 = 0x09u;
++constexpr uint8_t kRegWavCfg1 = 0x0au;
++constexpr uint8_t kRegWavCfg2 = 0x0bu;
++constexpr uint8_t kRegWavCfg9 = 0x12u;
++constexpr uint8_t kRegContCfg1 = 0x18u;
++constexpr uint8_t kRegContCfg5 = 0x1cu;
++constexpr uint8_t kRegContCfg10 = 0x21u;
++constexpr uint8_t kRegBaseAddrH = 0x2du;
++constexpr uint8_t kRegBaseAddrL = 0x2eu;
++constexpr uint8_t kRegGlbRd5 = 0x3fu;
++constexpr uint8_t kRegRamAddrH = 0x40u;
++constexpr uint8_t kRegRamAddrL = 0x41u;
++constexpr uint8_t kRegRamData = 0x42u;
++constexpr uint8_t kRegSysCtrl3 = 0x45u;
++constexpr uint8_t kRegSysCtrl4 = 0x46u;
++constexpr uint8_t kRegPwmCfg1 = 0x48u;
++constexpr uint8_t kRegPwmCfg3 = 0x4au;
++constexpr uint8_t kRegPwmCfg4 = 0x4bu;
++constexpr uint8_t kRegDetCfg1 = 0x4du;
++constexpr uint8_t kRegChipIdH = 0x57u;
++constexpr uint8_t kRegChipIdL = 0x58u;
++constexpr uint8_t kRegTmCfg = 0x5eu;
++
++// Open-math 24 kHz 170 Hz resonant Hanning-windowed LRA SRAM table (version 1 + 3 waves: 6ms / 12ms / 18ms)
++constexpr uint8_t kSramImage[] = {
++    0x01, 0x08, 0x0d, 0x08, 0x99, 0x08, 0x9a, 0x09, 0xb3, 0x09, 0xb4, 0x0b, 0x5a, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x02, 0x03, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09, 0x0a,
++    0x0c, 0x0d, 0x0f, 0x11, 0x13, 0x15, 0x17, 0x19, 0x1b, 0x1d, 0x20, 0x22, 0x24, 0x27, 0x29, 0x2b,
++    0x2d, 0x2f, 0x31, 0x33, 0x34, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3b, 0x3b, 0x3b, 0x3a, 0x3a,
++    0x39, 0x38, 0x37, 0x35, 0x33, 0x31, 0x2f, 0x2c, 0x29, 0x27, 0x23, 0x20, 0x1d, 0x19, 0x16, 0x12,
++    0x0e, 0x0a, 0x06, 0x02, 0xfe, 0xfa, 0xf6, 0xf2, 0xee, 0xeb, 0xe7, 0xe3, 0xe0, 0xdd, 0xda, 0xd7,
++    0xd4, 0xd2, 0xd0, 0xce, 0xcc, 0xca, 0xc9, 0xc8, 0xc7, 0xc7, 0xc7, 0xc7, 0xc7, 0xc7, 0xc8, 0xc9,
++    0xca, 0xcb, 0xcc, 0xce, 0xcf, 0xd1, 0xd3, 0xd5, 0xd7, 0xd9, 0xdb, 0xde, 0xe0, 0xe2, 0xe4, 0xe7,
++    0xe9, 0xeb, 0xed, 0xef, 0xf1, 0xf2, 0xf4, 0xf6, 0xf7, 0xf8, 0xfa, 0xfb, 0xfc, 0xfd, 0xfd, 0xfe,
++    0xfe, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x03, 0x04, 0x05,
++    0x05, 0x06, 0x06, 0x07, 0x08, 0x09, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0e, 0x0f, 0x10, 0x11,
++    0x12, 0x12, 0x13, 0x14, 0x15, 0x15, 0x16, 0x16, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17,
++    0x17, 0x16, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0e, 0x0d, 0x0b, 0x09, 0x08, 0x06, 0x03,
++    0x01, 0xff, 0xfc, 0xfa, 0xf7, 0xf4, 0xf2, 0xef, 0xec, 0xe9, 0xe6, 0xe3, 0xe0, 0xdc, 0xd9, 0xd6,
++    0xd3, 0xd0, 0xcd, 0xca, 0xc7, 0xc4, 0xc1, 0xbe, 0xbc, 0xb9, 0xb6, 0xb4, 0xb2, 0xb0, 0xae, 0xac,
++    0xaa, 0xa9, 0xa8, 0xa7, 0xa6, 0xa5, 0xa5, 0xa4, 0xa4, 0xa5, 0xa5, 0xa6, 0xa6, 0xa7, 0xa9, 0xaa,
++    0xac, 0xae, 0xb0, 0xb2, 0xb5, 0xb7, 0xba, 0xbd, 0xc1, 0xc4, 0xc8, 0xcb, 0xcf, 0xd3, 0xd7, 0xdc,
++    0xe0, 0xe4, 0xe9, 0xed, 0xf2, 0xf7, 0xfb, 0x00, 0x05, 0x09, 0x0e, 0x13, 0x17, 0x1c, 0x20, 0x24,
++    0x29, 0x2d, 0x31, 0x34, 0x38, 0x3c, 0x3f, 0x42, 0x45, 0x48, 0x4b, 0x4d, 0x50, 0x52, 0x54, 0x55,
++    0x57, 0x58, 0x59, 0x5a, 0x5a, 0x5b, 0x5b, 0x5b, 0x5a, 0x5a, 0x59, 0x58, 0x57, 0x56, 0x55, 0x53,
++    0x51, 0x4f, 0x4d, 0x4b, 0x49, 0x46, 0x44, 0x41, 0x3e, 0x3b, 0x38, 0x35, 0x32, 0x2f, 0x2c, 0x29,
++    0x26, 0x23, 0x20, 0x1d, 0x1a, 0x17, 0x14, 0x11, 0x0e, 0x0b, 0x09, 0x06, 0x04, 0x01, 0xff, 0xfd,
++    0xfb, 0xf9, 0xf7, 0xf5, 0xf3, 0xf2, 0xf1, 0xef, 0xee, 0xed, 0xec, 0xec, 0xeb, 0xea, 0xea, 0xea,
++    0xea, 0xe9, 0xe9, 0xea, 0xea, 0xea, 0xea, 0xeb, 0xeb, 0xec, 0xec, 0xed, 0xee, 0xee, 0xef, 0xf0,
++    0xf1, 0xf2, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf6, 0xf7, 0xf8, 0xf9, 0xf9, 0xfa, 0xfb, 0xfb, 0xfc,
++    0xfc, 0xfd, 0xfd, 0xfe, 0xfe, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x04, 0x04, 0x04,
++    0x05, 0x05, 0x06, 0x06, 0x07, 0x07, 0x07, 0x08, 0x08, 0x09, 0x09, 0x0a, 0x0a, 0x0a, 0x0b, 0x0b,
++    0x0b, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0b, 0x0b, 0x0a,
++    0x0a, 0x09, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0xff, 0xfe, 0xfc, 0xfb, 0xf9,
++    0xf8, 0xf6, 0xf4, 0xf3, 0xf1, 0xef, 0xed, 0xeb, 0xe9, 0xe7, 0xe5, 0xe3, 0xe1, 0xdf, 0xdd, 0xdb,
++    0xd9, 0xd7, 0xd6, 0xd4, 0xd2, 0xd0, 0xcf, 0xcd, 0xcc, 0xca, 0xc9, 0xc8, 0xc6, 0xc5, 0xc5, 0xc4,
++    0xc3, 0xc3, 0xc2, 0xc2, 0xc2, 0xc2, 0xc2, 0xc2, 0xc3, 0xc3, 0xc4, 0xc5, 0xc6, 0xc8, 0xc9, 0xcb,
++    0xcc, 0xce, 0xd0, 0xd3, 0xd5, 0xd8, 0xda, 0xdd, 0xe0, 0xe3, 0xe6, 0xea, 0xed, 0xf1, 0xf4, 0xf8,
++    0xfc, 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x19, 0x1d, 0x21, 0x25, 0x29, 0x2e, 0x32, 0x36, 0x3a,
++    0x3e, 0x41, 0x45, 0x49, 0x4c, 0x50, 0x53, 0x56, 0x59, 0x5c, 0x5e, 0x61, 0x63, 0x65, 0x67, 0x69,
++    0x6a, 0x6c, 0x6d, 0x6e, 0x6e, 0x6f, 0x6f, 0x6f, 0x6e, 0x6e, 0x6d, 0x6c, 0x6b, 0x69, 0x67, 0x65,
++    0x63, 0x61, 0x5e, 0x5b, 0x58, 0x55, 0x52, 0x4e, 0x4a, 0x46, 0x42, 0x3e, 0x39, 0x35, 0x30, 0x2b,
++    0x27, 0x22, 0x1d, 0x17, 0x12, 0x0d, 0x08, 0x03, 0xfd, 0xf8, 0xf3, 0xee, 0xe9, 0xe3, 0xde, 0xd9,
++    0xd5, 0xd0, 0xcb, 0xc7, 0xc2, 0xbe, 0xba, 0xb6, 0xb2, 0xaf, 0xab, 0xa8, 0xa5, 0xa2, 0x9f, 0x9d,
++    0x9b, 0x99, 0x97, 0x96, 0x94, 0x93, 0x93, 0x92, 0x92, 0x92, 0x92, 0x92, 0x93, 0x94, 0x95, 0x96,
++    0x98, 0x99, 0x9b, 0x9d, 0xa0, 0xa2, 0xa5, 0xa7, 0xaa, 0xae, 0xb1, 0xb4, 0xb8, 0xbb, 0xbf, 0xc3,
++    0xc7, 0xcb, 0xcf, 0xd3, 0xd7, 0xdb, 0xdf, 0xe3, 0xe8, 0xec, 0xf0, 0xf4, 0xf8, 0xfc, 0x00, 0x04,
++    0x08, 0x0b, 0x0f, 0x13, 0x16, 0x19, 0x1d, 0x20, 0x23, 0x25, 0x28, 0x2a, 0x2d, 0x2f, 0x31, 0x33,
++    0x35, 0x36, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3c, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3c,
++    0x3b, 0x3b, 0x3a, 0x39, 0x38, 0x36, 0x35, 0x34, 0x32, 0x31, 0x2f, 0x2d, 0x2b, 0x2a, 0x28, 0x26,
++    0x24, 0x22, 0x20, 0x1e, 0x1c, 0x1a, 0x18, 0x16, 0x14, 0x13, 0x11, 0x0f, 0x0d, 0x0b, 0x0a, 0x08,
++    0x06, 0x05, 0x03, 0x02, 0x01, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8, 0xf8, 0xf7, 0xf6,
++    0xf6, 0xf5, 0xf5, 0xf5, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf5, 0xf5, 0xf5,
++    0xf5, 0xf6, 0xf6, 0xf7, 0xf7, 0xf7, 0xf8, 0xf8, 0xf9, 0xf9, 0xf9, 0xfa, 0xfa, 0xfb, 0xfb, 0xfc,
++    0xfc, 0xfc, 0xfd, 0xfd, 0xfd, 0xfe, 0xfe, 0xfe, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++constexpr size_t kSramImageBytes = sizeof(kSramImage);
++
++struct PulseRequest {
++    uint8_t motorMask = 0; // bit0=left (0x5A), bit1=right (0x5B)
++    uint8_t wave = 0;      // 1=light 6ms, 2=medium 12ms, 3=heavy 18ms
++    uint8_t gain = 0;      // clamped to [1..kMaxGain]
++    bool valid = false;
++};
++
++// Decodes either shorthand (1/2/3 -> preset click on both motors) or packed (mask<<16)|(gain<<8)|wave.
++constexpr PulseRequest decodePulse(uint32_t raw) {
++    if (raw == 0u) return {};
++    if (raw <= kWaveCount) {
++        const uint8_t presets[4] = {0u, 0x38u, 0x4cu, 0x60u};
++        return {0x3u, uint8_t(raw), presets[raw], true};
++    }
++    const uint8_t wave = uint8_t(raw & 0xffu);
++    uint8_t gain = uint8_t((raw >> 8) & 0xffu);
++    uint8_t mask = uint8_t((raw >> 16) & 0x3u);
++    if (wave < 1u || wave > kWaveCount) return {};
++    if (mask == 0u) mask = 0x3u;
++    if (gain == 0u) gain = 0x40u;
++    if (gain > kMaxGain) gain = kMaxGain;
++    return {mask, wave, gain, true};
++}
++
++// Pure protocol driver parameterized on I2C + delay I/O (zero IOKit dependency for host ASan tests).
++template <class Io>
++class Aw86937Controller {
++    Io &io_;
++
++    bool updateBits(uint8_t addr, uint8_t reg, uint8_t mask, uint8_t value) {
++        uint8_t cur = 0;
++        if (!io_.readReg(addr, reg, cur)) return false;
++        const uint8_t next = uint8_t((cur & ~mask) | (value & mask));
++        return (next == cur) || io_.writeReg(addr, reg, next);
++    }
++
++    bool waitStandby(uint8_t addr) {
++        for (unsigned i = 0; i < 40u; ++i) {
++            uint8_t st = 0;
++            if (!io_.readReg(addr, kRegGlbRd5, st)) return false;
++            if ((st & 0x0fu) == 0u) return true;
++            io_.delayUs(1000u);
++        }
++        return false;
++    }
++
++    bool stopMotor(uint8_t addr) {
++        // AW8693x stop sequence: PLAY_MODE=3 (STOP), PLAYCFG4_STOP, wait STANDBY
++        if (!updateBits(addr, kRegPlayCfg3, 0x03u, 0x03u)) return false;
++        if (!io_.writeReg(addr, kRegPlayCfg4, 0x02u)) return false;
++        if (!waitStandby(addr)) return false;
++        // Toggle STANDBY clean
++        if (!updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u)) return false;
++        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x00u);
++    }
++
++public:
++    explicit Aw86937Controller(Io &io) : io_(io) {}
++
++    bool readChipId(uint8_t addr, uint16_t &idOut) {
++        uint8_t hi = 0, lo = 0;
++        if (!io_.readReg(addr, kRegChipIdH, hi) || !io_.readReg(addr, kRegChipIdL, lo)) return false;
++        idOut = uint16_t((uint16_t(hi) << 8) | lo);
++        return true;
++    }
++
++    bool initMotor(uint8_t addr, uint16_t &idOut) {
++        if (!readChipId(addr, idOut) || idOut != kExpectedChipId) return false;
++        // Zero gain first, stop any leftover state
++        if (!io_.writeReg(addr, kRegPlayCfg2, 0x00u)) return false;
++        if (!stopMotor(addr)) return false;
++
++        // Verified aw8693x_haptic_init analog + digital setup
++        if (!updateBits(addr, kRegSysCtrl4, 0x61u, 0x01u)) return false; // 24 kHz RAM + gain bypass
++        if (!updateBits(addr, kRegContCfg1, 0x80u, 0x00u)) return false;
++        if (!updateBits(addr, kRegContCfg5, 0x0fu, 0x08u)) return false;
++        if (!io_.writeReg(addr, kRegContCfg10, 0x08u)) return false;
++        if (!updateBits(addr, kRegPwmCfg1, 0x80u, 0x00u)) return false;
++        if (!io_.writeReg(addr, kRegPwmCfg3, 0xbfu)) return false;
++        if (!io_.writeReg(addr, kRegPwmCfg4, 0x32u)) return false;
++        if (!updateBits(addr, kRegDetCfg1, 0x70u, 0x30u)) return false;  // 4.2 V ref
++
++        // Analog trim block under TMCFG unlock/lock
++        if (!io_.writeReg(addr, kRegTmCfg, 0x7du)) return false;
++        bool analogOk = updateBits(addr, 0x56u, 0x03u, 0x00u) &&
++                        io_.writeReg(addr, 0x6fu, 0x1cu) &&
++                        io_.writeReg(addr, 0x70u, 0x0eu) &&
++                        io_.writeReg(addr, 0x72u, 0x03u) &&
++                        io_.writeReg(addr, 0x77u, 0x80u) &&
++                        io_.writeReg(addr, 0x7du, 0x41u);
++        bool lockOk = io_.writeReg(addr, kRegTmCfg, 0x00u);
++        if (!analogOk || !lockOk) return false;
++
++        // Hard 7.0 V boost cap + disable continuous auto-boost at idle
++        if (!updateBits(addr, kRegPlayCfg1, 0x1fu, kBoost7000mV)) return false;
++        if (!updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u)) return false;
++
++        // Load & readback-verify 3 resonant 170 Hz click waveforms into SRAM @ 0x0800
++        if (!updateBits(addr, kRegSysCtrl3, 0x04u, 0x04u)) return false; // EN_RAMINIT=1
++        io_.delayUs(1200u);
++        bool ramOk = io_.writeReg(addr, kRegBaseAddrH, uint8_t(kSramBase >> 8)) &&
++                     io_.writeReg(addr, kRegBaseAddrL, uint8_t(kSramBase & 0xffu)) &&
++                     io_.writeReg(addr, kRegRamAddrH, uint8_t(kSramBase >> 8)) &&
++                     io_.writeReg(addr, kRegRamAddrL, uint8_t(kSramBase & 0xffu));
++        for (size_t off = 0; ramOk && off < kSramImageBytes; off += 16u) {
++            const size_t n = (kSramImageBytes - off < 16u) ? (kSramImageBytes - off) : 16u;
++            ramOk = io_.writeBlock(addr, kRegRamData, kSramImage + off, n);
++        }
++        if (ramOk) {
++            ramOk = io_.writeReg(addr, kRegRamAddrH, uint8_t(kSramBase >> 8)) &&
++                    io_.writeReg(addr, kRegRamAddrL, uint8_t(kSramBase & 0xffu));
++        }
++        uint8_t rb[16];
++        for (size_t off = 0; ramOk && off < kSramImageBytes; off += 16u) {
++            const size_t n = (kSramImageBytes - off < 16u) ? (kSramImageBytes - off) : 16u;
++            ramOk = io_.readBlock(addr, kRegRamData, rb, n);
++            for (size_t j = 0; ramOk && j < n; ++j) {
++                if (rb[j] != kSramImage[off + j]) ramOk = false;
++            }
++        }
++        bool disOk = updateBits(addr, kRegSysCtrl3, 0x04u, 0x00u); // EN_RAMINIT=0
++        if (!ramOk || !disOk) return false;
++
++        // Clear any latched status bits
++        uint8_t dummy = 0;
++        (void)io_.readReg(addr, kRegSysInt, dummy);
++        return true;
++    }
++
++    // Single-shot SRAM playback: plays wave once (SEQ1LOOP=0) and auto-returns to STANDBY.
++    bool playOnce(uint8_t addr, uint8_t wave, uint8_t gain) {
++        if (wave < 1u || wave > kWaveCount || gain == 0u) return false;
++        if (gain > kMaxGain) gain = kMaxGain;
++        // Abort any in-flight click cleanly before triggering new one
++        if (!stopMotor(addr)) return false;
++        // Select RAM mode (PLAY_MODE=0) + enable AUTO_BST (bit 2) for crisp 7.0V transient
++        if (!updateBits(addr, kRegPlayCfg3, 0x07u, 0x04u)) return false;
++        if (!updateBits(addr, kRegWavCfg1, 0x7fu, wave)) return false;
++        if (!updateBits(addr, kRegWavCfg2, 0x7fu, 0x00u)) return false;
++        // Single-shot ONLY (SEQ1LOOP = 0 -> 1 playback, never infinite!)
++        if (!updateBits(addr, kRegWavCfg9, 0xf0u, 0x00u)) return false;
++        if (!io_.writeReg(addr, kRegPlayCfg2, gain)) return false;
++        return io_.writeReg(addr, kRegPlayCfg4, 0x01u); // GO!
++    }
++
++    bool standby(uint8_t addr) {
++        (void)io_.writeReg(addr, kRegPlayCfg2, 0x00u);
++        (void)stopMotor(addr);
++        (void)updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u);
++        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u);
++    }
++};
++
++} // namespace eldenhaptics
+diff --git a/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp b/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
+index 88cc39c9..d30a0649 100644
+--- a/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
++++ b/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
+@@ -31,6 +31,8 @@
+ #include "PowerKey.h"
+ #include "Sm8750PmicIrq.h"
+ #include <Sm8750PowerContract.h>
++#include <Sm8750BitI2c.h>
++#include "EldenHaptics.h"
+ 
+ using namespace erhaibuttons;
+ using namespace sm8750spmi;
+@@ -42,6 +44,93 @@ volatile int32_t erhai_buttons_stage = 0;
+ 
+ namespace {
+ 
++
++// ---- Dual AW86937 Linear Haptics (TLMM GPIO 56/57 bit-bang I2C, elden-haptics=1) ----
++struct HapticTlmmPin {
++  IOMemoryMap *map = nullptr;
++  volatile uint32_t *base = nullptr;
++  uint32_t savedCtl = 0, savedIo = 0, relCtl = 0;
++  bool open(uint32_t pa) {
++    if (base) return true;
++    IODeviceMemory *m = IODeviceMemory::withRange(pa, 4096u);
++    map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (m) m->release();
++    base = map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
++    return base != nullptr;
++  }
++  uint32_t rd(unsigned off) const { uint32_t v = base[off >> 2]; __asm__ volatile("dsb sy" ::: "memory"); return v; }
++  void wr(unsigned off, uint32_t v) const { base[off >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); }
++};
++
++struct HapticI2cAdapter {
++  HapticTlmmPin sda, scl, rstL, rstR;
++  sm8750i2c::BitI2c master;
++  bool busOpen = false;
++  static void drive(HapticTlmmPin &p, bool rel) { p.wr(0u, rel ? p.relCtl : (p.relCtl | 0x200u)); }
++  bool mapOnce() {
++    return sda.open(eldenhaptics::kTlmmBase + eldenhaptics::kSdaGpio * 0x1000u) &&
++           scl.open(eldenhaptics::kTlmmBase + eldenhaptics::kSclGpio * 0x1000u) &&
++           rstL.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetLeftGpio * 0x1000u) &&
++           rstR.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetRightGpio * 0x1000u);
++  }
++  bool resetPinsHigh(uint8_t &maskOut) {
++    maskOut = 0;
++    if (!mapOnce()) return false;
++    auto checkPin = [](HapticTlmmPin &p) {
++      const uint32_t ctl = p.rd(0u), io = p.rd(4u);
++      return ((ctl & (15u << 2)) == 0u) && ((ctl & (1u << 9)) != 0u) && ((io & 2u) != 0u);
++    };
++    if (checkPin(rstL)) maskOut |= 1u;
++    if (checkPin(rstR)) maskOut |= 2u;
++    return maskOut != 0u;
++  }
++  bool acquire() {
++    if (!mapOnce()) return false;
++    sda.savedCtl = sda.rd(0u); sda.savedIo = sda.rd(4u) & 2u;
++    scl.savedCtl = scl.rd(0u); scl.savedIo = scl.rd(4u) & 2u;
++    sda.relCtl = (sda.savedCtl & ~0x3ffu) | 3u | ((sda.savedCtl & 0x800u) ? 0x1000u : 0u);
++    scl.relCtl = (scl.savedCtl & ~0x3ffu) | 3u | ((scl.savedCtl & 0x800u) ? 0x1000u : 0u);
++    if (!((sda.rd(4u) & 1u) && (scl.rd(4u) & 1u))) return false;
++    drive(sda, true); sda.wr(4u, 0u);
++    drive(scl, true); scl.wr(4u, 0u);
++    busOpen = true;
++    master.configure({
++      this,
++      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->sda, r); },
++      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->scl, r); },
++      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->sda.rd(4u) & 1u); },
++      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->scl.rd(4u) & 1u); },
++      [](void *, unsigned us) { IODelay(us); },
++    }, 5u, 2000u);
++    IODelay(12u);
++    return true;
++  }
++  void release() {
++    if (!busOpen) return;
++    drive(scl, true); scl.wr(4u, scl.savedIo); scl.wr(0u, scl.savedCtl);
++    drive(sda, true); sda.wr(4u, sda.savedIo); sda.wr(0u, sda.savedCtl);
++    busOpen = false;
++  }
++  bool readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
++    return master.writeRead(addr, &reg, 1u, &out, 1u) == sm8750i2c::I2c::ok;
++  }
++  bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
++    uint8_t buf[2] = {reg, val};
++    return master.write(addr, buf, 2u) == sm8750i2c::I2c::ok;
++  }
++  bool writeBlock(uint8_t addr, uint8_t reg, const uint8_t *data, size_t n) {
++    if (n > 16u) return false;
++    uint8_t buf[17];
++    buf[0] = reg;
++    memcpy(buf + 1, data, n);
++    return master.write(addr, buf, unsigned(n + 1u)) == sm8750i2c::I2c::ok;
++  }
++  bool readBlock(uint8_t addr, uint8_t reg, uint8_t *data, size_t n) {
++    return master.writeRead(addr, &reg, 1u, data, unsigned(n)) == sm8750i2c::I2c::ok;
++  }
++  void delayUs(unsigned us) { IODelay(us); }
++};
++
+ struct Args {
+   uint32_t level;   // erhai-buttons
+ };
+@@ -210,6 +299,15 @@ class ErhaiButtons : public IOService {
+   IOLock *fLock = nullptr;
+   bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
+   uint32_t fSleeps = 0;
++  // Dual AW86937 linear haptics (elden-haptics=1)
++  IOLock *fHapticsLock = nullptr;
++  HapticI2cAdapter fHapticBus;
++  bool fHapticsEnabled = false;
++  uint8_t fHapticsReadyMask = 0;
++  uint16_t fHapticsIdL = 0, fHapticsIdR = 0;
++  uint32_t fHapticsPulses = 0, fHapticsErrors = 0;
++  void initHaptics();
++  void standbyHaptics();
+ 
+   bool probeKeys();
+   bool publishButtons();
+@@ -229,6 +327,7 @@ public:
+   IOService *probe(IOService *provider, SInt32 *score) override;
+   bool start(IOService *provider) override;
+   IOReturn setPowerState(unsigned long state, IOService *device) override;
++  IOReturn setProperties(OSObject *properties) override;
+ };
+ 
+ OSDefineMetaClassAndStructors(ErhaiButtons, IOService)
+@@ -259,6 +358,7 @@ bool ErhaiButtons::start(IOService *provider)
+   }
+   thread_deallocate(thread);
+   fRunning = true;
++  initHaptics();
+   registerService();
+   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
+   setProperty("erhai-buttons-stage", uint64_t(uint32_t(erhai_buttons_stage)), 32);
+@@ -587,6 +687,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+     }
+     const bool parked = fParked;
+     IOLockUnlock(fLock);
++    standbyHaptics();
+     fWentOff = true;
+     note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
+          parked ? "the key thread is parked (the kernel reads the power key while suspended)"
+@@ -600,6 +701,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+   __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
+   IOLockWakeup(fLock, &fSleepWanted, false);
+   IOLockUnlock(fLock);
++  if (fHapticsEnabled) initHaptics();
+   return sm8750power::kAckNow;
+ }
+ 
+@@ -646,3 +748,74 @@ void ErhaiButtons::describe(uint64_t seconds)
+   }
+   OSSafeReleaseNULL(interfaces);
+ }
++
++
++void ErhaiButtons::initHaptics()
++{
++  const uint32_t en = bootArg("elden-haptics", 0);
++  fHapticsEnabled = (en == 1u);
++  setProperty("EldenHapticsEnabled", fHapticsEnabled ? kOSBooleanTrue : kOSBooleanFalse);
++  if (!fHapticsEnabled) return;
++  if (!fHapticsLock) fHapticsLock = IOLockAlloc();
++  if (!fHapticsLock) return;
++  IOLockLock(fHapticsLock);
++  uint8_t resetMask = 0;
++  fHapticsReadyMask = 0;
++  fHapticsIdL = fHapticsIdR = 0;
++  if (fHapticBus.resetPinsHigh(resetMask) && fHapticBus.acquire()) {
++    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
++    if ((resetMask & 1u) && ctrl.initMotor(eldenhaptics::kAddrLeft, fHapticsIdL)) fHapticsReadyMask |= 1u;
++    if ((resetMask & 2u) && ctrl.initMotor(eldenhaptics::kAddrRight, fHapticsIdR)) fHapticsReadyMask |= 2u;
++    fHapticBus.release();
++  }
++  IOLockUnlock(fHapticsLock);
++  setProperty("EldenHapticsResetMask", resetMask, 32);
++  setProperty("EldenHapticsReadyMask", fHapticsReadyMask, 32);
++  setProperty("EldenHapticsLeftID", fHapticsIdL, 32);
++  setProperty("EldenHapticsRightID", fHapticsIdR, 32);
++  setProperty("EldenHapticsPulses", fHapticsPulses, 32);
++  setProperty("EldenHapticsErrors", fHapticsErrors, 32);
++  IOLog("EldenHaptics: dual AW86937 ready mask=0x%x reset=0x%x id=0x%04x/0x%04x (7.0V cap, 3 SRAM waves)\n",
++        fHapticsReadyMask, resetMask, fHapticsIdL, fHapticsIdR);
++}
++
++void ErhaiButtons::standbyHaptics()
++{
++  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return;
++  IOLockLock(fHapticsLock);
++  if (fHapticBus.acquire()) {
++    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
++    if (fHapticsReadyMask & 1u) ctrl.standby(eldenhaptics::kAddrLeft);
++    if (fHapticsReadyMask & 2u) ctrl.standby(eldenhaptics::kAddrRight);
++    fHapticBus.release();
++  }
++  IOLockUnlock(fHapticsLock);
++}
++
++IOReturn ErhaiButtons::setProperties(OSObject *properties)
++{
++  auto *dict = OSDynamicCast(OSDictionary, properties);
++  if (!dict) return kIOReturnBadArgument;
++  auto *num = OSDynamicCast(OSNumber, dict->getObject("elden-haptic-pulse"));
++  if (!num) return IOService::setProperties(properties);
++  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return kIOReturnNotReady;
++  const auto req = eldenhaptics::decodePulse(num->unsigned32BitValue());
++  if (!req.valid) return kIOReturnBadArgument;
++  bool ok = false;
++  IOLockLock(fHapticsLock);
++  if (!fWentOff && fHapticBus.acquire()) {
++    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
++    const uint8_t mask = req.motorMask & fHapticsReadyMask;
++    bool okL = true, okR = true;
++    if (mask & 1u) okL = ctrl.playOnce(eldenhaptics::kAddrLeft, req.wave, req.gain);
++    if (mask & 2u) okR = ctrl.playOnce(eldenhaptics::kAddrRight, req.wave, req.gain);
++    fHapticBus.release();
++    ok = (mask != 0u) && okL && okR;
++  }
++  if (ok) ++fHapticsPulses; else ++fHapticsErrors;
++  const uint32_t pulses = fHapticsPulses, errs = fHapticsErrors;
++  IOLockUnlock(fHapticsLock);
++  setProperty("EldenHapticsPulses", pulses, 32);
++  setProperty("EldenHapticsErrors", errs, 32);
++  return ok ? kIOReturnSuccess : kIOReturnIOError;
++}
+diff --git a/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
+new file mode 100644
+index 00000000..9869470b
+--- /dev/null
++++ b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++#include "EldenHaptics.h"
++
++using namespace eldenhaptics;
++
++struct MockMotor {
++    uint8_t regs[128] = {};
++    uint8_t sram[4096] = {};
++    uint16_t ramPtr = 0;
++    bool present = true;
++    unsigned goCount = 0;
++    MockMotor() {
++        regs[kRegChipIdH] = 0x93;
++        regs[kRegChipIdL] = 0x70;
++    }
++};
++
++struct MockBus {
++    MockMotor left, right;
++    MockMotor *dev(uint8_t addr) {
++        if (addr == kAddrLeft && left.present) return &left;
++        if (addr == kAddrRight && right.present) return &right;
++        return nullptr;
++    }
++    bool readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
++        auto *m = dev(addr);
++        if (!m || reg >= 128) return false;
++        out = m->regs[reg];
++        return true;
++    }
++    bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
++        auto *m = dev(addr);
++        if (!m || reg >= 128) return false;
++        m->regs[reg] = val;
++        if (reg == kRegRamAddrH) m->ramPtr = uint16_t((uint16_t(val) << 8) | (m->ramPtr & 0xff));
++        if (reg == kRegRamAddrL) m->ramPtr = uint16_t((m->ramPtr & 0xff00) | val);
++        if (reg == kRegPlayCfg4 && (val & 1u)) ++m->goCount;
++        return true;
++    }
++    bool writeBlock(uint8_t addr, uint8_t reg, const uint8_t *buf, size_t n) {
++        auto *m = dev(addr);
++        if (!m || reg != kRegRamData || m->ramPtr + n > sizeof(m->sram)) return false;
++        std::memcpy(m->sram + m->ramPtr, buf, n);
++        m->ramPtr = uint16_t(m->ramPtr + n);
++        return true;
++    }
++    bool readBlock(uint8_t addr, uint8_t reg, uint8_t *buf, size_t n) {
++        auto *m = dev(addr);
++        if (!m || reg != kRegRamData || m->ramPtr + n > sizeof(m->sram)) return false;
++        std::memcpy(buf, m->sram + m->ramPtr, n);
++        m->ramPtr = uint16_t(m->ramPtr + n);
++        return true;
++    }
++    void delayUs(unsigned) {}
++};
++
++int main() {
++    // 1. Pulse decode & gain ceiling enforcement
++    {
++        auto p1 = decodePulse(1);
++        assert(p1.valid && p1.motorMask == 3 && p1.wave == 1 && p1.gain == 0x38);
++        auto pOver = decodePulse((1u << 16) | (0xffu << 8) | 2u);
++        assert(pOver.valid && pOver.motorMask == 1 && pOver.wave == 2 && pOver.gain == kMaxGain);
++        assert(!decodePulse(0).valid);
++        assert(!decodePulse((3u << 16) | (0x40u << 8) | 4u).valid);
++    }
++
++    // 2. Init + SRAM readback verify + 7.0V boost cap + single-shot click + standby
++    {
++        MockBus bus;
++        Aw86937Controller<MockBus> ctrl(bus);
++        uint16_t idL = 0, idR = 0;
++        assert(ctrl.initMotor(kAddrLeft, idL) && idL == kExpectedChipId);
++        assert(ctrl.initMotor(kAddrRight, idR) && idR == kExpectedChipId);
++        assert((bus.left.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
++        assert((bus.right.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
++        assert(bus.left.regs[kRegTmCfg] == 0x00u);
++        assert((bus.left.regs[kRegSysCtrl3] & 0x04u) == 0u); // EN_RAMINIT off
++        assert(std::memcmp(bus.left.sram + kSramBase, kSramImage, kSramImageBytes) == 0);
++
++        // Single-shot click with over-max gain gets clamped to kMaxGain and uses SEQ1LOOP=0
++        assert(ctrl.playOnce(kAddrLeft, 1, 0xfe));
++        assert(bus.left.goCount == 1);
++        assert(bus.left.regs[kRegPlayCfg2] == kMaxGain);
++        assert((bus.left.regs[kRegWavCfg9] & 0xf0u) == 0u);
++        assert((bus.left.regs[kRegWavCfg1] & 0x7fu) == 1u);
++        assert((bus.left.regs[kRegWavCfg2] & 0x7fu) == 0u);
++
++        // Standby zeroes gain and sets STANDBY bit
++        assert(ctrl.standby(kAddrLeft));
++        assert(bus.left.regs[kRegPlayCfg2] == 0u);
++        assert((bus.left.regs[kRegSysCtrl3] & 0x20u) == 0x20u);
++    }
++
++    // 3. Wrong Chip ID rejected
++    {
++        MockBus bus;
++        bus.left.regs[kRegChipIdH] = 0x12;
++        Aw86937Controller<MockBus> ctrl(bus);
++        uint16_t id = 0;
++        assert(!ctrl.initMotor(kAddrLeft, id));
++    }
++
++    std::puts("EldenHaptics AW86937 host tests: PASSED");
++    return 0;
++}
 diff --git a/drivers/soc/torch/FlashHw.h b/drivers/soc/torch/FlashHw.h
-index 6c99c1f..d499b4c 100644
+index 6c99c1f4..d499b4ce 100644
 --- a/drivers/soc/torch/FlashHw.h
 +++ b/drivers/soc/torch/FlashHw.h
 @@ -57,13 +57,24 @@ constexpr uint8_t kSts2Thermal = kSts2Otst1 | kSts2Otst2 | kSts2BobThermOverload
@@ -12041,7 +12286,7 @@ index 6c99c1f..d499b4c 100644
  static_assert(sm8750torch::clampForMa(1000) == 49, "four 250 mA channels");
 +#endif
 diff --git a/drivers/soc/torch/Sm8750Torch.cpp b/drivers/soc/torch/Sm8750Torch.cpp
-index 112b93a..3776e18 100644
+index 112b93a4..3776e184 100644
 --- a/drivers/soc/torch/Sm8750Torch.cpp
 +++ b/drivers/soc/torch/Sm8750Torch.cpp
 @@ -199,8 +199,8 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
@@ -12066,7 +12311,7 @@ index 112b93a..3776e18 100644
      note("sm8750-torch=%u: only levels 1 and 2 exist; running 2", gArgs.level);
      gArgs.level = 2;
 diff --git a/drivers/soc/torch/TorchCore.h b/drivers/soc/torch/TorchCore.h
-index 0eceb50..0c5b66e 100644
+index 0eceb508..0c5b66e4 100644
 --- a/drivers/soc/torch/TorchCore.h
 +++ b/drivers/soc/torch/TorchCore.h
 @@ -586,9 +586,9 @@ class Torch {
@@ -12082,7 +12327,7 @@ index 0eceb50..0c5b66e 100644
        snprintf(out, size, "off unconfirmed (%s)", reasonName(lastReason_));
      } else if (lastReason_ == Reason::none) {
 diff --git a/drivers/soc/torch/compile.py b/drivers/soc/torch/compile.py
-index ba6538f..9adbfa4 100644
+index ba6538ff..9adbfa4a 100644
 --- a/drivers/soc/torch/compile.py
 +++ b/drivers/soc/torch/compile.py
 @@ -1,9 +1,18 @@
@@ -12108,7 +12353,7 @@ index ba6538f..9adbfa4 100644
 +    descriptor=here / "Sm8750Torch.json",
 +)
 diff --git a/drivers/soc/ufs/NativeUfs.cpp b/drivers/soc/ufs/NativeUfs.cpp
-index 57bd929..6d66f64 100644
+index 770d6b55..3a2d0518 100644
 --- a/drivers/soc/ufs/NativeUfs.cpp
 +++ b/drivers/soc/ufs/NativeUfs.cpp
 @@ -23,6 +23,8 @@
@@ -12120,7 +12365,7 @@ index 57bd929..6d66f64 100644
  #include <machine/machine_routines.h>
  #include <IOKit/IOLib.h>
  #include <IOKit/IOBufferMemoryDescriptor.h>
-@@ -46,11 +48,14 @@
+@@ -47,12 +49,15 @@
  #include "UfsCpuQos.h"
  #include "UfsReset.h"
  #include "SmmuTakeover.h"
@@ -12131,11 +12376,12 @@ index 57bd929..6d66f64 100644
  extern "C" {
  int sm8750_cpuidle_latency_hold (uint32_t max_exit_us);
  void sm8750_cpuidle_latency_release (int handle);
+ void sm8750_cpu_storage_boost (bool busy);
 +kern_return_t thread_terminate (thread_t thread);
  }
  
  static UfsRootDiagnostics gRootDiagnostic;
-@@ -102,6 +107,101 @@ public:
+@@ -104,6 +109,101 @@ public:
  
  OSDefineMetaClassAndStructors (NativeUfs, IOService)
  
@@ -12237,7 +12483,7 @@ index 57bd929..6d66f64 100644
  static uint32_t read32 (uintptr_t base, unsigned offset)
  {
    return *reinterpret_cast<volatile uint32_t *> (base + offset);
-@@ -446,6 +546,7 @@ static void hostPowerPanic (const char *text)
+@@ -448,6 +548,7 @@ static void hostPowerPanic (const char *text)
  static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
  static bool hostPowerRestoreClocks (const char **why);
  static bool hostPowerClocksUp (void);
@@ -12245,7 +12491,7 @@ index 57bd929..6d66f64 100644
  #include "RootPower.h"
  
  // ---- Completion interrupt and async queue --------------------------------------------------------------------------
-@@ -462,12 +563,18 @@ extern "C" volatile uint32_t native_ufs_irq_mode = 0;
+@@ -464,12 +565,18 @@ extern "C" volatile uint32_t native_ufs_irq_mode = 0;
  
  static IOSimpleLock *gIrqLock = nullptr;
  static IOInterruptState gIrqSavedState = false;
@@ -12265,7 +12511,7 @@ index 57bd929..6d66f64 100644
  static thread_call_t gRequeueCalls[kSlots] = {};   // a BUSY command's queue delay, per slot
  
  // Per-slot direct primary-IRQ waiter state (zero thread_call hop for synchronous callers).
-@@ -564,6 +671,14 @@ struct XnuUfsAsyncPort {
+@@ -580,6 +687,14 @@ struct XnuUfsAsyncPort {
    }
    void scheduleDelivery (unsigned count) {
      if (!count) return;
@@ -12280,7 +12526,7 @@ index 57bd929..6d66f64 100644
      const unsigned n = count < kDeliveryWorkers ? count : kDeliveryWorkers;
      const uint32_t base = __atomic_fetch_add (&gDeliveryNext, n, __ATOMIC_RELAXED);
      for (unsigned i = 0; i < n; ++i) {
-@@ -641,11 +756,154 @@ static void hostDeliverCompletions (thread_call_param_t, thread_call_param_t)
+@@ -657,11 +772,154 @@ static void hostDeliverCompletions (thread_call_param_t, thread_call_param_t)
    gAsyncEngine.drainCompletions ();
  }
  
@@ -12435,7 +12681,7 @@ index 57bd929..6d66f64 100644
  // ---- The error handler (Linux ufshcd_err_handler; UfsReset.h has the reset) ---------------------------------------------
  static thread_t gRecoverOwner = nullptr;
  static ufs_reset::Snapshot gLinkSnapshot;
-@@ -747,6 +1005,14 @@ static bool hostRecoverRun (const char *reason)
+@@ -763,6 +1021,14 @@ static bool hostRecoverRun (const char *reason)
    }
    const unsigned rung = gAsyncEngine.finishRecovery (ok, stopped);
    __atomic_fetch_add (ok ? &native_ufs_recoveries : &native_ufs_recover_failures, 1, __ATOMIC_RELAXED);
@@ -12450,7 +12696,7 @@ index 57bd929..6d66f64 100644
    if (ok)
      hostPowerLog ("recover: %s (IS %08x HCS %08x DB %08x UIC errors %08x/%08x/%08x/%08x/%08x): host reset in %u attempt(s), %llu us; "
                    "%u commands rung again (%llu timeouts, %llu fatal so far)", reason, is, hcs, db, uec[0], uec[1], uec[2], uec[3], uec[4],
-@@ -786,6 +1052,24 @@ static void hostRequeueLater (unsigned slotIndex)
+@@ -802,6 +1068,24 @@ static void hostRequeueLater (unsigned slotIndex)
  // native-ufs-perf=1: the link as the boot firmware left it, once after the bring-up.
  static bool gPerf = false;
  
@@ -12475,7 +12721,7 @@ index 57bd929..6d66f64 100644
  static void hostInterrupt (void *)
  {
    __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
-@@ -807,26 +1091,32 @@ static void hostEnableInterrupt (void)
+@@ -823,26 +1107,32 @@ static void hostEnableInterrupt (void)
    if (gIrqMode) return;
    if (!gIrqLock) gIrqLock = IOSimpleLockAlloc ();
    if (!gCpuQosLock) gCpuQosLock = IOSimpleLockAlloc ();
@@ -12510,7 +12756,7 @@ index 57bd929..6d66f64 100644
    gAsyncEngine.reset (gSlotPool.count);
    uint32_t readback = 0;
    uint64_t router = 0;
-@@ -839,8 +1129,16 @@ static void hostEnableInterrupt (void)
+@@ -855,8 +1145,16 @@ static void hostEnableInterrupt (void)
    }
    gIrqMode = true;
    native_ufs_irq_mode = 1;
@@ -12529,7 +12775,7 @@ index 57bd929..6d66f64 100644
  }
  
  // The request list on a coherent cacheable page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots
-@@ -946,8 +1244,14 @@ static bool hostBringUp (const char **why)
+@@ -962,8 +1260,14 @@ static bool hostBringUp (const char **why)
      *why = "controller map";
      return false;
    }
@@ -12546,7 +12792,7 @@ index 57bd929..6d66f64 100644
    if (gRootDiagnosticEnabled) {
      gRootDiagnostic.cap = read32 (gHost.hc, 0x00);
      gRootDiagnostic.version = read32 (gHost.hc, 0x08);
-@@ -1063,6 +1367,12 @@ static bool hostBringUp (const char **why)
+@@ -1079,6 +1383,12 @@ static bool hostBringUp (const char **why)
               unsigned (__builtin_popcount (gLinkSnapshot.localOk)), ufs_reset::kLocals, unsigned (__builtin_popcount (gLinkSnapshot.peerOk)),
               ufs_reset::kPeers);
        hostEnableInterrupt ();
@@ -12559,7 +12805,7 @@ index 57bd929..6d66f64 100644
        // Default 150 ms runtime Auto-Hibern8 (AHIT 0xc96, Linux drivers/ufs/core/ufshcd.c).
        hostAutoHibernateStart ();
        return true;
-@@ -1742,6 +2052,245 @@ static int sysctlFaultTest (struct sysctl_oid *oidp, void *, int, struct sysctl_
+@@ -1758,6 +2068,245 @@ static int sysctlFaultTest (struct sysctl_oid *oidp, void *, int, struct sysctl_
    hostHoldSet (false);
    return ok ? 0 : EIO;
  }
@@ -12805,7 +13051,7 @@ index 57bd929..6d66f64 100644
  static void registerFaultTest (void)
  {
    static struct sysctl_oid oid;
-@@ -1789,12 +2338,26 @@ bool NativeUfs::start (IOService *provider)
+@@ -1805,12 +2354,26 @@ bool NativeUfs::start (IOService *provider)
        return false;
      }
    }
@@ -12832,7 +13078,7 @@ index 57bd929..6d66f64 100644
    const bool started = startRoot (provider);
    rootDecide (started ? 1 : -1);
    uint32_t faultTest = 0;
-@@ -1824,20 +2387,36 @@ bool NativeUfs::startRoot (IOService *provider)
+@@ -1840,20 +2403,36 @@ bool NativeUfs::startRoot (IOService *provider)
    native_ufs_root_step = 3;
    gAllowedData = layout.macos;
    gAllowedNvram = layout.nvram;
@@ -12870,7 +13116,7 @@ index 57bd929..6d66f64 100644
    hostAsyncDisarmTimeout ();
    if (fPowerJoined) {
 diff --git a/drivers/soc/ufs/RootCommands.h b/drivers/soc/ufs/RootCommands.h
-index 7e08b17..c50a7e4 100644
+index 7e08b170..c50a7e44 100644
 --- a/drivers/soc/ufs/RootCommands.h
 +++ b/drivers/soc/ufs/RootCommands.h
 @@ -94,13 +94,16 @@ struct PartitionRange {
@@ -13111,7 +13357,7 @@ index 7e08b17..c50a7e4 100644
      if (status != kIOReturnSuccess) {
        hostCpuQosEnd ();
 diff --git a/drivers/soc/ufs/RootLayout.h b/drivers/soc/ufs/RootLayout.h
-index 59020c8..8a2a138 100644
+index 59020c81..8a2a138e 100644
 --- a/drivers/soc/ufs/RootLayout.h
 +++ b/drivers/soc/ufs/RootLayout.h
 @@ -7,6 +7,7 @@
@@ -13153,7 +13399,7 @@ index 59020c8..8a2a138 100644
    gRootDiagnostic.last = layout->macos.last;
    return true;
 diff --git a/drivers/soc/ufs/RootPower.h b/drivers/soc/ufs/RootPower.h
-index 5b37d4f..09322dd 100644
+index 5b37d4fd..09322dd4 100644
 --- a/drivers/soc/ufs/RootPower.h
 +++ b/drivers/soc/ufs/RootPower.h
 @@ -397,6 +397,9 @@ static bool hostResume (void)
@@ -13167,10 +13413,10 @@ index 5b37d4f..09322dd 100644
    hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "
                  "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter, gPower.ahitSaved ? "on again" : "off",
 diff --git a/drivers/soc/ufs/UfsAsyncQueue.h b/drivers/soc/ufs/UfsAsyncQueue.h
-index cde35f6..7f8a4ce 100644
+index 210535c7..540ca692 100644
 --- a/drivers/soc/ufs/UfsAsyncQueue.h
 +++ b/drivers/soc/ufs/UfsAsyncQueue.h
-@@ -212,10 +212,12 @@ class UfsAsyncEngine {
+@@ -216,10 +216,12 @@ class UfsAsyncEngine {
  
    void pushReadyLocked (const UfsAsyncCompletion &item)
    {
@@ -13187,7 +13433,7 @@ index cde35f6..7f8a4ce 100644
    }
  
    uint64_t nextEarliestLocked () const
-@@ -376,8 +378,8 @@ public:
+@@ -382,8 +384,8 @@ public:
      __atomic_store_n (&recovering, false, __ATOMIC_RELEASE);
      __atomic_store_n (&autoHibern8, false, __ATOMIC_RELEASE);
      __atomic_store_n (&manualHibern8, false, __ATOMIC_RELEASE);
@@ -13198,7 +13444,7 @@ index cde35f6..7f8a4ce 100644
      for (unsigned i = 0; i < 32; ++i) entryToSlot[i] = -1;
      for (unsigned s = 0; s < kUfsMaxSlots; ++s) slots[s] = {};
      irqCount = completions = timeouts = fatalCount = recoveries = recovered = requeued = heldSubmits = 0;
-@@ -389,6 +391,16 @@ public:
+@@ -395,6 +397,16 @@ public:
    bool isAutoHibern8 () const { return __atomic_load_n (&autoHibern8, __ATOMIC_ACQUIRE); }
    bool isManualHibern8 () const { return __atomic_load_n (&manualHibern8, __ATOMIC_ACQUIRE); }
    uint32_t outstandingMask () const { return __atomic_load_n (&outstanding, __ATOMIC_ACQUIRE); }
@@ -13215,7 +13461,7 @@ index cde35f6..7f8a4ce 100644
  
    void setAutoHibern8 (bool on, bool updateIe = true)
    {
-@@ -492,12 +504,14 @@ public:
+@@ -498,12 +510,14 @@ public:
      unsigned delivered = 0;
      for (;;) {
        port.lockIrq ();
@@ -13235,7 +13481,7 @@ index cde35f6..7f8a4ce 100644
        if (item.reapTick && nowTick > item.reapTick) {
 diff --git a/drivers/soc/ufs/UfsDeliverPool.h b/drivers/soc/ufs/UfsDeliverPool.h
 new file mode 100644
-index 0000000..e2e4d52
+index 00000000..e2e4d52a
 --- /dev/null
 +++ b/drivers/soc/ufs/UfsDeliverPool.h
 @@ -0,0 +1,269 @@
@@ -13510,7 +13756,7 @@ index 0000000..e2e4d52
 +#endif  // NATIVE_UFS_DELIVER_POOL_H
 diff --git a/drivers/soc/ufs/WriteBooster.h b/drivers/soc/ufs/WriteBooster.h
 new file mode 100644
-index 0000000..21cc977
+index 00000000..21cc9774
 --- /dev/null
 +++ b/drivers/soc/ufs/WriteBooster.h
 @@ -0,0 +1,400 @@
@@ -13915,7 +14161,7 @@ index 0000000..21cc977
 +
 +#endif
 diff --git a/drivers/soc/ufs/tests/auto_hibern8.cpp b/drivers/soc/ufs/tests/auto_hibern8.cpp
-index 672948e..e0f72c1 100644
+index 672948e5..e0f72c13 100644
 --- a/drivers/soc/ufs/tests/auto_hibern8.cpp
 +++ b/drivers/soc/ufs/tests/auto_hibern8.cpp
 @@ -121,6 +121,8 @@ bool gManualCmdSawAh8Disabled = false;
@@ -13954,7 +14200,7 @@ index 672948e..e0f72c1 100644
  
 diff --git a/drivers/soc/ufs/tests/deliver_pool.cpp b/drivers/soc/ufs/tests/deliver_pool.cpp
 new file mode 100644
-index 0000000..096277a
+index 00000000..096277a1
 --- /dev/null
 +++ b/drivers/soc/ufs/tests/deliver_pool.cpp
 @@ -0,0 +1,543 @@
@@ -14503,7 +14749,7 @@ index 0000000..096277a
 +}
 diff --git a/drivers/soc/ufs/tests/write_booster.cpp b/drivers/soc/ufs/tests/write_booster.cpp
 new file mode 100644
-index 0000000..473370e
+index 00000000..473370e3
 --- /dev/null
 +++ b/drivers/soc/ufs/tests/write_booster.cpp
 @@ -0,0 +1,965 @@
@@ -15473,18 +15719,20 @@ index 0000000..473370e
 +  return 0;
 +}
 diff --git a/userland/camera-extension/ErhaiCameraExtension.m b/userland/camera-extension/ErhaiCameraExtension.m
-index 5e8dc02..efcde39 100644
+index 43b4c373..efcde39d 100644
 --- a/userland/camera-extension/ErhaiCameraExtension.m
 +++ b/userland/camera-extension/ErhaiCameraExtension.m
-@@ -17,6 +17,7 @@
+@@ -16,8 +16,8 @@
+ #include <errno.h>
  #include <unistd.h>
  
+-#include "ErhaiCameraFocus.h"
  #include "ErhaiCameraIsp.h"
 +#include "ErhaiCameraAf.h"
  #include "Sm8750CameraABI.h"
  
  static os_log_t gLog;
-@@ -109,6 +110,156 @@ static uint32_t erhaiPreferredAntiBandingHz(void)
+@@ -110,6 +110,156 @@ static uint32_t erhaiPreferredAntiBandingHz(void)
    return 50u;
  }
  
@@ -15641,7 +15889,7 @@ index 5e8dc02..efcde39 100644
  static uint64_t erhaiTicksToNs(uint64_t ticks)
  {
    static mach_timebase_info_data_t tb = {0, 0};
-@@ -198,6 +349,10 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -199,6 +349,10 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
    _Atomic(uint64_t) _activeGen;
    dispatch_queue_t _captureQueue;
    dispatch_group_t _captureGroup;
@@ -15652,7 +15900,7 @@ index 5e8dc02..efcde39 100644
  }
  
  @synthesize stream = _stream;
-@@ -212,6 +367,9 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -213,6 +367,9 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
    _sensor = sensor;
    _stateLock = [NSObject new];
    _lifecycleLock = [NSObject new];
@@ -15662,7 +15910,7 @@ index 5e8dc02..efcde39 100644
    _activeFormatIndex = kErhaiFormat720p420v;
    _frameDuration = CMTimeMake(1, kErhaiFps);
    _maxFrameDuration = CMTimeMake(1, kErhaiFps);
-@@ -370,6 +528,69 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -371,6 +528,69 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
    return [self isActiveGeneration:gen];
  }
  
@@ -15732,7 +15980,7 @@ index 5e8dc02..efcde39 100644
  - (BOOL)openLiveSession:(ErhaiLiveSession *)outSession error:(NSError **)outError
  {
    memset(outSession, 0, sizeof(*outSession));
-@@ -400,6 +621,8 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -401,6 +621,8 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
      os_log(gLog, "AntiBandingHz=%u property not applied (0x%x); continuing with kernel default", antiBandingHz, propKr);
    }
  
@@ -15741,9 +15989,11 @@ index 5e8dc02..efcde39 100644
    Sm8750CameraLiveStartArgs startArgs = {kSm8750CameraLiveVersion, _sensor};
    kr = IOConnectCallStructMethod(conn, kSm8750CameraLiveStart, &startArgs, sizeof(startArgs), NULL, NULL);
    if (kr != KERN_SUCCESS) {
-@@ -493,6 +716,47 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -493,8 +715,48 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+     os_log(gLog, "ABI 2 live stream started sensor=%u ring=%llu bytes", _sensor, (unsigned long long)ringLen);
  
      ErhaiIspAwbState awb = {0};
+-    ErhaiFocus focus = {0};
      erhaiIspDenoiseReset(&denoiseBuf);
 +    ErhaiChromatixState cxState = {0};
 +    erhaiChromatixReset(&cxState);
@@ -15789,7 +16039,19 @@ index 5e8dc02..efcde39 100644
      uint64_t sessionSent = 0;
      uint64_t prevSeq = 0;
      BOOL haveSeq = NO;
-@@ -567,13 +831,46 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -532,11 +794,6 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+           if (haveSeq && f.sequence > prevSeq + 1u) hadDrop = YES;
+           prevSeq = f.sequence;
+           haveSeq = YES;
+-          const uint32_t searches = focus.scans;
+-          erhaiFocusLive(&focus, conn, (const uint8_t *)(uintptr_t)(ringAddr + offset), &f);
+-          if (focus.scans != searches)
+-            os_log(gLog, "focus %u: lens %u, sharpness %.4f, frame %llu", focus.scans, focus.want, focus.sharpness,
+-                   (unsigned long long)f.sequence);
+           const size_t need = (size_t)f.width * f.height;
+           if (need > linCap) {
+             uint16_t *nextBuf = (uint16_t *)realloc(linBuf, need * sizeof(uint16_t));
+@@ -574,13 +831,46 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
                  s0 = CVPixelBufferGetBytesPerRow(pb);
                }
  
@@ -15808,7 +16070,7 @@ index 5e8dc02..efcde39 100644
                const uint8_t *rawPtr = (const uint8_t *)(uintptr_t)(ringAddr + offset);
                const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
 -              int ispRc = erhaiIspRenderSensor(_sensor, rawPtr, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
--                                               linBuf, linCap, &awb, sensorGain, &denoiseBuf,
+-                                               linBuf, linCap, &awb, sensorGain, f.exposure, &denoiseBuf,
 -                                               spec->is420v, p0, s0, p1, s1, spec->width, spec->height);
 +              int ispRc = sp ? erhaiIspRenderCoreChromatix(_sensor, rawPtr, f.bytes, f.width, f.height, f.stride,
 +                                                           f.bayer, f.black, effRotate180, sp->ccm,
@@ -15839,7 +16101,7 @@ index 5e8dc02..efcde39 100644
                if (ispRc == 0) {
                  uint64_t hostNs = f.sofTicks ? erhaiTicksToNs(f.sofTicks) : erhaiTicksToNs(mach_absolute_time());
                  if (hostNs <= lastPtsNs) hostNs = lastPtsNs + 1000ULL;
-@@ -600,12 +897,14 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -607,12 +897,14 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
                    ++totalSent;
                    consecutiveReconnects = 0;
                    if (sessionSent == 1 || (sessionSent % 150) == 0) {
@@ -15856,7 +16118,7 @@ index 5e8dc02..efcde39 100644
                    }
                  } else {
                    hadDrop = YES;
-@@ -758,7 +1057,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -765,7 +1057,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
  {
    (void)outError;
    CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
@@ -15868,7 +16130,7 @@ index 5e8dc02..efcde39 100644
    if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
      p.transportType = @(_transportType);
    if ([properties containsObject:CMIOExtensionPropertyDeviceIsSuspended]) p.suspended = @NO;
-@@ -868,8 +1171,13 @@ static const ErhaiDeviceSpec kDevices[] = {
+@@ -875,8 +1171,13 @@ static const ErhaiDeviceSpec kDevices[] = {
  {
    (void)outError;
    CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
@@ -15883,7 +16145,7 @@ index 5e8dc02..efcde39 100644
  }
  
 diff --git a/userland/camera-extension/build.py b/userland/camera-extension/build.py
-index ee9b2c7..169927b 100644
+index ee9b2c75..169927b7 100644
 --- a/userland/camera-extension/build.py
 +++ b/userland/camera-extension/build.py
 @@ -25,7 +25,7 @@ def build(work):
@@ -15914,9 +16176,17 @@ index ee9b2c7..169927b 100644
              'CMIOExtensionMachServiceName': BUNDLE_ID,
          },
 diff --git a/userland/camera-extension/tests/isp_host.c b/userland/camera-extension/tests/isp_host.c
-index 83a696b..9f8e0c8 100644
+index 038dc01b..9f8e0c8e 100644
 --- a/userland/camera-extension/tests/isp_host.c
 +++ b/userland/camera-extension/tests/isp_host.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Host tests for ErhaiCameraIsp.h (RAW10 unpack, 5x5 Malvar-He-Cutler demosaic,
+-// row-normalized 3x3 CCM, filmic tone LUT, warm-preserving AWB, 180-deg flip, lens shading, 420v/BGRA, bounds).
++// row-normalized 3x3 CCM, filmic tone LUT, warm-preserving AWB, 180-deg flip, 420v/BGRA, bounds).
+ #include "CameraFrame.h"
+ #include "ErhaiCameraIsp.h"
+ 
 @@ -78,7 +78,7 @@ static void test_ccm_and_tone_lut_invariants(void)
          16u, 16u, 0u, 0u, 16u, 16u,
          8u, 8u, 3u,
@@ -15953,8 +16223,200 @@ index 83a696b..9f8e0c8 100644
  
    // CCM improves channel separation for a desaturated raw skin/red tone (R=500, G=350, B=260).
    uint8_t sr = 0, sg = 0, sb = 0;
+@@ -370,7 +384,7 @@ static void test_edge_cases_strides_and_sanitization(void)
+   memset(yPad, 0xA5, padStride * dh);
+   memset(uvPad, 0x5A, padStride * (dh / 2u));
+ 
+-  ErhaiIspAwbState badAwb = {NAN, -1.0f, INFINITY, 1.0f, 1};
++  ErhaiIspAwbState badAwb = {NAN, -1.0f, INFINITY, 1};
+   ErhaiIspDenoiseBuf dn = {0};
+   assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 0 /* rotate180=0 */,
+                           lin, (size_t)sw * sh, &badAwb, NAN, &dn, 1,
+@@ -387,7 +401,7 @@ static void test_edge_cases_strides_and_sanitization(void)
+   }
+ 
+   // 2) Padded stride with denoise enabled (high gain), huge finite AWB clamp, and minimum 4x4 output geometry.
+-  ErhaiIspAwbState hugeAwb = {1e30f, 1e30f, 1e30f, 1.0f, 1};
++  ErhaiIspAwbState hugeAwb = {1e30f, 1e30f, 1e30f, 1};
+   assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 0,
+                           lin, (size_t)sw * sh, &hugeAwb, 16.0f, &dn, 1,
+                           yPad, padStride, uvPad, padStride, dw, dh) == 0);
+@@ -467,7 +481,7 @@ static void test_camera_app_matches_extension_bgra(void)
+                                    bgraApp, bgraStride, dw, dh) == 0);
+       const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
+       assert(erhaiIspRenderSensor(f.sensor, raw, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
+-                                  linExt, (size_t)sw * sh, &awbExt, sensorGain, f.exposure, &dnExt,
++                                  linExt, (size_t)sw * sh, &awbExt, sensorGain, &dnExt,
+                                   0 /* BGRA */, bgraExt, bgraStride, NULL, 0, dw, dh) == 0);
+ 
+       assert(memcmp(bgraApp, bgraExt, bgraStride * dh) == 0);
+@@ -562,7 +576,7 @@ static void test_sensor_table_and_rear_formats(void)
+       uint8_t *uvPlane = (uint8_t *)calloc((size_t)dw * (dh / 2u), 1);
+       assert(yPlane && uvPlane);
+       assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, 64u,
+-                                  lin, (size_t)sw * sh, &awb, 12.0f, 0u, &dn, 1,
++                                  lin, (size_t)sw * sh, &awb, 12.0f, &dn, 1,
+                                   yPlane, dw, uvPlane, dw, dw, dh) == 0);
+       const uint8_t tlY = yPlane[(dh / 6u) * dw + (dw / 6u)];
+       const uint8_t brY = yPlane[((dh * 5u) / 6u) * dw + ((dw * 5u) / 6u)];
+@@ -578,7 +592,7 @@ static void test_sensor_table_and_rear_formats(void)
+       uint8_t *bgraApp = (uint8_t *)calloc(bgraStride * dh, 1);
+       assert(bgraSensor && bgraApp);
+       assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, 64u,
+-                                  lin, (size_t)sw * sh, &awb, 3.0f, 0u, &dn, 0,
++                                  lin, (size_t)sw * sh, &awb, 3.0f, &dn, 0,
+                                   bgraSensor, bgraStride, NULL, 0, dw, dh) == 0);
+       const uint8_t *tl = bgraSensor + ((size_t)(dh / 6u) * dw + (dw / 6u)) * 4u;
+       const uint8_t *br = bgraSensor + ((size_t)((dh * 5u) / 6u) * dw + ((dw * 5u) / 6u)) * 4u;
+@@ -605,7 +619,7 @@ static void test_sensor_table_and_rear_formats(void)
+ 
+       // Invalid sensor IDs must be rejected by both helpers.
+       assert(erhaiIspRenderSensor(0u, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, 64u,
+-                                  lin, (size_t)sw * sh, &awbApp, 3.0f, 0u, NULL, 0,
++                                  lin, (size_t)sw * sh, &awbApp, 3.0f, NULL, 0,
+                                   bgraApp, bgraStride, NULL, 0, dw, dh) != 0);
+       rearF.sensor = 0u;
+       assert(erhaiCameraFrameValid(&rearF, rawBytes) == 0);
+@@ -624,129 +638,6 @@ static void test_sensor_table_and_rear_formats(void)
+   free(lin);
+ }
+ 
+-// Natural cubic spline through n points, so that the test field does not share the ISP's interpolation.
+-static void spline_fit(const double *y, uint32_t n, double *m)
+-{
+-  double c[17] = {0}, d[17] = {0};
+-  for (uint32_t i = 1; i + 1u < n; ++i) {
+-    const double p = 4.0 - c[i - 1u];
+-    c[i] = 1.0 / p;
+-    d[i] = (6.0 * (y[i + 1u] - 2.0 * y[i] + y[i - 1u]) - d[i - 1u]) / p;
+-  }
+-  m[n - 1u] = 0.0;
+-  for (uint32_t i = n - 1u; i-- > 0u;) m[i] = i ? d[i] - c[i] * m[i + 1u] : 0.0;
+-}
+-
+-static double spline_at(const double *y, const double *m, uint32_t n, double u)
+-{
+-  uint32_t i = u < 0.0 ? 0u : (uint32_t)u;
+-  if (i > n - 2u) i = n - 2u;
+-  const double t = u - i, a = 1.0 - t;
+-  return a * y[i] + t * y[i + 1u] + ((a * a * a - a) * m[i] + (t * t * t - t) * m[i + 1u]) / 6.0;
+-}
+-
+-// An evenly lit BGGR frame as seen through the lens of this table, whose field covers `field` columns of the readout.
+-// gain[] receives the table's gain at each site, in the output's 180-degree orientation.
+-static void fill_shaded(const float table[4][13][17], uint32_t w, uint32_t h, uint32_t stride, double field, double level,
+-                        uint8_t *raw, float *gain)
+-{
+-  static const uint32_t kChannel[2][2] = {{3u, 2u}, {1u, 0u}}; // B Gb / Gr R in a table ordered R, Gr, Gb, B
+-  uint16_t *row = (uint16_t *)malloc((size_t)w * sizeof(uint16_t));
+-  assert(row);
+-  static double col[4][17][13], colM[4][17][13];
+-  for (uint32_t c = 0; c < 4u; ++c) {
+-    for (uint32_t i = 0; i < 17u; ++i) {
+-      for (uint32_t j = 0; j < 13u; ++j) col[c][i][j] = table[c][j][i];
+-      spline_fit(col[c][i], 13u, colM[c][i]);
+-    }
+-  }
+-  for (uint32_t y = 0; y < h; ++y) {
+-    double node[2][17], nodeM[2][17];
+-    for (uint32_t k = 0; k < 2u; ++k) {
+-      const uint32_t c = kChannel[y & 1u][k];
+-      for (uint32_t i = 0; i < 17u; ++i) node[k][i] = spline_at(col[c][i], colM[c][i], 13u, (y + 0.5) * 12.0 / h);
+-      spline_fit(node[k], 17u, nodeM[k]);
+-    }
+-    for (uint32_t x = 0; x < w; ++x) {
+-      const double u = (x + 0.5 - (w - field) / 2.0) * 16.0 / field;
+-      const double g = spline_at(node[x & 1u], nodeM[x & 1u], 17u, u);
+-      row[x] = (uint16_t)(64 + lrint(level / g));
+-      gain[(size_t)(h - 1u - y) * w + (w - 1u - x)] = (float)g;
+-    }
+-    pack_raw10_row(raw + (size_t)y * stride, row, w);
+-  }
+-  free(row);
+-}
+-
+-static void test_lens_shading(void)
+-{
+-  // Bright light, where the stock tuning corrects in full; the sensor's highest gain; and a scene too dark even for that.
+-  static const struct {
+-    const char *name;
+-    const float (*table)[13][17];
+-    uint32_t sensor, w, h, stride;
+-    double field;
+-    float gain;
+-    uint32_t exposure;
+-    ErhaiIspAwbState awb;
+-    double keep;
+-  } kCases[] = {
+-      {"rear", kErhaiShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 1.0f, 500u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 1.0},
+-      {"rear dim", kErhaiShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 16.0f, 3195u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 0.416},
+-      {"rear dark", kErhaiShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 16.0f, 3195u,
+-       {1.0f, 1.0f, 2.0f, 16.0f, 1}, 0.0},
+-      {"front", kErhaiShadingFront, kSm8750CameraFront, 1632u, 1224u, 2048u, 1632.0, 1.0f, 1000u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 1.0},
+-      {"front warm", kErhaiShadingFrontWarm, kSm8750CameraFront, 1632u, 1224u, 2048u, 1632.0, 1.0f, 1000u,
+-       {1.24f, 2.40f, 1.0f, 1.0f, 1}, 1.0},
+-  };
+-  const uint32_t dw = 1280u, dh = 720u, block = 8u;
+-  uint8_t *raw = (uint8_t *)malloc((size_t)2640u * 1560u);
+-  uint16_t *lin = (uint16_t *)malloc((size_t)2104u * 1560u * sizeof(uint16_t));
+-  float *gain = (float *)malloc((size_t)2104u * 1560u * sizeof(float));
+-  uint8_t *yuv = (uint8_t *)malloc((size_t)dw * dh * 3u / 2u);
+-  assert(raw && lin && gain && yuv);
+-
+-  for (unsigned n = 0; n < sizeof(kCases) / sizeof(kCases[0]); ++n) {
+-    const uint32_t w = kCases[n].w, h = kCases[n].h;
+-    const double level = 800.0;
+-    fill_shaded(kCases[n].table, w, h, kCases[n].stride, kCases[n].field, level, raw, gain);
+-    ErhaiIspAwbState awb = kCases[n].awb;
+-    assert(erhaiIspRenderSensor(kCases[n].sensor, raw, (size_t)kCases[n].stride * h, w, h, kCases[n].stride,
+-                                kSm8750CameraBGGR, 64u, lin, (size_t)w * h, &awb, kCases[n].gain, kCases[n].exposure,
+-                                NULL, 1, yuv, dw, yuv + (size_t)dw * dh, dw, dw, dh) == 0);
+-    double worst = 0.0;
+-    for (uint32_t y = 0; y < h; y += block) {
+-      for (uint32_t x = 0; x < w; x += block) {
+-        double got[4] = {0}, want[4] = {0};
+-        for (uint32_t j = y; j < y + block; ++j) {
+-          for (uint32_t i = x; i < x + block; ++i) {
+-            const uint32_t c = ((j & 1u) << 1) | (i & 1u);
+-            const double g = gain[(size_t)j * w + i];
+-            got[c] += lin[(size_t)j * w + i];
+-            want[c] += level * (1.0 + kCases[n].keep * (g - 1.0)) / g;
+-          }
+-        }
+-        for (unsigned c = 0; c < 4u; ++c) worst = fmax(worst, fabs(got[c] / want[c] - 1.0));
+-      }
+-    }
+-    printf("lens shading, %s: at most %.2f %% off\n", kCases[n].name, worst * 100.0);
+-    assert(worst < 0.01);
+-  }
+-
+-  // A clipped site stays at the clipping level, so that a blown highlight in a corner stays white.
+-  memset(raw, 0xff, (size_t)2640u * 1560u);
+-  ErhaiIspAwbState awb = {0};
+-  assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, (size_t)2640u * 1560u, 2104u, 1560u, 2640u, kSm8750CameraBGGR, 64u,
+-                              lin, (size_t)2104u * 1560u, &awb, 1.0f, 500u, NULL, 1,
+-                              yuv, dw, yuv + (size_t)dw * dh, dw, dw, dh) == 0);
+-  for (size_t i = 0; i < (size_t)2104u * 1560u; ++i) assert(lin[i] == 1023u - 64u);
+-
+-  free(raw);
+-  free(lin);
+-  free(gain);
+-  free(yuv);
+-}
+-
+ int main(void)
+ {
+   test_ccm_and_tone_lut_invariants();
+@@ -757,7 +648,6 @@ int main(void)
+   test_edge_cases_strides_and_sanitization();
+   test_camera_app_matches_extension_bgra();
+   test_sensor_table_and_rear_formats();
+-  test_lens_shading();
+   puts("erhai-camera-isp-host: PASS");
+   return 0;
+ }
 diff --git a/userland/camera/App.m b/userland/camera/App.m
-index e853c70..8f6a125 100644
+index e853c70a..8f6a1254 100644
 --- a/userland/camera/App.m
 +++ b/userland/camera/App.m
 @@ -42,7 +42,11 @@
@@ -15971,18 +16433,22 @@ index e853c70..8f6a125 100644
              BOOL previewShown=NO;
              while (ready && generation==atomic_load(&self->_generation)) {
 diff --git a/userland/camera/CameraClient.h b/userland/camera/CameraClient.h
-index 3fd5958..6a41688 100644
+index e4078542..6a416881 100644
 --- a/userland/camera/CameraClient.h
 +++ b/userland/camera/CameraClient.h
-@@ -1,11 +1,28 @@
+@@ -1,15 +1,28 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  #import <AppKit/AppKit.h>
  #import <IOKit/IOKitLib.h>
+-#include "ErhaiCameraFocus.h"
 +#include "ErhaiCameraChromatix.h"
 +#include "ErhaiCameraEepromCal.h"
- #include "Sm8750CameraABI.h"
++#include "Sm8750CameraABI.h"
  @interface CameraClient : NSObject
  @property(nonatomic, readonly) kern_return_t lastError;
+-@property(nonatomic) BOOL fixedLens;   // no autofocus
+-@property(nonatomic, readonly) const ErhaiFocus *focus;
+-@property(nonatomic, readonly) uint64_t focusNs;   // processor time autofocus has taken
 +@property(nonatomic, readonly) uint64_t lastFocusScore;
 +@property(nonatomic, readonly) uint32_t lastFocusLuma;
 +@property(nonatomic, readonly) BOOL calibrationActive;
@@ -16001,19 +16467,21 @@ index 3fd5958..6a41688 100644
 +                      endEnable:(uint32_t *)outEndEnable
 +                       zeroLeak:(BOOL *)outZeroLeak;
  - (NSBitmapImageRep *)frame;
+-- (BOOL)lens:(uint32_t)position state:(Sm8750CameraLiveLensState *)state;   // kSm8750CameraLensKeep: only read the state
  - (void)close;
  @end
 diff --git a/userland/camera/CameraClient.m b/userland/camera/CameraClient.m
-index e246542..446282d 100644
+index 2f055b0c..446282de 100644
 --- a/userland/camera/CameraClient.m
 +++ b/userland/camera/CameraClient.m
-@@ -1,10 +1,13 @@
+@@ -1,11 +1,13 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  #import "CameraClient.h"
  #import <CoreGraphics/CoreGraphics.h>
 +#import <mach/mach_time.h>
  #include "CameraFrame.h"
  #include <stdlib.h>
+-#include <time.h>
  _Static_assert(sizeof(Sm8750CameraLiveFrame)==72, "Camera response ABI");
  _Static_assert(sizeof(Sm8750CameraLiveStartArgs)==8 && sizeof(Sm8750CameraLiveReleaseArgs)==16, "Camera request ABI");
 +_Static_assert(sizeof(Sm8750CameraFocusSetArgs)==12 && sizeof(Sm8750CameraFocusInfo)==40, "Camera focus ABI");
@@ -16021,10 +16489,11 @@ index e246542..446282d 100644
  
  static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
      static CGColorSpaceRef space;
-@@ -24,8 +27,33 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -25,10 +27,33 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
      uint8_t *_bgraBuf;
      size_t _bgraCap;
      ErhaiIspAwbState _awb;
+-    ErhaiFocus _focus;
 +    uint64_t _lastFocusScore;
 +    uint32_t _lastFocusLuma;
 +    ErhaiCameraCalibration _cal;
@@ -16035,6 +16504,7 @@ index e246542..446282d 100644
 +    uint32_t _lastIspTimeUs;
  }
  @synthesize lastError = _lastError;
+-- (const ErhaiFocus *)focus { return &_focus; }
 +@synthesize lastFocusScore = _lastFocusScore;
 +@synthesize lastFocusLuma = _lastFocusLuma;
 +@synthesize calibrationActive = _calActive;
@@ -16055,7 +16525,7 @@ index e246542..446282d 100644
  - (BOOL)open {
      io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Camera"));
      if (!service) { _lastError = kIOReturnNotFound; return NO; }
-@@ -33,8 +61,49 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -36,10 +61,49 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
      IOObjectRelease(service);
      return !_lastError;
  }
@@ -16099,13 +16569,15 @@ index e246542..446282d 100644
 +}
  - (BOOL)start:(unsigned)sensor {
      _awb = (ErhaiIspAwbState){0};
+-    _focus = (ErhaiFocus){0};
+-    _focusNs = 0;
 +    erhaiChromatixReset(&_chromatix);
 +    memset(&_lastTelemetry, 0, sizeof(_lastTelemetry));
 +    _lastIspTimeUs = 0u;
      Sm8750CameraLiveStartArgs args = {kSm8750CameraLiveVersion, sensor};
      _lastError = IOConnectCallStructMethod(_connection, kSm8750CameraLiveStart, &args, sizeof args, NULL, NULL);
      if (_lastError) return NO;
-@@ -43,6 +112,56 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -48,6 +112,56 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
                                      kIOMapAnywhere | kIOMapReadOnly);
      return !_lastError;
  }
@@ -16162,7 +16634,19 @@ index e246542..446282d 100644
  - (NSBitmapImageRep *)frame {
      Sm8750CameraLiveFrame f = {0}; size_t size = sizeof f;
      _lastError = IOConnectCallStructMethod(_connection, kSm8750CameraLiveWait, NULL, 0, &f, &size);
-@@ -63,20 +182,35 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -58,11 +172,6 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+     if (size == sizeof f && offset <= _length &&
+         erhaiCameraFrameValid(&f, (size_t)(_length - offset)) &&
+         erhaiCameraDefaultSize(&f, &w, &h) == 0) {
+-        if (!_fixedLens) {
+-            const uint64_t before = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+-            erhaiFocusLive(&_focus, _connection, (const uint8_t *)(uintptr_t)(_ring + offset), &f);
+-            _focusNs += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - before;
+-        }
+         const size_t needLin = (size_t)f.width * f.height;
+         const size_t needBgra = (size_t)w * h * 4u;
+         if (needLin > _linCap) {
+@@ -73,20 +182,35 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
              uint8_t *next = (uint8_t *)realloc(_bgraBuf, needBgra);
              if (next) { _bgraBuf = next; _bgraCap = needBgra; }
          }
@@ -16212,7 +16696,19 @@ index e246542..446282d 100644
          }
          if (!image) _lastError = kIOReturnNoMemory;
      } else _lastError = kIOReturnBadArgument;
-@@ -96,6 +230,11 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -95,11 +219,6 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+     if (rc) { _lastError = rc; return nil; }
+     return image;
+ }
+-- (BOOL)lens:(uint32_t)position state:(Sm8750CameraLiveLensState *)state {
+-    Sm8750CameraLiveLensArgs args = {kSm8750CameraLiveVersion, position}; size_t size = sizeof *state;
+-    _lastError = IOConnectCallStructMethod(_connection, kSm8750CameraLiveLens, &args, sizeof args, state, &size);
+-    return !_lastError;
+-}
+ - (void)close {
+     if (_started) {
+         Sm8750CameraLiveStatus status = {0}; size_t size = sizeof status;
+@@ -111,6 +230,11 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
      free(_linBuf); _linBuf = NULL; _linCap = 0;
      free(_bgraBuf); _bgraBuf = NULL; _bgraCap = 0;
      _awb = (ErhaiIspAwbState){0};
@@ -16225,7 +16721,7 @@ index e246542..446282d 100644
  - (void)dealloc { [self close]; }
  @end
 diff --git a/userland/camera/CameraFrame.h b/userland/camera/CameraFrame.h
-index 4fe5cea..b0e353e 100644
+index 8e406e41..b0e353e3 100644
 --- a/userland/camera/CameraFrame.h
 +++ b/userland/camera/CameraFrame.h
 @@ -34,7 +34,39 @@ static inline int erhaiCameraDefaultSize(const Sm8750CameraLiveFrame *f, uint32_
@@ -16278,12 +16774,12 @@ index 4fe5cea..b0e353e 100644
 -  if (bgraStride < (uint64_t)dstW * 4u) return -1;
 -  const float sensorGain = erhaiIspSensorGain(f->gain, f->gainUnit);
 -  return erhaiIspRenderSensor(f->sensor, raw, f->bytes, f->width, f->height, f->stride, f->bayer, f->black,
--                              lin, linCap, awb, sensorGain, NULL,
+-                              lin, linCap, awb, sensorGain, f->exposure, NULL,
 -                              0 /* BGRA */, bgra, bgraStride, NULL, 0, dstW, dstH);
 +  return erhaiCameraRenderBgraCal(f, raw, rawAvail, NULL, lin, linCap, awb, bgra, bgraStride, dstW, dstH);
  }
 diff --git a/userland/camera/build.py b/userland/camera/build.py
-index f192228..8fafbe0 100644
+index f192228e..8fafbe09 100644
 --- a/userland/camera/build.py
 +++ b/userland/camera/build.py
 @@ -19,7 +19,7 @@ def build(output):
@@ -16296,10 +16792,10 @@ index f192228..8fafbe0 100644
          subprocess.run([cc, *flags, '-c', str(source / (name + '.m')), '-o', str(output / (name + '.o'))], check=True)
      app = output / 'install/Applications/ErhaiCamera.app/Contents'
 diff --git a/userland/camera/main.m b/userland/camera/main.m
-index 9e5eb29..d3892b6 100644
+index 5af76b79..d3892b63 100644
 --- a/userland/camera/main.m
 +++ b/userland/camera/main.m
-@@ -1,45 +1,186 @@
+@@ -1,64 +1,186 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  #import "CameraClient.h"
 +#include "ErhaiCameraAf.h"
@@ -16307,6 +16803,7 @@ index 9e5eb29..d3892b6 100644
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
+-#include <time.h>
 +
 +static void printUsage(void) {
 +    fprintf(stderr,
@@ -16331,7 +16828,7 @@ index 9e5eb29..d3892b6 100644
 +}
 +
  int main(int argc, const char **argv) { @autoreleasepool {
--    unsigned sensor = 0, frames = 1; BOOL probe = NO; NSString *path = nil;
+-    unsigned sensor = 0, frames = 1, lens = kSm8750CameraLensKeep; BOOL probe = NO; NSString *path = nil;
 -    for (int i=1; i<argc; ++i) {
 +    unsigned sensor = 0, frames = 1;
 +    BOOL probe = NO, autoAf = NO, hasFocus = NO, dumpEeprom = NO;
@@ -16356,7 +16853,11 @@ index 9e5eb29..d3892b6 100644
 -            if (errno || !end || *end || !n || n>UINT32_MAX) return 2;
 +            if (errno || !end || *end || !n || n > UINT32_MAX) return 2;
              frames = (unsigned)n;
--        } else { fprintf(stderr, "Usage: erhai-camera --probe | --rear PNG | --front PNG [--frames N]\n"); return 2; }
+-        } else if (!strcmp(argv[i], "--lens") && i+1<argc) {
+-            char *end = NULL; errno = 0; unsigned long n = strtoul(argv[++i], &end, 10);
+-            if (errno || !end || *end || n>1023) return 2;
+-            lens = (unsigned)n;
+-        } else { fprintf(stderr, "Usage: erhai-camera --probe | --rear PNG | --front PNG [--frames N] [--lens 0-1023]\n"); return 2; }
 +        } else if (!strcmp(argv[i], "--focus") && i + 1 < argc) {
 +            char *end = NULL; errno = 0; unsigned long v = strtoul(argv[++i], &end, 10);
 +            if (errno || !end || *end || v > kSm8750CameraFocusDacMax) { printUsage(); return 2; }
@@ -16422,7 +16923,13 @@ index 9e5eb29..d3892b6 100644
      // not claim to be a read-only survey or a chip-ID-only diagnostic.
      for (unsigned s = probe ? 1 : sensor; s <= (probe ? 2 : sensor); ++s) {
          [client close];
+-        const uint64_t opened = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 -        if (![client open] || ![client start:s]) { fprintf(stderr,"Camera start: 0x%x\n",client.lastError); return 1; }
+-        NSBitmapImageRep *image = nil; Sm8750CameraLiveLensState at = {0};
+-        client.fixedLens = lens != kSm8750CameraLensKeep;
+-        uint32_t searches = 0; BOOL searching = NO; double from = 0;
+-        if (lens != kSm8750CameraLensKeep && ![client lens:lens state:&at]) { fprintf(stderr,"Camera lens: 0x%x\n",client.lastError); return 1; }
+-        for (unsigned n=0; n<(probe ? 1 : frames); ++n) {
 +        client.chromatixEnabled = (!probe && useChromatix);
 +        if (![client open]) { fprintf(stderr, "Camera open: 0x%x\n", client.lastError); return 1; }
 +        if (!probe && useCal) {
@@ -16453,14 +16960,19 @@ index 9e5eb29..d3892b6 100644
 +            }
 +            if (!runCdaf) fprintf(stderr, "Warning: rear AF unavailable (boot with elden-cam-af=1)\n");
 +        }
-         NSBitmapImageRep *image = nil;
--        for (unsigned n=0; n<(probe ? 1 : frames); ++n) {
++        NSBitmapImageRep *image = nil;
 +        const unsigned totalFrames = probe ? 1u : (runCdaf && frames < 40u ? 40u : frames);
 +        for (unsigned n = 0; n < totalFrames; ++n) {
              NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
              do { image = [client frame]; }
              while (!image && client.lastError == kIOReturnTimeout && [deadline timeIntervalSinceNow] > 0);
 -            if (!image) { fprintf(stderr,"Camera frame: 0x%x\n",client.lastError); return 1; }
+-            const ErhaiFocus *f = client.focus; const double ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-opened)/1e6;
+-            if (!n) printf("first frame at %.0f ms\n", ms);
+-            const BOOL now = f->state != kErhaiFocusOff && f->state != kErhaiFocusHeld;
+-            if (now && !searching) from = ms;
+-            if (f->scans != searches) printf("focus %u: %.0f-%.0f ms position=%u sharpness=%.4f\n", f->scans, from, ms, f->want, f->sharpness);
+-            searching = now; searches = f->scans;
 +            if (!image) { fprintf(stderr, "Camera frame: 0x%x\n", client.lastError); [client close]; return 1; }
 +            if (runCdaf) {
 +                uint16_t nextDac = 0;
@@ -16469,6 +16981,10 @@ index 9e5eb29..d3892b6 100644
 +                }
 +            }
          }
+-        if (s == kSm8750CameraRear && [client lens:kSm8750CameraLensKeep state:&at])
+-            printf("lens state=%u position=%u moves=%u stored=%02x%02x,%02x%02x,%02x%02x\n", at.state, at.position, at.moves,
+-                   at.stored[0], at.stored[1], at.stored[2], at.stored[3], at.stored[4], at.stored[5]);
+-        if (searches) printf("focus searches=%u sharpness=%.4f cpu=%.0f us/frame\n", searches, client.focus->sharpness, client.focusNs/1e3/frames);
 -        if (probe) printf("sensor=%u frame=%ldx%ld\n",s,(long)image.pixelsWide,(long)image.pixelsHigh);
 +        if (probe) printf("sensor=%u frame=%ldx%ld\n", s, (long)image.pixelsWide, (long)image.pixelsHigh);
          else {

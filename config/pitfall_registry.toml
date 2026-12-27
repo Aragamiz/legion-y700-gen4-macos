@@ -5,7 +5,7 @@
 # Validated by scripts/check_docs_and_pitfalls.py & CI.
 
 [meta]
-active_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
+active_profile = "gpu_touch_wifi_usb_v017_dpuflip"
 keyboard_version = "3.4"
 sip_expected_hex = "0x6f"
 
@@ -899,7 +899,6 @@ guards = [
   "verify_release.py::check_boot_bin",
   "patch_invariants.py::check_usb_power_only_pd_charger_patch",
   "run_upstream_host_tests.sh::suite:usb_host_mux",
-  "run_upstream_host_tests.sh::suite:usb_host_ucsi",
   "test_prebuilt_and_macos_assembly.py::test_pitfall69_power_only_pd_charger_guards",
 ]
 

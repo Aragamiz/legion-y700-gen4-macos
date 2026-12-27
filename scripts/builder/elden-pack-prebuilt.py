@@ -38,7 +38,7 @@ import tomllib
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
-DEFAULT_PROFILE = "gpu_touch_wifi_usb_s4b6b_dpuflip"
+DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"
 
 MANIFEST_FORMAT = 1
 MANIFEST_NAME = "prebuilt-manifest.json"
@@ -425,6 +425,8 @@ def pack_prebuilt(
     # 1. Boot archive (prefer elden FD/DTB/shim from elden-release, falling back to $OUT canonical paths).
     fd_src = out / "elden-release/elden-esp-v0.14.0.fd"
     if not fd_src.is_file():
+        fd_src = out / "erhai-esp.fd/erhai-esp.fd"
+    if not fd_src.is_file():
         fd_src = out / "erhai-esp.fd"
     hw_dtb_src = out / "elden-release/erhai-hw.dtb"
     if not hw_dtb_src.is_file():
@@ -440,7 +442,6 @@ def pack_prebuilt(
     required_boot = [
         ("erhai-esp.fd", fd_src, 0o644),
         ("UniXNU.efi", unixnu_src, 0o644),
-        ("boot-inputs/erhai-abl.dtb", abl_dtb_src, 0o644),
         ("boot-inputs/erhai-hw.dtb", hw_dtb_src, 0o644),
         ("boot-inputs/esp-shim.bin", shim_src, 0o644),
     ]
@@ -449,6 +450,8 @@ def pack_prebuilt(
         if not src.is_file():
             raise FileNotFoundError(f"Missing required boot artifact for prebuilt: {src}")
         boot_items.append((arc, src, mode))
+    if abl_dtb_src.is_file():
+        boot_items.append(("boot-inputs/erhai-abl.dtb", abl_dtb_src, 0o644))
     for opt_name in ("Ext4Dxe.efi", "stage0.bin"):
         opt_p = out / opt_name
         if opt_p.is_file():

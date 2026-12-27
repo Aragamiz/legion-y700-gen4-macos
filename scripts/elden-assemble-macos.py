@@ -61,7 +61,7 @@ import uuid
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
-DEFAULT_PROFILE = "gpu_touch_wifi_usb_s4b6b_dpuflip"
+DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"
 
 PAGE = 4096
 MIB = 1 << 20
@@ -1113,7 +1113,7 @@ def compute_boot_args(cfg: dict, profile_name: str, verbose_boot: bool = False) 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--prebuilt", type=Path, required=True, help="Directory with elden-prebuilt-*.tar.zst + PREBUILT-SHA256SUMS")
-    ap.add_argument("--upstream", type=Path, required=True, help="Patched onepluspad-2pro-macos v0.15.0 checkout")
+    ap.add_argument("--upstream", type=Path, required=True, help="Patched onepluspad-2pro-macos v0.17.0 checkout")
     ap.add_argument("--fw-dir", type=Path, required=True, help="Directory containing user's 10 local TB322FC stock firmware files")
     ap.add_argument("--work", type=Path, required=True, help="Working directory outside the git repo")
     ap.add_argument("--out-release", type=Path, help="Output directory for BOOT.BIN + boot-elden-esp-raw.img (default: <work>/release)")
@@ -1269,6 +1269,16 @@ def main() -> int:
 
     # 6. Link kernelcollection-elden.bin (pure Python) & pack BOOT.BIN + boot-elden-esp-raw.img
     print(f"==> [6/7] Linking kernelcollection-elden.bin & packing BOOT.BIN (profile={args.profile})...")
+    # Align link order with boards/elden/modules.toml when present (v0.17.0+ Sm8750Gpu -> Sm8750Thermal -> NativeUfs).
+    modules_toml = REPO_ROOT / "boards/elden/modules.toml"
+    if modules_toml.is_file():
+        mod_order = {m: i for i, m in enumerate(tomllib.loads(modules_toml.read_text()).get("modules", []))}
+        mods = sorted(mods, key=lambda m: mod_order.get(m, len(mod_order)))
+    elif "Sm8750Thermal" in mods and "NativeUfs" in mods:
+        ti, ui = mods.index("Sm8750Thermal"), mods.index("NativeUfs")
+        if ti > ui:
+            mods.pop(ti)
+            mods.insert(ui, "Sm8750Thermal")
     link_env = dict(
         os.environ,
         ERHAI_BOARD="elden",
@@ -1288,27 +1298,32 @@ def main() -> int:
 
     raw_esp_boot = release_dir / "boot-elden-esp-raw.img"
     boot_bin = release_dir / "BOOT.BIN"
+    abl_dtb = hydrated_out / "boot-inputs/erhai-abl.dtb"
+    kc_cmd = [
+        sys.executable,
+        str(upstream / "tools/boot-build-kc.py"),
+        "--kc", str(kc_bin),
+        "--fd", str(hydrated_out / "erhai-esp.fd"),
+    ]
+    if abl_dtb.is_file():
+        kc_cmd.extend(["--dtb", str(abl_dtb)])
+    kc_cmd.extend([
+        "--abl-splash-region",
+        "--board-config", str(REPO_ROOT / "boards/elden/board.toml"),
+        "--shim", str(hydrated_out / "boot-inputs/esp-shim.bin"),
+        "--board-dtb", str(hydrated_out / "boot-inputs/erhai-hw.dtb"),
+        "--root-image", str(disk_img),
+        "--trust-inventory", str(vol_work / "inventory.json"),
+        "--root-volume-uuid", root_uuid,
+        "--data-seed", str(scratch_disk),
+        "--trust-cache", str(graphics_tc),
+        "--project-image", str(scratch_proj),
+        "--boot-args", boot_args,
+        "--output", str(raw_esp_boot),
+        "--esp-bundle", str(boot_bin),
+    ])
     subprocess.run(
-        [
-            sys.executable,
-            str(upstream / "tools/boot-build-kc.py"),
-            "--kc", str(kc_bin),
-            "--fd", str(hydrated_out / "erhai-esp.fd"),
-            "--dtb", str(hydrated_out / "boot-inputs/erhai-abl.dtb"),
-            "--abl-splash-region",
-            "--board-config", str(REPO_ROOT / "boards/elden/board.toml"),
-            "--shim", str(hydrated_out / "boot-inputs/esp-shim.bin"),
-            "--board-dtb", str(hydrated_out / "boot-inputs/erhai-hw.dtb"),
-            "--root-image", str(disk_img),
-            "--trust-inventory", str(vol_work / "inventory.json"),
-            "--root-volume-uuid", root_uuid,
-            "--data-seed", str(scratch_disk),
-            "--trust-cache", str(graphics_tc),
-            "--project-image", str(scratch_proj),
-            "--boot-args", boot_args,
-            "--output", str(raw_esp_boot),
-            "--esp-bundle", str(boot_bin),
-        ],
+        kc_cmd,
         cwd=str(upstream),
         env=link_env,
         check=True,

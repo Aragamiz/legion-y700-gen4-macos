@@ -58,13 +58,13 @@ for _p in (str(THIS_DIR), str(SCRIPTS_DIR)):
 
 import elden_tablet_install as ti  # noqa: E402
 
-DEFAULT_PROFILE = "gpu_touch_wifi_usb_s4b6b_dpuflip"
+DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"
 SCAN_REL = Path("EFI/DARWIN/scan")
 BACKUP_REL = Path("EFI/elden-installer/backup")
 DEFAULT_AOSP_TESTKEY = Path("/opt/erhai/keys/aosp_testkey_rsa4096.pem")
 DEFAULT_ABL_CMDLINE = Path("/run/erhai/abl-cmdline")
 DEFAULT_UPSTREAM_ADRENO_RAW = (
-    "https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.15.0/firmware/vendor/erhai/Adreno830"
+    "https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.17.0/firmware/vendor/erhai/Adreno830"
 )
 
 # Kernel-driver compiled-in SHA-256 whitelist files (driver refuses to load if unregistered).
