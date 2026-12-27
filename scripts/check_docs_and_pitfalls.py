@@ -578,12 +578,19 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
         errors.append(f"pitfall_registry.toml active_profile '{active_prof}' not found in config/elden_config.toml")
 
     board_toml = (repo_root / "boards/elden/board.toml").read_text(errors="replace")
+    board_cfg = tomllib.loads(board_toml)
     sip_hex = meta.get("sip_expected_hex", "0x6f")
     if f"lp-sip0 = {sip_hex}" not in board_toml:
         errors.append(f"boards/elden/board.toml missing expected lp-sip0 = {sip_hex}")
     for asmb_key in ("lp-sip1 = 1", "lp-sip2 = 1", "lp-sip3 = 1", "lp-smb1 = 1"):
         if asmb_key not in board_toml:
             errors.append(f"boards/elden/board.toml missing expected [adt.chosen.asmb.u32] {asmb_key} (Pitfall #41)")
+    adt_defaults = board_cfg.get("adt", {}).get("defaults", {}).get("u32", {})
+    if adt_defaults.get("no-effaceable-storage") != 1:
+        errors.append(
+            "boards/elden/board.toml missing [adt.defaults.u32] no-effaceable-storage = 1 "
+            "(Issue #13 / Pitfall #79: apfs.kext APFSVolumeSetUnlockRecord fails ENXIO and leaves orphaned bound secureaccesstoken.plist)"
+        )
     if "# DRAFT board contract" in board_toml or "TODO(stage1)" in board_toml or "TODO(stage2)" in board_toml:
         errors.append("boards/elden/board.toml still contains obsolete Stage 1/2 DRAFT/TODO markers")
 

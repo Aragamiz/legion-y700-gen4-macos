@@ -1034,3 +1034,17 @@ guards = [
   "test_first_install_tools.py::test_pitfall78_docs_and_xml_prevent_mid_flash_qdl_reset",
   "test_on_device_installer.py::test_pitfall78_on_device_engine_holds_session_during_install",
 ]
+
+[[pitfalls]]
+id = 79
+workspace_ids = [81]
+severity = "P1"
+subsystem = "adt_no_effaceable_storage_securetoken_password_change"
+summary = "boards/elden/board.toml [adt.defaults.u32] omitted upstream no-effaceable-storage = 1 (present in boards/erhai/board.toml). On a fresh seeded account without ;DisabledTags;SecureToken, the first password-change attempt causes opendirectoryd (PlistFile.bundle) to create a software AKS verifier and write a bound EFT1 access token to /System/Volumes/Preboot/<VolumeGroupUUID>/var/db/secureaccesstoken.plist, then call APFSVolumeSetUnlockRecord—which fails with ENXIO because apfs.kext takes the hardware effaceable-storage wrapping path without /defaults/no-effaceable-storage = 1. PlistFile does not roll back secureaccesstoken.plist on that error, so every subsequent password change hits 'Access token exists and is already bound' -> 'Failed to add/update SEP credential' -> ODErrorCredentialsOperationFailed while diskutil apfs listUsers still reports 'No cryptographic users' (Issue #13). Fix: set no-effaceable-storage = 1 in boards/elden/board.toml [adt.defaults.u32], guard it in check_docs_and_pitfalls.py and test_verify_release.py, and document zero-data-loss recovery in docs/TROUBLESHOOTING.md."
+enforcement = "automated_guard"
+guards = [
+  "boards/elden/board.toml::token:no-effaceable-storage = 1",
+  "check_docs_and_pitfalls.py::run_checks",
+  "docs/TROUBLESHOOTING.md::token:secureaccesstoken.plist",
+  "test_verify_release.py::test_pitfall79_board_toml_has_no_effaceable_storage",
+]

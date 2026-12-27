@@ -2926,6 +2926,16 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("Sm8750Thermal", pack_src)
         self.assertIn("DTB_ARGS", pack_src)
 
+    def test_pitfall79_board_toml_has_no_effaceable_storage(self) -> None:
+        """Pitfall #79 (Issue #13): boards/elden/board.toml MUST set [adt.defaults.u32] no-effaceable-storage = 1."""
+        import tomllib
+        board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+        self.assertEqual(
+            board_cfg.get("adt", {}).get("defaults", {}).get("u32", {}).get("no-effaceable-storage"),
+            1,
+            "boards/elden/board.toml [adt.defaults.u32] must set no-effaceable-storage = 1 for APFS SecureToken/password changes",
+        )
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"
