@@ -329,7 +329,7 @@ class TestRealUserDehardcodingAndReleaseNotes(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             rn = (out_dir / "RELEASE_NOTES.md").read_text(encoding="utf-8")
-            self.assertIn("b8cef017", rn)
+            self.assertIn("9ad51f6b", rn)
             self.assertIn("联想拯救者 Y700 四代", rn)
             self.assertIn("Plain-Language Summary", rn)
             # Zero code filenames, internal pitfall IDs, or low-level kernel/driver symbols
