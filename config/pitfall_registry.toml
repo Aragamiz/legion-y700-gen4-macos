@@ -1109,3 +1109,14 @@ guards = [
   "tools/EldenStatus/elden-refreshd.swift::token:kCFPreferencesAnyHost",
   "test_first_install_tools.py::test_optional_initial_rotation_and_multidisplay_lockscreen_guards",
 ]
+
+[[pitfalls]]
+id = 84
+workspace_ids = []
+severity = "P1"
+subsystem = "aw86937_haptics_wake_recovery"
+summary = "On wake, a busy I2C bus or a low reset pin can leave one or both AW86937 motors unavailable. Returning early on an empty ready mask prevents later pulses from recovering either motor. While awake, retry missing motors on demand at intervals of at least 500 ms, preserve the ready motor, suppress probes during sleep, and publish IOReg properties outside IOLockLock(fHapticsLock). Verified on mock bus (with unlocked setProperty assertion) and live TB322FC across 3 physical s2idle state=3 cycles (9ad51f6b, 20/20 pulses, 0 errors)."
+enforcement = "automated_guard"
+guards = [
+  "test_haptic_recovery.py::test_wake",
+]
