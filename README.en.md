@@ -36,12 +36,12 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 ## Why Run It?
 
-- **True Native Performance**: macOS XNU runs directly on all 8 Snapdragon 8 Elite cores with Adreno 830 Metal GPU acceleration — snappy for coding, browsing, and 4K media.
-- **Keep Your Bootloader Locked**: Works with the factory green lock intact — no unlock request required, and you can restore stock Android losslessly anytime.
-- **Handheld on the Go, Dual-Display at Your Desk**: Enjoy an 8.8-inch 3K 165Hz Retina touchscreen with native 5-step refresh switching, or plug a single USB-C cable into the long-edge port for instant 2K 60Hz dual-display desktop mode.
+- **True Native Performance**: macOS XNU runs directly on all 8 Snapdragon 8 Elite cores with Adreno 830 Metal 4 GPU acceleration — snappy for coding, browsing, and 4K media.
+- **Works Across ZUXOS Versions & Storage SKUs, Keeping Green Lock**: Automatically recognizes genuine Lenovo firmware across ZUXOS updates, supports **12+256 / 16+512**, **Slot A / B**, and both **Locked BL (Green Boot)** and **Unlocked BL** setups — and restores stock Android losslessly anytime.
+- **Handheld on the Go, Dual-Display at Your Desk**: Enjoy an 8.8-inch 3K 165Hz Retina touchscreen with native 5-step refresh switching, tear-free hardware scaling across all display scales, and ghost-free hardware cursors — or plug a single USB-C cable into the long-edge port for instant 2K 60Hz dual-display desktop mode.
 - **Great Without Any Peripherals**: Direct multi-touch, a compact 6-row liquid-glass on-screen keyboard, Bluetooth-free AP501U stylus support, touch PIN lockscreen, autofocus dual cameras, stereo speakers, dual mics, linear haptics, and a rear flashlight.
-- **16-Second Cold Boot & All-Night Deep Sleep**: Press power to sleep and wake instantly (~3% overnight battery drain), charge on either USB-C port with the 68W charger, and toggle 80% / bypass charging from the menu bar.
-- **No More Repeated Cable Flashing**: Once installed, update macOS kernel builds right on the tablet with automatic rollback protection.
+- **16-Second Cold Boot & All-Night Deep Sleep**: Press power to sleep and wake instantly (~3% overnight battery drain, even while plugged into a regular PD wall charger), charge on either USB-C port with the 68W charger, and toggle 80% / bypass charging from the menu bar.
+- **Easy Setup & Cable-Free Updates**: Assemble locally on a Mac with zero Linux/Docker/KVM using our open-source prebuilt bundles, enjoy multi-OS coexistence, and update right on the tablet with automatic rollback protection.
 
 ---
 
@@ -49,9 +49,9 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 | Experience | Status | What You Get |
 | --- | :---: | --- |
-| **3K 165Hz Display & Night Shift** | ✅ Ready | Native `3040×1904` 16:10 Retina display, **native System Settings 60 / 90 / 120 / 144 / 165Hz switching** (persists across sleep), smart power-saving VRR, hardware Night Shift, auto-brightness & 4-way auto-rotation |
+| **3K 165Hz Display & Night Shift** | ✅ Ready | Native `3040×1904` 16:10 Retina display, **native System Settings 60 / 90 / 120 / 144 / 165Hz switching** (tear-free scaling across all HiDPI scales, ghost-free cursor, synced wake backlight), smart power-saving VRR, hardware Night Shift, auto-brightness & 4-way auto-rotation |
 | **Single-Cable 2K External Display** | ✅ Ready | Plug a USB-C monitor or dock into the long-edge port for instant 2K 60Hz dual-display desktop extension with external display audio support |
-| **Metal GPU & 4K Hardware Video** | ✅ Ready | Adreno 830 TurnipMetal acceleration for smooth desktop & graphics apps, plus hardware 4K 10-bit HEVC decode and encode |
+| **Metal 4 GPU & 4K Hardware Video** | ✅ Ready | Adreno 830 native **Metal 4** acceleration for smooth desktop & graphics apps, plus hardware 4K 10-bit HEVC decode and encode |
 | **Touch, On-Screen Keyboard & Stylus** | ✅ Ready | Fast direct multi-touch with palm rejection and instant wake, paired with **EldenKeyboard `v3.4`** liquid-glass keyboard and **AP501U** pressure/tilt stylus |
 | **Speakers, Mics & Dual Cameras** | ✅ Ready | Dual stereo speakers + dual microphones; front (8MP) & rear (12.5MP, autofocus + color calibration) cameras work directly in FaceTime and browsers |
 | **Wi-Fi 6, Bluetooth 6 & Fast Storage** | ✅ Ready | Fast 5 GHz WPA3 Wi-Fi 6, Bluetooth 6 audio/peripherals, and full-speed UFS 4.1 storage |
@@ -69,7 +69,7 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 - **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for refresh rate, 80% / bypass charging, 4-level flashlight, rotation lock, live dual-port wattage & temperature.
 - **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens with zero Accessibility popups.
 - **EldenOta** ([tools/EldenOta](tools/EldenOta)): Safe on-device `BOOT.BIN` updater & one-command rollback — no 9008 cable needed for daily updates.
-- **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)): Power-key instant lock curtain, `s2idle` handshake, and display-only sleep daemon when docked or when system sleep is disabled.
+- **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)): Keeps physical power-button screen-off and instant lock working even while docked or with system sleep disabled.
 - **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)) & **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)): Touch-friendly PIN lockscreen and dual linear-motor haptics utility.
 
 ---
@@ -77,11 +77,11 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 ## What You'll Need
 
 - A **Lenovo Legion Y700 Gen 4 (`TB322FC`)** and a data-capable USB-C cable;
-- A computer (macOS, Windows, or Linux to stage & flash; Linux or Docker if compiling the kernel locally from source);
-- **Storage & ZUXOS versions**: Full-stack hardware testing was done on **16+512 · ZUXOS `1.5.10.096`**.
-  - **12+256 & 16+512 automatic GPT carving**: The 15 protected system partitions are identical on both SKUs — run `scripts/elden_gpt_carve.py` on your backed-up `gpt_main0.bin` to safely carve 512 GB (447.74 GiB) or 256 GB (209.40 GiB) macOS partitions (see [First-Time Install](docs/FIRST_INSTALL.md)).
-  - **Newer ZUXOS builds** (e.g. Android 16 `.259` / `.358`, which use a Lenovo OEM AVB key): TB322FC has no rollback-index downgrade fuse block — 9008 full-flash official AOSP-`testkey` ZUXOS `1.1.11.073` (or `1.5.10.096`), then choose either locked-BL green boot (`--match-reference-rollback`) or BL unlock (see [First-Time Install](docs/FIRST_INSTALL.md) and [Troubleshooting](docs/TROUBLESHOOTING.md#avb-rollback-index)).
-- Back up your factory `boot_a`, `vbmeta_a`, and LUN0 partition table before starting, and keep battery ≥ 50% when flashing (built-in safety gates block accidental writes to protected partitions).
+- A computer (**Mac users can assemble directly using our prebuilt bundle with zero Linux / Docker / KVM**; Windows and Linux users are also supported via the on-device installer or source container);
+- **Storage, A/B Slots & ZUXOS Versions (De-Hardcoded)**:
+  - **12+256 / 16+512 & Slot A/B**: The 15 protected system partitions are identical on both SKUs — `scripts/elden_gpt_carve.py` automatically carves 512 GB (447.74 GiB) or 256 GB (209.40 GiB) layouts, and Slot B devices are supported via `--slot b --gpt4 <stock-gpt_main4.bin>`.
+  - **Automatic Multi-ZUXOS Recognition**: Genuine Lenovo firmware extracted from your own Y700 Gen 4 is recognized automatically via the Lenovo certificate chain across ZUXOS updates without waiting for manual hash additions. On newer OEM-signed builds (`.259` / `.358`), **zero-downgrade LUN4 re-signing** is recommended over full ROM downgrades (see [First-Time Install](docs/FIRST_INSTALL.md) and [Troubleshooting](docs/TROUBLESHOOTING.md#avb-rollback-index)), alongside full Unlocked-BL support.
+- Back up your factory `boot_a` (or `boot_b`), `vbmeta_a`, and LUN0 partition table before starting, and keep battery ≥ 50% when flashing (built-in safety gates block accidental writes to protected partitions).
 
 ---
 
@@ -126,7 +126,7 @@ Confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and w
    scripts/flash_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
    ```
    > Enter 9008 mode: power off completely (hold Power + Vol− ~10 s), then hold **only Vol+** while plugging into the long-edge USB-C port for 3–5 s.
-4. **Restore stock Android losslessly anytime** (pass `--expected-rollback-index 1738713600` for `.073` or `--allow-stock-oem` for `.259`/`.358` OEM backups):
+4. **Restore stock Android losslessly anytime** (`.096`/`.073`/`.063` are auto-accepted; add `--slot b --gpt4 <stock-gpt_main4.bin>` for Slot B or `--allow-stock-oem` for `.259`/`.358` OEM backups):
    ```bash
    scripts/restore_android_boot.sh --boot-img <stock-boot_a.img> [--restore-gpt <stock-gpt_main0.bin>]
    ```
@@ -154,8 +154,8 @@ The author does not currently own Gen 2 / Gen 3 / Gen 5 hardware. If you have on
 
 - **Can this brick my tablet? Can I go back to stock Android?**  
   Pre-flash gates check target sectors and signatures before anything is written and block writes to protected partitions. With your stock `boot_a` and GPT backup, one `restore_android_boot.sh` command returns the tablet cleanly to stock Android.
-- **Does 12+256 or newer ZUXOS work?**  
-  Yes — RAM is detected dynamically at boot, 256 GB just needs matching partition offsets, and newer ZUXOS builds can either 9008-downgrade to `1.5.10.096` or follow the [Troubleshooting Guide](docs/TROUBLESHOOTING.md) to adapt in place.
+- **Does 12+256, Slot B, or newer ZUXOS work?**  
+  Yes — RAM is detected dynamically at boot, 256 GB and custom layouts are carved automatically, Slot B works with your backed-up `gpt_main4.bin`, genuine Lenovo firmware across ZUXOS updates is recognized automatically, and `.259`/`.358` tablets can use zero-downgrade re-signing (see [First-Time Install](docs/FIRST_INSTALL.md) and [Troubleshooting](docs/TROUBLESHOOTING.md)).
 - **Why aren't pre-packaged macOS system images hosted here?**  
   To stay 100% clean on open-source licensing and copyright, this repo distributes zero Apple binaries or proprietary Lenovo/Qualcomm firmware — firmware is extracted from your own tablet and assembled locally.
 - **Hit an error in a script?**  
