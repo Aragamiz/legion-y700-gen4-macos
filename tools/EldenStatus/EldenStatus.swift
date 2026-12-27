@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v3.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
+// EldenStatus.app v2.2.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
 
 import AppKit
+import SwiftUI
 import Darwin
 import Foundation
 import IOKit
+import IOKit.hid
+import CoreServices
 import QuartzCore
 import SystemConfiguration
 import notify
@@ -168,6 +171,8 @@ struct EldenSnapshot {
     // Refresh Rate
     var refreshHz: Int = 165
     var refreshReason: String = ""
+    var powerProfile = ""
+    var powerNote = ""
 
     var activeDisplayPowerW: Double {
         let bestInW = max(systemInW, max(lenovoTotalInW, max(shortPowerW, longPowerW)))
@@ -229,6 +234,8 @@ struct EldenSnapshot {
     private static var cachedRefreshHz: Int = 0
     @MainActor
     private static var cachedRefreshReason: String = ""
+    @MainActor private static var cachedPowerProfile = ""
+    @MainActor private static var cachedPowerNote = ""
 
     @MainActor
     private static func readRefreshStateCached(into s: inout EldenSnapshot) {
@@ -241,23 +248,30 @@ struct EldenSnapshot {
             cachedRefreshStateMtime = mtime
             cachedRefreshHz = 0
             cachedRefreshReason = ""
+            cachedPowerProfile = ""
+            cachedPowerNote = ""
             if mtime >= 0,
                let stData = try? Data(contentsOf: URL(fileURLWithPath: path)),
                let obj = try? JSONSerialization.jsonObject(with: stData) as? [String: Any] {
+                cachedPowerProfile = obj["power_profile"] as? String ?? ""
+                cachedPowerNote = obj["power_note"] as? String ?? ""
                 if let r = obj["reason"] as? String { cachedRefreshReason = r }
                 if let ah = obj["active_hz"] as? Int, ah > 0 { cachedRefreshHz = ah }
             }
         }
+        s.powerProfile = cachedPowerProfile
+        s.powerNote = cachedPowerNote
         if !cachedRefreshReason.isEmpty { s.refreshReason = cachedRefreshReason }
         if cachedRefreshHz > 0 { s.refreshHz = cachedRefreshHz }
     }
 
     @MainActor
-    static func collectMenuBar() -> EldenSnapshot {
+    static func collectMenuBar(thermal: Bool = false) -> EldenSnapshot {
         var s = EldenSnapshot()
 
         if let sb = IOKitReader.properties(ofClass: "AppleSmartBattery") {
             s.percent = Int(IOKitReader.int64(sb, "CurrentCapacity") ?? 0)
+            s.batteryTempC = Double(IOKitReader.int64(sb, "Temperature") ?? 0) / 100.0
             s.isCharging = IOKitReader.bool(sb, "IsCharging") ?? false
             s.externalConnected = IOKitReader.bool(sb, "ExternalConnected") ?? false
             s.packVoltageV = Double(IOKitReader.int64(sb, "Voltage") ?? 0) / 1000.0
@@ -297,6 +311,10 @@ struct EldenSnapshot {
         if let hzNum = IOKitReader.property(ofClass: "Sm8750Dpu", key: "sm8750-dpu-mode-hz") as? NSNumber,
            hzNum.int64Value > 0 {
             s.refreshHz = Int(hzNum.int64Value)
+        }
+        if thermal, let th = IOKitReader.properties(ofClass:"Sm8750Thermal") {
+            s.cpuTempC = Double(IOKitReader.int64(th,"hottest-cpu-deci-c") ?? 0) / 10
+            s.skinTempC = Double(IOKitReader.int64(th,"skin-mC") ?? 0) / 1000
         }
         readRefreshStateCached(into: &s)
         return s
@@ -463,31 +481,14 @@ private enum Theme {
 }
 
 @MainActor
-private final class PanelStack: NSStackView {
-    override func draw(_ dirtyRect: NSRect) {
-        let color = Theme.isDark(self)
-            ? NSColor(srgbRed: 0.06, green: 0.08, blue: 0.11, alpha: 0.78)
-            : NSColor(srgbRed: 0.95, green: 0.97, blue: 1.0, alpha: 0.75)
-        color.setFill()
-        bounds.fill()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-}
-
-@MainActor
 private final class PanelSection: NSStackView {
-    var tint: NSColor? { didSet { needsDisplay = true } }
 
     init(rows: [NSView], spacing: CGFloat = 10) {
         super.init(frame: .zero)
         orientation = .vertical
         alignment = .leading
         self.spacing = spacing
-        edgeInsets = NSEdgeInsets(top: 13, left: 15, bottom: 13, right: 15)
+        edgeInsets = NSEdgeInsets(top: 11, left: 15, bottom: 11, right: 15)
         for item in rows {
             addArrangedSubview(item)
             item.widthAnchor.constraint(equalTo: widthAnchor, constant: -30).isActive = true
@@ -501,16 +502,12 @@ private final class PanelSection: NSStackView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let dark = Theme.isDark(self)
-        let path = NSBezierPath(roundedRect: bounds, xRadius: 18, yRadius: 18)
-        let surface = dark ? NSColor(white: 1, alpha: 0.075) : NSColor.white.withAlphaComponent(0.87)
-        surface.setFill()
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 13, yRadius: 13)
+        NSColor.controlBackgroundColor.withAlphaComponent(Theme.isDark(self) ? 0.42 : 0.62).setFill()
         path.fill()
-        if let tint {
-            let glow = NSGradient(starting: tint.withAlphaComponent(dark ? 0.26 : 0.18),
-                                  ending: tint.withAlphaComponent(0))
-            glow?.draw(in: path, relativeCenterPosition: NSPoint(x: -0.95, y: isFlipped ? -1 : 1))
-        }
+        NSColor.separatorColor.withAlphaComponent(0.16).setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
     }
 }
 
@@ -529,8 +526,8 @@ private final class BatteryLevel: NSView {
         guard width > 0 else { return }
         let fill = NSRect(x: 0, y: 0, width: width, height: bounds.height)
         let path = NSBezierPath(roundedRect: fill, xRadius: 4, yRadius: 4)
-        let end = tint.blended(withFraction: 0.35, of: .white) ?? tint
-        NSGradient(starting: tint, ending: end)?.draw(in: path, angle: 0)
+        tint.setFill()
+        path.fill()
     }
 }
 
@@ -578,6 +575,13 @@ private final class RefreshSelector: NSSegmentedControl {
     required init?(coder: NSCoder) { fatalError() }
 
     override func scrollWheel(with event: NSEvent) {
+        if let panel = enclosingScrollView, let document = panel.documentView,
+           document.frame.height > panel.contentSize.height,
+           abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) {
+            scroll = 0
+            panel.scrollWheel(with: event)
+            return
+        }
         let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
             ? event.scrollingDeltaX : event.scrollingDeltaY
         if event.phase == .began { scroll = 0 }
@@ -617,13 +621,13 @@ private final class ShortcutButton: NSButton {
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 62),
+            heightAnchor.constraint(equalToConstant: 57),
             icon.heightAnchor.constraint(equalToConstant: 21),
             content.centerXAnchor.constraint(equalTo: centerXAnchor),
             content.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
         wantsLayer = true
-        layer?.cornerRadius = 15
+        layer?.cornerRadius = 12
         layer?.cornerCurve = .continuous
         setAccessibilityLabel(title)
         updateStyle()
@@ -645,7 +649,7 @@ private final class ShortcutButton: NSButton {
     }
 
     private func updateStyle() {
-        let fill = NSColor.white.withAlphaComponent(Theme.isDark(self) ? 0.09 : 0.85)
+        let fill = NSColor.controlBackgroundColor.withAlphaComponent(0.56)
         layer?.backgroundColor = isToggled ? NSColor.controlAccentColor.cgColor : fill.cgColor
         icon.contentTintColor = isToggled ? .white : .labelColor
         caption.textColor = isToggled ? .white : .labelColor
@@ -656,11 +660,18 @@ private final class ShortcutButton: NSButton {
 
 @MainActor
 final class StatusPopoverController: NSViewController {
+    var dismiss: (() -> Void)?
+    var openPreferences: (() -> Void)?
+    private final class PanelStack: NSStackView {
+        override var isFlipped: Bool { true }
+    }
     private let stack = PanelStack()
+    private let scroll = NSScrollView()
+    private weak var anchorButton: NSStatusBarButton?
     private let uptime = Theme.label("", size: 12, color: .secondaryLabelColor)
-    private let percent = Theme.number(34, weight: .bold)
+    private let percent = Theme.number(30, weight: .semibold)
     private let powerState = Theme.label("", weight: .semibold)
-    private let power = Theme.number(22)
+    private let power = Theme.number(20)
     private let batteryLevel = BatteryLevel()
     private let source = Theme.label("", size: 12, color: .secondaryLabelColor)
     private let batteryTemp = Theme.label("", size: 12, color: .secondaryLabelColor)
@@ -680,6 +691,9 @@ final class StatusPopoverController: NSViewController {
     private lazy var autoSmartRow = makeAutoSmartOptions()
     private let refreshConfigPath = "/Users/Shared/elden-refresh.json"
 
+    private let profileCodes = ["eco","balanced","performance"]
+    private let profileSeg = NSSegmentedControl(labels:["省电","平衡","性能"],trackingMode:.selectOne,target:nil,action:nil)
+    private let profileNote = Theme.label("",size:11.5,color:.secondaryLabelColor)
     private let chargeSeg = NSSegmentedControl(labels: ["标准", "80%", "40–60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
     private let usbMuxSeg = NSSegmentedControl(labels: ["自动", "长边", "短边"], trackingMode: .selectOne, target: nil, action: nil)
     private let torchSeg = NSSegmentedControl(labels: ["关", "低", "中", "高"], trackingMode: .selectOne, target: nil, action: nil)
@@ -687,13 +701,32 @@ final class StatusPopoverController: NSViewController {
     private lazy var fwUnlockRow = makeFwUnlockRow()
     private lazy var chargeRow = controlRow("充电保护", symbol: "battery.75percent", control: chargeSeg,
                                             action: #selector(chargeModeChanged(_:)))
-    private lazy var usbMuxRow = controlRow("USB 路由", symbol: "cable.connector.horizontal", control: usbMuxSeg,
+    private lazy var usbMuxRow = controlRow("USB 口", symbol: "cable.connector.horizontal", control: usbMuxSeg,
                                             action: #selector(usbMuxChanged(_:)))
     private lazy var torchRow = controlRow("手电筒", symbol: "flashlight.on.fill", control: torchSeg,
                                            action: #selector(torchLevelChanged(_:)))
-    private lazy var controls = PanelSection(rows: [chargeRow, fwUnlockRow, usbMuxRow, torchRow])
+    private let pointerSeg = NSSegmentedControl(labels:["直接触控","触控板"],trackingMode:.selectOne,target:nil,action:nil)
+    private lazy var pointerRow = controlRow("指针模式",symbol:"cursorarrow",control:pointerSeg,action:#selector(pointerChanged(_:)))
+    private lazy var controls = PanelSection(rows: [pointerRow, chargeRow, fwUnlockRow, usbMuxRow, torchRow])
+    private var padApp: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first
+    }
+    @objc private func pointerChanged(_ sender:NSSegmentedControl) {
+        if sender.selectedSegment == 0 {
+            padApp?.terminate()
+        } else if padApp == nil, let root=Bundle.main.builtInPlugInsURL {
+            let url=root.appendingPathComponent("EldenPad.app")
+            let config=NSWorkspace.OpenConfiguration()
+            config.activates=false
+            dismiss?()
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.25) {
+                NSWorkspace.shared.openApplication(at:url,configuration:config) { _,error in
+                    if error != nil { NSLog("EldenPad did not launch") }
+                }
+            }
+        }
+    }
 
-    private let lockOnSleepTile = ShortcutButton("熄屏上锁", symbol: "moon.fill", toggle: true)
     private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
     private let caffeinateTile = ShortcutButton("保持常亮", symbol: "sun.max", toggle: true)
     private var caffeinateProc: Process?
@@ -705,19 +738,19 @@ final class StatusPopoverController: NSViewController {
         root.state = .active
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
+        stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            stack.widthAnchor.constraint(equalToConstant: 390),
-        ])
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.autoresizingMask = [.width, .height]
+        root.addSubview(scroll)
+        stack.widthAnchor.constraint(equalToConstant: 390).isActive = true
+        scroll.documentView = stack
         for section in [makeHeader(), overview, makeRefreshSection(), controls, makeShortcuts()] {
             stack.addArrangedSubview(section)
-            section.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -28).isActive = true
+            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
         }
         view = root
         resizePanel()
@@ -726,19 +759,30 @@ final class StatusPopoverController: NSViewController {
     private func makeHeader() -> NSStackView {
         let title = Theme.label("Legion Y700", size: 16, weight: .semibold)
         let time = Theme.row([Theme.label("已运行", size: 12, color: .secondaryLabelColor), uptime], spacing: 4)
+        let gear = NSButton(title:"",target:self,action:#selector(preferences))
+        gear.image = Theme.symbol("gearshape",size:17)
+        gear.isBordered = false
+        gear.setAccessibilityLabel("EldenStatus 设置")
+        gear.toolTip = "菜单栏显示与快速回亮"
+        gear.widthAnchor.constraint(equalToConstant:32).isActive = true
+        gear.heightAnchor.constraint(equalToConstant:32).isActive = true
         let more = NSButton(title: "", target: self, action: #selector(showMenu(_:)))
         more.image = Theme.symbol("ellipsis.circle", size: 18)
         more.isBordered = false
         more.setAccessibilityLabel("更多")
+        more.toolTip = "EldenStatus 设置、系统设置与退出"
         more.widthAnchor.constraint(equalToConstant: 32).isActive = true
         more.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, more], spacing: 9)
+        let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, gear, more], spacing: 9)
         row.edgeInsets = NSEdgeInsets(top: 0, left: 5, bottom: 0, right: 0)
         return row
     }
 
+    @objc private func preferences() { openPreferences?() }
+
     @objc private func showMenu(_ sender: NSButton) {
         let menu = NSMenu()
+        menu.addItem(withTitle: "EldenStatus 设置…", action: #selector(preferences), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "系统设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 EldenStatus", action: #selector(quitApp), keyEquivalent: "").target = self
@@ -753,7 +797,19 @@ final class StatusPopoverController: NSViewController {
         readings.distribution = .fillEqually
         let divider = NSBox()
         divider.boxType = .separator
-        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings])
+        let profile = controlRow("功耗模式",symbol:"speedometer",control:profileSeg,action:#selector(changePowerProfile(_:)))
+        profileSeg.setToolTip("提前降低频率，减少耗电",forSegment:0)
+        profileSeg.setToolTip("按机身和芯片温度平衡速度与续航",forSegment:1)
+        profileSeg.setToolTip("常温下开放原厂最高频率，仍保留温控",forSegment:2)
+        profileNote.alignment = .center
+        profileNote.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        let group = NSStackView(views:[profile,profileNote])
+        group.orientation = .vertical
+        group.alignment = .centerX
+        group.spacing = 4
+        profile.widthAnchor.constraint(equalTo:group.widthAnchor).isActive = true
+        profileNote.widthAnchor.constraint(equalTo:group.widthAnchor).isActive = true
+        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group])
     }
 
     private func makeRefreshSection() -> PanelSection {
@@ -824,9 +880,8 @@ final class StatusPopoverController: NSViewController {
         keyboard.action = #selector(toggleKeyboard)
         rotLockTile.action = #selector(toggleRotationLock)
         caffeinateTile.action = #selector(toggleCaffeinate)
-        lockOnSleepTile.action = #selector(toggleLockOnSleep)
         lock.action = #selector(lockScreenNow)
-        let buttons = [keyboard, rotLockTile, caffeinateTile, lockOnSleepTile, lock]
+        let buttons = [keyboard, rotLockTile, caffeinateTile, lock]
         for button in buttons { button.target = self }
         let row = Theme.row(buttons, spacing: 7)
         row.alignment = .top
@@ -834,9 +889,20 @@ final class StatusPopoverController: NSViewController {
         return row
     }
 
+    func prepareToShow(from button: NSStatusBarButton) {
+        anchorButton = button
+        update(with: EldenSnapshot.collect())
+        stack.scroll(.zero)
+    }
+
     private func resizePanel() {
-        stack.layoutSubtreeIfNeeded()
-        let size = stack.fittingSize
+        let content = stack.fittingSize
+        if stack.frame.size != content { stack.setFrameSize(content) }
+        var size = content
+        if let screen = anchorButton?.window?.screen ?? view.window?.screen ?? NSScreen.main {
+            // Leave room for the popover arrow and margins below the menu bar.
+            size.height = min(content.height, max(1, screen.visibleFrame.height - 40))
+        }
         if preferredContentSize != size {
             preferredContentSize = size
             if view.window == nil { view.setFrameSize(size) }
@@ -869,16 +935,35 @@ final class StatusPopoverController: NSViewController {
         ]
     }
 
-    private func saveRefreshConfigDict(_ dict: [String: Any]) {
+    @discardableResult
+    private func saveRefreshConfigDict(_ dict: [String: Any]) -> Bool {
         if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
             // Non-atomic direct write avoids sticky /Users/Shared rename EPERM (Pitfall #29)
-            try? data.write(to: URL(fileURLWithPath: refreshConfigPath))
-            chmod(refreshConfigPath, 0o666)
+            do { try data.write(to: URL(fileURLWithPath: refreshConfigPath)); return true }
+            catch { return false }
+        }
+        return false
+    }
+
+    @objc private func changePowerProfile(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard profileCodes.indices.contains(idx) else { return }
+        var dict = loadRefreshConfigDict()
+        dict["power_profile"] = profileCodes[idx]
+        guard saveRefreshConfigDict(dict) else {
+            syncRefreshControlsFromDisk()
+            profileNote.stringValue = "保存失败，请检查配置文件权限"
+            return
+        }
+        profileNote.stringValue = "正在切换…"
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.1) { [weak self] in
+            self?.update(with:EldenSnapshot.collect())
         }
     }
 
     private func syncRefreshControlsFromDisk() {
         let dict = loadRefreshConfigDict()
+        profileSeg.selectedSegment = profileCodes.firstIndex(of:dict["power_profile"] as? String ?? "balanced") ?? 1
         let mode = (dict["mode"] as? String) ?? "auto"
         refreshSelector.selectedSegment = RefreshSelector.modes.firstIndex(of: mode) ?? 0
         let daily = (dict["daily_hz"] as? Int) ?? 120
@@ -957,7 +1042,6 @@ final class StatusPopoverController: NSViewController {
         let tint: NSColor = s.isCharging
             ? NSColor(srgbRed: 0, green: 0.72, blue: 0.5, alpha: 1)
             : (s.percent <= 20 ? .systemOrange : .systemTeal)
-        overview.tint = tint
         batteryLevel.tint = tint
         batteryLevel.percent = s.percent
         source.stringValue = s.portStatus
@@ -975,7 +1059,9 @@ final class StatusPopoverController: NSViewController {
         refreshRate.toolTip = s.refreshReason.isEmpty ? nil : s.refreshReason
         syncRefreshControlsFromDisk()
 
-        controls.isHidden = !s.chargeCtrlEnabled && !s.torchAvailable && !s.usbMuxAvailable
+        profileNote.stringValue = s.powerProfile.isEmpty ? "等待功耗服务" :
+            (s.powerProfile == profileCodes[profileSeg.selectedSegment] ? s.powerNote : "正在切换…")
+        pointerSeg.selectedSegment = padApp == nil ? 0 : 1
         chargeRow.isHidden = !s.chargeCtrlEnabled
         if s.chargeCtrlEnabled {
             // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
@@ -1002,7 +1088,6 @@ final class StatusPopoverController: NSViewController {
             let tIdx: Int = (!s.torchLit || s.torchMa <= 0) ? 0 : (s.torchMa <= 140 ? 1 : (s.torchMa <= 320 ? 2 : 3))
             torchSeg.selectedSegment = tIdx
         }
-        lockOnSleepTile.isToggled = EldenLockManager.shared.isLockOnSleepEnabled()
         rotLockTile.isToggled = isRotationLocked()
         caffeinateTile.isToggled = (caffeinateProc?.isRunning == true)
         resizePanel()
@@ -1058,23 +1143,19 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
-    @objc private func toggleLockOnSleep() {
-        let next = !EldenLockManager.shared.isLockOnSleepEnabled()
-        EldenLockManager.shared.setLockOnSleepEnabled(next)
-        EldenLockManager.shared.primeCacheAsync()
-        update(with: EldenSnapshot.collect())
-    }
-
     @objc private func lockScreenNow() {
-        view.window?.performClose(nil)
+        dismiss?()
         EldenLockManager.shared.lockScreenNow()
     }
 
     @objc private func toggleKeyboard() {
+        dismiss?()
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenKeyboard")
         if running.isEmpty {
             let url = URL(fileURLWithPath: "/Applications/EldenKeyboard.app")
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.arguments = ["--show"]
+            NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         } else {
             DistributedNotificationCenter.default().postNotificationName(
                 NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil)
@@ -1112,7 +1193,7 @@ final class StatusPopoverController: NSViewController {
     }
 
     @objc private func openSettings() {
-        view.window?.performClose(nil)
+        dismiss?()
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
     }
 
@@ -1134,7 +1215,8 @@ final class StatusPopoverController: NSViewController {
 //    SACSwitchToLoginWindow() while awake so macOS smoothly transitions to the Liquid Glass
 //    EldenUnlock lockscreen, then write "OFFCONSOLE <seq>" inside sessionDidResignActiveNotification
 //    (exact FUSServer sessionWentOffConsole completion) so kernel proceeds cleanly into s2idle state=3.
-// 3. Fallback (non-power-key idle sleep): tracks both screensDidSleep & willSleep and NEVER lets
+// 3. Lock on sleep is permanent. The legacy shared flag is ignored.
+// 4. Fallback (non-power-key idle sleep): tracks both screensDidSleep & willSleep and NEVER lets
 //    macOS's com.apple.screenIsUnlocked preheat teardown wipe pendingLockAfterSleep.
 
 private final class EldenHudCurtainWindow: NSWindow {
@@ -1149,7 +1231,6 @@ private final class EldenHudCurtainWindow: NSWindow {
 final class EldenLockManager: NSObject {
     static let shared = EldenLockManager()
 
-    private static let flagPath = "/Users/Shared/elden-lock-on-sleep"
     private static let reqPath = "/Users/Shared/elden-powerkey-req"
     private static let ackPath = "/Users/Shared/elden-powerkey-ack"
     private nonisolated static let sockPath = "/var/run/org.elden.unlock.sock"
@@ -1178,6 +1259,66 @@ final class EldenLockManager: NSObject {
     // Per-screen translucent Liquid Glass HUD curtains ("🔒 正在锁屏…") for instant tactile feedback.
     // Separate windows per NSScreen avoid macOS separate-Spaces clipping & AppKit frame clamping on multi-display setups.
     private var hudWindows: [NSWindow] = []
+
+    // This window belongs solely to the returning Aqua session. It contains
+    // the shared wallpaper, never a screenshot, and accepts no input.
+    private var returnCover: NSWindow?
+    private var coverWatchdog: Timer?
+
+    private func prepareReturnCover() {
+        finishReturnCover(animated: false)
+        guard switchedForCurrentLock, !Self.isSessionOnConsole(),
+              let display = NSScreen.screens.first, display.frame.width > 1 else { return }
+        let cover = NSWindow(contentRect: display.frame, styleMask: [.borderless],
+                             backing: .buffered, defer: false)
+        cover.hasShadow = false
+        cover.isReleasedWhenClosed = false
+        cover.ignoresMouseEvents = true
+        cover.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 50)
+        cover.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        cover.contentView = NSHostingView(rootView: EldenLockBackdrop())
+        cover.setFrame(display.frame, display: false)
+        returnCover = cover
+        cover.orderFrontRegardless()
+        NSLog("[EldenStatus] return cover prepared")
+        // Fail open on a missed workspace notification. This is a visual
+        // transition only, never a screen lock or a replacement for one.
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.returnCover != nil, Self.isSessionOnConsole() else { return }
+                self.finishReturnCover(animated: true)
+            }
+        }
+        timer.tolerance = 0.5
+        coverWatchdog = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func finishReturnCover(animated: Bool) {
+        coverWatchdog?.invalidate()
+        coverWatchdog = nil
+        guard let cover = returnCover else { return }
+        returnCover = nil
+        guard animated else {
+            cover.orderOut(nil)
+            cover.close()
+            return
+        }
+        if let frame = NSScreen.screens.first?.frame, frame != cover.frame {
+            cover.setFrame(frame, display: true)
+        }
+        NSLog("[EldenStatus] return cover fading")
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.12 : 0.27
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            cover.animator().alphaValue = 0
+        }, completionHandler: {
+            Task { @MainActor in
+                cover.orderOut(nil)
+                cover.close()
+            }
+        })
+    }
     private var hudTimeoutWork: DispatchWorkItem?
 
     private var prelockNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
@@ -1214,15 +1355,17 @@ final class EldenLockManager: NSObject {
                 Task { @MainActor in
                     guard let self else { return }
                     // Desktop has cleanly moved off-console to UID 0 lockscreen (FUSServer sessionWentOffConsole):
-                    // immediately signal elden-powerkey-sleep to proceed with kIOPMSleepNow, and dismiss the
+                    // let the bridge start the optional quick-wake window before system sleep, and dismiss the
                     // full-screen blur overlay 250 ms later in the background so UID 501 never flickers sharp
                     // on the final compositing frame yet is 100% crisp upon next unlock.
                     if self.activePrelockSeq != 0 {
-                        Self.writeSharedState(Self.ackPath, "OFFCONSOLE \(self.activePrelockSeq)\n")
+                        let option = StatusPreferences.quickWake ? " QUICK" : ""
+                        Self.writeSharedState(Self.ackPath, "OFFCONSOLE \(self.activePrelockSeq)\(option)\n")
                         self.activePrelockSeq = 0
                     }
                     self.prelockInFlight = false
                     self.pendingLockAfterSleep = false
+                    self.prepareReturnCover()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                         self?.dismissLockingHud(animated: false)
                     }
@@ -1233,6 +1376,7 @@ final class EldenLockManager: NSObject {
             wsnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     self?.dismissLockingHud(animated: false)
+                    self?.finishReturnCover(animated: true)
                     self?.resetAllStateOnSessionReturn()
                     self?.primeCacheAsync()
                 }
@@ -1280,6 +1424,7 @@ final class EldenLockManager: NSObject {
     }
 
     func stop() {
+        finishReturnCover(animated: false)
         dismissLockingHud(animated: false)
         if prelockNotifyToken != NOTIFY_TOKEN_INVALID {
             notify_cancel(prelockNotifyToken)
@@ -1296,24 +1441,6 @@ final class EldenLockManager: NSObject {
         if let mon = lockKeyMonitor {
             NSEvent.removeMonitor(mon)
             lockKeyMonitor = nil
-        }
-    }
-
-    func isLockOnSleepEnabled() -> Bool {
-        guard let str = try? String(contentsOfFile: Self.flagPath, encoding: .utf8) else {
-            return false
-        }
-        return str.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
-    }
-
-    func setLockOnSleepEnabled(_ on: Bool) {
-        let payload = on ? "1\n" : "0\n"
-        // Non-atomic POSIX write avoids root-owned sticky /Users/Shared rename EPERM (Pitfall #29)
-        let fd = open(Self.flagPath, O_WRONLY | O_CREAT | O_TRUNC, 0o666)
-        if fd >= 0 {
-            _ = payload.withCString { ptr in write(fd, ptr, strlen(ptr)) }
-            close(fd)
-            chmod(Self.flagPath, 0o666)
         }
     }
 
@@ -1400,9 +1527,7 @@ final class EldenLockManager: NSObject {
     }
 
     private func resolveAuthDBEnabled() -> Bool {
-        if let cached = cachedAuthDBEnabled {
-            return cached
-        }
+        if cachedAuthDBEnabled == true { return true }
         let probed = Self.queryAuthDBEnabledSync() ?? false
         cachedAuthDBEnabled = probed
         return probed
@@ -1512,6 +1637,7 @@ final class EldenLockManager: NSObject {
     }
 
     private func showLockingHud() {
+        finishReturnCover(animated: false)
         hudTimeoutWork?.cancel()
         hudTimeoutWork = nil
         dismissLockingHud(animated: false)
@@ -1611,13 +1737,14 @@ final class EldenLockManager: NSObject {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
         let seq = UInt64(seqStr) ?? 0
 
-        guard isLockOnSleepEnabled(), Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
+        guard Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
         guard resolveAuthDBEnabled() else { return }
 
         // Acknowledge immediately so elden-powerkey-sleep does NOT spawn a duplicate elden-unlock-ctl.
         if seq != 0 {
             activePrelockSeq = seq
-            Self.writeSharedState(Self.ackPath, "PRELOCK \(seq)\n")
+            let option = StatusPreferences.quickWake ? " QUICK" : ""
+            Self.writeSharedState(Self.ackPath, "PRELOCK \(seq)\(option)\n")
         }
 
         prelockInFlight = true
@@ -1635,7 +1762,7 @@ final class EldenLockManager: NSObject {
     private func handleSleepBegan() {
         isDisplaySleeping = true
         // Only arm wake-fallback for non-power-key sleeps (e.g. idle display sleep) when still on desktop.
-        guard isLockOnSleepEnabled(), Self.isSessionOnConsole(), !switchedForCurrentLock, !prelockInFlight else { return }
+        guard Self.isSessionOnConsole(), !switchedForCurrentLock, !prelockInFlight else { return }
         pendingLockAfterSleep = true
         primeCacheAsync()
     }
@@ -1646,7 +1773,7 @@ final class EldenLockManager: NSObject {
         prelockInFlight = false
         guard pendingLockAfterSleep else { return }
         pendingLockAfterSleep = false
-        guard isLockOnSleepEnabled(), Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
+        guard Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
         // Brief 150 ms settle guarantees WindowServer has removed its layer=2147483646 sleep shield.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, !self.isDisplaySleeping else { return }
@@ -1671,38 +1798,603 @@ final class EldenLockManager: NSObject {
     }
 }
 
+// MARK: - Menu bar preferences
+private enum BarField: String, CaseIterable {
+    case icon, charge, power, hz, cpu, battery, skin
+    var label: String {
+        switch self {
+        case .icon: return "电源图标"
+        case .charge: return "电池百分比"
+        case .power: return "实时功率"
+        case .hz: return "屏幕刷新率"
+        case .cpu: return "CPU 温度"
+        case .battery: return "电池温度"
+        case .skin: return "机身温度"
+        }
+    }
+    func value(_ s: EldenSnapshot) -> String {
+        func degrees(_ name: String, _ v: Double) -> String {
+            name + (v > 0 ? String(format: " %.0f°C", v) : " —")
+        }
+        switch self {
+        case .icon: return s.powerState
+        case .charge: return "\(s.percent)%"
+        case .power: return String(format: "%@%.1fW", s.isCharging ? "+" : "", s.activeDisplayPowerW)
+        case .hz: return "\(s.refreshHz)Hz"
+        case .cpu: return degrees("CPU",s.cpuTempC)
+        case .battery: return degrees("电池",s.batteryTempC)
+        case .skin: return degrees("机身",s.skinTempC)
+        }
+    }
+}
+
+private struct MenuLayout {
+    var order = BarField.allCases
+    var enabled: Set<BarField> = [.icon,.charge,.power,.hz]
+    var visible: [BarField] { order.filter(enabled.contains) }
+    static let key = "StatusBarLayout"
+    static func load(_ defaults: UserDefaults = .standard) -> Self {
+        guard let dict = defaults.dictionary(forKey:key),
+              let order = dict["order"] as? [String], let active = dict["enabled"] as? [String] else { return Self() }
+        var result = Self()
+        var seen = Set<BarField>()
+        result.order = (order.compactMap(BarField.init(rawValue:)) + BarField.allCases).filter { seen.insert($0).inserted }
+        result.enabled = Set(active.compactMap(BarField.init(rawValue:)))
+        if result.enabled.isEmpty { result.enabled.insert(.icon) }
+        return result
+    }
+    func save(_ defaults: UserDefaults = .standard) {
+        defaults.set(["order":order.map(\.rawValue), "enabled":visible.map(\.rawValue)], forKey:Self.key)
+    }
+    mutating func move(_ i: Int, _ delta: Int) {
+        guard order.indices.contains(i), order.indices.contains(i+delta) else { return }
+        order.swapAt(i, i+delta)
+    }
+    @MainActor func title(_ s: EldenSnapshot) -> NSAttributedString {
+        let font = NSFont.monospacedDigitSystemFont(ofSize:12,weight:.medium)
+        let result = NSMutableAttributedString()
+        let parts = visible
+        for (i,part) in parts.enumerated() {
+            if i != 0 {
+                let sep = part == .icon || parts[i-1] == .icon ? " " : " · "
+                result.append(NSAttributedString(string:sep,attributes:[.font:font]))
+            }
+            if part == .icon {
+                let level = min(4,max(0,Int((Double(s.percent)/25).rounded()))) * 25
+                let name = s.usbHostRole == "host" ? "cable.connector.horizontal" :
+                    (s.isCharging ? "bolt.fill" : "battery.\(level)percent")
+                if let image = Theme.symbol(name,size:12) ?? Theme.symbol("bolt.fill") {
+                    let attachment = NSTextAttachment()
+                    attachment.image = image
+                    attachment.bounds = NSRect(x:0,y:round((font.capHeight-image.size.height)/2),
+                                               width:image.size.width,height:image.size.height)
+                    result.append(NSAttributedString(attachment:attachment))
+                    continue
+                }
+            }
+            result.append(NSAttributedString(string:part.value(s),attributes:[.font:font]))
+        }
+        return result
+    }
+}
+
+@MainActor
+private final class StatusPreferences: NSObject {
+    private(set) var layout = MenuLayout.load()
+    var changed: (() -> Void)?
+    private var window: NSWindow?
+    private let preview = Theme.label("")
+    private var labels = [NSTextField]()
+    private var values = [NSTextField]()
+    private var toggles = [NSSwitch]()
+    private var snapshot = EldenSnapshot()
+    static var quickWake: Bool { UserDefaults.standard.object(forKey:"QuickWake") as? Bool ?? true }
+
+    var isVisible: Bool { window?.isVisible == true }
+    func show() {
+        if window == nil { build() }
+        update(EldenSnapshot.collect())
+        NSApp.activate()
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func update(_ s: EldenSnapshot) {
+        guard window != nil else { return }
+        snapshot = s
+        preview.attributedStringValue = layout.title(s)
+        for (i,kind) in layout.order.enumerated() {
+            labels[i].stringValue = kind.label
+            values[i].stringValue = kind.value(s)
+            toggles[i].state = layout.enabled.contains(kind) ? .on : .off
+            toggles[i].isEnabled = layout.enabled.count > 1 || !layout.enabled.contains(kind)
+            toggles[i].setAccessibilityLabel(kind.label)
+        }
+    }
+
+    private func build() {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top:15,left:20,bottom:20,right:20)
+        let width: CGFloat = 394
+        func add(_ row: NSView) {
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalToConstant:width).isActive = true
+        }
+        let reset = NSButton(title:"恢复默认排列",target:self,action:#selector(restore))
+        reset.controlSize = .regular
+        add(Theme.row([Theme.label("菜单栏",size:16,weight:.semibold),Theme.spacer(),reset]))
+        preview.alignment = .center
+        preview.lineBreakMode = .byTruncatingMiddle
+        preview.setContentCompressionResistancePriority(.defaultLow, for:.horizontal)
+        preview.heightAnchor.constraint(equalToConstant:21).isActive = true
+        add(PanelSection(rows:[preview]))
+        var rows = [NSView]()
+        for i in layout.order.indices {
+            let name = Theme.label("")
+            let value = Theme.label("",size:12,color:.secondaryLabelColor)
+            let toggle = NSSwitch()
+            toggle.tag = i
+            toggle.target = self
+            toggle.action = #selector(toggleBarField(_:))
+            labels.append(name); values.append(value); toggles.append(toggle)
+            func arrow(_ up: Bool) -> NSButton {
+                let b = NSButton(title:"",target:self,action: up ? #selector(moveUp(_:)) : #selector(moveDown(_:)))
+                b.image = Theme.symbol(up ? "chevron.up" : "chevron.down")
+                b.isBordered = false
+                b.tag = i
+                b.isEnabled = up ? i > 0 : i+1 < layout.order.count
+                b.widthAnchor.constraint(equalToConstant:34).isActive = true
+                b.heightAnchor.constraint(equalToConstant:34).isActive = true
+                b.setAccessibilityLabel(up ? "向左移动" : "向右移动")
+                return b
+            }
+            rows.append(Theme.row([name,Theme.spacer(),value,arrow(true),arrow(false),toggle],spacing:8))
+        }
+        add(PanelSection(rows:rows,spacing:5))
+        add(Theme.label("用上下箭头调整顺序，列表顶部的项目显示在最左侧。",size:12,color:.secondaryLabelColor))
+        let quick = NSSwitch()
+        quick.state = Self.quickWake ? .on : .off
+        quick.target = self
+        quick.action = #selector(changeWake(_:))
+        quick.setAccessibilityLabel("快速回亮")
+        add(PanelSection(rows:[Theme.row([Theme.icon("moon.zzz.fill"),Theme.label("快速回亮"),Theme.spacer(),quick]),
+            Theme.label("锁定后短暂延迟系统睡眠，方便再次按电源键亮屏。",size:12,color:.secondaryLabelColor)],spacing:6))
+        let w = NSWindow(contentRect:NSRect(origin:.zero,size:stack.fittingSize),
+                         styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        w.title = "EldenStatus 设置"
+        w.isReleasedWhenClosed = false
+        w.contentView = stack
+        w.center()
+        window = w
+    }
+    private func commit() { layout.save(); update(snapshot); changed?() }
+    @objc private func restore() { layout = MenuLayout(); commit() }
+    @objc private func toggleBarField(_ b: NSSwitch) {
+        let item = layout.order[b.tag]
+        if b.state == .on { layout.enabled.insert(item) }
+        else if layout.enabled.count > 1 { layout.enabled.remove(item) }
+        commit()
+    }
+    @objc private func moveUp(_ b: NSButton) { layout.move(b.tag,-1); commit() }
+    @objc private func moveDown(_ b: NSButton) { layout.move(b.tag,1); commit() }
+    @objc private func changeWake(_ b: NSSwitch) {
+        UserDefaults.standard.set(b.state == .on,forKey:"QuickWake")
+    }
+}
+
+// MARK: - Erhai power key
+// Sm8750Policy handles short taps itself. HID Power goes down after 1500 ms.
+// Keep the two actions mutually exclusive, even if the main queue is busy.
+private struct PowerGesture {
+    static let menuDelay = 1.25
+    enum Action: Equatable { case none, cue, siri, menu }
+    private(set) var start: TimeInterval?
+    private var assistant = false
+    private var shown = false
+
+    mutating func down(at time: TimeInterval, siri: Bool) -> Action {
+        guard start == nil else { return .none }
+        start = time
+        assistant = siri
+        return siri ? .cue : .none
+    }
+
+    mutating func deadline() -> Action {
+        guard start != nil, !shown else { return .none }
+        shown = true
+        return .menu
+    }
+
+    mutating func up(at time: TimeInterval, siri: Bool) -> Action {
+        defer { self = Self() }
+        guard let start, time >= start, !shown else { return .none }
+        if time - start >= Self.menuDelay { return .menu }
+        // Ignore the instantaneous down/up fallback when the policy declines a tap.
+        return assistant && siri && time - start >= 0.025 ? .siri : .none
+    }
+}
+
+// hidutil operates on the event service, after the raw input callback. Suppress
+// loginwindow's default sleep action only on this consumer-control device.
+private enum PowerMapping {
+    private static let match = #"{"VendorID":6900,"ProductID":20546,"Transport":"SPMI","PrimaryUsagePage":12,"PrimaryUsage":1}"#
+    private static let rules = #"{"UserKeyMapping":[{"HIDKeyboardModifierMappingSrc":0xC00000030,"HIDKeyboardModifierMappingDst":0x700000000}]}"#
+    enum State { case empty, ours, other }
+    static func state(_ output: String?) -> State {
+        guard let compact = output?.filter({ !$0.isWhitespace }),
+              compact.hasPrefix("RegistryIDKeyValue"),
+              let index = compact.range(of:"UserKeyMapping"),
+              UInt64(compact["RegistryIDKeyValue".endIndex..<index.lowerBound], radix:16) != nil else { return .other }
+        switch compact[index.upperBound...] {
+        case "(null)", "()": return .empty
+        case "({HIDKeyboardModifierMappingDst=30064771072;HIDKeyboardModifierMappingSrc=51539607600;})",
+             "({HIDKeyboardModifierMappingSrc=51539607600;HIDKeyboardModifierMappingDst=30064771072;})": return .ours
+        default: return .other
+        }
+    }
+
+    private static func property(_ operation: String, _ value: String) -> String? {
+        let p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath:"/usr/bin/hidutil")
+        p.arguments = ["property","--matching",match,operation,value]
+        p.standardOutput = pipe
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return p.terminationStatus == 0 ? String(data:data, encoding:.utf8) : nil
+    }
+
+    static func install() -> Bool {
+        switch state(property("--get","UserKeyMapping")) {
+        case .ours: return true
+        case .empty: return state(property("--set",rules)) == .ours
+        case .other: return false // Never replace another mapping.
+        }
+    }
+
+    static func restore() {
+        if state(property("--get","UserKeyMapping")) == .ours {
+            _ = property("--set",#"{"UserKeyMapping":[]}"#)
+        }
+    }
+}
+
+@MainActor
+private final class PowerButton: NSButton {
+    private let glyph = NSImageView()
+    private let caption = Theme.label("", size:18, weight:.medium, color:.white)
+
+    init(_ name: String, symbol: String, tag: Int, target: AnyObject, action: Selector) {
+        super.init(frame:.zero)
+        self.tag = tag
+        self.target = target
+        self.action = action
+        title = ""
+        isBordered = false
+        focusRingType = .none
+        setAccessibilityLabel(name)
+        glyph.image = Theme.symbol(symbol,size:tag == 0 ? 22 : 43,weight:.medium)
+        glyph.imageScaling = .scaleProportionallyUpOrDown
+        glyph.contentTintColor = tag == 2 ? .systemRed : .white
+        caption.stringValue = name
+        caption.alignment = .center
+        addSubview(glyph)
+        addSubview(caption)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    private var disk: NSRect {
+        let size = bounds.height - (tag == 0 ? 30 : 42)
+        return NSRect(x:(bounds.width-size)/2,y:bounds.height-size,width:size,height:size)
+    }
+    override func layout() {
+        super.layout()
+        let pad = disk.width * 0.28
+        glyph.frame = disk.insetBy(dx:pad,dy:pad)
+        caption.font = .systemFont(ofSize:tag == 0 ? 15 : 18, weight:.medium)
+        caption.frame = NSRect(x:0,y:0,width:bounds.width,height:tag == 0 ? 22 : 26)
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let circle = NSBezierPath(ovalIn:disk.insetBy(dx:1,dy:1))
+        NSColor.white.withAlphaComponent(isHighlighted ? 0.32 : 0.13).setFill()
+        circle.fill()
+        NSColor.white.withAlphaComponent(0.22).setStroke()
+        circle.lineWidth = 1
+        circle.stroke()
+    }
+}
+
+@MainActor
+private final class PowerSurface: NSVisualEffectView {
+    private let shade = NSView()
+    private var choices: [PowerButton] = []
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { window?.orderOut(nil) }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return hit === shade ? self : hit
+    }
+    func configure(_ buttons: [PowerButton]) {
+        material = .fullScreenUI
+        blendingMode = .behindWindow
+        state = .active
+        appearance = NSAppearance(named:.darkAqua)
+        shade.wantsLayer = true
+        shade.layer?.backgroundColor = NSColor(white:0.025,alpha:0.52).cgColor
+        addSubview(shade)
+        choices = buttons
+        buttons.forEach { addSubview($0) }
+        needsLayout = true
+    }
+    override func layout() {
+        super.layout()
+        shade.frame = bounds
+        guard choices.count == 3 else { return }
+        let d = min(124, bounds.width * 0.26, bounds.height * 0.23)
+        let w = max(102, d+8)
+        let gap = min(112, max(16, bounds.width * 0.12))
+        let middle = bounds.midY + min(30, bounds.height * 0.06)
+        let cancel = min(64, bounds.height * 0.13)
+        for (i,b) in choices.enumerated() {
+            let frame: NSRect
+            if i == 2 {
+                frame = NSRect(x:bounds.midX-54,y:min(86, bounds.height * 0.095),width:108,height:cancel+30)
+            } else {
+                let x = bounds.midX + (i == 0 ? -gap/2-w : gap/2)
+                frame = NSRect(x:x,y:middle-(d+42)/2,width:w,height:d+42)
+            }
+            if b.frame != frame.integral { b.frame = frame.integral }
+        }
+    }
+}
+
+@MainActor
+private final class PowerPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { orderOut(nil) }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+@MainActor
+private final class PowerHold: NSObject {
+    private let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+    private var monitoring = false
+    private var mapped = false
+    private var gesture = PowerGesture()
+    private var timer: Timer?
+    private var menu: PowerPanel?
+    var desktop: () -> Bool = { false }
+    var closePopover: () -> Void = {}
+    private let assistant = UserDefaults(suiteName:"com.apple.assistant.support")
+    private var siriEnabled: Bool {
+        assistant?.bool(forKey:"Assistant Enabled") == true &&
+        FileManager.default.fileExists(atPath:"/System/Applications/Siri.app")
+    }
+    private var available: Bool {
+        guard desktop(), let d = CGSessionCopyCurrentDictionary() as? [String:Any] else { return false }
+        return d[kCGSessionOnConsoleKey as String] as? Bool == true &&
+               d[kCGSessionLoginDoneKey as String] as? Bool == true &&
+               d["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
+    func start() {
+        let policy = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Policy"))
+        guard policy != IO_OBJECT_NULL else { return }
+        IOObjectRelease(policy)
+        let match: [String:Any] = [kIOHIDVendorIDKey:0x1af4, kIOHIDProductIDKey:0x5042,
+            kIOHIDTransportKey:"SPMI", kIOHIDPrimaryUsagePageKey:12, kIOHIDPrimaryUsageKey:1]
+        IOHIDManagerSetDeviceMatching(manager, match as CFDictionary)
+        IOHIDManagerSetInputValueMatching(manager,
+            [kIOHIDElementUsagePageKey:12,kIOHIDElementUsageKey:48] as CFDictionary)
+        IOHIDManagerRegisterInputValueCallback(manager, { context,result,_,value in
+            guard result == kIOReturnSuccess, let context else { return }
+            let el = IOHIDValueGetElement(value)
+            guard IOHIDElementGetUsagePage(el) == 12, IOHIDElementGetUsage(el) == 48 else { return }
+            let pressed = IOHIDValueGetIntegerValue(value) != 0
+            MainActor.assumeIsolated {
+                Unmanaged<PowerHold>.fromOpaque(context).takeUnretainedValue().receive(pressed)
+            }
+        }, Unmanaged.passUnretained(self).toOpaque())
+        IOHIDManagerScheduleWithRunLoop(manager,CFRunLoopGetMain(),CFRunLoopMode.commonModes.rawValue)
+        monitoring = true
+        guard IOHIDManagerOpen(manager,0) == kIOReturnSuccess,
+              let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>, devices.count == 1 else {
+            stop()
+            return
+        }
+        NotificationCenter.default.addObserver(self,selector:#selector(displayChanged(_:)),
+            name:NSApplication.didChangeScreenParametersNotification,object:nil)
+        mapped = PowerMapping.install()
+        if !mapped { NSLog("EldenStatus: Erhai power key mapping unavailable, leaving macOS in control") }
+    }
+
+    func stop() {
+        reset()
+        guard monitoring else { return }
+        IOHIDManagerRegisterInputValueCallback(manager,nil,nil)
+        IOHIDManagerUnscheduleFromRunLoop(manager,CFRunLoopGetMain(),CFRunLoopMode.commonModes.rawValue)
+        IOHIDManagerClose(manager,0)
+        NotificationCenter.default.removeObserver(self)
+        monitoring = false
+        if mapped { PowerMapping.restore(); mapped = false }
+    }
+
+    func reset() {
+        timer?.invalidate()
+        timer = nil
+        gesture = PowerGesture()
+        menu?.orderOut(nil)
+    }
+
+    private func receive(_ pressed: Bool) {
+        guard mapped, available else { reset(); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if pressed {
+            guard gesture.start == nil else { return }
+            let action = gesture.down(at:now, siri:siriEnabled)
+            let t = Timer(fire:Date(timeIntervalSinceNow:PowerGesture.menuDelay),interval:0,repeats:false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.gesture.start == now else { return }
+                    guard self.available else { self.reset(); return }
+                    self.performGesture(self.gesture.deadline())
+                }
+            }
+            timer = t
+            RunLoop.main.add(t,forMode:.common)
+            performGesture(action)
+        } else {
+            timer?.invalidate()
+            timer = nil
+            performGesture(gesture.up(at:now, siri:siriEnabled))
+        }
+    }
+
+    private func performGesture(_ action: PowerGesture.Action) {
+        switch action {
+        case .none: break
+        case .cue: pulse(2)
+        case .siri:
+            menu?.orderOut(nil)
+            closePopover()
+            NSWorkspace.shared.open(URL(fileURLWithPath:"/System/Applications/Siri.app"))
+        case .menu:
+            closePopover()
+            pulse(3)
+            let panel = menu ?? makeMenu()
+            menu = panel
+            guard let screen = NSScreen.main else { return }
+            panel.setFrame(screen.frame,display:true)
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.35) { [weak panel] in
+                guard let panel, panel.isVisible else { return }
+                NSLog("EldenStatus power menu visible %d x %d, on screen %d",
+                      Int(panel.frame.width),Int(panel.frame.height),panel.occlusionState.contains(.visible) ? 1 : 0)
+            }
+        }
+    }
+
+    private func pulse(_ preset: Int) {
+        DispatchQueue.global(qos:.userInitiated).async {
+            let service = IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("ErhaiButtons"))
+            guard service != IO_OBJECT_NULL else { return }
+            defer { IOObjectRelease(service) }
+            _ = IORegistryEntrySetCFProperties(service,["elden-haptic-pulse":NSNumber(value:preset)] as NSDictionary)
+        }
+    }
+
+    func makeMenu() -> PowerPanel {
+        let bounds = NSScreen.main?.frame ?? NSRect(x:0,y:0,width:800,height:600)
+        let panel = PowerPanel(contentRect:bounds, styleMask:[.borderless,.nonactivatingPanel], backing:.buffered, defer:false)
+        panel.title = "电源"
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.isReleasedWhenClosed = false
+        panel.hasShadow = false
+        // Keep the overlay visible when Siri or a foreground app reclaims focus.
+        // Only explicit dismissal or a session/display transition should close it.
+        panel.hidesOnDeactivate = false
+        panel.canBecomeVisibleWithoutLogin = false
+        panel.level = NSWindow.Level(rawValue:Int(CGWindowLevelForKey(.assistiveTechHighWindow))+3)
+        panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle]
+        let surface = PowerSurface(frame:NSRect(origin:.zero,size:bounds.size))
+        let restart = PowerButton("重新启动",symbol:"arrow.clockwise",tag:1,target:self,action:#selector(requestDialog(_:)))
+        let shutdown = PowerButton("关机",symbol:"power",tag:2,target:self,action:#selector(requestDialog(_:)))
+        let cancel = PowerButton("取消",symbol:"xmark",tag:0,target:panel,action:#selector(NSResponder.cancelOperation(_:)))
+        cancel.keyEquivalent = "\u{1b}"
+        surface.configure([restart,shutdown,cancel])
+        panel.contentView = surface
+        return panel
+    }
+
+    @objc private func displayChanged(_ notification: Notification) {
+        guard let menu, menu.isVisible else { return }
+        guard available, let screen = NSScreen.main else { reset(); return }
+        menu.setFrame(screen.frame,display:true)
+    }
+
+    @objc private func requestDialog(_ sender: NSButton) {
+        guard let menu, sender.window === menu, menu.isVisible, available, gesture.start == nil,
+              sender.tag == 1 || sender.tag == 2 else { return }
+        menu.orderOut(nil)
+        let eventID = sender.tag == 1 ? kAEShowRestartDialog : kAEShowShutdownDialog
+        do {
+            try Self.dialog(eventID).sendEvent(options:[.noReply],timeout:2)
+        } catch {
+            let alert = NSAlert(error:error)
+            alert.messageText = "无法打开系统确认窗口"
+            alert.informativeText = "请通过苹果菜单选择“重新启动”或“关机”。"
+            alert.runModal()
+        }
+    }
+
+    // Request only the normal loginwindow confirmation. Never send an immediate
+    // shutdown/restart or a timed power-off, even if the button is held forever.
+    static func dialog(_ eventID: OSType) -> NSAppleEventDescriptor {
+        var psn = ProcessSerialNumber(highLongOfPSN:0,lowLongOfPSN:UInt32(kSystemProcess))
+        let target = NSAppleEventDescriptor(descriptorType:DescType(typeProcessSerialNumber),
+            bytes:&psn,length:MemoryLayout<ProcessSerialNumber>.size)
+        return NSAppleEventDescriptor(eventClass:AEEventClass(kCoreEventClass),eventID:AEEventID(eventID),
+            targetDescriptor:target,returnID:AEReturnID(kAutoGenerateReturnID),transactionID:AETransactionID(kAnyTransactionID))
+    }
+}
+
 // MARK: - Application Delegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private let panelVC = StatusPopoverController()
     private var timer: Timer?
-    private var eventMonitor: Any?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var closing = false
+    private var closingEventTime: TimeInterval = -1
     private var displaySleeping = false
     private var sessionActive = true
-    private var lastMenuTitle = ""
-    private var lastMenuSymbol = ""
+    private let powerHold = PowerHold()
+    private let preferences = StatusPreferences()
+    private var barWidth: CGFloat = 0
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         EldenLockManager.shared.start()
+        powerHold.desktop = { [weak self] in
+            guard let self else { return false }
+            return self.sessionActive && !self.displaySleeping
+        }
+        powerHold.closePopover = { [weak self] in self?.closePanel() }
+        powerHold.start()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
             btn.imagePosition = .imageLeading
             btn.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            // The popover follows the status button, so size it once for the widest reading.
-            btn.image = Theme.symbol("battery.100percent", size: 12, weight: .medium)
-            btn.title = " 100% · +100.0W · 165Hz"
-            statusItem.length = ceil(btn.intrinsicContentSize.width)
+            preferences.changed = { [weak self] in
+                self?.barWidth = 0
+                self?.refresh()
+            }
+            panelVC.openPreferences = { [weak self] in
+                self?.closePanel()
+                DispatchQueue.main.async { self?.preferences.show() }
+            }
             btn.target = self
+            btn.sendAction(on: [.leftMouseDown, .rightMouseDown])
             btn.action = #selector(togglePopover(_:))
         }
 
         popover.contentViewController = panelVC
+        panelVC.dismiss = { [weak self] in self?.closePanel() }
+        popover.delegate = self
         popover.behavior = .transient
         popover.animates = true
 
@@ -1711,6 +2403,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSNotification.Name("org.elden.EldenStatus.toggle"), object: nil
         )
         let wsnc = NSWorkspace.shared.notificationCenter
+        lifecycleObservers.append(wsnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.closePanel() }
+        })
         wsnc.addObserver(
             self, selector: #selector(frontAppChanged(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil
@@ -1755,22 +2451,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rescheduleTimer()
     }
 
+    func applicationDidResignActive(_ notification: Notification) { closePanel() }
+
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         timer = nil
         let wsnc = NSWorkspace.shared.notificationCenter
         for obs in lifecycleObservers { wsnc.removeObserver(obs) }
         lifecycleObservers.removeAll()
+        removePanelMonitors()
+        NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first?.terminate()
+        powerHold.stop()
         EldenLockManager.shared.stop()
     }
 
     private func setPollingSuspended(displaySleep: Bool) {
+        if displaySleep { powerHold.reset(); closePanel() }
         displaySleeping = displaySleep
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
     }
 
     private func setSessionActive(_ active: Bool) {
+        if !active { powerHold.reset(); closePanel() }
         sessionActive = active
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
@@ -1789,39 +2492,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refresh() {
-        let s = popover.isShown ? EldenSnapshot.collect() : EldenSnapshot.collectMenuBar()
-
+        let fields = preferences.layout.visible
+        let s = popover.isShown ? EldenSnapshot.collect() : EldenSnapshot.collectMenuBar(
+            thermal: fields.contains(.cpu) || fields.contains(.skin))
         if let btn = statusItem.button {
-            let symName: String
-            if s.usbHostRole == "host" {
-                symName = "cable.connector.horizontal"
-            } else if s.isCharging {
-                symName = "bolt.fill"
-            } else {
-                symName = "battery.100percent"
+            let title = preferences.layout.title(s)
+            if !btn.attributedTitle.isEqual(to:title) { btn.attributedTitle = title }
+            // Grow to fit the widest reading observed until the selection changes.
+            let width = max(26,ceil(title.size().width)+16)
+            if width > barWidth {
+                barWidth = width
+                statusItem.length = width
             }
-            if symName != lastMenuSymbol {
-                btn.image = Theme.symbol(symName, size: symName == "bolt.fill" ? 11 : 12, weight: .medium)
-                lastMenuSymbol = symName
-            }
-            let wStr = String(format: "%@%.1fW", s.isCharging ? "+" : "", s.activeDisplayPowerW)
-            // A figure space occupies one monospaced digit, keeping the Hz suffix in place.
-            let hz = s.refreshHz < 100 ? "\u{2007}\(s.refreshHz)" : "\(s.refreshHz)"
-            let title = " \(s.percent)% · \(wStr) · \(hz)Hz"
-            if title != lastMenuTitle {
-                btn.title = title
-                lastMenuTitle = title
-            }
-            if btn.toolTip == nil {
-                btn.toolTip = "Legion Y700 状态控制"
-            }
+            let description = fields.map { $0.value(s) }.joined(separator:"，")
+            btn.setAccessibilityLabel("Y700 状态中心，" + description)
+            btn.toolTip = description
         }
+        if preferences.isVisible { preferences.update(popover.isShown ? s : EldenSnapshot.collect()) }
         if popover.isShown {
             panelVC.update(with: s)
         }
     }
 
     @objc private func frontAppChanged(_ note: Notification) {
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           app.processIdentifier != ProcessInfo.processInfo.processIdentifier { closePanel() }
         writeRefreshHint()
     }
 
@@ -1846,30 +2541,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func togglePopover(_ sender: Any?) {
-        guard let btn = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(sender)
-            rescheduleTimer()
-            if let mon = eventMonitor { NSEvent.removeMonitor(mon); eventMonitor = nil }
-        } else {
-            let s = EldenSnapshot.collect()
-            panelVC.update(with: s)
-            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
-            rescheduleTimer()
-            eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                Task { @MainActor in
-                    self?.popover.performClose(nil)
-                    self?.rescheduleTimer()
-                }
-            }
+    private func closePanel() {
+        guard popover.isShown, !closing else { return }
+        popover.close()
+    }
+
+    private func removePanelMonitors() {
+        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
+        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        closing = true
+        if let event = NSApp.currentEvent, event.type == .leftMouseDown || event.type == .rightMouseDown {
+            closingEventTime = event.timestamp
         }
+        removePanelMonitors()
+        statusItem.button?.highlight(false)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        closing = false
+        rescheduleTimer()
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        statusItem.button?.highlight(true)
+    }
+
+    private func monitorPanel() {
+        removePanelMonitors()
+        // Direct touch can arrive without a matching mouse down on the tablet.
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .directTouch]
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] event in
+            if event.type == .directTouch && !event.phase.contains(.began) && event.touches(matching: .began, in: nil).isEmpty { return }
+            self?.closePanel()
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown)) { [weak self] event in
+            guard let self, self.popover.isShown else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 { self.closePanel(); return nil }
+                return event
+            }
+            guard let window = event.window, window !== self.statusItem.button?.window,
+                  window !== self.panelVC.view.window, window.parent !== self.panelVC.view.window,
+                  window.level.rawValue < NSWindow.Level.popUpMenu.rawValue else { return event }
+            self.closePanel()
+            return event
+        }
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        guard let btn = statusItem.button, !closing, sessionActive, !displaySleeping else { return }
+        // A transient popover may have closed already while routing this same press.
+        if sender is NSStatusBarButton, NSApp.currentEvent?.timestamp == closingEventTime { return }
+        if popover.isShown { closePanel(); return }
+        panelVC.prepareToShow(from: btn)
+        NSApp.activate()
+        popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+        guard popover.isShown else { return }
+        panelVC.view.window?.makeKey()
+        monitorPanel()
+        rescheduleTimer()
     }
 }
 
-MainActor.assumeIsolated {
-    let app = NSApplication.shared
-    let delegate = AppDelegate()
-    app.delegate = delegate
-    app.run()
+@main
+struct EldenStatusMain {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
 }

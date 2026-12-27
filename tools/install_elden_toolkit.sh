@@ -355,6 +355,8 @@ uninstall_tool() {
       echo "==> [status] 卸载 EldenStatus.app 与 elden-refreshd（BTM 安全禁用自启）..."
       disable_user_app_agent "org.elden.EldenStatus"
       disable_system_daemon "org.elden.refreshd"
+      # Restore default CPU frequency ceilings in case daemon termination bypassed its exit handler.
+      run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
       run_cmd rm -rf /Applications/EldenStatus.app
       run_root rm -f /usr/local/bin/elden-refreshd
       ;;
@@ -408,6 +410,7 @@ set_autostart() {
       else
         disable_user_app_agent "org.elden.EldenStatus"
         disable_system_daemon "org.elden.refreshd"
+        run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
       fi
       ;;
     keyboard)
