@@ -212,6 +212,7 @@ python3 drivers/soc/audio/board-header.py boards/elden/board.toml "$OUT/gen-elde
 python3 drivers/soc/display/dpu/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiDpuBoard.h"
 python3 drivers/soc/thermal/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiThermalConnectors.h"
 python3 drivers/soc/usb/host/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiUsbHostBoard.h"
+python3 drivers/soc/video/video-pin.py boards/elden/board.toml pins/vendor-firmware.lock.toml "$OUT/gen-elden/ErhaiVideoBoard.h"
 
 # Board headers generated from patched boards/erhai/board.toml (for subsystems whose schema lives there)
 python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/gen-erhai/TouchBoard.h"
@@ -565,6 +566,7 @@ fi
 run_cxx gpu_idle -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp
 run_cxx gpu_ceiling -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_ceiling.cpp
 run_cxx gpu_llcc_island -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp
+run_cxx vendor_firmware_host -I"$OUT/gen-elden" -Idrivers/soc/gpu -Idrivers/soc/video -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include drivers/soc/gpu/tests/vendor_firmware_host.cpp
 run_cxx torch_core -Idrivers/soc/torch -Idrivers/common/include drivers/soc/torch/tests/torch_host.cpp
 
 # --- Section F: USB / USB Host / Wi-Fi ---

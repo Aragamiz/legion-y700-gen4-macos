@@ -72,18 +72,18 @@ VM_UUID = "94D9A681-30FD-4E05-A25B-CCC880E223F4"
 XART_UUID = "BEAD0774-B5B1-4340-AA3E-281CFF2E0EF1"
 HARDWARE_UUID = "309C890D-A9BD-4465-9741-9826BB6C3C70"
 
-# All 10 stock TB322FC firmware files: (config_sha256_key, filename, project_rel_path, optional_bytes_key)
+# All 10 stock TB322FC firmware files: (config_sha256_key, filename, project_rel_path, optional_bytes_key, optional_alt_sha256_key)
 TEN_FIRMWARE_SPECS = (
-    ("zap_mbn_sha256", "gen80000_zap.mbn", "Library/Firmware/Adreno830/gen80000_zap.mbn", "zap_mbn_bytes"),
-    ("vpu35_mbn_sha256", "vpu35_4v.mbn", "Library/Firmware/Sm8750Video-elden/vpu35_4v.mbn", "vpu35_mbn_bytes"),
-    ("touch_fw_sha256", "novatek_ts_csot_3k_fw.bin", "Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin", None),
-    ("aw88461_acf_sha256", "aw882xx_acf.bin", "Library/Firmware/EldenAudio/aw882xx_acf.bin", "aw88461_acf_bytes"),
-    ("wifi_amss_sha256", "amss20.bin", "Library/Firmware/WCN7860/amss20.bin", "wifi_amss_bytes"),
-    ("wifi_phy_ucode_sha256", "phy_ucode20.elf", "Library/Firmware/WCN7860/phy_ucode20.elf", None),
-    ("wifi_aux_ucode_sha256", "aux_ucode20.elf", "Library/Firmware/WCN7860/aux_ucode20.elf", None),
-    ("wifi_bdwlan_sha256", "bdwlan.elf", "Library/Firmware/WCN7860/bdwlan.elf", "wifi_bdwlan_bytes"),
-    ("wifi_regdb_sha256", "regdb.bin", "Library/Firmware/WCN7860/regdb.bin", None),
-    ("wifi_qdss_sha256", "qdss_trace_config_v2.cfg", "Library/Firmware/WCN7860/qdss_trace_config_v2.cfg", None),
+    ("zap_mbn_sha256", "gen80000_zap.mbn", "Library/Firmware/Adreno830/gen80000_zap.mbn", "zap_mbn_bytes", "zap_mbn_alt_sha256"),
+    ("vpu35_mbn_sha256", "vpu35_4v.mbn", "Library/Firmware/Sm8750Video-elden/vpu35_4v.mbn", "vpu35_mbn_bytes", "vpu35_mbn_alt_sha256"),
+    ("touch_fw_sha256", "novatek_ts_csot_3k_fw.bin", "Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin", None, None),
+    ("aw88461_acf_sha256", "aw882xx_acf.bin", "Library/Firmware/EldenAudio/aw882xx_acf.bin", "aw88461_acf_bytes", None),
+    ("wifi_amss_sha256", "amss20.bin", "Library/Firmware/WCN7860/amss20.bin", "wifi_amss_bytes", None),
+    ("wifi_phy_ucode_sha256", "phy_ucode20.elf", "Library/Firmware/WCN7860/phy_ucode20.elf", None, None),
+    ("wifi_aux_ucode_sha256", "aux_ucode20.elf", "Library/Firmware/WCN7860/aux_ucode20.elf", None, None),
+    ("wifi_bdwlan_sha256", "bdwlan.elf", "Library/Firmware/WCN7860/bdwlan.elf", "wifi_bdwlan_bytes", None),
+    ("wifi_regdb_sha256", "regdb.bin", "Library/Firmware/WCN7860/regdb.bin", None, None),
+    ("wifi_qdss_sha256", "qdss_trace_config_v2.cfg", "Library/Firmware/WCN7860/qdss_trace_config_v2.cfg", None, None),
 )
 
 # Open/redistributable unsigned Adreno microcode also listed in StockFirmware.h (from upstream tree or fw-dir).
@@ -204,8 +204,12 @@ def locate_and_verify_firmware(fw_dir: Path, upstream: Path, cfg: dict) -> dict[
 
     verified: dict[str, Path] = {}
     errors: list[str] = []
-    for sha_key, fname, proj_rel, size_key in TEN_FIRMWARE_SPECS:
-        want_sha = fw_cfg[sha_key]
+    for sha_key, fname, proj_rel, size_key, alt_sha_key in TEN_FIRMWARE_SPECS:
+        want_hashes = [fw_cfg[sha_key]]
+        if alt_sha_key:
+            for extra in fw_cfg.get(alt_sha_key, ()):
+                if extra and extra not in want_hashes:
+                    want_hashes.append(extra)
         want_sz = int(fw_cfg[size_key]) if size_key and size_key in fw_cfg else None
         cands = index.get(fname, [])
         if not cands:
@@ -220,11 +224,12 @@ def locate_and_verify_firmware(fw_dir: Path, upstream: Path, cfg: dict) -> dict[
                 errors.append(f"BANNED OnePlus firmware detected at {cand} (sha256={got[:12]}...)")
                 matched = None
                 break
-            if got == want_sha and (want_sz is None or cand.stat().st_size == want_sz):
+            if got in want_hashes and (want_sz is None or cand.stat().st_size == want_sz):
                 matched = cand
                 break
         if matched is None and not any(fname in e for e in errors):
-            errors.append(f"SHA-256/size mismatch for {fname}: got {last_sha[:12]}..., expected {want_sha[:12]}...")
+            shown = ", ".join(f"{h[:12]}..." for h in want_hashes)
+            errors.append(f"SHA-256/size mismatch for {fname}: got {last_sha[:12]}..., expected one of [{shown}]")
         elif matched is not None:
             verified[proj_rel] = matched
 

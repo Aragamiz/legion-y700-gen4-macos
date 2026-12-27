@@ -309,6 +309,36 @@ def _verify_aw88461_object(data: bytes, cfg: dict, violations: list[str]) -> Non
         violations.append(f"Aw88461.o: missing Lenovo AW88461 ACF SHA-256 pin ({acf_hex[:12]}...)")
 
 
+def _verify_vendor_firmware_object(member_name: str, data: bytes, cfg: dict, violations: list[str]) -> None:
+    """Verify Sm8750Gpu VendorFirmware.o embeds all registered TB322FC ZAP digests and zero OnePlus ZAP."""
+    fw = cfg.get("firmware", {})
+    banned = fw.get("oplus_zap_sha256_banned", "")
+    if banned and bytes.fromhex(banned) in data:
+        violations.append(f"{member_name}: contains BANNED OnePlus gen80000_zap.mbn SHA-256 ({banned[:12]}...)")
+    expected = [h for h in [fw.get("zap_mbn_sha256", ""), *fw.get("zap_mbn_alt_sha256", ())] if h]
+    for h in expected:
+        if bytes.fromhex(h) not in data:
+            violations.append(
+                f"{member_name}: missing registered TB322FC gen80000_zap.mbn SHA-256 pin ({h[:12]}...); "
+                f"rebuild Sm8750Gpu with updated StockFirmware.h"
+            )
+
+
+def _verify_sm8750_video_object(data: bytes, cfg: dict, violations: list[str]) -> None:
+    """Verify Sm8750Video.o embeds all registered TB322FC vpu35_4v.mbn digests and zero OnePlus VPU35."""
+    fw = cfg.get("firmware", {})
+    banned = fw.get("oplus_vpu35_sha256_banned", "")
+    if banned and bytes.fromhex(banned) in data:
+        violations.append(f"Sm8750Video.o: contains BANNED OnePlus vpu35_4v.mbn SHA-256 ({banned[:12]}...)")
+    expected = [h for h in [fw.get("vpu35_mbn_sha256", ""), *fw.get("vpu35_mbn_alt_sha256", ())] if h]
+    for h in expected:
+        if bytes.fromhex(h) not in data:
+            violations.append(
+                f"Sm8750Video.o: missing registered TB322FC vpu35_4v.mbn SHA-256 pin ({h[:12]}...); "
+                f"rebuild Sm8750Video with ERHAI_BOARD=elden and updated vendor-firmware.lock.toml"
+            )
+
+
 def _verify_wcn7860_firmware_helper(data: bytes, cfg: dict, violations: list[str]) -> None:
     fw = cfg.get("firmware", {})
     lenovo_sz = struct.pack("<Q", int(fw.get("wifi_amss_bytes", 6959168)))
@@ -603,9 +633,12 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
 
     banned_mods = set(cfg.get("modules", {}).get("banned_module_names", []))
     require_aw = bool(manifest.get("require_elden_aw88461", False))
+    manifest_mods = set(manifest.get("modules", ()))
 
     saw_kernel = False
     saw_aw88461 = False
+    saw_vendor_fw = False
+    saw_video_obj = False
     saw_wcn_helper = False
     saw_rotated = False
     saw_fd = False
@@ -654,6 +687,21 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
                         _verify_aw88461_object(adata, cfg, violations)
                         if HOST_PATH_RE.search(adata):
                             violations.append(f"{filename}:{member.name}: embeds build-host personal path")
+                    elif member.name in (
+                        "native-kexts/Sm8750Gpu/VendorFirmware.o",
+                        "native-kexts/Sm8750Gpu/coalesced/VendorFirmware.o",
+                    ):
+                        saw_vendor_fw = True
+                        vdata = fobj.read()
+                        _verify_vendor_firmware_object(member.name, vdata, cfg, violations)
+                        if HOST_PATH_RE.search(vdata):
+                            violations.append(f"{filename}:{member.name}: embeds build-host personal path")
+                    elif member.name == "native-kexts/Sm8750Video/Sm8750Video.o":
+                        saw_video_obj = True
+                        vid_data = fobj.read()
+                        _verify_sm8750_video_object(vid_data, cfg, violations)
+                        if HOST_PATH_RE.search(vid_data):
+                            violations.append(f"{filename}:{member.name}: embeds build-host personal path")
                     elif member.name == "wifi/install/usr/local/libexec/wcn7860-firmware":
                         saw_wcn_helper = True
                         wdata = fobj.read()
@@ -699,6 +747,10 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
         violations.append("kernel archive missing builder/out/k27/kernel.macho")
     if require_aw and not saw_aw88461:
         violations.append("kernel archive missing native-kexts/ErhaiAudio/Aw88461.o for AW88461 profile")
+    if "Sm8750Gpu" in manifest_mods and not saw_vendor_fw:
+        violations.append("kernel archive missing native-kexts/Sm8750Gpu/VendorFirmware.o")
+    if "Sm8750Video" in manifest_mods and not saw_video_obj:
+        violations.append("kernel archive missing native-kexts/Sm8750Video/Sm8750Video.o")
     if not saw_turnip:
         violations.append("userland archive missing graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal")
     if not saw_wcn_helper:

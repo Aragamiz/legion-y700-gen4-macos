@@ -115,9 +115,16 @@ class TestEldenSafetyGates(unittest.TestCase):
         for section in ("avb_redlines", "firmware"):
             for key, val in self.cfg[section].items():
                 if "sha256" in key:
-                    self.assertIsInstance(val, str)
-                    self.assertEqual(len(val), 64, f"{section}.{key} length {len(val)} != 64")
-                    bytes.fromhex(val)
+                    if isinstance(val, list):
+                        self.assertTrue(val, f"{section}.{key} list must not be empty")
+                        for idx, item in enumerate(val):
+                            self.assertIsInstance(item, str)
+                            self.assertEqual(len(item), 64, f"{section}.{key}[{idx}] length {len(item)} != 64")
+                            bytes.fromhex(item)
+                    else:
+                        self.assertIsInstance(val, str)
+                        self.assertEqual(len(val), 64, f"{section}.{key} length {len(val)} != 64")
+                        bytes.fromhex(val)
 
     def test_qdl_xml_templates_pass(self) -> None:
         errs, progs = vr.check_qdl_xml(REPO_ROOT / "templates/qdl/flash_esp.xml", self.cfg, allow_boot_a=False)
@@ -2597,6 +2604,70 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self._assert_host_suites_wired("dpu_flip_host")
         dpu_test = self._file_section("drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp")
         self.assertIn("testTwoPipeQseed", dpu_test)
+
+    def test_multi_version_063_zap_and_vpu35_whitelist_and_host_suite(self) -> None:
+        """Issue #9: verify_release, check_firmware_pins, and vendor_firmware_host support .096 + .063 ZAP/VPU35."""
+        import hashlib
+        self._assert_host_suites_wired("vendor_firmware_host")
+        fw = self.cfg["firmware"]
+        zap063 = "176c7933a93de47a5bd9ddac620ebfaa9747a9f460eba907cf1c5385d8a3a4dc"
+        vpu063 = "65ef76383b70fbd6b6965660b6fb736b68317222523e40b93f7fb2b38a659fde"
+        self.assertIn(zap063, fw.get("zap_mbn_alt_sha256", []))
+        self.assertIn(vpu063, fw.get("vpu35_mbn_alt_sha256", []))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # BOOT.BIN carrying only the .063 ZAP & VPU35 digests (without .096 primary) must pass verify_release
+            blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_dpuflip")
+            blob = blob.replace(bytes.fromhex(fw["zap_mbn_sha256"]), bytes.fromhex(zap063))
+            blob = blob.replace(bytes.fromhex(fw["vpu35_mbn_sha256"]), bytes.fromhex(vpu063))
+            p063 = td_p / "BOOT_063.BIN"
+            p063.write_bytes(blob)
+            errs, _, _ = vr.check_boot_bin(p063, self.cfg, "gpu_touch_wifi_usb_s4b6b_dpuflip")
+            self.assertEqual(errs, [], f".063 alt ZAP/VPU35 BOOT.BIN should pass: {errs}")
+
+            # Replacing with an unlisted unknown digest must still fail
+            pbad = td_p / "BOOT_UNKNOWN.BIN"
+            pbad.write_bytes(blob.replace(bytes.fromhex(zap063), b"\xab" * 32))
+            errs_bad, _, _ = vr.check_boot_bin(pbad, self.cfg, "gpu_touch_wifi_usb_s4b6b_dpuflip")
+            self.assertTrue(any("gen80000_zap.mbn SHA-256" in e for e in errs_bad), errs_bad)
+
+            # check_firmware_pins accepts registered alternate hashes while still banning OnePlus
+            cfp_spec = importlib.util.spec_from_file_location("check_fw_pins_mod", REPO_ROOT / "scripts/check_firmware_pins.py")
+            assert cfp_spec and cfp_spec.loader
+            cfp = importlib.util.module_from_spec(cfp_spec)
+            cfp_spec.loader.exec_module(cfp)
+            fw_root = td_p / "fw"
+            cfg_alt = {"firmware": dict(fw)}
+            rel_keys = [
+                ("elden_gpu_fw/gen80000_zap.mbn", "zap_mbn_alt_sha256", True),
+                ("elden_gpu_fw/gen80000_gmu.bin", "gmu_bin_sha256", False),
+                ("elden_gpu_fw/gen80000_sqe.fw", "sqe_fw_sha256", False),
+                ("elden_gpu_fw/gen80000_aqe.fw", "aqe_fw_sha256", False),
+                ("elden_touch_fw/novatek_ts_csot_3k_fw.bin", "touch_fw_sha256", False),
+                ("elden_wifi_fw/amss20.bin", "wifi_amss_sha256", False),
+                ("elden_wifi_fw/phy_ucode20.elf", "wifi_phy_ucode_sha256", False),
+                ("elden_wifi_fw/aux_ucode20.elf", "wifi_aux_ucode_sha256", False),
+                ("elden_wifi_fw/bdwlan.elf", "wifi_bdwlan_sha256", False),
+                ("elden_wifi_fw/regdb.bin", "wifi_regdb_sha256", False),
+                ("elden_wifi_fw/qdss_trace_config_v2.cfg", "wifi_qdss_sha256", False),
+                ("elden_video_fw/vpu35_4v.mbn", "vpu35_mbn_alt_sha256", True),
+                ("elden_audio_fw/aw882xx_acf.bin", "aw88461_acf_sha256", False),
+            ]
+            for rel, key, is_alt in rel_keys:
+                fp = fw_root / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                data = f"063-{rel}".encode()
+                fp.write_bytes(data)
+                h = hashlib.sha256(data).hexdigest()
+                if is_alt:
+                    cfg_alt["firmware"][key] = [h]
+                else:
+                    cfg_alt["firmware"][key] = h
+            lines, _hints, passed, failed = cfp.check_firmware_dir(fw_root, cfg_alt, require_video=True, require_audio=True)
+            self.assertEqual(failed, 0, lines)
+            self.assertEqual(passed, 13)
+            self.assertTrue(any("registered TB322FC alternate ZUXOS batch" in l for l in lines), lines)
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

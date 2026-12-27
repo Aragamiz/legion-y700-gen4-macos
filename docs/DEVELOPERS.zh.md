@@ -13,7 +13,7 @@
 | [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 71 条实机踩坑记录的机器可校验索引，1:1 映射到 `verify_release.py`、`tablet_selfcheck.py`、`elden-pack-boot.sh` 与 `tests/` 中的自动化守卫 |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | 结构化实机试验台账（`#1..#N`、Profile、8 位 SHA-256、状态与实测结果） |
 | [`config/roadmap.toml`](../config/roadmap.toml) | 项目路线图规范（`T1_near` / `T2_mid` / `T3_long`）：已完成与待推进轨道、上游参考、安全门禁与验收标准 |
-| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | 按子系统拆分的纯文本补丁集（8 份补丁、232 个文件、0-fuzz、零二进制占位；`boards/elden/` 直接以顶层目录作为唯一真源），基于上游 `v0.15.0`（`c5dee36`，TurnipMetal） |
+| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | 按子系统拆分的纯文本补丁集（8 份补丁、237 个文件、0-fuzz、零二进制占位；`boards/elden/` 直接以顶层目录作为唯一真源），基于上游 `v0.15.0`（`c5dee36`，TurnipMetal） |
 | [`docs/PERFORMANCE_OPTIMIZATION_SPEC.md`](PERFORMANCE_OPTIMIZATION_SPEC.md) · [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md) · [`PREBUILT_AND_INSTALLER_SPEC.md`](PREBUILT_AND_INSTALLER_SPEC.md) | 性能/功耗台账（Waves 1–16）、USB-C 调试手册与零 Linux 预构建/机内安装器架构 Spec（方案 A & B） |
 | [`SECURITY.md`](../SECURITY.md) | 硬件安全红线、禁用驱动清单与无损还原原厂安卓流程 |
 

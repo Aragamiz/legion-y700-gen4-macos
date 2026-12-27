@@ -36,6 +36,7 @@ python3 scripts/elden_gpt_carve.py --gpt-main <你的原厂gpt_main0.bin> --insp
 | 当前平板 ZUXOS 版本 | `pubkey_sha1` | `boot_a` `rollback_index` | 推荐首次安装路线 |
 | --- | --- | --- | --- |
 | **Android 15 `1.5.10.096`**（仓库默认基线） | `2597c218...`（AOSP `testkey`） | `0` | **直通免解 BL 绿锁**：固件 100% 命中仓库默认 pin，直接进入第 2 步。 |
+| **Android 16 `1.5.10.063`**（早期 A16，`BQ2A.250610` / `ST_260111`） | `2597c218...`（AOSP `testkey`） | `1738713600`（`vbmeta rb=0`，`vbmeta_system rb=1762300800`） | **直通免解 BL 绿锁（无需降级或换 `abl_a`）**：`boot_a` 与 `vbmeta_a` 仍为 AOSP `testkey`，签名时加 `--match-reference-rollback` 继承 `1738713600`；最新预构建包已内置 `.063` 的 GPU ZAP（`176c7933...`）与 VPU35（`65ef7638...`）多版本白名单，可直接走第 4 步路线 A 免重编。 |
 | **Android 15 `1.1.11.073`**（lolinet 官方 9008 包 `TB322FC_S200001_2506121310_250612_PRC.7z`） | `2597c218...`（AOSP `testkey`） | `1738713600`（`vbmeta rb=0`） | **双路线任选**：① **免解 BL 绿锁**：签名时加 `--match-reference-rollback` 继承 `1738713600`，并同步本机差异固件 pin；② **在 `.073` 解锁 BL**（见下方 1.3），彻底解除 AVB 密钥与回滚限制。 |
 | **Android 16 `1.5.10.259` / `1.5.10.358`** | `8fcb864f...`（联想私有 OEM 密钥） | `boot=1738713600`（另 `vbmeta_system@loc2=1777939200`、`recovery@loc1=1`） | **推荐优先评估「免降级整机 · LUN4 三分区 testkey 重签」路线（见下方 1.3）**：`ZUXOS 1.5.10.138` 及更早版本为 AOSP `testkey`（`.259`/`.358` 已切联想 OEM 密钥）；`LTBox`（PR #96 / Issues #86–#87）已在 TB322FC `.259` 实机证实：**无需全量降级 `.259` 底层（`xbl`/`tz`/`super`/`userdata` 均不动）**，仅换旧版 testkey `abl_a` + 用 AOSP `testkey` 重签 `vbmeta_a`/`boot_a`（保留原厂回滚值与 `vbmeta_system`/`recovery` 原厂链公钥）即可在锁 BL 绿锁下运行。动手前请先跑 `scripts/elden_avb_downgrade_diag.py compare` 核对本地包，再用 `scripts/elden_resign_testkey_chain.py` 生成并通过 Stage A 原厂安卓绿锁冒烟测试。 |
 
@@ -90,12 +91,12 @@ python3 scripts/elden_gpt_carve.py --gpt-main <你的原厂gpt_main0.bin> --insp
 python3 scripts/check_firmware_pins.py --fw-root <你整理的本地固件目录> --require-video --require-audio
 ```
 
-- 若为 **`1.5.10.096`**：全部 10 项直接 `PASS`。
-- 若为 **`1.1.11.073` / `1.5.10.259`** 且个别文件（如 `gen80000_zap.mbn`、`vpu35_4v.mbn` 或 `amss20.bin`）因高通 PIL 签名批次不同提示 SHA-256 不一致（只要不是 `[BANNED]` 一加固件）：将该文件的实测 `size` 与 `sha256` 同步更新到以下单一真源位置后再编译：
-  1. 本仓库 `config/elden_config.toml` 的 `[firmware]` 段；
+- 若为 **`1.5.10.096` 或 `1.5.10.063`**：全部 10 项直接 `PASS`（预构建包内 `Sm8750Gpu` 与 `Sm8750Video` 已原生内置 `.096` + `.063` 多版本 SHA-256 白名单，无需自行重编）。
+- 若为其他批次（如 **`1.1.11.073` / `1.5.10.259` / `1.5.10.358`**）且个别文件（如 `gen80000_zap.mbn`、`vpu35_4v.mbn` 或 `amss20.bin`）因高通 PIL 签名批次不同提示 SHA-256 不一致（只要不是 `[BANNED]` 一加固件）：可先在 Issue 贴出只读 SHA-256 与字节大小登记进预构建白名单，或按单一真源同步更新后自行重编（重编所需锁定工具链：`Kernel_Debug_Kit_26.5.2_build_25F84.dmg`、`Xcode 26.5` `iPhoneOS26.5.sdk`、`Xcode 26.1` `MacOSX26.1.sdk`）：
+  1. 本仓库 `config/elden_config.toml` 的 `[firmware]` 段（`zap_mbn_alt_sha256` / `vpu35_mbn_alt_sha256`）；
   2. 打完补丁后的上游源码树：
-     - GPU ZAP：`drivers/soc/gpu/erhai/StockFirmware.h` 与 `pins/vendor-firmware.lock.toml`
-     - VPU35：`pins/vendor-firmware.lock.toml`（`Sm8750Video-elden/vpu35_4v.mbn`）
+     - GPU ZAP：`drivers/soc/gpu/erhai/StockFirmware.h`（`kAltDigests`）
+     - VPU35：`pins/vendor-firmware.lock.toml`（`Sm8750Video-elden/vpu35_4v.mbn` 的 `alt_sha256`）
      - 触控 / Wi-Fi：`pins/vendor-firmware.lock.toml` 与 `boards/erhai/board.toml`（`[[wifi.firmware]]`，含 `sbl_sha256`）
      - 音频 ACF：`pins/audio.lock.toml`（`board = "elden"` 段）
 
@@ -124,7 +125,7 @@ python3 scripts/elden_gpt_carve.py \
 
 ## 4. 组装 `disk.img` 与 `BOOT.BIN`（路线 A：macOS 原生免 Linux，或路线 B：x86_64 Linux 从源码构建）
 
-### 路线 A（推荐 Mac 用户，免 Linux / Docker / KVM / Xcode / KDK，保留 `.096`/`.073` 绿锁）
+### 路线 A（推荐 Mac 用户，免 Linux / Docker / KVM / Xcode / KDK，保留 `.096`/`.063`/`.073` 绿锁）
 
 如果你使用 **Apple Silicon 或 Intel Mac**，配合 GitHub Release 发布的合规预构建包（`elden-prebuilt-{boot,kernel,userland}.tar.zst` + `PREBUILT-SHA256SUMS`，约 13 MB，零苹果文件、零联想固件）以及第 2 步从自己平板提取的 10 个本地固件，可直接用 [`scripts/elden-assemble-macos.py`](../scripts/elden-assemble-macos.py) 在 macOS 本机原生组装（需安装 `zstd` 与 Xcode Command Line Tools 的 `clang`；无需 `dtc`、Docker 或 KVM）：
 

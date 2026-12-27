@@ -49,24 +49,24 @@ def check_firmware_dir(
     }
 
     expected = [
-        ("elden_gpu_fw/gen80000_zap.mbn", fw["zap_mbn_sha256"], None),
-        ("elden_gpu_fw/gen80000_gmu.bin", fw["gmu_bin_sha256"], None),
-        ("elden_gpu_fw/gen80000_sqe.fw", fw["sqe_fw_sha256"], fw.get("sqe_fw_lenovo_stock_sha256")),
-        ("elden_gpu_fw/gen80000_aqe.fw", fw["aqe_fw_sha256"], fw.get("aqe_fw_lenovo_stock_sha256")),
-        ("elden_touch_fw/novatek_ts_csot_3k_fw.bin", fw["touch_fw_sha256"], None),
-        ("elden_wifi_fw/amss20.bin", fw["wifi_amss_sha256"], None),
-        ("elden_wifi_fw/phy_ucode20.elf", fw["wifi_phy_ucode_sha256"], None),
-        ("elden_wifi_fw/aux_ucode20.elf", fw["wifi_aux_ucode_sha256"], None),
-        ("elden_wifi_fw/bdwlan.elf", fw["wifi_bdwlan_sha256"], None),
-        ("elden_wifi_fw/regdb.bin", fw["wifi_regdb_sha256"], None),
-        ("elden_wifi_fw/qdss_trace_config_v2.cfg", fw["wifi_qdss_sha256"], None),
+        ("elden_gpu_fw/gen80000_zap.mbn", fw["zap_mbn_sha256"], None, tuple(fw.get("zap_mbn_alt_sha256", ()))),
+        ("elden_gpu_fw/gen80000_gmu.bin", fw["gmu_bin_sha256"], None, ()),
+        ("elden_gpu_fw/gen80000_sqe.fw", fw["sqe_fw_sha256"], fw.get("sqe_fw_lenovo_stock_sha256"), ()),
+        ("elden_gpu_fw/gen80000_aqe.fw", fw["aqe_fw_sha256"], fw.get("aqe_fw_lenovo_stock_sha256"), ()),
+        ("elden_touch_fw/novatek_ts_csot_3k_fw.bin", fw["touch_fw_sha256"], None, ()),
+        ("elden_wifi_fw/amss20.bin", fw["wifi_amss_sha256"], None, ()),
+        ("elden_wifi_fw/phy_ucode20.elf", fw["wifi_phy_ucode_sha256"], None, ()),
+        ("elden_wifi_fw/aux_ucode20.elf", fw["wifi_aux_ucode_sha256"], None, ()),
+        ("elden_wifi_fw/bdwlan.elf", fw["wifi_bdwlan_sha256"], None, ()),
+        ("elden_wifi_fw/regdb.bin", fw["wifi_regdb_sha256"], None, ()),
+        ("elden_wifi_fw/qdss_trace_config_v2.cfg", fw["wifi_qdss_sha256"], None, ()),
     ]
     vpu_rel = "elden_video_fw/vpu35_4v.mbn"
     if "vpu35_mbn_sha256" in fw and (require_video or (fw_root / vpu_rel).is_file()):
-        expected.append((vpu_rel, fw["vpu35_mbn_sha256"], None))
+        expected.append((vpu_rel, fw["vpu35_mbn_sha256"], None, tuple(fw.get("vpu35_mbn_alt_sha256", ()))))
     aud_rel = "elden_audio_fw/aw882xx_acf.bin"
     if "aw88461_acf_sha256" in fw and (require_audio or (fw_root / aud_rel).is_file()):
-        expected.append((aud_rel, fw["aw88461_acf_sha256"], None))
+        expected.append((aud_rel, fw["aw88461_acf_sha256"], None, ()))
 
     lines: list[str] = []
     missing_wifi = False
@@ -76,7 +76,7 @@ def check_firmware_dir(
     banned_hits: list[str] = []
 
     failed = 0
-    for rel, want, alt_ref in expected:
+    for rel, want, alt_ref, alt_allowed in expected:
         p = fw_root / rel
         if not p.is_file():
             lines.append(f"[MISSING] {rel}")
@@ -89,6 +89,8 @@ def check_firmware_dir(
         got = sha256_file(p)
         if got == want:
             lines.append(f"[PASS]    {rel} ({got[:16]}...)")
+        elif got in alt_allowed:
+            lines.append(f"[PASS]    {rel} ({got[:16]}... — registered TB322FC alternate ZUXOS batch)")
         elif alt_ref and got == alt_ref:
             lines.append(
                 f"[PASS*]   {rel} ({got[:16]}... — raw Lenovo vendor_a dump; "
@@ -124,11 +126,12 @@ def check_firmware_dir(
         )
     if signed_mbn_mismatch:
         hints.append(
-            "Hint [ZAP / VPU35 mismatch]: Repo default pins come from ZUXOS 1.5.10.096 (Android 15). Newer ZUXOS builds "
-            "(e.g. Android 16 1.5.10.358) re-sign these Qualcomm PIL .mbn files so the trailing signature hash differs. "
-            "Option A (zero code edits): 9008 full-flash official ZUXOS 1.5.10.096 and extract from its vendor_a. "
-            "Option B (stay on current ZUXOS): update the SHA-256 in config/elden_config.toml, "
-            "drivers/soc/gpu/erhai/StockFirmware.h (ZAP), and manifest.toml (VPU35) before rebuilding."
+            "Hint [ZAP / VPU35 mismatch]: Prebuilt multi-version whitelist natively covers ZUXOS 1.5.10.096 and "
+            "1.5.10.063. Other ZUXOS builds (e.g. 1.1.11.073 / 1.5.10.259 / 1.5.10.358) may re-sign Qualcomm PIL "
+            ".mbn files with a different SHA-256. Report your read-only SHA-256 + size in an Issue to register it "
+            "in the prebuilt whitelist, or add it to config/elden_config.toml (*_alt_sha256), "
+            "drivers/soc/gpu/erhai/StockFirmware.h (kAltDigests), and pins/vendor-firmware.lock.toml (alt_sha256) "
+            "before rebuilding Sm8750Gpu & Sm8750Video."
         )
     if other_mismatch:
         hints.append(

@@ -1,6 +1,6 @@
 # 常见报错与排错指南（TB322FC / `elden`）
 
-面向首次上手（完整从零安装请先读 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](FIRST_INSTALL.md)**）、不同 ZUXOS 版本（`1.5.10.096` / `1.1.11.073` / `1.5.10.259` / `1.5.10.358`）或不同容量（12+256 vs 16+512）用户的速查手册。
+面向首次上手（完整从零安装请先读 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](FIRST_INSTALL.md)**）、不同 ZUXOS 版本（`1.5.10.096` / `1.5.10.063` / `1.1.11.073` / `1.5.10.259` / `1.5.10.358`）或不同容量（12+256 vs 16+512）用户的速查手册。
 
 ---
 
@@ -15,8 +15,9 @@
 
 ### 实测版本与密钥真相
 1. **ZUXOS `1.5.10.096`（Android 15，仓库默认基线）**：`boot_a` 与 `vbmeta_a` 均采用标准 **AOSP `testkey`**（`2597c218aae470a130f61162feaae70afd97f011`），且 `rollback_index = 0`。
-2. **ZUXOS `1.1.11.073`（Android 15，lolinet 公开官方 9008 全量包 `TB322FC_S200001_2506121310_250612_PRC.7z`）**：`boot_a` 与 `vbmeta_a` 同样采用标准 **AOSP `testkey`（`2597c218...`）**，`vbmeta rb = 0`，`boot_a rb = 1738713600`，且其 `abl.elf` 支持正常解锁 BL。
-3. **零售高版本 Android 16 ZUXOS `1.5.10.259` / `1.5.10.358`**：实测 `vbmeta_a`、`vbmeta_system_a`、`boot_a`、`recovery_a` 均已切换为**联想私有 OEM 密钥（`8fcb864f...`）**，且 4 个 AVB 链槽位实测回滚值为 `vbmeta@0 = 0`、`recovery@1 = 1`、`vbmeta_system@2 = 1777939200`（2026-05-05）、`boot@3 = 1738713600`（2025-02-05）。因此在未解锁 BL 的 `.259`/`.358` 上，无法直接用公开 AOSP `testkey` 签过 OEM `vbmeta` 链。
+2. **ZUXOS `1.5.10.063`（Android 16，`BQ2A.250610` / `ST_260111`，Issue #9）**：`boot_a` 与 `vbmeta_a` 仍为标准 **AOSP `testkey`（`2597c218...`）**，`vbmeta rb = 0`，`boot_a rb = 1738713600`（`vbmeta_system rb = 1762300800`）；直接走绿锁 `--match-reference-rollback`，且最新预构建包已内置 `.063` 的 GPU ZAP / VPU35 白名单免重编。
+3. **ZUXOS `1.1.11.073`（Android 15，lolinet 公开官方 9008 全量包 `TB322FC_S200001_2506121310_250612_PRC.7z`）**：`boot_a` 与 `vbmeta_a` 同样采用标准 **AOSP `testkey`（`2597c218...`）**，`vbmeta rb = 0`，`boot_a rb = 1738713600`，且其 `abl.elf` 支持正常解锁 BL。
+4. **零售高版本 Android 16 ZUXOS `1.5.10.259` / `1.5.10.358`**：实测 `vbmeta_a`、`vbmeta_system_a`、`boot_a`、`recovery_a` 均已切换为**联想私有 OEM 密钥（`8fcb864f...`）**，且 4 个 AVB 链槽位实测回滚值为 `vbmeta@0 = 0`、`recovery@1 = 1`、`vbmeta_system@2 = 1777939200`（2026-05-05）、`boot@3 = 1738713600`（2025-02-05）。因此在未解锁 BL 的 `.259`/`.358` 上，无法直接用公开 AOSP `testkey` 签过 OEM `vbmeta` 链。
 
 ### 安全处理路径
 1. 先跑只读全量体检，确认本机 `boot_a` 的真实 `pubkey_sha1` 与 `rollback_index`，以及两版官方包的 AVB / ABL / MBN 完整差异：
@@ -40,7 +41,7 @@
 
 ### 原因与处理
 1. **Wi-Fi 6 个文件 `[MISSING]`**：`amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg` 位于平板 **`modem_a` 分区**（`/image/peach/`），不在 `vendor_a`。GPU / 触控 / VPU / 功放 ACF 在 `vendor_a:/firmware/`。
-2. **不同 ZUXOS 版本 `.mbn` 哈希 `[FAIL]`**：不同底包（如 `.073` vs `.096`）的高通 PIL 签名段不同，且运行时 `.mbn` 必须与平板当前槽位的 XBL/TZ 匹配。若留在 `.073`/`.259`，请按 [`docs/FIRST_INSTALL.md`](FIRST_INSTALL.md) 第 2 节将本机实测哈希同步更新到 `config/elden_config.toml`、`StockFirmware.h`、`pins/vendor-firmware.lock.toml`、`boards/erhai/board.toml` 与 `pins/audio.lock.toml` 后重新编译。
+2. **不同 ZUXOS 版本 `.mbn` 哈希 `[FAIL]`**：不同底包（如 `.063` / `.073` / `.096` / `.259`）的高通 PIL 签名段不同，且运行时 `.mbn` 必须与平板当前槽位的 XBL/TZ 匹配。最新预构建包已原生内置 **`.096` + `.063`** 的 GPU ZAP 与 VPU35 多版本白名单；若你处于尚未登记的批次（如 `.073` / `.259`），欢迎在 Issue 贴出只读 SHA-256 与字节长度登记进白名单，或按 [`docs/FIRST_INSTALL.md`](FIRST_INSTALL.md) 第 2 节同步更新 `config/elden_config.toml`、`StockFirmware.h`（`kAltDigests`）、`pins/vendor-firmware.lock.toml`（`alt_sha256`）后重编 `Sm8750Gpu` / `Sm8750Video`。
 3. **`[BANNED]` 命中一加固件**：严禁混用一加 Pad 2 Pro（`erhai`）固件，请从本机 TB322FC 分区重新提取。
 
 ---

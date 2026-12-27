@@ -811,12 +811,24 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
 
     # 5. Firmware digest checks
     fw = cfg["firmware"]
+
+    def _allowed_fw_hex(primary_key: str, alt_key: str) -> list[str]:
+        out: list[str] = []
+        prim = fw.get(primary_key)
+        if prim:
+            out.append(prim)
+        for extra in fw.get(alt_key, ()):
+            if extra and extra not in out:
+                out.append(extra)
+        return out
+
     if prof.get("require_lenovo_zap", False):
-        lenovo_zap = bytes.fromhex(fw["zap_mbn_sha256"])
+        allowed_zap = _allowed_fw_hex("zap_mbn_sha256", "zap_mbn_alt_sha256")
         oplus_zap = bytes.fromhex(fw["oplus_zap_sha256_banned"])
         cert_marker = fw["zap_cert_marker"].encode("ascii")
-        if lenovo_zap not in data:
-            errors.append(f"Lenovo gen80000_zap.mbn SHA-256 ({fw['zap_mbn_sha256'][:12]}...) NOT found in {path.name}")
+        if not any(bytes.fromhex(h) in data for h in allowed_zap):
+            shown = ", ".join(f"{h[:12]}..." for h in allowed_zap)
+            errors.append(f"Lenovo gen80000_zap.mbn SHA-256 ({shown}) NOT found in {path.name}")
         if oplus_zap in data:
             errors.append(f"BANNED OPLUS gen80000_zap.mbn SHA-256 ({fw['oplus_zap_sha256_banned'][:12]}...) still present!")
         if cert_marker not in data:
@@ -857,12 +869,13 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
             except ValueError:
                 pass
     if prof.get("require_lenovo_video", False) or vid_lvl_loaded:
-        vpu_hex = fw.get("vpu35_mbn_sha256")
-        if not vpu_hex:
+        allowed_vpu = _allowed_fw_hex("vpu35_mbn_sha256", "vpu35_mbn_alt_sha256")
+        if not allowed_vpu:
             errors.append("Lenovo VPU firmware pin (firmware.vpu35_mbn_sha256) missing in elden_config.toml")
         else:
-            if bytes.fromhex(vpu_hex) not in data:
-                errors.append(f"Lenovo vpu35_4v.mbn SHA-256 ({vpu_hex[:12]}...) NOT found in {path.name} (did you rebuild Sm8750Video with ERHAI_BOARD=elden?)")
+            if not any(bytes.fromhex(h) in data for h in allowed_vpu):
+                shown = ", ".join(f"{h[:12]}..." for h in allowed_vpu)
+                errors.append(f"Lenovo vpu35_4v.mbn SHA-256 ({shown}) NOT found in {path.name} (did you rebuild Sm8750Video with ERHAI_BOARD=elden?)")
         vpu_name = fw.get("vpu35_mbn_name", "Sm8750Video-elden/vpu35_4v.mbn").encode("ascii")
         if vpu_name not in data:
             errors.append(f"Lenovo VPU firmware path '{vpu_name.decode()}' NOT found in {path.name}")

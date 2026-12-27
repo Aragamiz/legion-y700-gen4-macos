@@ -161,26 +161,27 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
         rep.warn("local workdir", f"{stage2b} not present (pass --workdir <dir> to verify local firmware/BOOT.BIN)")
     else:
         fw = cfg["firmware"]
+        zap_allowed = [fw["zap_mbn_sha256"], *fw.get("zap_mbn_alt_sha256", ())]
         fw_files = [
-            ("GPU ZAP (gen80000_zap.mbn)", stage2b / "elden_gpu_fw/gen80000_zap.mbn", fw["zap_mbn_sha256"]),
-            ("GPU GMU (gen80000_gmu.bin)", stage2b / "elden_gpu_fw/gen80000_gmu.bin", fw["gmu_bin_sha256"]),
-            ("Touch FW (novatek_ts_csot_3k_fw.bin)", stage2b / "elden_touch_fw/novatek_ts_csot_3k_fw.bin", fw["touch_fw_sha256"]),
-            ("Wi-Fi amss20.bin", stage2b / "elden_wifi_fw/amss20.bin", fw["wifi_amss_sha256"]),
-            ("Wi-Fi phy_ucode20.elf", stage2b / "elden_wifi_fw/phy_ucode20.elf", fw["wifi_phy_ucode_sha256"]),
-            ("Wi-Fi aux_ucode20.elf", stage2b / "elden_wifi_fw/aux_ucode20.elf", fw["wifi_aux_ucode_sha256"]),
-            ("Wi-Fi bdwlan.elf", stage2b / "elden_wifi_fw/bdwlan.elf", fw["wifi_bdwlan_sha256"]),
-            ("Wi-Fi regdb.bin", stage2b / "elden_wifi_fw/regdb.bin", fw["wifi_regdb_sha256"]),
-            ("Wi-Fi qdss_trace_config_v2.cfg", stage2b / "elden_wifi_fw/qdss_trace_config_v2.cfg", fw["wifi_qdss_sha256"]),
+            ("GPU ZAP (gen80000_zap.mbn)", stage2b / "elden_gpu_fw/gen80000_zap.mbn", zap_allowed),
+            ("GPU GMU (gen80000_gmu.bin)", stage2b / "elden_gpu_fw/gen80000_gmu.bin", [fw["gmu_bin_sha256"]]),
+            ("Touch FW (novatek_ts_csot_3k_fw.bin)", stage2b / "elden_touch_fw/novatek_ts_csot_3k_fw.bin", [fw["touch_fw_sha256"]]),
+            ("Wi-Fi amss20.bin", stage2b / "elden_wifi_fw/amss20.bin", [fw["wifi_amss_sha256"]]),
+            ("Wi-Fi phy_ucode20.elf", stage2b / "elden_wifi_fw/phy_ucode20.elf", [fw["wifi_phy_ucode_sha256"]]),
+            ("Wi-Fi aux_ucode20.elf", stage2b / "elden_wifi_fw/aux_ucode20.elf", [fw["wifi_aux_ucode_sha256"]]),
+            ("Wi-Fi bdwlan.elf", stage2b / "elden_wifi_fw/bdwlan.elf", [fw["wifi_bdwlan_sha256"]]),
+            ("Wi-Fi regdb.bin", stage2b / "elden_wifi_fw/regdb.bin", [fw["wifi_regdb_sha256"]]),
+            ("Wi-Fi qdss_trace_config_v2.cfg", stage2b / "elden_wifi_fw/qdss_trace_config_v2.cfg", [fw["wifi_qdss_sha256"]]),
         ]
-        for label, path, expect in fw_files:
+        for label, path, expect_list in fw_files:
             if not path.is_file():
                 rep.fail(label, f"missing: {path}")
             else:
                 got = sha256_file(path)
-                if got == expect:
+                if got in expect_list:
                     rep.ok(label, f"{got[:12]}...")
                 else:
-                    rep.fail(label, f"sha256 mismatch: got {got[:12]} expected {expect[:12]}")
+                    rep.fail(label, f"sha256 mismatch: got {got[:12]} expected {expect_list[0][:12]}")
 
         kg = stage2b / "releases/KNOWN_GOOD.BOOT.BIN"
         xml = REPO_ROOT / "templates/qdl/flash_esp.xml"

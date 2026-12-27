@@ -61,6 +61,14 @@ def _make_clean_synthetic_out(root: Path, cfg: dict, profile_name: str) -> tuple
     (out / "builder/out/k27/kernel.macho").write_bytes(_fake_arm64_macho())
 
     acf_pin = bytes.fromhex(cfg["firmware"]["aw88461_acf_sha256"])
+    zap_pins = b"".join(
+        bytes.fromhex(h)
+        for h in [cfg["firmware"]["zap_mbn_sha256"], *cfg["firmware"].get("zap_mbn_alt_sha256", ())]
+    )
+    vpu_pins = b"".join(
+        bytes.fromhex(h)
+        for h in [cfg["firmware"]["vpu35_mbn_sha256"], *cfg["firmware"].get("vpu35_mbn_alt_sha256", ())]
+    )
     for mod in cfg["profiles"][profile_name]["modules"]:
         if mod == "NativeUfs":
             for base in (out / "persistent-kexts", out / "native-kexts"):
@@ -80,6 +88,13 @@ def _make_clean_synthetic_out(root: Path, cfg: dict, profile_name: str) -> tuple
                     b"/Library/Firmware/EldenAudio/aw882xx_acf.bin\x00"
                     + acf_pin
                 )
+            elif mod == "Sm8750Gpu":
+                (d / "Sm8750Gpu.o").write_bytes(b"OBJSm8750Gpu")
+                (d / "VendorFirmware.o").write_bytes(b"VENDORFW" + zap_pins)
+                (d / "coalesced").mkdir(parents=True, exist_ok=True)
+                (d / "coalesced/VendorFirmware.o").write_bytes(b"VENDORFW" + zap_pins)
+            elif mod == "Sm8750Video":
+                (d / "Sm8750Video.o").write_bytes(b"SM8750VIDEO" + vpu_pins)
             else:
                 (d / f"{mod}.o").write_bytes(b"OBJ" + mod.encode())
 
@@ -222,6 +237,35 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Pitfall #71"):
                 PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
 
+    def test_multi_version_zap_and_vpu_prebuilt_gate_rejects_stale_and_oneplus(self) -> None:
+        # 1. Stale VendorFirmware.o carrying only .096 ZAP (missing .063 alt) must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            only_096_zap = b"VENDORFW" + bytes.fromhex(self.cfg["firmware"]["zap_mbn_sha256"])
+            (out / "native-kexts/Sm8750Gpu/VendorFirmware.o").write_bytes(only_096_zap)
+            (out / "native-kexts/Sm8750Gpu/coalesced/VendorFirmware.o").write_bytes(only_096_zap)
+            with self.assertRaisesRegex(ValueError, "gen80000_zap.mbn SHA-256"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+        # 2. Stale Sm8750Video.o carrying only .096 VPU35 (missing .063 alt) must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            only_096_vpu = b"SM8750VIDEO" + bytes.fromhex(self.cfg["firmware"]["vpu35_mbn_sha256"])
+            (out / "native-kexts/Sm8750Video/Sm8750Video.o").write_bytes(only_096_vpu)
+            with self.assertRaisesRegex(ValueError, "vpu35_4v.mbn SHA-256"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+        # 3. Banned OnePlus ZAP digest in VendorFirmware.o must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            vf = out / "native-kexts/Sm8750Gpu/VendorFirmware.o"
+            vf.write_bytes(vf.read_bytes() + bytes.fromhex(self.cfg["firmware"]["oplus_zap_sha256_banned"]))
+            with self.assertRaisesRegex(ValueError, "BANNED OnePlus gen80000_zap.mbn"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
 
 class TestMacOSAssemblerAndRuntimeAcfGuards(unittest.TestCase):
     @classmethod
@@ -248,6 +292,45 @@ class TestMacOSAssemblerAndRuntimeAcfGuards(unittest.TestCase):
             # Wrong/missing files fail cleanly
             with self.assertRaisesRegex(ValueError, "Missing firmware file"):
                 ASSEMBLER.locate_and_verify_firmware(fw_dir, up, self.cfg)
+
+    def test_locate_firmware_accepts_registered_alt_zap_and_vpu(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fw_dir = Path(td) / "fw"
+            up = Path(td) / "up"
+            fw_dir.mkdir()
+            up.mkdir()
+            cfg = {"firmware": dict(self.cfg["firmware"])}
+            # Synthesize all 13 firmware files with exact matching hashes, placing ZAP & VPU35 in *_alt_sha256
+            for sha_key, fname, _proj_rel, size_key, alt_key in ASSEMBLER.TEN_FIRMWARE_SPECS:
+                payload = f"synth-{fname}".encode()
+                p = fw_dir / fname
+                p.write_bytes(payload)
+                h = hashlib.sha256(payload).hexdigest()
+                if size_key:
+                    cfg["firmware"][size_key] = len(payload)
+                if alt_key:
+                    cfg["firmware"][sha_key] = "0" * 64
+                    cfg["firmware"][alt_key] = [h]
+                else:
+                    cfg["firmware"][sha_key] = h
+            for fname, key in (
+                ("gen80000_sqe.fw", "sqe_fw_sha256"),
+                ("gen80000_aqe.fw", "aqe_fw_sha256"),
+                ("gen80000_gmu.bin", "gmu_bin_sha256"),
+            ):
+                payload = f"synth-{fname}".encode()
+                (fw_dir / fname).write_bytes(payload)
+                cfg["firmware"][key] = hashlib.sha256(payload).hexdigest()
+
+            verified = ASSEMBLER.locate_and_verify_firmware(fw_dir, up, cfg)
+            self.assertEqual(len(verified), 13)
+            self.assertIn("Library/Firmware/Adreno830/gen80000_zap.mbn", verified)
+            self.assertIn("Library/Firmware/Sm8750Video-elden/vpu35_4v.mbn", verified)
+
+            # Replacing ZAP with a banned OnePlus hash must be rejected
+            cfg["firmware"]["oplus_zap_sha256_banned"] = cfg["firmware"]["zap_mbn_alt_sha256"][0]
+            with self.assertRaisesRegex(ValueError, "BANNED OnePlus firmware"):
+                ASSEMBLER.locate_and_verify_firmware(fw_dir, up, cfg)
 
     def test_verify_release_runtime_acf_project_image_guard(self) -> None:
         # Synthetic valid DBRDISK1 with Sm8750Video-elden but missing EldenAudio -> rejected when require_elden_audio_acf=True
