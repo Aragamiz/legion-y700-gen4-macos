@@ -6,9 +6,9 @@
 
 不是虚拟机，不是远程桌面，也不是模拟器——原生 macOS 27.3 直接运行在联想拯救者 Y700 四代（`TB322FC` · 骁龙 8 至尊版）的硬件上。
 
-**免解 Bootloader · 保留原厂绿锁 · 随时一键无损回原厂安卓**
+**免解 Bootloader · 保留原厂绿锁 · 多版 ZUXOS 自动兼容 · 随时一键无损回原厂安卓**
 
-[English](README.en.md) · [核心亮点](#为什么装它) · [功能一览](#现在都能用什么) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [多系统共存](docs/MULTI_OS_COEXISTENCE_SPEC.md) · [其他代数（二/三/五代）](#其他代数支持说明) · [配套工具 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错指南](docs/TROUBLESHOOTING.md) · [开发者文档](docs/DEVELOPERS.zh.md)
+[English](README.en.md) · [核心亮点](#为什么装它) · [功能支持一览](#支持状态分模块完整展示) · [配套工具](#好用的配套小工具) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [多系统共存](docs/MULTI_OS_COEXISTENCE_SPEC.md) · [其他代数](#其他代数支持说明) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错指南](docs/TROUBLESHOOTING.md) · [交流群：1139398175](#社区交流与反馈)
 
 <table>
   <tr>
@@ -45,20 +45,60 @@
 
 ---
 
-## 现在都能用什么？
+## 支持状态（分模块完整展示）
 
-| 体验项目 | 状态 | 实际体验 |
-| --- | :---: | --- |
-| **3K 165Hz 内屏 & 护眼旋屏** | ✅ 可用 | 原生 `3040×1904` 16:10 视网膜显示，**系统设置直接切 60 / 90 / 120 / 144 / 165Hz**（全缩放档位滑动无撕裂、光标无残影、唤醒背光同步），支持智能省电降帧、硬件夜览、自动亮度与四向自动旋屏 |
-| **一线外接 2K 显示器** | ✅ 可用 | 长边 Type-C 直连显示器或扩展坞，即插即用原生 2K 60Hz 双屏扩展，拔插自动切换，支持外屏音频输出 |
-| **GPU 加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 原生 **Metal 4** 图形加速，日常动画与图形应用流畅；内置 4K 10-bit HEVC 硬件解码与编码，拖动进度条无压力 |
-| **触控、软键盘 & 压感笔** | ✅ 可用 | 原生多点直触跟手顺滑、自带防误触与极速唤醒；配 **EldenKeyboard `v3.4`** 6 行液态玻璃软键盘与 **AP501U** 压感/倾角手写笔 |
-| **扬声器、双麦 & 前后双摄** | ✅ 可用 | 双扬声器立体声外放 + 双麦克风录音；前后双摄（8MP / 12.5MP）支持 FaceTime / 浏览器直接调用，后摄支持自动对焦与色彩校准 |
-| **Wi-Fi 6、蓝牙 6 & 高速存储** | ✅ 可用 | 5 GHz WPA3 Wi-Fi 6 高速稳定连接，蓝牙 6 配对耳机与键鼠顺畅，UFS 4.1 满速读写 |
-| **USB-C 扩展坞 & 68W 双口快充** | ✅ 可用 | 长边口即插即用扩展坞、键鼠、U 盘与有线网卡；双口均支持原厂 68W 快充（实测 ~50W 入电池），可边用边充 |
-| **深度休眠、护电池 & 机内更新** | ✅ 可用 | 16 秒冷开机，电源键一键深睡秒醒（整夜掉电约 3%）；菜单栏切换 80% 限充 / 旁路供电；支持免 9008 机内安全更新与崩溃自动回滚 |
-| **双线性马达 & 后置手电筒** | ✅ 可用 | 双 X 轴线性马达震动反馈，菜单栏一键四档亮度手电筒 |
-| **内置 microSD 读卡器** | 🚧 就绪 | 驱动与热插拔检测已内置，持续完善实卡读写体验 |
+✅ 可用　🟡 部分支持 / 持续完善　❌ 暂不支持
+
+### 系统与性能
+
+| 状态 | 模块 | 实际体验与说明 |
+| :---: | --- | --- |
+| ✅ | **macOS 系统** | 原生运行 macOS 27.3（26C62），约 16 秒冷开机直接进桌面，支持原生 arm64 与自签名应用 |
+| ✅ | **处理器与内存** | 骁龙 8 至尊版 8 核全开；12 GB / 16 GB 内存开机动态识别、全量可用 |
+| ✅ | **内置高速存储** | UFS 4.1 满速读写，数据持久保存；支持 12+256 / 16+512 及自定义分区大小 |
+| ✅ | **多系统与 A/B 槽** | 可与 Android / Mainline Linux 多系统共存切换；全面兼容平板当前激活的 A 槽或 B 槽 |
+| ✅ | **免解 BL 与无损还原** | 支持免解 Bootloader 保留原厂绿锁（`.259`/`.358` 支持免降级重签），也支持已解锁 BL；随时一键无损回原厂安卓 |
+| ✅ | **机内安全更新** | 装好后日常升级直接在平板内完成，免连电脑进 9008，更新失败自动回滚到上一个可用版本 |
+| ✅ | **独立身份与 AirDrop** | 每台平板独立硬件身份，支持与附近 Mac / iPhone 双向 AirDrop 收发文件（需设为「所有人」） |
+| ❌ | **系统限制** | 暂不支持 macOS 系统在线升级、FileVault 全盘加密与 x86 应用（仅支持 arm64） |
+
+### 显示与输入
+
+| 状态 | 模块 | 实际体验与说明 |
+| :---: | --- | --- |
+| ✅ | **3K 165Hz 内屏** | 原生 `3040×1904` 16:10 视网膜屏，**系统设置原生切换 60 / 90 / 120 / 144 / 165Hz**，全缩放档位硬件缩放不撕裂、光标无残影 |
+| ✅ | **Metal 4 图形加速** | Adreno 830 原生 **Metal 4** 硬件加速，桌面动画与图形/视频应用流畅稳定 |
+| ✅ | **亮度、夜览与旋屏** | 原生亮度调节、自动亮度、休眠唤醒背光同步、硬件夜览、智能省电降帧与四向自动旋屏（触控联动） |
+| ✅ | **触控屏与软键盘** | 原生多点直触、防误触与极速唤醒；配自研 **EldenKeyboard `v3.4`** 6 行液态玻璃浮动软键盘，无弹窗打扰 |
+| ✅ | **压感手写笔** | 支持联想 **AP501U** 主动笔（免蓝牙直连，支持压感与倾角） |
+| ✅ | **外接 2K 显示器** | 长边 Type-C 一线直连显示器或扩展坞，即插即用 2K 60Hz 双屏扩展，拔插自动切换并支持外屏音频输出 |
+
+### 网络与外设
+
+| 状态 | 模块 | 实际体验与说明 |
+| :---: | --- | --- |
+| ✅ | **Wi-Fi 6** | 通过系统菜单连接 5 GHz 开放 / WPA2 / WPA3 网络，高速稳定，休眠唤醒自动重连 |
+| ✅ | **蓝牙 6** | 支持经典蓝牙与低功耗蓝牙，稳定配对耳机、键盘、鼠标等外设，重启保留配对 |
+| ✅ | **USB-C 扩展坞与调试** | 长边口即插即用扩展坞、键鼠、U 盘、有线网卡，并支持把平板当 USB 主机调试手机或开发板 |
+| 🟡 | **内置 microSD 读卡器** | 驱动与热插拔检测已内置，持续完善实卡读写兼容性 |
+
+### 电源与休眠
+
+| 状态 | 模块 | 实际体验与说明 |
+| :---: | --- | --- |
+| ✅ | **电池与 68W 双口快充** | 实时电量、双口快充功率与温度监控；双 Type-C 口均支持原厂 68W 快充（实测约 50W 入电池），可边充边用 |
+| ✅ | **护电池与旁路供电** | 菜单栏一键切换 **80% 限充 / 40–60% 护电池 / 旁路供电**，支持检测并一键解除固件限充 |
+| ✅ | **深度休眠与唤醒** | 电源键一键深睡秒醒，整夜掉电约 3%；插普通 PD 快充头也可深度省电休眠，外接蓝牙键盘/扩展坞自动防休眠冲突 |
+| ✅ | **低电量模式与温控** | 原生低电量模式与硬件温度实时监测，高负载过热自动保护 |
+
+### 影音、相机与触感
+
+| 状态 | 模块 | 实际体验与说明 |
+| :---: | --- | --- |
+| ✅ | **双扬声器与双麦克风** | 双扬声器立体声外放 + 双麦克风录音，唤醒后自动恢复正常出声 |
+| ✅ | **4K 视频硬件编解码** | 内置 4K 10-bit HEVC 等硬件解码与硬件编码，本地与网页看 4K 视频、拖动进度条顺滑不卡顿 |
+| ✅ | **前后双摄像头** | 前置 8MP + 后置 12.5MP 均接入为系统摄像头，FaceTime / 浏览器直接可用，后摄支持自动对焦与色彩校准 |
+| ✅ | **双线性马达与手电筒** | 双 X 轴线性马达震动反馈，菜单栏一键开启四档亮度后置手电筒 |
 
 ---
 
@@ -66,11 +106,11 @@
 
 直接到 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) 下载预编译包即可使用：
 
-- **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心——一键切刷新率、80% 护电池 / 旁路供电、四档手电筒、旋转锁，实时查看双口功率与温度。
-- **EldenKeyboard `v3.4`**（[tools/EldenKeyboard](tools/EldenKeyboard)）：专为 8.8 寸小屏设计的 6 行液态玻璃软键盘，打字跟手，不弹辅助功能权限窗。
-- **EldenOta**（[tools/EldenOta](tools/EldenOta)）：机内一键安全更新 `BOOT.BIN` 与回滚工具，日常升级不用再进 9008。
+- **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心——一键切 60–165Hz 刷新率、80%/旁路充电保护、解除固件限充、四档手电筒、旋转锁，实时查看双口功率与温度。
+- **EldenKeyboard `v3.4`**（[tools/EldenKeyboard](tools/EldenKeyboard)）：专为 8.8 寸屏设计的 6 行液态玻璃软键盘，打字跟手，不弹辅助功能权限窗。
+- **EldenOta**（[tools/EldenOta](tools/EldenOta)）：机内一键安全更新与自动回滚工具，日常升级不用再进 9008。
 - **EldenPowerKeySleep**（[tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)）：电源键一键息屏与瞬时锁屏小工具，开启防休眠或接扩展坞时按电源键也能立刻关屏锁屏。
-- **EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）& **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）：大按钮触控 PIN 锁屏解锁与双线性马达震动反馈工具。
+- **EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）& **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）：大按钮触控 PIN/图案锁屏与双线性马达震动工具。
 
 ---
 
@@ -81,7 +121,7 @@
 - **关于容量、槽位与系统版本（已全面去硬编码）**：
   - **12+256 / 16+512 与 A/B 槽通用**：前 15 个系统保护分区完全一致，首次安装用 `scripts/elden_gpt_carve.py` 即可自动切分 512GB（447.74 GiB）或 256GB（209.40 GiB）空间；若平板当前激活的是 B 槽，传入 `--slot b --gpt4 <原厂gpt_main4.bin>` 即可自动适配。
   - **不同 ZUXOS 版本自动识别**：无论平板是旧版还是后续新推送的联想官方系统，从本机提取的正版联想固件都会自动通过证书链核验，不再卡版本号；若是 `.259` / `.358` 等联想 OEM 密钥版本，**优先推荐免降级整机的 LUN4 安全重签方案**（详见 [首次安装指南](docs/FIRST_INSTALL.md) 与 [排错指南](docs/TROUBLESHOOTING.md#avb-rollback-index)），同时也支持已解锁 Bootloader 路线。
-- 动手前备份一下本机原厂 `boot_a`（或 `boot_b`）、`vbmeta_a` 和分区表，刷写时保持电量 ≥ 50%；脚本在写盘前会自动拦截危险操作，严防误碰原厂保护分区。
+- 动手前备份本机原厂 `boot_a`（或 `boot_b`）、`vbmeta_a` 和分区表，刷写时保持电量 ≥ 50%；脚本写盘前会自动拦截危险操作，严防误碰原厂保护分区。
 
 ---
 
@@ -89,7 +129,7 @@
 
 ### 方式一（推荐）：交给 AI 助手一步步带你完成
 
-在用 **Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI**？直接把下面这段话发给它，它会先只读体检你的设备和版本，再根据你的容量与系统情况一步步引导你备份、构建或更新：
+在用 **Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI**？直接把下面这段话发给它，它会先只读体检你的设备和版本，再一步步引导你备份、构建或更新：
 
 ```text
 请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.17.0 / b8cef017）。
@@ -102,7 +142,7 @@
 
 ### 方式二：自己动手（源码构建与命令行）
 
-> **首次从原厂安卓装机必读**：原厂 LUN0 只有 `sda1..sda16`，**切勿在未切分分区前直接跑 `scripts/flash_esp.sh`**（会写进安卓 `userdata`）！首次从零构建、切分 LUN0 GPT（`scripts/elden_gpt_carve.py`）与打包 Stage 2B（`scripts/prepare_stage2b.py`）请完整按 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** 操作；下方第 3 步适用于已完成首次分区后的更新。
+> **首次从原厂安卓装机必读**：原厂 LUN0 只有 `sda1..sda16`，**切勿在未切分分区前直接跑 `scripts/flash_esp.sh`**！首次从零构建、切分分区（`scripts/elden_gpt_carve.py`）与打包 Stage 2B（`scripts/prepare_stage2b.py`）请按 **[首次安装完整指南 `docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** 操作；下方第 3 步适用于已完成首次分区后的更新。
 
 <details>
 <summary><b>展开手动构建、刷写与一键还原原厂安卓命令</b></summary>
@@ -137,34 +177,31 @@
 
 ## 其他代数支持说明
 
-> **跨代红线提醒**：本仓库目前仅适配 **Y700 四代（`TB322FC` / 骁龙 8 至尊版 `SM8750P`）**。各代 SoC、GPU、外设与分区表完全不同，**严禁将四代的镜像、分区表、补丁或刷写脚本直接用于二代、三代或五代设备**。
+> **跨代红线提醒**：本仓库仅适配 **Y700 四代（`TB322FC` / 骁龙 8 至尊版 `SM8750P`）**。各代硬件与分区表完全不同，**严禁将四代镜像、分区表或刷写脚本直接用于二代、三代或五代设备**。
 
 | 机型代数 | 常见型号（以实机为准） | SoC / GPU | 支持状态 |
 | --- | --- | --- | :---: |
-| **Y700 二代（2023）** | `TB320FC` | 骁龙 8+ Gen 1（`SM8475`） / Adreno 730 | 🟡 有条件可推进（M0 建档：[TB320FC 档案](docs/cross-gen/TB320FC-gen2.md) · [Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
-| **Y700 三代（2024/2025）** | `TB321FU` | 骁龙 8 Gen 3（`SM8650`） / Adreno 750 | 🔍 征集实机体检与评估（[Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
+| **Y700 二代（2023）** | `TB320FC` | 骁龙 8+ Gen 1（`SM8475`） / Adreno 730 | 🟡 有条件可推进（[TB320FC 档案](docs/cross-gen/TB320FC-gen2.md) · [Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
+| **Y700 三代（2024/2025）** | `TB321FU` | 骁龙 8 Gen 3（`SM8650`） / Adreno 750 | 🔍 征集实机体检（[Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
 | **Y700 四代（2025）** | `TB322FC`（`elden`） | 骁龙 8 至尊版（`SM8750P`） / Adreno 830 | ✅ **已完整支持（本仓库主分支）** |
-| **Y700 五代 / 无极（2026）** | `TB323FU` / `TB324ZC` | 第五代骁龙 8 至尊版（`SM8850P`） / Adreno 840(v2) | 🟡 跨代建档与对比（[跨代总览](docs/cross-gen/README.md) · [交互页](https://chenyuhao0628.github.io/legion-y700-gen4-macos/cross-gen/)） |
-
-作者手头目前没有二 / 三 / 五代实机。如果你手头有上述机型并愿意协助推进移植，欢迎前往置顶贴 **[Issue #7：Y700 二 / 三 / 五代跨代适配征集与 AI 只读体检指南](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)**，直接复制里面的 **100% 只读 AI 体检 Prompt** 跑一份脱敏硬件评估报告贴在评论区，方便社区统一汇总硬件参数与上游支持现状。
+| **Y700 五代 / 无极（2026）** | `TB323FU` / `TB324ZC` | 第五代骁龙 8 至尊版（`SM8850P`） / Adreno 840(v2) | 🟡 跨代建档对比（[跨代总览](docs/cross-gen/README.md) · [交互页](https://chenyuhao0628.github.io/legion-y700-gen4-macos/cross-gen/)） |
 
 ---
 
 ## 常见疑问
 
 - **会变砖吗？不想玩了能回原厂安卓吗？**  
-  基本不用担心。刷写前脚本会自动检查目标扇区和签名，严禁碰原厂保护分区；只要留好原厂 `boot_a` 和分区表备份，随时进 9008 跑一条 `restore_android_boot.sh` 就能无损回到原厂安卓。
+  刷写前脚本会自动检查目标扇区和签名，严禁碰原厂保护分区；留好原厂 `boot_a`/`boot_b` 和分区表备份，随时跑一条 `restore_android_boot.sh` 即可无损回到原厂安卓。
 - **12+256、B 槽或更新的 ZUXOS 系统能装吗？**  
   都可以。内存开机自动识别，256GB 与自定义空间由脚本自动切分，B 槽传入本机 `gpt_main4.bin` 即可适配；不同 ZUXOS 版本的联想正版固件会自动识别放行，`.259`/`.358` 等高版本可直接走免降级重签方案（详见 [首次安装指南](docs/FIRST_INSTALL.md) 与 [排错指南](docs/TROUBLESHOOTING.md)）。
 - **为什么不直接提供打包好的 macOS 系统镜像？**  
-  为了遵守开源与版权合规，本仓库不分发苹果系统文件或联想/高通专有固件，所需固件均从你自己的平板提取并在本地组装。
-- **遇到脚本报错怎么查？**  
-  所有脚本报错都自带排错提示，也可以直接对照 [常见报错与排错指南](docs/TROUBLESHOOTING.md) 定位解决，或提 [Issue](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues) 一起交流。
+  为遵守开源与版权合规，本仓库不分发苹果系统文件或联想/高通专有固件，所需固件均从你自己的平板提取并在本地组装。
 
 ---
 
-## 开发者资料与致谢
+## 社区交流与反馈
 
-- 深入开发、板级硬件参数与自动化门禁请看：[首次安装指南](docs/FIRST_INSTALL.md) · [开发者文档](docs/DEVELOPERS.zh.md) · [安全红线](SECURITY.md) · [排错指南](docs/TROUBLESHOOTING.md) · [USB 调试手册](docs/USB_HOST_DEBUG_SPEC.md)
-- 特别感谢上游项目 **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** 以及 UniXNU / Snapdragon SM8750 开源社区的贡献。
-- 本仓库原创代码、脚本、工具与补丁采用 **BSD-2-Clause-Patent** 协议开源，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+- **QQ 交流群**：**`1139398175`**（欢迎一起交流体验、协助构建与问题排查）
+- **问题反馈 / 机型体检**：欢迎在 [GitHub Issues](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues) 提交报错日志或设备体检数据
+- **开发者资料**：[首次安装指南](docs/FIRST_INSTALL.md) · [开发者文档](docs/DEVELOPERS.zh.md) · [安全红线](SECURITY.md) · [排错指南](docs/TROUBLESHOOTING.md) · [USB 调试手册](docs/USB_HOST_DEBUG_SPEC.md)
+- 特别感谢上游项目 **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** 以及 UniXNU / Snapdragon SM8750 开源社区。本项目原创代码、工具与补丁采用 **BSD-2-Clause-Patent** 协议开源，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

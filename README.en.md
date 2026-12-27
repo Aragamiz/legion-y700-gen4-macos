@@ -6,9 +6,9 @@
 
 Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs directly on the Lenovo Legion Y700 Gen 4 (`TB322FC`, Snapdragon 8 Elite) bare-metal hardware.
 
-**No Bootloader Unlock Needed · Keeps Stock Green Lock · Lossless One-Command Return to Android**
+**No Bootloader Unlock Needed · Keeps Stock Green Lock · Multi-ZUXOS Ready · Lossless Return to Android**
 
-[中文](README.md) · [Highlights](#why-run-it) · [What Works](#whats-working) · [Get Started](#how-to-get-started) · [First-Time Install](docs/FIRST_INSTALL.md) · [Multi-OS](docs/MULTI_OS_COEXISTENCE_SPEC.md) · [Gen 2 / 3 / 5](#other-y700-generations) · [Companion Tools (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Developer Guide](docs/DEVELOPERS.md)
+[中文](README.md) · [Highlights](#why-run-it) · [Feature Matrix](#support-status-by-module) · [Companion Tools](#companion-desktop-tools) · [Get Started](#how-to-get-started) · [First-Time Install](docs/FIRST_INSTALL.md) · [Multi-OS](docs/MULTI_OS_COEXISTENCE_SPEC.md) · [Gen 2 / 3 / 5](#other-y700-generations) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [QQ Group: 1139398175](#community--credits)
 
 <table>
   <tr>
@@ -38,27 +38,67 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 - **True Native Performance**: macOS XNU runs directly on all 8 Snapdragon 8 Elite cores with Adreno 830 Metal 4 GPU acceleration — snappy for coding, browsing, and 4K media.
 - **Works Across ZUXOS Versions & Storage SKUs, Keeping Green Lock**: Automatically recognizes genuine Lenovo firmware across ZUXOS updates, supports **12+256 / 16+512**, **Slot A / B**, and both **Locked BL (Green Boot)** and **Unlocked BL** setups — and restores stock Android losslessly anytime.
-- **Handheld on the Go, Dual-Display at Your Desk**: Enjoy an 8.8-inch 3K 165Hz Retina touchscreen with native 5-step refresh switching, tear-free hardware scaling across all display scales, and ghost-free hardware cursors — or plug a single USB-C cable into the long-edge port for instant 2K 60Hz dual-display desktop mode.
-- **Great Without Any Peripherals**: Direct multi-touch, a compact 6-row liquid-glass on-screen keyboard, Bluetooth-free AP501U stylus support, touch PIN lockscreen, autofocus dual cameras, stereo speakers, dual mics, linear haptics, and a rear flashlight.
-- **16-Second Cold Boot & All-Night Deep Sleep**: Press power to sleep and wake instantly (~3% overnight battery drain, even while plugged into a regular PD wall charger), charge on either USB-C port with the 68W charger, and toggle 80% / bypass charging from the menu bar.
+- **Handheld on the Go, Dual-Display at Your Desk**: 8.8-inch 3K 165Hz Retina touchscreen with native 5-step refresh switching, tear-free hardware scaling across all display scales, and ghost-free cursors — or plug one USB-C cable into the long-edge port for instant 2K 60Hz dual-display desktop mode.
+- **Great Without Any Peripherals**: Direct multi-touch, a 6-row liquid-glass on-screen keyboard, Bluetooth-free AP501U stylus support, touch PIN lockscreen, autofocus dual cameras, stereo speakers, dual mics, linear haptics, and a rear flashlight.
+- **16-Second Cold Boot & All-Night Deep Sleep**: Press power to sleep and wake instantly (~3% overnight drain, even while plugged into a regular PD charger), charge on either USB-C port at up to 68W, and toggle 80% / bypass charging from the menu bar.
 - **Easy Setup & Cable-Free Updates**: Assemble locally on a Mac with zero Linux/Docker/KVM using our open-source prebuilt bundles, enjoy multi-OS coexistence, and update right on the tablet with automatic rollback protection.
 
 ---
 
-## What's Working
+## Support Status (By Module)
 
-| Experience | Status | What You Get |
-| --- | :---: | --- |
-| **3K 165Hz Display & Night Shift** | ✅ Ready | Native `3040×1904` 16:10 Retina display, **native System Settings 60 / 90 / 120 / 144 / 165Hz switching** (tear-free scaling across all HiDPI scales, ghost-free cursor, synced wake backlight), smart power-saving VRR, hardware Night Shift, auto-brightness & 4-way auto-rotation |
-| **Single-Cable 2K External Display** | ✅ Ready | Plug a USB-C monitor or dock into the long-edge port for instant 2K 60Hz dual-display desktop extension with external display audio support |
-| **Metal 4 GPU & 4K Hardware Video** | ✅ Ready | Adreno 830 native **Metal 4** acceleration for smooth desktop & graphics apps, plus hardware 4K 10-bit HEVC decode and encode |
-| **Touch, On-Screen Keyboard & Stylus** | ✅ Ready | Fast direct multi-touch with palm rejection and instant wake, paired with **EldenKeyboard `v3.4`** liquid-glass keyboard and **AP501U** pressure/tilt stylus |
-| **Speakers, Mics & Dual Cameras** | ✅ Ready | Dual stereo speakers + dual microphones; front (8MP) & rear (12.5MP, autofocus + color calibration) cameras work directly in FaceTime and browsers |
-| **Wi-Fi 6, Bluetooth 6 & Fast Storage** | ✅ Ready | Fast 5 GHz WPA3 Wi-Fi 6, Bluetooth 6 audio/peripherals, and full-speed UFS 4.1 storage |
-| **USB-C Hubs & 68W Fast Charging** | ✅ Ready | Long-edge USB-C works with docks, keyboards, mice, drives, and USB Ethernet; both ports support 68W PD/PPS charging (~50W into battery) |
-| **Deep Sleep, Battery Care & On-Device OTA** | ✅ Ready | 16 s cold boot, power-key instant deep sleep (~3% overnight), 80% / bypass charge toggle in the menu bar, and cable-free on-device updates with automatic rollback |
-| **Linear Haptics & Flashlight** | ✅ Ready | Dual X-axis linear haptics and a 4-level rear flashlight from the menu bar |
-| **Built-in microSD Reader** | 🚧 Ready | Driver and hotplug detection built in; ongoing real-card read/write validation |
+✅ Supported　🟡 Partial / Ongoing　❌ Not Supported
+
+### System & Performance
+
+| Status | Module | Details |
+| :---: | --- | --- |
+| ✅ | **macOS System** | Native macOS 27.3 (26C62), ~16 s cold boot straight to desktop; runs native arm64 & ad-hoc signed apps |
+| ✅ | **CPU & Memory** | All 8 Snapdragon 8 Elite cores active; 12 GB / 16 GB RAM detected dynamically at boot |
+| ✅ | **Internal Storage** | Full-speed UFS 4.1 persistent storage; supports 12+256 / 16+512 and custom partition sizes |
+| ✅ | **Multi-OS & A/B Slots** | Coexists with Android and Mainline Linux; supports tablets booted on either Slot A or Slot B |
+| ✅ | **Locked BL & Restore** | Keeps factory green lock (zero-downgrade re-sign for `.259`/`.358`) and also supports Unlocked BL; one-command lossless Android restore |
+| ✅ | **On-Device Updates** | Cable-free updates right inside macOS with automatic rollback to the previous working build on failure |
+| ✅ | **Device Identity & AirDrop** | Per-device identity with two-way AirDrop to nearby Macs and iPhones (set visibility to Everyone) |
+| ❌ | **Limitations** | macOS OTA system updates, FileVault, and x86/Rosetta apps are not supported (arm64 only) |
+
+### Display & Input
+
+| Status | Module | Details |
+| :---: | --- | --- |
+| ✅ | **3K 165Hz Panel** | Native `3040×1904` 16:10 Retina display, **native System Settings 60 / 90 / 120 / 144 / 165Hz switching**, tear-free scaling across all HiDPI scales & ghost-free cursor |
+| ✅ | **Metal 4 Graphics** | Native Adreno 830 **Metal 4** GPU acceleration for smooth desktop animations and graphics apps |
+| ✅ | **Brightness, Night Shift & Rotation** | Brightness control, auto-brightness, synced wake backlight, hardware Night Shift, smart power-saving VRR & 4-way auto-rotation |
+| ✅ | **Touchscreen & On-Screen Keyboard** | Fast direct multi-touch with palm rejection & instant wake, paired with **EldenKeyboard `v3.4`** 6-row liquid-glass keyboard (zero Accessibility popups) |
+| ✅ | **Active Stylus** | Lenovo **AP501U** stylus support (Bluetooth-free, with pressure and tilt) |
+| ✅ | **External 2K Display** | Single-cable USB-C monitor or dock on the long-edge port for 2K 60Hz dual-display desktop extension & external audio |
+
+### Network & Peripherals
+
+| Status | Module | Details |
+| :---: | --- | --- |
+| ✅ | **Wi-Fi 6** | System menu 5 GHz Open / WPA2 / WPA3 connections with automatic reconnect after sleep |
+| ✅ | **Bluetooth 6** | Classic & BLE audio, keyboards, and mice with persistent pairing across reboots |
+| ✅ | **USB-C Hubs & Debugging** | Long-edge USB-C supports hubs, keyboards, mice, drives, USB Ethernet, and using the tablet as a USB host debugger |
+| 🟡 | **Built-in microSD Reader** | Driver and hotplug detection included; ongoing real-card read/write validation |
+
+### Power & Sleep
+
+| Status | Module | Details |
+| :---: | --- | --- |
+| ✅ | **Battery & 68W Dual-Port Charging** | Live battery, dual-port wattage & temperature monitoring; both USB-C ports support 68W PD/PPS charging (~50W into battery) |
+| ✅ | **Battery Care & Bypass Power** | Menu bar toggle for **80% / 40–60% charge limits & bypass charging**, plus one-click firmware charge-limit unlock |
+| ✅ | **Deep Sleep & Wake** | Power-key instant deep sleep (~3% overnight), works cleanly on regular PD wall chargers, with dock & Bluetooth sleep-conflict protection |
+| ✅ | **Low Power Mode & Thermals** | Native Low Power Mode plus hardware thermal monitoring and automatic overheat protection |
+
+### Audio, Video, Camera & Haptics
+
+| Status | Module | Details |
+| :---: | --- | --- |
+| ✅ | **Stereo Speakers & Dual Mics** | Dual stereo speakers + dual microphones with clean post-wake audio replay |
+| ✅ | **4K Hardware Video** | Hardware 4K 10-bit HEVC decode and encode for smooth local and web playback |
+| ✅ | **Front & Rear Cameras** | Front (8MP) & rear (12.5MP, autofocus + color calibration) exposed as native system cameras for FaceTime & browsers |
+| ✅ | **Linear Haptics & Flashlight** | Dual X-axis linear motor haptics and a 4-level rear flashlight from the menu bar |
 
 ---
 
@@ -66,11 +106,11 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases):
 
-- **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for refresh rate, 80% / bypass charging, 4-level flashlight, rotation lock, live dual-port wattage & temperature.
+- **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for 60–165Hz refresh rate, 80%/bypass charging, firmware charge-limit unlock, 4-level flashlight, rotation lock, live dual-port wattage & temperature.
 - **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens with zero Accessibility popups.
-- **EldenOta** ([tools/EldenOta](tools/EldenOta)): Safe on-device `BOOT.BIN` updater & one-command rollback — no 9008 cable needed for daily updates.
+- **EldenOta** ([tools/EldenOta](tools/EldenOta)): Safe on-device updater & automatic rollback — no 9008 cable needed for daily updates.
 - **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)): Keeps physical power-button screen-off and instant lock working even while docked or with system sleep disabled.
-- **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)) & **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)): Touch-friendly PIN lockscreen and dual linear-motor haptics utility.
+- **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)) & **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)): Touch-friendly PIN/pattern lockscreen and dual linear-motor haptics utility.
 
 ---
 
@@ -80,8 +120,8 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 - A computer (**Mac users can assemble directly using our prebuilt bundle with zero Linux / Docker / KVM**; Windows and Linux users are also supported via the on-device installer or source container);
 - **Storage, A/B Slots & ZUXOS Versions (De-Hardcoded)**:
   - **12+256 / 16+512 & Slot A/B**: The 15 protected system partitions are identical on both SKUs — `scripts/elden_gpt_carve.py` automatically carves 512 GB (447.74 GiB) or 256 GB (209.40 GiB) layouts, and Slot B devices are supported via `--slot b --gpt4 <stock-gpt_main4.bin>`.
-  - **Automatic Multi-ZUXOS Recognition**: Genuine Lenovo firmware extracted from your own Y700 Gen 4 is recognized automatically via the Lenovo certificate chain across ZUXOS updates without waiting for manual hash additions. On newer OEM-signed builds (`.259` / `.358`), **zero-downgrade LUN4 re-signing** is recommended over full ROM downgrades (see [First-Time Install](docs/FIRST_INSTALL.md) and [Troubleshooting](docs/TROUBLESHOOTING.md#avb-rollback-index)), alongside full Unlocked-BL support.
-- Back up your factory `boot_a` (or `boot_b`), `vbmeta_a`, and LUN0 partition table before starting, and keep battery ≥ 50% when flashing (built-in safety gates block accidental writes to protected partitions).
+  - **Automatic Multi-ZUXOS Recognition**: Genuine Lenovo firmware extracted from your own Y700 Gen 4 is recognized automatically via the Lenovo certificate chain across ZUXOS updates. On newer OEM-signed builds (`.259` / `.358`), **zero-downgrade LUN4 re-signing** is recommended over full ROM downgrades (see [First-Time Install](docs/FIRST_INSTALL.md) and [Troubleshooting](docs/TROUBLESHOOTING.md#avb-rollback-index)), alongside full Unlocked-BL support.
+- Back up your factory `boot_a` (or `boot_b`), `vbmeta_a`, and LUN0 partition table before starting, and keep battery ≥ 50% when flashing.
 
 ---
 
@@ -89,7 +129,7 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 
 ### Option 1 (Recommended): Let an AI Assistant Guide You
 
-Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this prompt and let it inspect your device read-only first, then guide you step by step according to your storage size and ZUXOS version:
+Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this prompt and let it inspect your device read-only first, then guide you step by step:
 
 ```text
 Help me set up or update native macOS (v0.17.0 / b8cef017) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
@@ -102,7 +142,7 @@ Confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and w
 
 ### Option 2: DIY Source Build & CLI Commands
 
-> **First-Time Installers Read First**: Stock LUN0 only has `sda1..sda16` — **never run `scripts/flash_esp.sh` before carving `sda17..sda19`** (it would write into Android `userdata`). Follow **[`docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** (`scripts/elden_gpt_carve.py` + `scripts/prepare_stage2b.py`) for your initial Stage 2B install; Step 3 below is for updates on an already-partitioned tablet.
+> **First-Time Installers Read First**: Stock LUN0 only has `sda1..sda16` — **never run `scripts/flash_esp.sh` before carving `sda17..sda19`**. Follow **[`docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** (`scripts/elden_gpt_carve.py` + `scripts/prepare_stage2b.py`) for initial install; Step 3 below is for updates on an already-partitioned tablet.
 
 <details>
 <summary><b>Expand manual build, flash, and lossless Android restore commands</b></summary>
@@ -137,34 +177,31 @@ Confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and w
 
 ## Other Y700 Generations
 
-> **Cross-Generation Safety Warning**: This repository targets **Lenovo Legion Y700 Gen 4 (`TB322FC` / Snapdragon 8 Elite `SM8750P`) only**. Because each generation uses a different SoC, GPU, peripheral set, and partition table, **never flash Gen 4 images, GPT layouts, patches, or flashing scripts onto Gen 2, Gen 3, or Gen 5 hardware**.
+> **Cross-Generation Safety Warning**: This repository targets **Lenovo Legion Y700 Gen 4 (`TB322FC` / Snapdragon 8 Elite `SM8750P`) only**. **Never flash Gen 4 images, GPT layouts, patches, or scripts onto Gen 2, Gen 3, or Gen 5 hardware**.
 
 | Generation | Typical Model (verify on-device) | SoC / GPU | Status |
 | --- | --- | --- | :---: |
-| **Y700 Gen 2 (2023)** | `TB320FC` | Snapdragon 8+ Gen 1 (`SM8475`) / Adreno 730 | 🟡 Conditional Go — M0 dossier ([TB320FC](docs/cross-gen/TB320FC-gen2.md) · [Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
-| **Y700 Gen 3 (2024/2025)** | `TB321FU` | Snapdragon 8 Gen 3 (`SM8650`) / Adreno 750 | 🔍 Seeking read-only hardware audit ([Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
+| **Y700 Gen 2 (2023)** | `TB320FC` | Snapdragon 8+ Gen 1 (`SM8475`) / Adreno 730 | 🟡 Conditional Go ([TB320FC](docs/cross-gen/TB320FC-gen2.md) · [Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
+| **Y700 Gen 3 (2024/2025)** | `TB321FU` | Snapdragon 8 Gen 3 (`SM8650`) / Adreno 750 | 🔍 Seeking hardware audit ([Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
 | **Y700 Gen 4 (2025)** | `TB322FC` (`elden`) | Snapdragon 8 Elite (`SM8750P`) / Adreno 830 | ✅ **Fully supported (`main`)** |
 | **Y700 Gen 5 / Wuji (2026)** | `TB323FU` / `TB324ZC` | Snapdragon 8 Elite Gen 5 (`SM8850P`) / Adreno 840(v2) | 🟡 Cross-gen dossiers ([Overview](docs/cross-gen/README.md) · [Interactive](https://chenyuhao0628.github.io/legion-y700-gen4-macos/cross-gen/)) |
-
-The author does not currently own Gen 2 / Gen 3 / Gen 5 hardware. If you have one of these tablets and want to help evaluate porting feasibility, see pinned **[Issue #7: Multi-Generation Read-Only Hardware Audit & AI Prompt](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)** — copy the 100% read-only AI prompt there to generate a privacy-redacted hardware dossier and share it in the thread.
 
 ---
 
 ## FAQ
 
 - **Can this brick my tablet? Can I go back to stock Android?**  
-  Pre-flash gates check target sectors and signatures before anything is written and block writes to protected partitions. With your stock `boot_a` and GPT backup, one `restore_android_boot.sh` command returns the tablet cleanly to stock Android.
+  Pre-flash gates check target sectors and signatures before anything is written and block writes to protected partitions. With your stock `boot_a`/`boot_b` and GPT backup, one `restore_android_boot.sh` command returns the tablet cleanly to stock Android.
 - **Does 12+256, Slot B, or newer ZUXOS work?**  
   Yes — RAM is detected dynamically at boot, 256 GB and custom layouts are carved automatically, Slot B works with your backed-up `gpt_main4.bin`, genuine Lenovo firmware across ZUXOS updates is recognized automatically, and `.259`/`.358` tablets can use zero-downgrade re-signing (see [First-Time Install](docs/FIRST_INSTALL.md) and [Troubleshooting](docs/TROUBLESHOOTING.md)).
 - **Why aren't pre-packaged macOS system images hosted here?**  
-  To stay 100% clean on open-source licensing and copyright, this repo distributes zero Apple binaries or proprietary Lenovo/Qualcomm firmware — firmware is extracted from your own tablet and assembled locally.
-- **Hit an error in a script?**  
-  Scripts print actionable hints directly, and common errors are indexed in [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Feel free to open an [Issue](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues) if you get stuck.
+  To stay 100% compliant on licensing and copyright, this repo distributes zero Apple binaries or proprietary Lenovo/Qualcomm firmware — firmware is extracted from your own tablet and assembled locally.
 
 ---
 
-## Developer Docs & Credits
+## Community & Credits
 
-- Hardware contracts, build pipeline, and automated safety gates: [First-Time Install](docs/FIRST_INSTALL.md) · [Developer Guide](docs/DEVELOPERS.md) · [Safety Redlines](SECURITY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [USB Debug Spec](docs/USB_HOST_DEBUG_SPEC.md)
-- Built on the shoulders of **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** and the UniXNU / Snapdragon SM8750 community.
-- Original scripts, companion tools, and patches are licensed under **BSD-2-Clause-Patent** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+- **QQ Group**: **`1139398175`** (community discussion, build help & troubleshooting)
+- **Issues & Device Reports**: Open an issue on [GitHub Issues](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues)
+- **Developer Docs**: [First-Time Install](docs/FIRST_INSTALL.md) · [Developer Guide](docs/DEVELOPERS.md) · [Safety Redlines](SECURITY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [USB Debug Spec](docs/USB_HOST_DEBUG_SPEC.md)
+- Built on the shoulders of **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** and the UniXNU / Snapdragon SM8750 community. Original scripts, companion tools, and patches are licensed under **BSD-2-Clause-Patent** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
