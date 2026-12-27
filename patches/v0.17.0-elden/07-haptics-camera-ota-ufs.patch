@@ -11621,10 +11621,10 @@ index 00000000..89766bc5
 +}
 diff --git a/drivers/soc/input/ErhaiButtons/EldenHaptics.h b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
 new file mode 100644
-index 00000000..041106c5
+index 00000000..39414452
 --- /dev/null
 +++ b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,301 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room Dual Awinic AW86937 (ID 0x9370) Linear Haptics driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 +// Hardware contract (dtbo_51.dts fragment@31 + vendor_dtb_06.dts):
@@ -11680,10 +11680,31 @@ index 00000000..041106c5
 +constexpr uint8_t kRegPwmCfg1 = 0x48u;
 +constexpr uint8_t kRegPwmCfg3 = 0x4au;
 +constexpr uint8_t kRegPwmCfg4 = 0x4bu;
++constexpr uint8_t kRegVbatCtrl = 0x4cu;
 +constexpr uint8_t kRegDetCfg1 = 0x4du;
++constexpr uint8_t kRegDetCfg2 = 0x4eu;
 +constexpr uint8_t kRegChipIdH = 0x57u;
 +constexpr uint8_t kRegChipIdL = 0x58u;
 +constexpr uint8_t kRegTmCfg = 0x5eu;
++
++// Verified AW86937 bitfields (stock haptic.ko aw8693x_auto_bst_enable/vbat_mode_config/bst_mode_config + dtbo_51.dts):
++//   PLAYCFG1 (0x06): [6:5] BST_MODE (0=BYPASS, 1=BOOST -> 0x20), [4:0] BST_VOUT_VREFSET (0x09 = 7.0 V cap)
++//   PLAYCFG3 (0x08): [4] AUTO_BST (0x10), [2] BRK_BST_MD (0x04), [1:0] PLAY_MODE (0=RAM, 3=STOP)
++//   CONTCFG10(0x21): aw8693x_cont_brk_time = 4 on TB322FC (AW86927 used 8)
++//   VBATCTRL (0x4c): [6] VBAT_MODE (0 = SW VBAT mode)
++//   DETCFG2  (0x4e): [2:0] D2S_GAIN (aw8693x_d2s_gain = 2 on TB322FC)
++constexpr uint8_t kPlayCfg1BstModeMask = 0x60u;
++constexpr uint8_t kPlayCfg1BstModeBoost = 0x20u;
++constexpr uint8_t kPlayCfg1VoutMask = 0x1fu;
++constexpr uint8_t kPlayCfg3PlayModeMask = 0x03u;
++constexpr uint8_t kPlayCfg3BrkBstMdMask = 0x04u;
++constexpr uint8_t kPlayCfg3AutoBstMask = 0x10u;
++constexpr uint8_t kContBrkTimeDefault = 0x04u;
++constexpr uint8_t kSysCtrl3StandbyMask = 0x20u;
++constexpr uint8_t kVbatModeMask = 0x40u;
++constexpr uint8_t kVbatModeSw = 0x00u;
++constexpr uint8_t kD2sGainMask = 0x07u;
++constexpr uint8_t kD2sGainDefault = 0x02u;
 +
 +// Open-math 24 kHz 170 Hz resonant Hanning-windowed LRA SRAM table (version 1 + 3 waves: 6ms / 12ms / 18ms)
 +constexpr uint8_t kSramImage[] = {
@@ -11816,15 +11837,17 @@ index 00000000..041106c5
 +        if (!io_.writeReg(addr, kRegPlayCfg2, 0x00u)) return false;
 +        if (!stopMotor(addr)) return false;
 +
-+        // Verified aw8693x_haptic_init analog + digital setup
++        // Verified aw8693x_haptic_init analog + digital setup (stock haptic.ko + dtbo_51.dts)
 +        if (!updateBits(addr, kRegSysCtrl4, 0x61u, 0x01u)) return false; // 24 kHz RAM + gain bypass
 +        if (!updateBits(addr, kRegContCfg1, 0x80u, 0x00u)) return false;
 +        if (!updateBits(addr, kRegContCfg5, 0x0fu, 0x08u)) return false;
-+        if (!io_.writeReg(addr, kRegContCfg10, 0x08u)) return false;
++        if (!io_.writeReg(addr, kRegContCfg10, kContBrkTimeDefault)) return false;
 +        if (!updateBits(addr, kRegPwmCfg1, 0x80u, 0x00u)) return false;
 +        if (!io_.writeReg(addr, kRegPwmCfg3, 0xbfu)) return false;
 +        if (!io_.writeReg(addr, kRegPwmCfg4, 0x32u)) return false;
++        if (!updateBits(addr, kRegVbatCtrl, kVbatModeMask, kVbatModeSw)) return false; // SW VBAT mode
 +        if (!updateBits(addr, kRegDetCfg1, 0x70u, 0x30u)) return false;  // 4.2 V ref
++        if (!updateBits(addr, kRegDetCfg2, kD2sGainMask, kD2sGainDefault)) return false;
 +
 +        // Analog trim block under TMCFG unlock/lock
 +        if (!io_.writeReg(addr, kRegTmCfg, 0x7du)) return false;
@@ -11837,9 +11860,10 @@ index 00000000..041106c5
 +        bool lockOk = io_.writeReg(addr, kRegTmCfg, 0x00u);
 +        if (!analogOk || !lockOk) return false;
 +
-+        // Hard 7.0 V boost cap + disable continuous auto-boost at idle
-+        if (!updateBits(addr, kRegPlayCfg1, 0x1fu, kBoost7000mV)) return false;
-+        if (!updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u)) return false;
++        // Explicit BOOST mode with hard 7.0 V cap + disable AUTO_BST (bit 4) and BRK_BST_MD (bit 2) at idle
++        if (!updateBits(addr, kRegPlayCfg1, kPlayCfg1BstModeMask | kPlayCfg1VoutMask,
++                        kPlayCfg1BstModeBoost | kBoost7000mV)) return false;
++        if (!updateBits(addr, kRegPlayCfg3, kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask, 0x00u)) return false;
 +
 +        // Load & readback-verify 3 resonant 170 Hz click waveforms into SRAM @ 0x0800
 +        if (!updateBits(addr, kRegSysCtrl3, 0x04u, 0x04u)) return false; // EN_RAMINIT=1
@@ -11873,14 +11897,18 @@ index 00000000..041106c5
 +        return true;
 +    }
 +
-+    // Single-shot SRAM playback: plays wave once (SEQ1LOOP=0) and auto-returns to STANDBY.
++    // Single-shot SRAM playback: wakes from STANDBY if parked, plays wave once (SEQ1LOOP=0).
 +    bool playOnce(uint8_t addr, uint8_t wave, uint8_t gain) {
 +        if (wave < 1u || wave > kWaveCount || gain == 0u) return false;
 +        if (gain > kMaxGain) gain = kMaxGain;
++        // Ensure STANDBY bit (SYSCTRL3 bit 5) is cleared if standby() was called earlier
++        if (!updateBits(addr, kRegSysCtrl3, kSysCtrl3StandbyMask, 0x00u)) return false;
 +        // Abort any in-flight click cleanly before triggering new one
 +        if (!stopMotor(addr)) return false;
-+        // Select RAM mode (PLAY_MODE=0) + enable AUTO_BST (bit 2) for crisp 7.0V transient
-+        if (!updateBits(addr, kRegPlayCfg3, 0x07u, 0x04u)) return false;
++        // Select RAM mode (PLAY_MODE=0), clear BRK_BST_MD (bit 2), enable AUTO_BST (bit 4) for 7.0V transient
++        if (!updateBits(addr, kRegPlayCfg3,
++                        kPlayCfg3PlayModeMask | kPlayCfg3BrkBstMdMask | kPlayCfg3AutoBstMask,
++                        kPlayCfg3AutoBstMask)) return false;
 +        if (!updateBits(addr, kRegWavCfg1, 0x7fu, wave)) return false;
 +        if (!updateBits(addr, kRegWavCfg2, 0x7fu, 0x00u)) return false;
 +        // Single-shot ONLY (SEQ1LOOP = 0 -> 1 playback, never infinite!)
@@ -11892,8 +11920,8 @@ index 00000000..041106c5
 +    bool standby(uint8_t addr) {
 +        (void)io_.writeReg(addr, kRegPlayCfg2, 0x00u);
 +        (void)stopMotor(addr);
-+        (void)updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u);
-+        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u);
++        (void)updateBits(addr, kRegPlayCfg3, kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask, 0x00u);
++        return updateBits(addr, kRegSysCtrl3, kSysCtrl3StandbyMask, kSysCtrl3StandbyMask);
 +    }
 +};
 +
@@ -12130,10 +12158,10 @@ index 88cc39c9..d30a0649 100644
 +}
 diff --git a/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
 new file mode 100644
-index 00000000..9869470b
+index 00000000..100c3f44
 --- /dev/null
 +++ b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,130 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <cassert>
 +#include <cstdio>
@@ -12205,31 +12233,51 @@ index 00000000..9869470b
 +        assert(!decodePulse((3u << 16) | (0x40u << 8) | 4u).valid);
 +    }
 +
-+    // 2. Init + SRAM readback verify + 7.0V boost cap + single-shot click + standby
++    // 2. Init + SRAM readback verify + 7.0V boost cap + AW86937 bitfields + single-shot click + standby
 +    {
 +        MockBus bus;
++        // Seed dirty initial state to prove initMotor clears BRK_BST_MD (bit 2), AUTO_BST (bit 4), and HW VBAT mode (bit 6)
++        bus.left.regs[kRegPlayCfg3] = 0x14u;
++        bus.left.regs[kRegVbatCtrl] = 0x40u;
++        bus.left.regs[kRegDetCfg2] = 0x07u;
 +        Aw86937Controller<MockBus> ctrl(bus);
 +        uint16_t idL = 0, idR = 0;
 +        assert(ctrl.initMotor(kAddrLeft, idL) && idL == kExpectedChipId);
 +        assert(ctrl.initMotor(kAddrRight, idR) && idR == kExpectedChipId);
-+        assert((bus.left.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
-+        assert((bus.right.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
++        assert((bus.left.regs[kRegPlayCfg1] & (kPlayCfg1BstModeMask | kPlayCfg1VoutMask)) ==
++               (kPlayCfg1BstModeBoost | kBoost7000mV));
++        assert((bus.right.regs[kRegPlayCfg1] & (kPlayCfg1BstModeMask | kPlayCfg1VoutMask)) ==
++               (kPlayCfg1BstModeBoost | kBoost7000mV));
++        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask)) == 0u);
++        assert((bus.left.regs[kRegVbatCtrl] & kVbatModeMask) == kVbatModeSw);
++        assert(bus.left.regs[kRegContCfg10] == kContBrkTimeDefault);
++        assert((bus.left.regs[kRegDetCfg2] & kD2sGainMask) == kD2sGainDefault);
 +        assert(bus.left.regs[kRegTmCfg] == 0x00u);
 +        assert((bus.left.regs[kRegSysCtrl3] & 0x04u) == 0u); // EN_RAMINIT off
 +        assert(std::memcmp(bus.left.sram + kSramBase, kSramImage, kSramImageBytes) == 0);
 +
-+        // Single-shot click with over-max gain gets clamped to kMaxGain and uses SEQ1LOOP=0
++        // Single-shot click with over-max gain gets clamped to kMaxGain, sets AUTO_BST=bit4 (0x10),
++        // clears BRK_BST_MD=bit2 (0x04) & PLAY_MODE=0, and uses SEQ1LOOP=0
++        bus.left.regs[kRegPlayCfg3] = kPlayCfg3BrkBstMdMask; // dirty bit 2 must be cleared by playOnce
 +        assert(ctrl.playOnce(kAddrLeft, 1, 0xfe));
 +        assert(bus.left.goCount == 1);
 +        assert(bus.left.regs[kRegPlayCfg2] == kMaxGain);
++        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3PlayModeMask | kPlayCfg3BrkBstMdMask | kPlayCfg3AutoBstMask)) ==
++               kPlayCfg3AutoBstMask);
 +        assert((bus.left.regs[kRegWavCfg9] & 0xf0u) == 0u);
 +        assert((bus.left.regs[kRegWavCfg1] & 0x7fu) == 1u);
 +        assert((bus.left.regs[kRegWavCfg2] & 0x7fu) == 0u);
 +
-+        // Standby zeroes gain and sets STANDBY bit
++        // Standby zeroes gain, clears AUTO_BST (bit 4) + BRK_BST_MD (bit 2), and sets STANDBY bit
 +        assert(ctrl.standby(kAddrLeft));
 +        assert(bus.left.regs[kRegPlayCfg2] == 0u);
-+        assert((bus.left.regs[kRegSysCtrl3] & 0x20u) == 0x20u);
++        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask)) == 0u);
++        assert((bus.left.regs[kRegSysCtrl3] & kSysCtrl3StandbyMask) == kSysCtrl3StandbyMask);
++
++        // Subsequent playOnce() after standby() must clear SYSCTRL3 STANDBY (bit 5) before firing GO
++        assert(ctrl.playOnce(kAddrLeft, 2, 0x40));
++        assert((bus.left.regs[kRegSysCtrl3] & kSysCtrl3StandbyMask) == 0u);
++        assert(bus.left.goCount == 2);
 +    }
 +
 +    // 3. Wrong Chip ID rejected
@@ -15889,7 +15937,7 @@ index 43b4c373..efcde39d 100644
  static uint64_t erhaiTicksToNs(uint64_t ticks)
  {
    static mach_timebase_info_data_t tb = {0, 0};
-@@ -199,6 +349,10 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -199,6 +349,10 @@ @implementation ErhaiCameraStreamSource {
    _Atomic(uint64_t) _activeGen;
    dispatch_queue_t _captureQueue;
    dispatch_group_t _captureGroup;
@@ -15900,7 +15948,7 @@ index 43b4c373..efcde39d 100644
  }
  
  @synthesize stream = _stream;
-@@ -213,6 +367,9 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -213,6 +367,9 @@ - (instancetype)initWithLocalizedName:(NSString *)name
    _sensor = sensor;
    _stateLock = [NSObject new];
    _lifecycleLock = [NSObject new];
@@ -15910,7 +15958,7 @@ index 43b4c373..efcde39d 100644
    _activeFormatIndex = kErhaiFormat720p420v;
    _frameDuration = CMTimeMake(1, kErhaiFps);
    _maxFrameDuration = CMTimeMake(1, kErhaiFps);
-@@ -371,6 +528,69 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -371,6 +528,69 @@ - (BOOL)sleepInterruptibleMs:(uint32_t)totalMs generation:(uint64_t)gen
    return [self isActiveGeneration:gen];
  }
  
@@ -15980,7 +16028,7 @@ index 43b4c373..efcde39d 100644
  - (BOOL)openLiveSession:(ErhaiLiveSession *)outSession error:(NSError **)outError
  {
    memset(outSession, 0, sizeof(*outSession));
-@@ -401,6 +621,8 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -401,6 +621,8 @@ - (BOOL)openLiveSession:(ErhaiLiveSession *)outSession error:(NSError **)outErro
      os_log(gLog, "AntiBandingHz=%u property not applied (0x%x); continuing with kernel default", antiBandingHz, propKr);
    }
  
@@ -15989,7 +16037,7 @@ index 43b4c373..efcde39d 100644
    Sm8750CameraLiveStartArgs startArgs = {kSm8750CameraLiveVersion, _sensor};
    kr = IOConnectCallStructMethod(conn, kSm8750CameraLiveStart, &startArgs, sizeof(startArgs), NULL, NULL);
    if (kr != KERN_SUCCESS) {
-@@ -493,8 +715,48 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -493,8 +715,48 @@ - (void)captureLoopForGeneration:(uint64_t)gen initialSession:(ErhaiLiveSession)
      os_log(gLog, "ABI 2 live stream started sensor=%u ring=%llu bytes", _sensor, (unsigned long long)ringLen);
  
      ErhaiIspAwbState awb = {0};
@@ -16039,7 +16087,7 @@ index 43b4c373..efcde39d 100644
      uint64_t sessionSent = 0;
      uint64_t prevSeq = 0;
      BOOL haveSeq = NO;
-@@ -532,11 +794,6 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -532,11 +794,6 @@ - (void)captureLoopForGeneration:(uint64_t)gen initialSession:(ErhaiLiveSession)
            if (haveSeq && f.sequence > prevSeq + 1u) hadDrop = YES;
            prevSeq = f.sequence;
            haveSeq = YES;
@@ -16051,7 +16099,7 @@ index 43b4c373..efcde39d 100644
            const size_t need = (size_t)f.width * f.height;
            if (need > linCap) {
              uint16_t *nextBuf = (uint16_t *)realloc(linBuf, need * sizeof(uint16_t));
-@@ -574,13 +831,46 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -574,13 +831,46 @@ - (void)captureLoopForGeneration:(uint64_t)gen initialSession:(ErhaiLiveSession)
                  s0 = CVPixelBufferGetBytesPerRow(pb);
                }
  
@@ -16101,7 +16149,7 @@ index 43b4c373..efcde39d 100644
                if (ispRc == 0) {
                  uint64_t hostNs = f.sofTicks ? erhaiTicksToNs(f.sofTicks) : erhaiTicksToNs(mach_absolute_time());
                  if (hostNs <= lastPtsNs) hostNs = lastPtsNs + 1000ULL;
-@@ -607,12 +897,14 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -607,12 +897,14 @@ - (void)captureLoopForGeneration:(uint64_t)gen initialSession:(ErhaiLiveSession)
                    ++totalSent;
                    consecutiveReconnects = 0;
                    if (sessionSent == 1 || (sessionSent % 150) == 0) {
@@ -16118,7 +16166,7 @@ index 43b4c373..efcde39d 100644
                    }
                  } else {
                    hadDrop = YES;
-@@ -765,7 +1057,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -765,7 +1057,11 @@ - (CMIOExtensionDeviceProperties *)devicePropertiesForProperties:(NSSet<CMIOExte
  {
    (void)outError;
    CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
@@ -16130,7 +16178,7 @@ index 43b4c373..efcde39d 100644
    if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
      p.transportType = @(_transportType);
    if ([properties containsObject:CMIOExtensionPropertyDeviceIsSuspended]) p.suspended = @NO;
-@@ -875,8 +1171,13 @@ static const ErhaiDeviceSpec kDevices[] = {
+@@ -875,8 +1171,13 @@ - (CMIOExtensionProviderProperties *)providerPropertiesForProperties:(NSSet<CMIO
  {
    (void)outError;
    CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
@@ -16419,7 +16467,7 @@ diff --git a/userland/camera/App.m b/userland/camera/App.m
 index e853c70a..8f6a1254 100644
 --- a/userland/camera/App.m
 +++ b/userland/camera/App.m
-@@ -42,7 +42,11 @@
+@@ -42,7 +42,11 @@ - (void)switchCamera:(id)sender {
      dispatch_async(_queue, ^{
          @autoreleasepool {
              CameraClient *client=[CameraClient new];
@@ -16489,7 +16537,7 @@ index 2f055b0c..446282de 100644
  
  static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
      static CGColorSpaceRef space;
-@@ -25,10 +27,33 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -25,10 +27,33 @@ @implementation CameraClient {
      uint8_t *_bgraBuf;
      size_t _bgraCap;
      ErhaiIspAwbState _awb;
@@ -16525,7 +16573,7 @@ index 2f055b0c..446282de 100644
  - (BOOL)open {
      io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Camera"));
      if (!service) { _lastError = kIOReturnNotFound; return NO; }
-@@ -36,10 +61,49 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -36,10 +61,49 @@ - (BOOL)open {
      IOObjectRelease(service);
      return !_lastError;
  }
@@ -16577,7 +16625,7 @@ index 2f055b0c..446282de 100644
      Sm8750CameraLiveStartArgs args = {kSm8750CameraLiveVersion, sensor};
      _lastError = IOConnectCallStructMethod(_connection, kSm8750CameraLiveStart, &args, sizeof args, NULL, NULL);
      if (_lastError) return NO;
-@@ -48,6 +112,56 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -48,6 +112,56 @@ - (BOOL)start:(unsigned)sensor {
                                      kIOMapAnywhere | kIOMapReadOnly);
      return !_lastError;
  }
@@ -16634,7 +16682,7 @@ index 2f055b0c..446282de 100644
  - (NSBitmapImageRep *)frame {
      Sm8750CameraLiveFrame f = {0}; size_t size = sizeof f;
      _lastError = IOConnectCallStructMethod(_connection, kSm8750CameraLiveWait, NULL, 0, &f, &size);
-@@ -58,11 +172,6 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -58,11 +172,6 @@ - (NSBitmapImageRep *)frame {
      if (size == sizeof f && offset <= _length &&
          erhaiCameraFrameValid(&f, (size_t)(_length - offset)) &&
          erhaiCameraDefaultSize(&f, &w, &h) == 0) {
@@ -16646,7 +16694,7 @@ index 2f055b0c..446282de 100644
          const size_t needLin = (size_t)f.width * f.height;
          const size_t needBgra = (size_t)w * h * 4u;
          if (needLin > _linCap) {
-@@ -73,20 +182,35 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -73,20 +182,35 @@ - (NSBitmapImageRep *)frame {
              uint8_t *next = (uint8_t *)realloc(_bgraBuf, needBgra);
              if (next) { _bgraBuf = next; _bgraCap = needBgra; }
          }
@@ -16696,7 +16744,7 @@ index 2f055b0c..446282de 100644
          }
          if (!image) _lastError = kIOReturnNoMemory;
      } else _lastError = kIOReturnBadArgument;
-@@ -95,11 +219,6 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -95,11 +219,6 @@ - (NSBitmapImageRep *)frame {
      if (rc) { _lastError = rc; return nil; }
      return image;
  }
@@ -16708,7 +16756,7 @@ index 2f055b0c..446282de 100644
  - (void)close {
      if (_started) {
          Sm8750CameraLiveStatus status = {0}; size_t size = sizeof status;
-@@ -111,6 +230,11 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -111,6 +230,11 @@ - (void)close {
      free(_linBuf); _linBuf = NULL; _linCap = 0;
      free(_bgraBuf); _bgraBuf = NULL; _bgraCap = 0;
      _awb = (ErhaiIspAwbState){0};

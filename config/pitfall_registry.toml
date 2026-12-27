@@ -1048,3 +1048,33 @@ guards = [
   "docs/TROUBLESHOOTING.md::token:secureaccesstoken.plist",
   "test_verify_release.py::test_pitfall79_board_toml_has_no_effaceable_storage",
 ]
+
+[[pitfalls]]
+id = 80
+workspace_ids = [82]
+severity = "P0"
+subsystem = "aw86937_haptics_playcfg3_auto_bst_bit4"
+summary = "Stock TB322FC haptic.ko disassembly (aw8693x_auto_bst_enable @0x13fc8, aw8693x_vbat_mode_config @0x14000, aw8693x_bst_mode_config @0x1509c) and dtbo_51.dts prove that on AW86937 (0x9370) PLAYCFG3 (0x08) AUTO_BST is bit 4 (0x10) while bit 2 (0x04) is BRK_BST_MD, PLAYCFG1 (0x06) bit 5 (0x20) selects BOOST mode, VBATCTRL (0x4c) bit 6 = 0 selects SW VBAT mode, CONTCFG10 (0x21) = 0x04 (aw8693x_cont_brk_time), and DETCFG2 (0x4e)[2:0] = 2 (aw8693x_d2s_gain). Earlier EldenHaptics.h toggled PLAYCFG3 bit 2 (0x04) instead of bit 4 (0x10) in initMotor()/playOnce()/standby(), left BST_MODE/VBATCTRL/DETCFG2 unconfigured, and used AW86927 CONTCFG10 = 0x08. Fix: program verified AW86937 bitfields while preserving the hard 7.0 V (0x09) boost cap and kMaxGain = 0x60, assert register values in elden_haptics_host.cpp, and enforce via check_aw86937_haptics_bitfields_patch (PR #12)."
+enforcement = "automated_guard"
+guards = [
+  "patch_invariants.py::check_aw86937_haptics_bitfields_patch",
+  "run_upstream_host_tests.sh::suite:elden_haptics_host",
+  "test_verify_release.py::test_pitfall80_aw86937_haptics_bitfields_guard",
+]
+
+[[pitfalls]]
+id = 81
+workspace_ids = [83]
+severity = "P1"
+subsystem = "ap501u_f1_info_acf_crc_and_sc8541_ibus_telemetry"
+summary = "Stock TB322FC firmware RE uncovered three hardware-contract gaps: (1) nvt_36xxx.ko (<nvt_ts_work_func> +0x48e8, <nvt_get_pen_id_show> +0xb448) transmits AP501U pen 22-bit SN + 16-bit VID/PID + p[8] checksum + p[9] pen_type (2=PICASSO; battery stays on 0x01 buf[78]) under opcode 0xF1, whereas EldenPen.h checked only 0xF2; (2) stock aw882xx_acf.bin validates full 32-bit per-descriptor CRC-8/MAXIM (entry+0x28, poly 0x31 reflected 0x8C) and inner reg-bin byte-sum (sec+0x00), which Aw88461Logic.h::parseAcfProfile() did not check; (3) during 68 W dual-SC8541 direct charging, USB/WLS_CURR_NOW collapses to 3-12 mA while read-only Lenovo/Huaqin GLINK 0x60 props 0x30 (HQ_IBUS_TOTAL, mA), 0x2e/0x2f (SC8541_A/B_IBUS, mA), and 0x34 (HQ_PPS_STATUS) carry true bus current. Fix: decode 0xF1 (+0xF2 compat), lastIdChecksum, and lastPenType in EldenPen.h (publishing deduplicated EldenPenVendorId/ProductId/Type in Nt36536.cpp without clobbering EldenPenLastBattery), enforce 32-bit CRC-8/MAXIM + byte-sum in Aw88461Logic.h, add pure NT36536 tuning encoders in Nt36536Protocol.h, and poll read-only F_OPTIONAL 0x60/0x30 (+ F_SLOW 0x2e/0x2f/0x34) in BatteryBattmgr/PowerSourceMap/ErhaiPower/EldenStatus while keeping 0x61 SET strictly refused (PR #12)."
+enforcement = "automated_guard"
+guards = [
+  "patch_invariants.py::check_elden_pen_f1_and_sc8541_ibus_patch",
+  "run_upstream_host_tests.sh::suite:elden_pen_host",
+  "run_upstream_host_tests.sh::suite:aw88461_host",
+  "run_upstream_host_tests.sh::suite:power_wire_elden",
+  "run_upstream_host_tests.sh::suite:power_telemetry",
+  "run_upstream_host_tests.sh::suite:touch_protocol",
+  "test_verify_release.py::test_pitfall81_ap501u_f1_acf_crc_and_sc8541_ibus_guard",
+]

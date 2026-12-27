@@ -1371,7 +1371,7 @@ index 00000000..fe000131
 +
 +} // namespace erhaipower
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
-index 13384d43..33e922b2 100644
+index 13384d43..a2e289f8 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
 +++ b/drivers/soc/power/ErhaiPower.cpp
 @@ -16,6 +16,8 @@
@@ -1499,7 +1499,7 @@ index 13384d43..33e922b2 100644
      ++observationGeneration;
      session.subscribe = ready; session.firstQuery = true;
      flag("ChargerServiceReady", ready);
-@@ -363,11 +407,28 @@ static const struct { const char *name; int id; bool signedValue; } measurements
+@@ -363,11 +407,32 @@ static const struct { const char *name; int id; bool signedValue; } measurements
      {"FirmwareChargeLimitUA", PbmChargeLimit, false},
      {"PPSStatusRaw", PbmUsbPpsStatus, false},
      {"PPSGrantMA", PbmUsbPpsMax, false},
@@ -1513,6 +1513,10 @@ index 13384d43..33e922b2 100644
 +    {"LenovoChargingEnable", PbmLenovoChgEn, false},
 +    {"LenovoProtectionWindow", PbmLenovoBpNormal, false},
 +    {"LenovoProtectionWindowEu", PbmLenovoBpEu, false},
++    {"LenovoIbusTotalMA", PbmLenovoIbusTotal, false},
++    {"LenovoCp1IbusMA", PbmLenovoCp1Ibus, false},
++    {"LenovoCp2IbusMA", PbmLenovoCp2Ibus, false},
++    {"LenovoPpsStatus", PbmLenovoPpsStatus, false},
  };
  static void clearMeasurements() {
      for (const auto &f : measurements) runtime.service->removeProperty(f.name);
@@ -1528,7 +1532,7 @@ index 13384d43..33e922b2 100644
  }
  // USB property 33, the PPS source's status as PD reports it: output voltage in 20 mV (bits 15:0) and current in
  // 50 mA (bits 23:16), all ones when the source does not report it.
-@@ -386,6 +447,7 @@ static void connector(uint64_t now) {
+@@ -386,6 +451,7 @@ static void connector(uint64_t now) {
      flag("ConnectorStatusKnown", status); flag("AdapterContractKnown", known);
      number("SourcePDOOrigin", c.pdo_origin); number("UCSIStage", c.stage); number("UCSIError", (uint32_t)c.last_error);
      number("UCSITimeouts", c.timeouts); number("UCSIReadReplies", c.read_replies);
@@ -1536,7 +1540,7 @@ index 13384d43..33e922b2 100644
      number("UCSIStatusUptimeMS", c.updated_ms, 64);
      if (status) {
          flag("USBConnected", c.connected); flag("USBSink", c.connected && c.sink);
-@@ -425,7 +487,39 @@ static void sample(uint64_t now) {
+@@ -425,7 +491,39 @@ static void sample(uint64_t now) {
      view.modelKnown = usbDecided;
      view.online = m.online;
      view.holding = m.holdSince;
@@ -1576,7 +1580,7 @@ index 13384d43..33e922b2 100644
      static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
                    uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
                    uint8_t(Supply::Qc9) == PathQc9, "ChargePath matches Supply::Path");
-@@ -561,6 +655,7 @@ static Facts facts(uint64_t now) {
+@@ -561,6 +659,7 @@ static Facts facts(uint64_t now) {
      return f;
  }
  
@@ -1584,7 +1588,7 @@ index 13384d43..33e922b2 100644
  static void applied(OSDictionary *d, const char *key, Lever lever) {
      const Levers::Applied &a = session.model.levers.applied[lever];
      if (!a.known) return;
-@@ -702,6 +797,132 @@ static void readGauge(uint64_t now) {
+@@ -702,6 +801,132 @@ static void readGauge(uint64_t now) {
      gaugeAuth.publish(b);
      number("BatteryGaugeErrors", gaugeBus.errors);
  }
@@ -1717,7 +1721,7 @@ index 13384d43..33e922b2 100644
  
  static void pump(uint64_t now) {
      Session &s = session;
-@@ -716,9 +937,14 @@ static void pump(uint64_t now) {
+@@ -716,9 +941,14 @@ static void pump(uint64_t now) {
      IOLockUnlock(runtime.lock);
      if (s.notified && s.refreshed + notifiedPeriodMs < s.refresh) s.refresh = s.refreshed + notifiedPeriodMs;
      s.notified = false;
@@ -1735,7 +1739,7 @@ index 13384d43..33e922b2 100644
      if (s.subscribe) {
          unsigned size = pagani_bm_enable_request(bytes);
          if (sm8750_adsp_send(runtime.channel, bytes, size)) return;
-@@ -754,7 +980,7 @@ static void pump(uint64_t now) {
+@@ -754,7 +984,7 @@ static void pump(uint64_t now) {
          }
          if (now >= relinkAt) {
              sm8750_contract_link(&c, true);
@@ -1744,7 +1748,7 @@ index 13384d43..33e922b2 100644
              ++relinks; relinkAt = 0;
          }
      } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
-@@ -765,6 +991,17 @@ static void pump(uint64_t now) {
+@@ -765,6 +995,17 @@ static void pump(uint64_t now) {
      // Decide first, so what is published is what was decided on this cycle.
      const bool completed = b.cycles_done != s.completed;
      s.completed = b.cycles_done;
@@ -1762,7 +1766,7 @@ index 13384d43..33e922b2 100644
      if (completed && gaugeAddress) readGauge(now);
      charge(now);
      if (completed) sample(now);
-@@ -784,6 +1021,7 @@ static void pump(uint64_t now) {
+@@ -784,6 +1025,7 @@ static void pump(uint64_t now) {
          unsigned n = sm8750_contract_next(&c, now, bytes);
          if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
      }
@@ -1770,7 +1774,7 @@ index 13384d43..33e922b2 100644
      if (!s.readingPdos && (!verify || s.attemptedPdos)) {
          unsigned n = pagani_bm_next(&b, bytes);
          if (n) {
-@@ -802,6 +1040,7 @@ static void pump(uint64_t now) {
+@@ -802,6 +1044,7 @@ static void pump(uint64_t now) {
   * percent, the temperature rounded to 0.1 C; no voltage, an impossible
   * capacity or the firmware's invalid current is no reading). A changed want
   * wakes the pump thread, outside the lock. */
@@ -1778,7 +1782,7 @@ index 13384d43..33e922b2 100644
  static void feedPump(uint64_t now) {
      const PbmState &b = session.battery;
      const int32_t *v = b.value;
-@@ -828,6 +1067,7 @@ static void feedPump(uint64_t now) {
+@@ -828,6 +1071,7 @@ static void feedPump(uint64_t now) {
      IOLockUnlock(runtime.lock);
      if (changed) wakePump();
  }
@@ -1786,7 +1790,7 @@ index 13384d43..33e922b2 100644
  
  // The port for Sm8750Dwc3 (UsbcPresence), after each pass: a committed status stands until a failure, a link change or a change
  // indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
-@@ -843,8 +1083,14 @@ static void publishPresence() {
+@@ -843,8 +1087,14 @@ static void publishPresence() {
      }
      const Sm8750ChargeContract &c = session.contract;
      port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
@@ -1801,7 +1805,7 @@ index 13384d43..33e922b2 100644
  static void pumpPen(bool ready, uint64_t now) {
      IOLockLock(runtime.lock);
      const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
-@@ -862,6 +1108,7 @@ static void pumpPen(bool ready, uint64_t now) {
+@@ -862,6 +1112,7 @@ static void pumpPen(bool ready, uint64_t now) {
      }
      if (notify) wakePen();
  }
@@ -1809,7 +1813,7 @@ index 13384d43..33e922b2 100644
  
  static void worker(void *, wait_result_t) {
      IOLockLock(runtime.lock);
-@@ -901,27 +1148,59 @@ static void worker(void *, wait_result_t) {
+@@ -901,27 +1152,59 @@ static void worker(void *, wait_result_t) {
          }
          uint64_t now = uptimeMs();
          if (ready) pump(now);
@@ -1882,7 +1886,7 @@ index 13384d43..33e922b2 100644
          }
          if (notifyUsbc) {
              IOLockUnlock(runtime.lock);
-@@ -931,7 +1210,9 @@ static void worker(void *, wait_result_t) {
+@@ -931,7 +1214,9 @@ static void worker(void *, wait_result_t) {
          bool plugged = false;
          if (!runtime.count && !runtime.wake) {
              uint64_t deadline;
@@ -1893,7 +1897,7 @@ index 13384d43..33e922b2 100644
              const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
              if (penWait && penWait < delay) delay = penWait;
              const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
-@@ -953,7 +1234,7 @@ static void worker(void *, wait_result_t) {
+@@ -953,7 +1238,7 @@ static void worker(void *, wait_result_t) {
                  Sm8750ChargeContract &c = session.contract;
                  if (ready && c.quarantined) {
                      sm8750_contract_link(&c, true);
@@ -1902,7 +1906,7 @@ index 13384d43..33e922b2 100644
                  }
                  session.refresh = 0;
                  session.slowRefresh = 0;
-@@ -964,13 +1245,18 @@ static void worker(void *, wait_result_t) {
+@@ -964,13 +1249,18 @@ static void worker(void *, wait_result_t) {
          runtime.wake = false;
          IOLockUnlock(runtime.lock);
          // A charger plugged in asleep woke the tablet, maybe with its cover closed: no sleep before charge() has decided about it.
@@ -1921,7 +1925,7 @@ index 13384d43..33e922b2 100644
      IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
      OSData *d = chosen ? OSDynamicCast(OSData, chosen->getProperty("erhai-battery-gauge")) : nullptr;
      uint32_t address = 0;
-@@ -984,11 +1270,27 @@ static void gaugeStart() {
+@@ -984,11 +1274,27 @@ static void gaugeStart() {
      if (gaugeReady) gaugeBus.take(sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs, kGaugeStretchNs));
      else IOLog("ErhaiPower: battery gauge at %#x: the I2C pins do not map; the battery stays unknown\n", address);
      number("BatteryGaugeAddress", address);
@@ -1949,7 +1953,7 @@ index 13384d43..33e922b2 100644
      unsigned bootLimit = 0;
      PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
      chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
-@@ -1019,6 +1321,13 @@ static bool start(IOService *service) {
+@@ -1019,6 +1325,13 @@ static bool start(IOService *service) {
      service->registerService();
      if (!erhai_smc_start(service))
          IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
@@ -1963,7 +1967,7 @@ index 13384d43..33e922b2 100644
      return true;
  }
  }
-@@ -1035,6 +1344,13 @@ class ErhaiPower : public IOService {
+@@ -1035,6 +1348,13 @@ class ErhaiPower : public IOService {
      OSDeclareDefaultStructors(ErhaiPower)
  public:
      void stop(IOService *provider) override {
@@ -1977,7 +1981,7 @@ index 13384d43..33e922b2 100644
          // The worker returns to 5 V and drops its sleep assertion on its next decision.
          __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
          IOService::stop(provider);
-@@ -1042,6 +1358,57 @@ public:
+@@ -1042,6 +1362,57 @@ public:
      IOReturn setProperties(OSObject *properties) override {
          OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
          if (!dict) return kIOReturnBadArgument;
@@ -2035,7 +2039,7 @@ index 13384d43..33e922b2 100644
          OSObject *limitObj = dict->getObject("erhai-charge-limit");
          OSObject *suspendObj = dict->getObject("erhai-input-suspend");
          OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *suspend = OSDynamicCast(OSNumber, suspendObj);
-@@ -1057,6 +1424,7 @@ public:
+@@ -1057,6 +1428,7 @@ public:
          if (r.limit) erhaipower::storeChargeLimit(unsigned(r.limitValue));
          erhaipower::wakeWorker();
          return kIOReturnSuccess;
@@ -2093,7 +2097,7 @@ index 849a3aef..9f80b528 100644
          powerTelemetry({});
          updateStatus();
 diff --git a/drivers/soc/power/PowerSourceMap.h b/drivers/soc/power/PowerSourceMap.h
-index ae6179d6..a2701a23 100644
+index ae6179d6..969942dd 100644
 --- a/drivers/soc/power/PowerSourceMap.h
 +++ b/drivers/soc/power/PowerSourceMap.h
 @@ -58,8 +58,11 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
@@ -2109,7 +2113,7 @@ index ae6179d6..a2701a23 100644
      p.amperageMa = int(-int64_t(v[PbmCurrent]) * kCell.series / 1000);
      p.full = p.online && (view.supervised ? view.full : v[PbmStatus] == 4 || p.percent >= 100);
      p.charging = p.online && !p.full && view.enabled && !view.limitHeld && (view.holding ||
-@@ -85,19 +88,67 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
+@@ -85,19 +88,80 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
          p.mv = view.mv; p.ma = view.ma;
          p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
      } else if (p.online) {
@@ -2166,10 +2170,23 @@ index ae6179d6..a2701a23 100644
 +            p.systemCurrentInMa = usbInMa;
 +            p.systemPowerInMw = usbInMw;
 +        }
-+        // Autonomous ADSP 2:1 PD/PPS direct-charge (e.g. TB322FC ~9.1-9.7 V -> ~12 A pack):
-+        // firmware throttles the switching-charger path to ~3-200 mA while the internal charge
-+        // pump delivers >10 W straight into the pack. Report the conservative physical lower
-+        // bound (pack charging power + measured buck path) instead of ~0.1 W / 2 W.
++        // TB322FC read-only Lenovo/Huaqin OEM GLINK 0x60 prop 0x30 (HQ_IBUS_TOTAL, mA):
++        // includes both SC8541 2:1 charge pumps plus the main buck path when USB/WLS_CURR_NOW
++        // collapses to ~3-12 mA during 68 W PD/PPS direct charging or bypass.
++        const uint32_t lenovoIbusMa = (pagani_bm_has(&b, PbmLenovoIbusTotal) &&
++                                       v[PbmLenovoIbusTotal] > 0 && v[PbmLenovoIbusTotal] <= 10000)
++            ? uint32_t(v[PbmLenovoIbusTotal]) : 0u;
++        if (lenovoIbusMa > p.systemCurrentInMa && p.systemVoltageInMv >= 3500u) {
++            p.systemCurrentInMa = lenovoIbusMa;
++            p.systemPowerInMw = (uint64_t(p.systemVoltageInMv) * p.systemCurrentInMa + 500ULL) / 1000ULL;
++            if (!view.raised && p.mv >= 7500u && p.systemCurrentInMa > p.ma) {
++                p.ma = p.systemCurrentInMa;
++                p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
++            }
++        }
++        // Fallback when PbmLenovoIbusTotal is absent: autonomous ADSP 2:1 PD/PPS direct-charge
++        // throttles the switching-charger path to ~3-200 mA while the internal charge pump delivers
++        // >10 W straight into the pack. Report the conservative physical lower bound instead of ~0.1 W.
 +        if (p.systemVoltageInMv >= 7500 && p.batteryPowerMw > 10000 &&
 +            p.systemPowerInMw * 2ULL < uint64_t(p.batteryPowerMw)) {
 +            const uint64_t floorInMw = uint64_t(p.batteryPowerMw) + p.systemPowerInMw;
@@ -2712,7 +2729,7 @@ index 754fbf82..8d0414a1 100644
  
  
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.c b/drivers/soc/power/protocol/BatteryBattmgr.c
-index 19f97781..5c3251dc 100644
+index 19f97781..6a8d1a43 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.c
 +++ b/drivers/soc/power/protocol/BatteryBattmgr.c
 @@ -11,6 +11,7 @@
@@ -2735,7 +2752,7 @@ index 19f97781..5c3251dc 100644
      [PbmCycles] = {PBM_OP_BATTERY_GET, 15, 16, F_LAYOUT | F_SLOW},
      [PbmDesign] = {PBM_OP_BATTERY_GET, 16, 17, F_LAYOUT | F_SLOW},
      [PbmFull] = {PBM_OP_BATTERY_GET, 17, 18, F_LAYOUT | F_SLOW},
-@@ -50,12 +55,42 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
+@@ -50,12 +55,52 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
      [PbmProbe12] = {PBM_OP_BATTERY_GET, 12, 12, F_PROBE},
      [PbmProbe13] = {PBM_OP_BATTERY_GET, 13, 13, F_PROBE},
      [PbmChargeLimitMax] = {PBM_OP_BATTERY_GET, 11, 11, F_SLOW},
@@ -2757,6 +2774,12 @@ index 19f97781..5c3251dc 100644
 +    [PbmLenovoChgEn] = {PBM_OP_LENOVO_GET, 28, 28, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoBpNormal] = {PBM_OP_LENOVO_GET, 29, 29, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoBpEu] = {PBM_OP_LENOVO_GET, 30, 30, F_SLOW | F_OPTIONAL},
++    /* Read-only TB322FC dual-SC8541 charge-pump input telemetry (Lenovo 0x60 props 0x30/0x2e/0x2f in mA, 0x34 PPS status).
++     * Keep total IBUS (0x30) on fast poll for live wattage; per-pump split (0x2e/0x2f) & PPS status (0x34) stay on F_SLOW. */
++    [PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, 0x30u, 0x30u, F_OPTIONAL},
++    [PbmLenovoCp1Ibus] = {PBM_OP_LENOVO_GET, 0x2eu, 0x2eu, F_SLOW | F_OPTIONAL},
++    [PbmLenovoCp2Ibus] = {PBM_OP_LENOVO_GET, 0x2fu, 0x2fu, F_SLOW | F_OPTIONAL},
++    [PbmLenovoPpsStatus] = {PBM_OP_LENOVO_GET, 0x34u, 0x34u, F_SLOW | F_OPTIONAL},
 +#else
      [PbmAuth] = {PBM_OP_BATTERY_GET, 30, NA, F_LAYOUT | F_SLOW},
      [PbmHmac] = {PBM_OP_BATTERY_GET, 40, NA, F_LAYOUT | F_SLOW},
@@ -2774,11 +2797,15 @@ index 19f97781..5c3251dc 100644
 +    [PbmLenovoChgEn] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoBpNormal] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoBpEu] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
++    [PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, NA, NA, F_OPTIONAL},
++    [PbmLenovoCp1Ibus] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
++    [PbmLenovoCp2Ibus] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
++    [PbmLenovoPpsStatus] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
 +#endif
  };
  
  static void header(uint8_t *out, uint32_t type, uint32_t opcode)
-@@ -192,6 +227,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
+@@ -192,6 +237,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
                            property == PbmPropOplusOtgVbus || property == PbmPropOplusOtgCurrent));
      if (opcode != PBM_OP_BATTERY_SET) return 0;
      if (property == PbmPropFloatVoltage || property == PbmPropChargeControlLimit) return 1;
@@ -2789,7 +2816,7 @@ index 19f97781..5c3251dc 100644
      return oplus && (property == PbmPropOplusChargeEnable || property == PbmPropOplusSetPdo ||
                       property == PbmPropOplusFullPara || property == PbmPropOplusSetFull ||
                       property == PbmPropOplusSetQc || property == PbmPropOplusFastchgAllow);
-@@ -200,6 +239,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
+@@ -200,6 +249,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
  int pagani_bm_set(PbmState *b, uint32_t opcode, uint32_t property, uint32_t value, uint32_t tag)
  {
      if (!set_allowed(b, opcode, property)) return -2;
@@ -2800,7 +2827,7 @@ index 19f97781..5c3251dc 100644
      if (b->queued >= PBM_PENDING_SETS) {b->sets_dropped++; return -1;}
      PbmSet *s = &b->queue[b->queued++];
      s->opcode = opcode;
-@@ -282,7 +325,8 @@ int pagani_bm_receive(PbmState *b, const uint8_t *data, uint32_t length)
+@@ -282,7 +335,8 @@ int pagani_bm_receive(PbmState *b, const uint8_t *data, uint32_t length)
      if (opcode != kFields[b->cursor].opcode || property != pagani_bm_property(b, b->cursor)) {b->ignored++; return PbmIgnored;}
      b->responses++;
      if (result) {
@@ -2811,7 +2838,7 @@ index 19f97781..5c3251dc 100644
      } else {
          b->value[b->cursor] = (int32_t)value;
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.h b/drivers/soc/power/protocol/BatteryBattmgr.h
-index d277319c..8f8b8bbe 100644
+index d277319c..bfbece9d 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.h
 +++ b/drivers/soc/power/protocol/BatteryBattmgr.h
 @@ -33,6 +33,8 @@ extern "C" {
@@ -2831,17 +2858,18 @@ index d277319c..8f8b8bbe 100644
      PbmPropOplusChargeEnable = 24,  /* battery, OPLUS layout only: BATT_CHG_EN 0/1 */
      PbmPropOplusSetPdo = 25,        /* battery, OPLUS layout only: fixed PDO voltage, mV */
      PbmPropOplusFullPara = 48,      /* battery, OPLUS layout only: gauge full parameters (temperature region, FFC stage) */
-@@ -74,6 +77,9 @@ enum {
+@@ -74,6 +77,10 @@ enum {
      PbmTemperature, PbmChargeCounter, PbmTimeToFull, PbmTimeToEmpty, PbmChargeEnable, PbmCycles, PbmDesign, PbmFull,
      PbmUsbOnline, PbmUsbVoltage, PbmUsbCurrent, PbmUsbCurrentMax, PbmUsbInputLimit, PbmUsbType, PbmUsbAdapter, PbmUsbRealType,
      PbmProbe12, PbmProbe13, PbmChargeLimitMax, PbmAuth, PbmHmac, PbmUsbCid, PbmUsbFastType, PbmUsbPpsStatus, PbmUsbPpsMax,
 +    PbmWlsOnline, PbmWlsVoltage, PbmWlsCurrent, PbmWlsCurrentMax,
 +    PbmChgCtrlEn, PbmChgCtrlStart, PbmChgCtrlEnd,
 +    PbmLenovoChgEn, PbmLenovoBpNormal, PbmLenovoBpEu,
++    PbmLenovoIbusTotal, PbmLenovoCp1Ibus, PbmLenovoCp2Ibus, PbmLenovoPpsStatus,
      PbmFields
  };
  
-@@ -89,7 +95,7 @@ typedef struct {
+@@ -89,7 +96,7 @@ typedef struct {
      uint64_t external;              /* bit per field another reader owns: never asked of the firmware */
      uint8_t cursor, in_flight, slow_due, layout, layout_assumed, enabled;
      uint32_t refresh_wanted;        /* a set or the owner asked for a new cycle while one ran (2: a slow one) */
@@ -3465,10 +3493,10 @@ index 942c4999..51a505c8 100644
      PackCycles c;
      assert(!c.known && c.count == 0);
 diff --git a/drivers/soc/power/tests/telemetry.cpp b/drivers/soc/power/tests/telemetry.cpp
-index 750618d2..83c70f2e 100644
+index 750618d2..4be76e89 100644
 --- a/drivers/soc/power/tests/telemetry.cpp
 +++ b/drivers/soc/power/tests/telemetry.cpp
-@@ -317,7 +317,89 @@ static void testLimitHeld() {
+@@ -317,7 +317,137 @@ static void testLimitHeld() {
      puts("limit hold: charging off, toFull=65535, NotChargingReason bit 24 only while online");
  }
  
@@ -3549,6 +3577,54 @@ index 750618d2..83c70f2e 100644
 +        assert(p.systemPowerInMw == 45677);
 +        assert(p.watts == 46);
 +    }
++
++    // 4. Dual-SC8541 charge-pump HQ_IBUS_TOTAL (0x60 prop 0x30, mA) present on short-edge 68 W PPS:
++    //    ShortPort 9.112 V / 3 mA buck, HQ_IBUS_TOTAL = 6100 mA -> 55.58 W true input, pack +49.57 W ->
++    //    true SystemLoad = 6.02 W (no longer collapsed to 0 W by lower-bound heuristic!).
++    {
++        PbmState b{};
++        auto set = [&](int field, int32_t val) { b.value[field] = val; b.valid |= pagani_bm_bit(field); };
++        set(PbmStatus, 1); set(PbmPresent, 1); set(PbmCapacity, 4400);
++        set(PbmFull, 7083000); set(PbmDesign, 7600000); set(PbmChargeCounter, 3116000);
++        set(PbmVoltage, 4166000); set(PbmCurrent, -11898000);
++        set(PbmUsbOnline, 0); set(PbmUsbAdapter, 8); set(PbmUsbCurrentMax, 5000000); set(PbmUsbInputLimit, 200000);
++        set(PbmWlsOnline, 1); set(PbmWlsVoltage, 9112000); set(PbmWlsCurrent, 3000); set(PbmWlsCurrentMax, 200000);
++        set(PbmLenovoIbusTotal, 6100);
++        PowerValues p = mapPower(b, c, view, now);
++        assert(p.valid && p.online && p.charging);
++        assert(p.systemVoltageInMv == 9112);
++        assert(p.systemCurrentInMa == 6100);
++        assert(p.systemPowerInMw == 55583);
++        assert(p.batteryPowerMw == 49567);
++        assert(p.systemLoadMw == 55583 - 49567);
++        assert(p.mv == 9112 && p.ma == 6100 && p.watts == 56);
++    }
++
++    // 5. Bypass / charge-held mode (battery current 0 mA) with HQ_IBUS_TOTAL = 1200 mA @ 9.0 V ->
++    //    reports true 10.8 W system input & load even when buck WLS_CURR_NOW reads 3 mA.
++    {
++        PbmState b{};
++        auto set = [&](int field, int32_t val) { b.value[field] = val; b.valid |= pagani_bm_bit(field); };
++        set(PbmStatus, 3); set(PbmPresent, 1); set(PbmCapacity, 8000);
++        set(PbmFull, 7083000); set(PbmDesign, 7600000); set(PbmChargeCounter, 5666000);
++        set(PbmVoltage, 4180000); set(PbmCurrent, 0);
++        set(PbmUsbOnline, 0); set(PbmUsbAdapter, 8);
++        set(PbmWlsOnline, 1); set(PbmWlsVoltage, 9000000); set(PbmWlsCurrent, 3000); set(PbmWlsCurrentMax, 3000000);
++        set(PbmLenovoIbusTotal, 1200);
++        PowerValues p = mapPower(b, c, view, now);
++        assert(p.valid && p.online);
++        assert(p.systemVoltageInMv == 9000 && p.systemCurrentInMa == 1200 && p.systemPowerInMw == 10800);
++        assert(p.batteryPowerMw == 0 && p.systemLoadMw == 10800);
++    }
++
++    // 6. Bogus/out-of-range HQ_IBUS_TOTAL (> 10000 mA or negative) is safely ignored.
++    {
++        PbmState b = makeBattery(4000000, -1500000, true, 5000000, 1800000, 2);
++        b.value[PbmLenovoIbusTotal] = 99999;
++        b.valid |= pagani_bm_bit(PbmLenovoIbusTotal);
++        PowerValues p = mapPower(b, c, view, now);
++        assert(p.systemCurrentInMa == 1800 && p.systemPowerInMw == 9000);
++    }
 +    puts("elden autonomous ADSP 2:1 PD/PPS direct-charge telemetry PASS");
 +}
 +
@@ -3559,10 +3635,10 @@ index 750618d2..83c70f2e 100644
      testSupervoocPump();
      testPpsPump();
 diff --git a/drivers/soc/power/tests/wire.c b/drivers/soc/power/tests/wire.c
-index d67be223..d88b2f7b 100644
+index d67be223..c4d578ff 100644
 --- a/drivers/soc/power/tests/wire.c
 +++ b/drivers/soc/power/tests/wire.c
-@@ -54,5 +54,95 @@ int main(void)
+@@ -54,5 +54,115 @@ int main(void)
      pbat_put32(r+524, 12); pbat_put32(r+20, 0);
      assert(erhai_source_pdos(r, 528, pdos) == 0);
      puts("PASS board frame validation, scalar and SET correlation, OPLUS source PDOs");
@@ -3592,20 +3668,26 @@ index d67be223..d88b2f7b 100644
 +        /* 0x61 SET must NEVER be accepted by pagani_bm_set() */
 +        assert(pagani_bm_set(&lb, 0x61u, 29u, 95100u, 1u) == -2);
 +        assert(pagani_bm_set(&lb, 0x61u, 28u, 1u, 1u) == -2);
++        assert(pagani_bm_set(&lb, 0x61u, 0x30u, 3000u, 1u) == -2);
++        assert(pagani_bm_set(&lb, 0x61u, 0x37u, 1u, 1u) == -2);
 +        assert(lb.queued == 0);
 +#ifdef ELDEN_POWER_READONLY
 +        lb.slow_due = 1;
 +        lb.cursor = PbmChgCtrlEn;
 +        uint8_t lq[PBM_REQUEST_BYTES] = {0}, lr[PBM_REQUEST_BYTES] = {0};
-+        const struct { uint32_t op, prop, val, res; int field; } steps[6] = {
-+            {PBM_OP_BATTERY_GET, 24u, 1u,      0u, PbmChgCtrlEn},
-+            {PBM_OP_BATTERY_GET, 25u, 70u,     0u, PbmChgCtrlStart},
-+            {PBM_OP_BATTERY_GET, 26u, 80u,     0u, PbmChgCtrlEnd},
-+            {PBM_OP_LENOVO_GET,  28u, 1u,      0u, PbmLenovoChgEn},
-+            {PBM_OP_LENOVO_GET,  29u, 176080u, 0u, PbmLenovoBpNormal},
-+            {PBM_OP_LENOVO_GET,  30u, 0u,      1u, PbmLenovoBpEu},
++        const struct { uint32_t op, prop, val, res; int field; } steps[10] = {
++            {PBM_OP_BATTERY_GET, 24u,   1u,      0u, PbmChgCtrlEn},
++            {PBM_OP_BATTERY_GET, 25u,   70u,     0u, PbmChgCtrlStart},
++            {PBM_OP_BATTERY_GET, 26u,   80u,     0u, PbmChgCtrlEnd},
++            {PBM_OP_LENOVO_GET,  28u,   1u,      0u, PbmLenovoChgEn},
++            {PBM_OP_LENOVO_GET,  29u,   176080u, 0u, PbmLenovoBpNormal},
++            {PBM_OP_LENOVO_GET,  30u,   0u,      1u, PbmLenovoBpEu},
++            {PBM_OP_LENOVO_GET,  0x30u, 6100u,   0u, PbmLenovoIbusTotal},
++            {PBM_OP_LENOVO_GET,  0x2eu, 3050u,   0u, PbmLenovoCp1Ibus},
++            {PBM_OP_LENOVO_GET,  0x2fu, 3020u,   0u, PbmLenovoCp2Ibus},
++            {PBM_OP_LENOVO_GET,  0x34u, 2u,      0u, PbmLenovoPpsStatus},
 +        };
-+        for (int i = 0; i < 6; ++i) {
++        for (int i = 0; i < 10; ++i) {
 +            assert(pagani_bm_next(&lb, lq) == PBM_REQUEST_BYTES);
 +            assert(pbat_le32(lq + 8) == steps[i].op);
 +            assert(pbat_le32(lq + 16) == steps[i].prop);
@@ -3616,7 +3698,7 @@ index d67be223..d88b2f7b 100644
 +            pbat_put32(lr + 16, steps[i].val);
 +            pbat_put32(lr + 20, steps[i].res);
 +            int rc = erhai_battery_receive(&lb, lr, sizeof lr);
-+            assert(rc == (i == 5 ? PbmCycleDone : PbmAnswer));
++            assert(rc == (i == 9 ? PbmCycleDone : PbmAnswer));
 +            if (steps[i].res == 0) {
 +                assert(pagani_bm_has(&lb, steps[i].field));
 +                assert(lb.value[steps[i].field] == (int32_t)steps[i].val);
@@ -3626,6 +3708,20 @@ index d67be223..d88b2f7b 100644
 +        }
 +        /* Non-zero firmware result on optional field must NOT inflate BatteryErrors */
 +        assert(lb.ignored == 0 && lb.errors == 0 && lb.optional_errors == 1);
++
++        /* Fast cycle (slow_due == 0) at PbmLenovoIbusTotal skips Cp1/Cp2/PpsStatus (F_SLOW) straight to PbmCycleDone */
++        lb.slow_due = 0;
++        lb.cursor = PbmLenovoIbusTotal;
++        assert(pagani_bm_next(&lb, lq) == PBM_REQUEST_BYTES);
++        assert(pbat_le32(lq + 8) == PBM_OP_LENOVO_GET && pbat_le32(lq + 16) == 0x30u);
++        pbat_put32(lr, PBM_OWNER);
++        pbat_put32(lr + 4, PBM_TYPE_REQUEST);
++        pbat_put32(lr + 8, PBM_OP_LENOVO_GET);
++        pbat_put32(lr + 12, 0x30u);
++        pbat_put32(lr + 16, 5800u);
++        pbat_put32(lr + 20, 0u);
++        assert(erhai_battery_receive(&lb, lr, sizeof lr) == PbmCycleDone);
++        assert(lb.value[PbmLenovoIbusTotal] == 5800);
 +
 +        /* Option 2A wire redline: 0x31 prop=24 ONLY accepts value==0 (disable), even on QTI layout;
 +         * value!=0 MUST be refused with -2! */

@@ -139,6 +139,29 @@ index 356c5ea4..0dcc0222 100644
      mounts = [arg for path in PATHS for arg in ('-v', f'{path}:{container_path(path)}:ro')]
 -    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}']
 +    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}', *extra]
+diff --git a/tools/boot-build-kc.py b/tools/boot-build-kc.py
+index 48f62f5f..c3172d25 100644
+--- a/tools/boot-build-kc.py
++++ b/tools/boot-build-kc.py
+@@ -60,6 +60,8 @@ def board_dtb(work, output):
+ 
+ def loader_shim(work, fd_size, appended_bytes):
+     """The loader that starts the FD; it encodes the FD's size and that of a payload appended to it."""
++    if fd_size < (1 << 20):
++        raise ValueError(f"Refusing implausibly small UEFI FD size {fd_size} B (< 1 MiB; Pitfall #77: check erhai-esp.fd is a regular file, not a directory)")
+     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
+     watchdog = SimpleNamespace(ramoops_base=FIRMWARE["ramoops_base"], bark=30000, bite=32000,
+                                sequence="bark,bite,control,ping")
+@@ -69,6 +71,9 @@ def loader_shim(work, fd_size, appended_bytes):
+ def compile_esp_parts(fd, directory):
+     """Compile what an ESP boot image needs a compiler for: the loader for FD, with no payload appended (BOOT.BIN
+     is read from the ESP), and the board DTB. Assembling the image and BOOT.BIN from them needs only Python."""
++    fd = Path(fd)
++    if not fd.is_file():
++        raise ValueError(f"Expected regular UEFI FD file, got non-file path: {fd} (Pitfall #77)")
+     with tempfile.TemporaryDirectory() as tmp:
+         work = Path(tmp)
+         (directory / ESP_SHIM).write_bytes(loader_shim(work, fd.stat().st_size, 0))
 diff --git a/tools/boot-stage-darwin.py b/tools/boot-stage-darwin.py
 index ae46de2f..c2a7d7c1 100644
 --- a/tools/boot-stage-darwin.py
@@ -1046,26 +1069,3 @@ index a95a8048..84a3292b 100644
                'firmware-version': loader}
      if any(len(v.encode()) >= 128 for v in values.values()):
          raise ValueError('Firmware identity exceeds the XNU 128-byte buffer')
-diff --git a/tools/boot-build-kc.py b/tools/boot-build-kc.py
-index 48f62f5f..c3172d25 100644
---- a/tools/boot-build-kc.py
-+++ b/tools/boot-build-kc.py
-@@ -60,6 +60,8 @@ def board_dtb(work, output):
- 
- def loader_shim(work, fd_size, appended_bytes):
-     """The loader that starts the FD; it encodes the FD's size and that of a payload appended to it."""
-+    if fd_size < (1 << 20):
-+        raise ValueError(f"Refusing implausibly small UEFI FD size {fd_size} B (< 1 MiB; Pitfall #77: check erhai-esp.fd is a regular file, not a directory)")
-     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
-     watchdog = SimpleNamespace(ramoops_base=FIRMWARE["ramoops_base"], bark=30000, bite=32000,
-                                sequence="bark,bite,control,ping")
-@@ -69,6 +71,9 @@ def loader_shim(work, fd_size, appended_bytes):
- def compile_esp_parts(fd, directory):
-     """Compile what an ESP boot image needs a compiler for: the loader for FD, with no payload appended (BOOT.BIN
-     is read from the ESP), and the board DTB. Assembling the image and BOOT.BIN from them needs only Python."""
-+    fd = Path(fd)
-+    if not fd.is_file():
-+        raise ValueError(f"Expected regular UEFI FD file, got non-file path: {fd} (Pitfall #77)")
-     with tempfile.TemporaryDirectory() as tmp:
-         work = Path(tmp)
-         (directory / ESP_SHIM).write_bytes(loader_shim(work, fd.stat().st_size, 0))

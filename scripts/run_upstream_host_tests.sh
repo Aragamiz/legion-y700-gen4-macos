@@ -522,6 +522,7 @@ printf '#include "EldenSpiTiming.h"\nusing erhaitouch::pollTrimReady;\nusing erh
 run_cxx touch_spi_timing -Idrivers/common/touch -Idrivers/board/erhai/touch -include "$OUT/gen-elden/EldenSpiTimingShim.h" drivers/common/touch/tests/spi-timing.cpp
 run_cxx touch_stylus -Idrivers/common/include -Idrivers/common/touch drivers/board/erhai/touch/tests/stylus.cpp
 run_cxx touch_wake -Idrivers/common/touch -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/wake.cpp
+run_c   touch_protocol -Idrivers/common/touch -Idrivers/board/erhai/touch -Idrivers/board/erhai/touch/tests drivers/board/erhai/touch/tests/protocol.c
 # Note: camera_host.cpp & camera_sensor_host.cpp target OnePlus erhai SC820CS/CN3927 ABI;
 # elden GC08A8/S5KJNS/GT9764 cameras & ISP are covered by the 5 elden_camera_*_host suites + camera_extension_isp.
 run_c   camera_extension_isp -pthread -Idrivers/soc/camera -Iuserland/camera -Iuserland/camera-extension userland/camera-extension/tests/isp_host.c -lm
@@ -557,6 +558,7 @@ run_cxx dp_edid_aux_stress -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers
 
 # --- Section E: Power / ADSP / UFS / Storage / Common / GPU Board / Torch ---
 run_c   power_battmgr drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c
+run_c   power_wire_elden -DELDEN_POWER_READONLY -Idrivers/soc/power -Idrivers/soc/power/protocol drivers/soc/power/tests/wire.c drivers/soc/power/protocol/BatteryBattmgr.c
 run_cxx power_controls -I"$OUT/gen-erhai" -Idrivers/board/erhai/charge -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/common/privilege/tests/host drivers/soc/power/tests/controls.cpp
 run_cxx power_smc -I"$OUT/gen-erhai" -Idrivers/board/erhai/charge -Idrivers/soc/power drivers/soc/power/tests/smc.cpp
 run_cxx power_reserve -Idrivers/soc/power drivers/soc/power/tests/reserve.cpp

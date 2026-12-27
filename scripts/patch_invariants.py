@@ -1015,3 +1015,95 @@ def check_touch_dynamic_fw_header_patch(patch_text: str) -> list[str]:
         errors.append("TOUCH FW HEADER GUARD: missing drivers/board/erhai/touch/tests/fw_header_host.cpp .073 regression test (Pitfall #76)")
     return errors
 
+
+def check_aw86937_haptics_bitfields_patch(patch_text: str) -> list[str]:
+    """Ensure AW86937 haptics driver uses verified stock haptic.ko bitfields:
+    PLAYCFG3 AUTO_BST = bit 4 (0x10, NOT bit 2 = BRK_BST_MD), explicit PLAYCFG1 BOOST mode + 7.0 V cap,
+    VBATCTRL SW mode (0x4c bit 6 = 0), CONTCFG10 = 0x04, and DETCFG2 d2s_gain = 2 (Pitfall #80)."""
+    errors: list[str] = []
+    eh = _extract_patch_section(patch_text, "drivers/soc/input/ErhaiButtons/EldenHaptics.h")
+    if not eh:
+        return ["AW86937 HAPTICS GUARD: missing drivers/soc/input/ErhaiButtons/EldenHaptics.h (Pitfall #80)"]
+    added = _active_diff_code(eh, added_only=True)
+    for tok in (
+        "kBoost7000mV = 0x09u",
+        "kMaxGain = 0x60u",
+        "kPlayCfg1BstModeBoost = 0x20u",
+        "kPlayCfg3BrkBstMdMask = 0x04u",
+        "kPlayCfg3AutoBstMask = 0x10u",
+        "kContBrkTimeDefault = 0x04u",
+        "kRegVbatCtrl = 0x4cu",
+        "kRegDetCfg2 = 0x4eu",
+    ):
+        if tok not in added:
+            errors.append(f"AW86937 HAPTICS GUARD: EldenHaptics.h missing '{tok}' (Pitfall #80)")
+    if re.search(r"updateBits\s*\(\s*addr\s*,\s*kRegPlayCfg3\s*,\s*0x07u\s*,\s*0x04u\s*\)", added):
+        errors.append(
+            "AW86937 HAPTICS GUARD: PLAYCFG3 bit 2 (0x04) is BRK_BST_MD, not AUTO_BST (bit 4 = 0x10) (Pitfall #80)"
+        )
+    if "kRegContCfg10, 0x08u" in added:
+        errors.append("AW86937 HAPTICS GUARD: CONTCFG10 must use TB322FC stock 0x04u (not AW86927 0x08u) (Pitfall #80)")
+    return errors
+
+
+def check_elden_pen_f1_and_sc8541_ibus_patch(patch_text: str) -> list[str]:
+    """Ensure AP501U stylus decoder accepts stock 0xF1 pen info frames, AW88461 ACF parser verifies
+    CRC-8/MAXIM + inner byte-sum, NT36536 protocol provides pure tuning encoders, and dual-SC8541
+    read-only HQ_IBUS_TOTAL telemetry stays on PBM_OP_LENOVO_GET (0x60) (Pitfall #81)."""
+    errors: list[str] = []
+    pen = _extract_patch_section(patch_text, "drivers/board/erhai/touch/EldenPen.h")
+    if not pen:
+        errors.append("AP501U PEN GUARD: missing drivers/board/erhai/touch/EldenPen.h (Pitfall #81)")
+    else:
+        pen_added = _active_diff_code(pen, added_only=True)
+        if "0xf1u" not in pen_added or "lastPenType" not in pen_added:
+            errors.append("AP501U PEN GUARD: EldenPen.h must decode stock 0xF1 pen info opcode and lastPenType (Pitfall #81)")
+        if "lastInfoBattery" in pen_added:
+            errors.append("AP501U PEN GUARD: 0xF1 byte p[9] is pen_type (e.g. 2=PICASSO), NOT battery (Pitfall #81)")
+
+    nt_cpp = _extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp")
+    if not nt_cpp:
+        errors.append("AP501U PEN GUARD: missing drivers/board/erhai/touch/Nt36536.cpp (Pitfall #81)")
+    else:
+        nt_cpp_added = _active_diff_code(nt_cpp, added_only=True)
+        if "eldenPenVendorId" not in nt_cpp_added or "EldenPenType" not in nt_cpp_added:
+            errors.append("AP501U PEN GUARD: Nt36536.cpp must cache/deduplicate EldenPenVendorId/ProductId/Type (Pitfall #81)")
+        if "lastInfoBattery" in nt_cpp_added:
+            errors.append("AP501U PEN GUARD: Nt36536.cpp must never overwrite EldenPenLastBattery from 0xF1 p[9] (Pitfall #81)")
+
+    aw = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461Logic.h")
+    if not aw:
+        errors.append("AW88461 ACF CRC GUARD: missing drivers/soc/audio/Aw88461Logic.h (Pitfall #81)")
+    else:
+        aw_added = _active_diff_code(aw, added_only=True)
+        for tok in ("crc8Maxim(", "acfSectionByteSum("):
+            if tok not in aw_added:
+                errors.append(f"AW88461 ACF CRC GUARD: Aw88461Logic.h missing '{tok}' (Pitfall #81)")
+
+    nt = _extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536Protocol.h")
+    if not nt:
+        errors.append("NT36536 TUNING GUARD: missing drivers/board/erhai/touch/Nt36536Protocol.h (Pitfall #81)")
+    else:
+        nt_added = _active_diff_code(nt, added_only=True)
+        for tok in ("nt36536_pack_ext_cmd(", "nt36536_edge_reject_for_rotation("):
+            if tok not in nt_added:
+                errors.append(f"NT36536 TUNING GUARD: Nt36536Protocol.h missing '{tok}' (Pitfall #81)")
+
+    bm = _extract_patch_section(patch_text, "drivers/soc/power/protocol/BatteryBattmgr.c")
+    pm = _extract_patch_section(patch_text, "drivers/soc/power/PowerSourceMap.h")
+    if not bm or not pm:
+        errors.append("SC8541 IBUS GUARD: missing BatteryBattmgr.c or PowerSourceMap.h (Pitfall #81)")
+    else:
+        bm_added = _active_diff_code(bm, added_only=True)
+        for tok in (
+            "[PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, 0x30u, 0x30u, F_OPTIONAL}",
+            "[PbmLenovoCp1Ibus] = {PBM_OP_LENOVO_GET, 0x2eu, 0x2eu, F_SLOW | F_OPTIONAL}",
+            "[PbmLenovoCp2Ibus] = {PBM_OP_LENOVO_GET, 0x2fu, 0x2fu, F_SLOW | F_OPTIONAL}",
+            "[PbmLenovoPpsStatus] = {PBM_OP_LENOVO_GET, 0x34u, 0x34u, F_SLOW | F_OPTIONAL}",
+        ):
+            if tok not in bm_added:
+                errors.append(f"SC8541 IBUS GUARD: BatteryBattmgr.c missing '{tok}' (Pitfall #81)")
+        if "PbmLenovoIbusTotal" not in _active_diff_code(pm, added_only=True):
+            errors.append("SC8541 IBUS GUARD: PowerSourceMap.h missing PbmLenovoIbusTotal input wattage promotion (Pitfall #81)")
+    return errors
+

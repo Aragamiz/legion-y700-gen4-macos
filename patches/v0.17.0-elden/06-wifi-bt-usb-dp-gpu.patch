@@ -6603,7 +6603,7 @@ diff --git a/userland/metal/driver/Texture.mm b/userland/metal/driver/Texture.mm
 index 0c7a7bbb..d1415d94 100644
 --- a/userland/metal/driver/Texture.mm
 +++ b/userland/metal/driver/Texture.mm
-@@ -697,7 +697,12 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
+@@ -697,7 +697,12 @@ - (NSUInteger)mipmapLevelCount { return _shape.levels; }
  - (NSUInteger)sampleCount { return _shape.samples; }
  - (NSUInteger)arrayLength { return _shape.layers; }
  - (NSUInteger)numFaces { return _shape.faces(); }
