@@ -227,11 +227,20 @@ ns["write_board_header"](Path("boards/erhai/board.toml"), Path(sys.argv[2]))
 # Generate TouchFirmware.h from boards/elden/pins/vendor-firmware.lock.toml
 pins = tomllib.loads(Path("boards/elden/pins/vendor-firmware.lock.toml").read_text())["file"]
 touch_img = next(f for f in pins if "novatek" in f["path"])
+alt_hashes = [h for h in touch_img.get("alt_sha256", ()) if h and h != touch_img["sha256"]]
+alt_rows = ",\n".join("    {" + ", ".join(f"{v:#04x}" for v in bytes.fromhex(h)) + "}" for h in alt_hashes) or "    {0}"
+oplus_touch_xor = ", ".join(
+    f"{(v ^ 0x5A):#04x}" for v in bytes.fromhex("3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b")
+)
 Path(sys.argv[3]).write_text(
     "// SPDX-License-Identifier: BSD-2-Clause-Patent\n#pragma once\n#include <stdint.h>\n"
     f'namespace erhai {{\nconstexpr char firmwarePath[] = "/Library/Firmware/{touch_img["path"]}";\n'
     f'constexpr unsigned imageSize = {touch_img["size"]};\n'
-    f'constexpr uint8_t digest[] = {{{", ".join(f"{v:#04x}" for v in bytes.fromhex(touch_img["sha256"]))}}};\n}}\n'
+    f'constexpr uint8_t digest[32] = {{{", ".join(f"{v:#04x}" for v in bytes.fromhex(touch_img["sha256"]))}}};\n'
+    f'constexpr unsigned altDigestCount = {len(alt_hashes)}u;\n'
+    f'constexpr uint8_t altDigests[{max(1, len(alt_hashes))}][32] = {{\n{alt_rows}\n}};\n'
+    f'constexpr uint8_t kBannedOplusTouchXorMask = 0x5au;\n'
+    f'constexpr uint8_t kBannedOplusTouchSha256Xor5A[32] = {{{oplus_touch_xor}}};\n}}\n'
 )
 PY
 
@@ -461,6 +470,7 @@ run_c() {
 # --- Section A: Elden-added host regression suites ---
 run_cxx elden_haptics_host -Idrivers/soc/input/ErhaiButtons drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
 run_cxx elden_pen_host -Idrivers/board/erhai/touch -Idrivers/common/touch -Idrivers/common/include drivers/board/erhai/touch/tests/elden_pen_host.cpp
+run_cxx touch_fw_header_host -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/fw_header_host.cpp
 run_cxx geni_spi_host -Idrivers/board/erhai/touch -Idrivers/common/touch drivers/board/erhai/touch/tests/geni_spi_host.cpp
 run_cxx touch_dma_host -Idrivers/board/erhai/touch -Idrivers/common/touch drivers/board/erhai/touch/tests/touch_dma_host.cpp
 run_cxx virtual_kbd_host -Idrivers/board/erhai/touch -Idrivers/common/touch drivers/board/erhai/touch/tests/virtual_kbd_host.cpp

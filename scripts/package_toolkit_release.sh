@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.17.0-elden-toolkit5.1"
+VERSION="v0.17.0-elden-toolkit5.2"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -228,12 +228,12 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ### 本次更新重点（通俗说明）
 
-- **修好首次装机后黑屏无法挂载系统盘（256GB / 512GB 通用）**：
-  - 以前首次装机打包工具直接写入裸系统盘，且自动算出的系统盘容量没有扣除启动存储头与位图占用的几兆空间（256GB 少了约 6 MB、512GB 少了约 14 MB），导致系统内核已经成功启动却拒绝挂载系统盘、一直停在黑屏；
-  - 现已改为自动预留存储头与位图空间（512GB 用 \`458472 MiB\`、256GB 用 \`214415 MiB\`），按标准持久化格式自动封装并在刷机前强制校验，不再出现“开机黑屏挂不上盘”。
-- **修好自行从源码编译启动固件时出现的噪点横带与花屏条纹滚代码**：
-  - 以前自己从源码编译启动固件时，引导界面分辨率漏改仍沿用了一加平板的横屏尺寸，刷到 Y700 四代竖屏上会把启动提示与滚屏日志撕裂成水平噪点横带或看不清字的条纹；
-  - 现已补齐 Y700 四代专属的 \`1904×3040\` 启动屏幕适配，并在打包装包与刷机前自检里自动拦截错误分辨率的引导文件（预编译包已同步核验为正确分辨率）。
+- **修好不同安卓版本（含 ZUXOS \`1.1.11.073\`）进入 macOS 桌面后触控完全失灵**：
+  - 以前触控驱动把 \`1.5.10.096\` 原厂触控固件的内部校验码与分段长度写死在程序里，且只认这一版触控固件；导致停在 \`1.1.11.073\` 等其他 ZUXOS 版本的平板虽然能顺利进桌面，但触控芯片验签通不过、手指点屏幕完全没反应；
+  - 现已改为自动读取每个联想原厂触控固件自带的头部校验信息与分段表，并在装机自检和内核里全面放行 \`073\`、\`096\` 以及未来任意版本联想原厂触控固件（同时依然严格拦截一加平板触控固件，防刷错）。遇到触控失效的用户只需用新版预编译内核包重新生成启动文件并更新启动分区，无需重刷整个 macOS 系统盘。
+- **包含 v5.1 全部首次装机与显示修复**：
+  - **首次装机黑屏无法挂载系统盘（256GB / 512GB 通用）**：自动预留启动存储头与位图空间（512GB 用 \`458472 MiB\`、256GB 用 \`214415 MiB\`），按标准持久化格式封装并在刷机前强制校验；
+  - **源码编译启动固件出现噪点横带与条纹花屏滚代码**：补齐 Y700 四代专属 \`1904×3040\` 启动屏幕适配并自动拦截错误分辨率的引导文件。
 - **延续 v5.0 全部核心能力**：
   - 升级到最新版图形渲染引擎，桌面动画与视频播放更稳、更流畅；
   - 60 / 90 / 120 / 144 / 165 Hz 刷新率切换更顺滑，修复了息屏唤醒后屏幕亮度偶尔慢半拍、背光不同步的问题；
@@ -278,12 +278,12 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ### What's New (Plain-Language Summary)
 
-- **Fixed First-Install Black Screen Where macOS Refused to Mount the System Disk (256GB & 512GB)**:
-  - Previously, the first-install packager wrote a raw disk image and computed the disk size without reserving a few megabytes for the persistent storage header and bitmap (~6 MB short on 256GB, ~14 MB short on 512GB), causing macOS to boot the kernel yet stop on a black screen unable to mount the root disk;
-  - Partition carving and packaging now automatically reserve header and bitmap space (\`458472 MiB\` on 512GB, \`214415 MiB\` on 256GB), wrap the system disk in the proper persistent storage format, and verify it before flashing.
-- **Fixed Horizontal Noise Bands & Garbled Striped Boot Text on Source-Built Boot Firmware**:
-  - Previously, building boot firmware from source left the OnePlus Pad screen resolution in the early boot display driver, shearing Y700 Gen 4 boot messages and verbose scrolling logs into unreadable horizontal stripes;
-  - Added the Y700 Gen 4 \`1904×3040\` early boot display patch and automatic pre-flash checks that block wrong-resolution boot firmware (prebuilt archives are verified clean).
+- **Fixed Dead Touchscreen on Different Stock ZUXOS Versions (Including \`1.1.11.073\`)**:
+  - Previously, the touch driver hardcoded the internal section sizes, checksums, and file fingerprint from ZUXOS \`1.5.10.096\`, so tablets running \`1.1.11.073\` (or other ZUXOS builds with a different touch firmware revision) booted cleanly to the macOS desktop yet left the touchscreen completely unresponsive because the touch controller rejected the mismatched checksum;
+  - The touch driver now dynamically reads the section layout and checksums directly from the firmware header itself and supports \`073\`, \`096\`, and future genuine Lenovo Y700 Gen 4 touch firmware revisions automatically (while still strictly blocking OnePlus touch firmware). Affected users only need to rebuild and update the boot partition with the new prebuilt kernel archive — no need to re-flash the macOS system disk.
+- **Includes All v5.1 First-Install & Early-Boot Display Fixes**:
+  - **First-install black screen unable to mount the system disk (256GB & 512GB)**: automatically reserves persistent storage header and bitmap space (\`458472 MiB\` on 512GB, \`214415 MiB\` on 256GB), wraps the system disk in the proper persistent storage format, and verifies it before flashing;
+  - **Horizontal noise bands & garbled striped boot text on source-built boot firmware**: includes the Y700 Gen 4 \`1904×3040\` early boot display patch and automatic pre-flash checks blocking wrong-resolution boot firmware.
 - **Includes All v5.0 Highlights**:
   - Upgraded to the latest graphics engine for smoother desktop animations and hardware video playback;
   - Improved 60 / 90 / 120 / 144 / 165 Hz refresh-rate switching and fixed the occasional screen backlight lag or mismatch after waking from sleep;

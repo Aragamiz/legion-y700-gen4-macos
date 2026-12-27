@@ -1021,12 +1021,29 @@ def check_boot_bin(
                 errors.append(f"Lenovo gen80000_zap.mbn SHA-256 ({shown}) NOT found in {path.name}")
 
     if prof.get("require_touch_fw", False):
-        touch_sha = bytes.fromhex(fw["touch_fw_sha256"])
+        allowed_touch = _allowed_fw_hex("touch_fw_sha256", "touch_fw_alt_sha256")
         touch_name = fw["touch_fw_name"].encode("ascii")
-        if touch_sha not in data:
-            errors.append(f"Lenovo touch firmware SHA-256 ({fw['touch_fw_sha256'][:12]}...) NOT found in {path.name}")
+        banned_touch_hex = fw.get(
+            "oplus_touch_fw_sha256_banned",
+            "3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b",
+        )
+        if bytes.fromhex(banned_touch_hex) in data:
+            errors.append(
+                f"BANNED OnePlus touch firmware SHA-256 ({banned_touch_hex[:12]}...) still present in {path.name}!"
+            )
         if touch_name not in data:
             errors.append(f"Lenovo touch firmware filename '{fw['touch_fw_name']}' NOT found in {path.name}")
+        has_dynamic_touch_fw = b"ErhaiTouch: accepting unlisted Lenovo ZUXOS touch FW" in data
+        if not any(bytes.fromhex(h) in data for h in allowed_touch):
+            shown = ", ".join(f"{h[:12]}..." for h in allowed_touch)
+            if (allow_unlisted_lenovo_mbn or has_dynamic_touch_fw) and touch_name in data and bytes.fromhex(banned_touch_hex) not in data:
+                via = "dynamic NT36536 header auth" if has_dynamic_touch_fw else "--allow-unlisted-lenovo-mbn"
+                warnings.append(
+                    f"Unlisted ZUXOS {fw['touch_fw_name']} SHA-256 accepted under {via} "
+                    f"(Lenovo touch filename present, OnePlus touch FW absent)"
+                )
+            else:
+                errors.append(f"Lenovo touch firmware SHA-256 ({shown}) NOT found in {path.name}")
 
     if prof.get("require_lenovo_wifi", False):
         wifi_checks = [
@@ -1904,6 +1921,7 @@ if _PATCH_INVARIANTS_MOD is not None:
         "check_video_pre_pas_powerdown_and_project_mount_patch",
         "check_cursor_superseded_retire_and_show_dirty_patch",
         "check_usb_power_only_pd_charger_patch",
+        "check_touch_dynamic_fw_header_patch",
     ):
         if hasattr(_PATCH_INVARIANTS_MOD, _sym):
             globals()[_sym] = getattr(_PATCH_INVARIANTS_MOD, _sym)

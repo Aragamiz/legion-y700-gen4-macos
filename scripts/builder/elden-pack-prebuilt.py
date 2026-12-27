@@ -340,6 +340,35 @@ def _verify_sm8750_video_object(data: bytes, cfg: dict, violations: list[str]) -
             )
 
 
+def _verify_nt36536_touch_object(data: bytes, cfg: dict, violations: list[str]) -> None:
+    """Verify ErhaiTouch Nt36536.o uses dynamic NT36536 header parsing, embeds all TB322FC touch digests, and bans OnePlus (Pitfall #76)."""
+    fw = cfg.get("firmware", {})
+    banned = fw.get("oplus_touch_fw_sha256_banned", "")
+    if banned and bytes.fromhex(banned) in data:
+        violations.append(f"Nt36536.o (Pitfall #76): contains raw BANNED OnePlus touch SHA-256 ({banned[:12]}...)")
+    expected = [h for h in [fw.get("touch_fw_sha256", ""), *fw.get("touch_fw_alt_sha256", ())] if h]
+    for h in expected:
+        if bytes.fromhex(h) not in data:
+            violations.append(
+                f"Nt36536.o (Pitfall #76): missing registered TB322FC touch FW SHA-256 pin ({h[:12]}...); "
+                f"rebuild ErhaiTouch with ERHAI_BOARD=elden and updated vendor-firmware.lock.toml"
+            )
+    for marker in (
+        b"ErhaiTouch: fw header ilm=",
+        b"ErhaiTouch: accepting unlisted Lenovo ZUXOS touch FW",
+    ):
+        if marker not in data:
+            violations.append(
+                f"Nt36536.o (Pitfall #76): missing dynamic NT36536 header parser / multi-ZUXOS marker "
+                f"{marker.decode('ascii')!r} (rebuild ErhaiTouch with Nt36536FwHeader.h)"
+            )
+    for legacy_crc, label in ((0xC9BBE411, ".096 ILM CRC 0xc9bbe411"), (0x47059E2F, ".096 DLM CRC 0x47059e2f")):
+        if struct.pack("<I", legacy_crc) in data:
+            violations.append(
+                f"Nt36536.o (Pitfall #76): contains hardcoded {label} (breaks .073 and other ZUXOS revisions)"
+            )
+
+
 def _verify_wcn7860_firmware_helper(data: bytes, cfg: dict, violations: list[str]) -> None:
     fw = cfg.get("firmware", {})
     lenovo_sz = struct.pack("<Q", int(fw.get("wifi_amss_bytes", 6959168)))
@@ -718,6 +747,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
     saw_aw88461 = False
     saw_vendor_fw = False
     saw_video_obj = False
+    saw_touch_obj = False
     saw_wcn_helper = False
     saw_rotated = False
     saw_fd = False
@@ -781,6 +811,12 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
                         _verify_sm8750_video_object(vid_data, cfg, violations)
                         if HOST_PATH_RE.search(vid_data):
                             violations.append(f"{filename}:{member.name}: embeds build-host personal path")
+                    elif member.name == "native-kexts/ErhaiTouch/Nt36536.o":
+                        saw_touch_obj = True
+                        tch_data = fobj.read()
+                        _verify_nt36536_touch_object(tch_data, cfg, violations)
+                        if HOST_PATH_RE.search(tch_data):
+                            violations.append(f"{filename}:{member.name}: embeds build-host personal path")
                     elif member.name == "wifi/install/usr/local/libexec/wcn7860-firmware":
                         saw_wcn_helper = True
                         wdata = fobj.read()
@@ -834,6 +870,8 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
         violations.append("kernel archive missing native-kexts/Sm8750Gpu/VendorFirmware.o")
     if "Sm8750Video" in manifest_mods and not saw_video_obj:
         violations.append("kernel archive missing native-kexts/Sm8750Video/Sm8750Video.o")
+    if "ErhaiTouch" in manifest_mods and not saw_touch_obj:
+        violations.append("kernel archive missing native-kexts/ErhaiTouch/Nt36536.o")
     if not saw_turnip:
         violations.append("userland archive missing graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal")
     if not saw_wcn_helper:

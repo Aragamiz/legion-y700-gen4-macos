@@ -130,3 +130,8 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
 - **解决**：
   - 路线 A（推荐）：直接下载本仓库 Releases 的 `elden-prebuilt-boot.tar.zst`（内置已通过 `1904×3040` 门禁校验的 `erhai-esp.fd` 与 `UniXNU.efi`）；
   - 路线 B（源码构建）：确保已将最新版 `boards/elden/`（包含 **`boards/elden/uefi.patch`**）完整复制到上游 `onepluspad-2pro-macos/boards/elden/`，再重新执行 `ERHAI_BOARD=elden ./tools/build firmware --inputs "$INPUTS" --output "$OUT" --esp`，并用最新版 `elden-sign-boot.py` / `verify_release.py` 验包（已自动拦截 `3392×2400`）。
+
+### 7.3 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfall #76）
+- **症状**：ZUXOS `1.1.11.073`（或其它与 `.096` 触控固件不同的 ZUXOS 版本）已正常进入 macOS 桌面，串口中 `ErhaiTouch: trim 15 0e 00 23 65 03` 成功，但随后 SE-DMA 与 bit-bang 回退均报 `ErhaiTouch: boot state failed, raw RX 00` → `controller startup failed`，手指触摸完全无响应。
+- **根因**：旧版 `ErhaiTouch`（`Nt36536.cpp::download` 与 `Nt36536Protocol.h`）写死了 `.096` 固件的 ILM/DLM 长度与硬件 CRC32（`0x1fc2c`/`0xc9bbe411`、`0x158c0`/`0x47059e2f`），且 `loadImage()` 仅放行 `.096` 单一 SHA-256；而 `.073` 固件（`1f8c12e8...`）的 ILM 长度与 CRC32 为 `0x1f0a8`/`0xb4fdadf3`、DLM CRC32 为 `0x2d408d74`，导致 NT36536 硬件 CRC 校验失败拒绝启动。
+- **解决**：更新到 `v0.17.0-elden-toolkit5.2` 或更新版本的预编译内核包（`elden-prebuilt-kernel.tar.zst`）或补丁集（`Nt36536FwHeader.h`）：驱动已改为直接从 Novatek 二进制头部动态解析 ILM/DLM/INFO 分区表与 CRC，并支持三层联想触控固件鉴权（原生兼容 `.096`、`.073` 及未来任意 ZUXOS 版本，同时永久拦截一加 `nt36536-xn242.bin`）。重新组装 `BOOT.BIN` 并更新 `macos_esp` 即可恢复触控（无需重刷系统盘 `sda19` 或 `boot_a`）。

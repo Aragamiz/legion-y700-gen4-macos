@@ -168,8 +168,13 @@ class TestRealUserDehardcodingAndReleaseNotes(unittest.TestCase):
             tmp_cfg = root / "elden_config.toml"
             tmp_cfg.write_text(cfg_text, encoding="utf-8")
 
-            # Unlisted non-banned touch & Wi-Fi blobs with realistic sizes (and safe Lenovo amss20 size != 6840384)
-            (root / "elden_touch_fw/novatek_ts_csot_3k_fw.bin").write_bytes(b"NVT-NEW-ZUXOS" + b"\x22" * 32768)
+            # Unlisted non-banned touch (valid Novatek NT36536 header) & Wi-Fi blobs with realistic sizes
+            nvt_buf = bytearray(253952)
+            struct.pack_into("<8I", nvt_buf, 0x000, 0x250, 0, 0x1F0A8 - 1, 0x22000, 0x100000, 0x158C0 - 1, 0xB4FDADF3, 0x2D408D74)
+            struct.pack_into("<3I", nvt_buf, 0x0F0, 0x100000 + 0x158C0, 0xFF, 0)
+            nvt_buf[0x100:0x120] = nvt_buf[0x000:0x020]
+            struct.pack_into("<3I", nvt_buf, 0x1F0, 0x100000 + 0x158C0 + 0x100, 0xFF, 0x100)
+            (root / "elden_touch_fw/novatek_ts_csot_3k_fw.bin").write_bytes(bytes(nvt_buf))
             wifi_sizes = {
                 "amss20.bin": 1_200_000,
                 "phy_ucode20.elf": 8192,

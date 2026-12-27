@@ -85,6 +85,11 @@ sqe_fw_lenovo_stock_sha256 = "30ee3301534f95799d4afaf73864f3c369baa5a5dea8481e7f
 aqe_fw_lenovo_stock_sha256 = "67562ad5baae3a133c92a6e48a9d1b1a9a867fe2f85b49324e244e963f3b89c5"
 touch_fw_name = "novatek_ts_csot_3k_fw.bin"
 touch_fw_sha256 = "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc"
+# Additional verified Lenovo TB322FC ZUXOS touch FW batches (same 253,952 B length; dynamic header parser handles any ZUXOS):
+#   - ZUXOS 1.1.11.073 (Android 15, TB322FU/TB322FC 256 GB)
+touch_fw_alt_sha256 = [
+  "1f8c12e827f42a0c84477549d451a49b99b1d2f51038f26489523c51f83b2bc6",
+]
 wifi_amss_sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
 wifi_amss_bytes = 6959168
 wifi_amss_sbl_sha256 = "6e8eaa6ac576a867a1d2bbed4cfb9592f3bcdc27108d894f0204247ac50ead2e"
@@ -108,6 +113,7 @@ oplus_zap_sha256_banned = "06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7
 oplus_amss_sha256_banned = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
 oplus_amss_bytes_banned = 6840384
 oplus_vpu35_sha256_banned = "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65"
+oplus_touch_fw_sha256_banned = "3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b"
 aw88461_acf_name = "aw882xx_acf.bin"
 aw88461_acf_bytes = 1792
 aw88461_acf_sha256 = "9f2a14b4148c7dc4bc54f3a38d859a4939101e0e32387a626d62237b88074bb4"

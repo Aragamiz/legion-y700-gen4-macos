@@ -397,7 +397,7 @@ index dd4eadd1..269ea6ea 100644
  # The identity of that macOS (image/macos_release.py system_code), which tells an update whether the tablet already has it.
  # The desktop build checks it and prints the one it finds.
 diff --git a/pins/vendor-firmware.lock.toml b/pins/vendor-firmware.lock.toml
-index 982f953c..9057c739 100644
+index 982f953c..737f0b60 100644
 --- a/pins/vendor-firmware.lock.toml
 +++ b/pins/vendor-firmware.lock.toml
 @@ -9,8 +9,8 @@ stock_license_note = "Original vendor firmware from the OnePlus OTA. No standalo
@@ -439,7 +439,7 @@ index 982f953c..9057c739 100644
  license = "LicenseRef-OnePlus-C34-Stock"
  
  [[file]]
-@@ -51,24 +51,24 @@ path = "WCN7860/regdb.bin"
+@@ -51,24 +51,27 @@ path = "WCN7860/regdb.bin"
  image = "odm.img"
  member = "/etc/wifi/peach/regdb.bin"
  size = 24278
@@ -459,6 +459,9 @@ index 982f953c..9057c739 100644
 +member = "/firmware/novatek_ts_csot_3k_fw.bin"
 +size = 253952
 +sha256 = "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc"
++alt_sha256 = [
++  "1f8c12e827f42a0c84477549d451a49b99b1d2f51038f26489523c51f83b2bc6",
++]
  license = "LicenseRef-OnePlus-C34-Stock"
  
  [[file]]
@@ -472,7 +475,7 @@ index 982f953c..9057c739 100644
  license = "LicenseRef-OnePlus-C34-Stock"
  
  [[file]]
-@@ -118,3 +118,14 @@ member = "FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW"
+@@ -118,3 +121,14 @@ member = "FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW"
  size = 4984
  sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
  license = "LicenseRef-OnePlus-C34-Stock"

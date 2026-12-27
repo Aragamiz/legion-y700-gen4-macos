@@ -76,7 +76,7 @@ HARDWARE_UUID = "309C890D-A9BD-4465-9741-9826BB6C3C70"
 TEN_FIRMWARE_SPECS = (
     ("zap_mbn_sha256", "gen80000_zap.mbn", "Library/Firmware/Adreno830/gen80000_zap.mbn", "zap_mbn_bytes", "zap_mbn_alt_sha256"),
     ("vpu35_mbn_sha256", "vpu35_4v.mbn", "Library/Firmware/Sm8750Video-elden/vpu35_4v.mbn", "vpu35_mbn_bytes", "vpu35_mbn_alt_sha256"),
-    ("touch_fw_sha256", "novatek_ts_csot_3k_fw.bin", "Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin", None, None),
+    ("touch_fw_sha256", "novatek_ts_csot_3k_fw.bin", "Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin", None, "touch_fw_alt_sha256"),
     ("aw88461_acf_sha256", "aw882xx_acf.bin", "Library/Firmware/EldenAudio/aw882xx_acf.bin", "aw88461_acf_bytes", None),
     ("wifi_amss_sha256", "amss20.bin", "Library/Firmware/WCN7860/amss20.bin", "wifi_amss_bytes", None),
     ("wifi_phy_ucode_sha256", "phy_ucode20.elf", "Library/Firmware/WCN7860/phy_ucode20.elf", None, None),
@@ -221,6 +221,31 @@ def _verify_lenovo_pil_cert_chain(path: Path, fname: str) -> tuple[bool, str]:
     return True, f"Lenovo TB322FC PIL ELF ({size:,} B, Elden CA1 cert chain verified)"
 
 
+def _verify_novatek_touch_fw_header(path: Path) -> tuple[bool, str]:
+    """Validate an unlisted Lenovo TB322FC Novatek NT36536 touch FW header (mirrors Nt36536FwHeader.h)."""
+    data = path.read_bytes()
+    size = len(data)
+    if not (0x250 <= size <= 512 * 1024):
+        return False, f"size {size} B outside Novatek NT36536 range 0x250..524288 B"
+    if data[0:0x20] != data[0x100:0x120]:
+        return False, "Novatek redundant header copy [0x000..0x01f] != [0x100..0x11f]"
+    p0_off, p0_addr, p0_szm1, p1_off, p1_addr, p1_szm1, p0_crc, p1_crc = struct.unpack_from("<8I", data, 0)
+    p2_addr, p2_szm1, p2_off = struct.unpack_from("<3I", data, 0xF0)
+    p3_addr, p3_szm1, p3_off = struct.unpack_from("<3I", data, 0x1F0)
+    p0_sz, p1_sz, p2_sz, p3_sz = p0_szm1 + 1, p1_szm1 + 1, p2_szm1 + 1, p3_szm1 + 1
+    if p0_addr != 0 or p0_off != 0x250 or p0_sz < 0x1000 or p0_crc == 0:
+        return False, f"invalid Novatek ILM header (addr={p0_addr:#x} off={p0_off:#x} sz={p0_sz:#x} crc={p0_crc:#010x})"
+    if p1_addr != 0x100000 or p1_sz < 0x1000 or p1_crc == 0 or p1_off < p0_off + p0_sz:
+        return False, f"invalid Novatek DLM header (addr={p1_addr:#x} off={p1_off:#x} sz={p1_sz:#x} crc={p1_crc:#010x})"
+    if p2_off != 0 or p2_sz != 0x100 or p2_addr != p1_addr + p1_sz:
+        return False, f"invalid Novatek INFO1 header (addr={p2_addr:#x} off={p2_off:#x} sz={p2_sz:#x})"
+    if p3_off != 0x100 or p3_sz != 0x100 or p3_addr != p2_addr + p2_sz:
+        return False, f"invalid Novatek INFO2 header (addr={p3_addr:#x} off={p3_off:#x} sz={p3_sz:#x})"
+    if p0_off + p0_sz > size or p1_off + p1_sz > size:
+        return False, f"Novatek partition extends past image size {size}"
+    return True, f"NT36536 header verified ({size:,} B, ilm={p0_sz:#x}/{p0_crc:#010x}, dlm={p1_sz:#x}/{p1_crc:#010x})"
+
+
 def locate_and_verify_firmware(
     fw_dir: Path,
     upstream: Path,
@@ -241,6 +266,7 @@ def locate_and_verify_firmware(
         fw_cfg.get("oplus_zap_sha256_banned", ""),
         fw_cfg.get("oplus_amss_sha256_banned", ""),
         fw_cfg.get("oplus_vpu35_sha256_banned", ""),
+        fw_cfg.get("oplus_touch_fw_sha256_banned", ""),
         fw_cfg.get("oplus_aw88261_acf_sha256_banned", ""),
     } - {""}
     oplus_amss_bytes = int(fw_cfg.get("oplus_amss_bytes_banned", 6840384))
@@ -285,6 +311,13 @@ def locate_and_verify_firmware(
                     matched = cand
                     break
                 last_reason = pil_msg
+            elif not strict_pins and fname == "novatek_ts_csot_3k_fw.bin":
+                tch_ok, tch_msg = _verify_novatek_touch_fw_header(cand)
+                if tch_ok:
+                    print(f"    [INFO] {fname}: accepted unlisted ZUXOS touch batch via {tch_msg}")
+                    matched = cand
+                    break
+                last_reason = tch_msg
             elif not strict_pins and fname in _FLEXIBLE_FW_MIN_BYTES:
                 if fsize >= _FLEXIBLE_FW_MIN_BYTES[fname]:
                     print(f"    [INFO] {fname}: accepted alternate ZUXOS batch ({got[:12]}..., {fsize:,} B, not in OnePlus ban list)")

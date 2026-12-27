@@ -139,8 +139,21 @@ index 356c5ea4..0dcc0222 100644
      mounts = [arg for path in PATHS for arg in ('-v', f'{path}:{container_path(path)}:ro')]
 -    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}']
 +    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}', *extra]
+diff --git a/tools/boot-stage-darwin.py b/tools/boot-stage-darwin.py
+index ae46de2f..c2a7d7c1 100644
+--- a/tools/boot-stage-darwin.py
++++ b/tools/boot-stage-darwin.py
+@@ -177,7 +177,7 @@ def main():
+     shutil.copyfile(bm_src / "ErhaiBootBridge.c", unixnu_lib / "ErhaiBootBridge.c")
+     if "touch" in board_cfg:
+         shutil.copyfile(bm_src / "ErhaiTouch.c", unixnu_lib / "ErhaiTouch.c")
+-        for name in ("common/touch/TouchSpiTiming.h", "common/touch/TouchSpiTlmm.h", "board/erhai/touch/Nt36536Protocol.h"):
++        for name in ("common/touch/TouchSpiTiming.h", "common/touch/TouchSpiTlmm.h", "board/erhai/touch/Nt36536FwHeader.h", "board/erhai/touch/Nt36536Protocol.h"):
+             shutil.copyfile(repo / "drivers" / name, unixnu_lib / Path(name).name)
+         (unixnu_lib / "TouchFirmware.h").write_text(render_touch_firmware(board_files))
+     else:
 diff --git a/tools/build b/tools/build
-index ffe9e05c..be45b37b 100755
+index ffe9e05c..770380aa 100755
 --- a/tools/build
 +++ b/tools/build
 @@ -493,6 +493,8 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
@@ -152,7 +165,15 @@ index ffe9e05c..be45b37b 100755
      }
      return product_key(
          meta, REPO / 'tools/build-support/collection.py', REPO / 'tools/build-support/normalize-bluetooth-codeless.py',
-@@ -931,7 +933,7 @@ def build_firmware(output, inputs, src, esp):
+@@ -843,6 +845,7 @@ def firmware_version(esp):
+              'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'boot/guard/boot_guard.h',
+              'tools/erhai-memory.py', 'firmware/erhai', 'firmware/boot-manager', 'boot/darwin/DarwinBoot',
+              'drivers/common/touch/TouchSpiTiming.h', 'drivers/common/touch/TouchSpiTlmm.h',
++             'drivers/board/erhai/touch/Nt36536FwHeader.h',
+              'drivers/board/erhai/touch/Nt36536Protocol.h',
+              *('boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
+                                                   'DarwinBundle.c', 'DarwinBundle.h', 'ErhaiMemoryFdt.h', 'ErhaiMemoryFdt.c'))]
+@@ -931,7 +934,7 @@ def build_firmware(output, inputs, src, esp):
      jobs = build_jobs()
      run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
          '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{build}:/build',
@@ -161,7 +182,7 @@ index ffe9e05c..be45b37b 100755
          'bash', '/project/tools/fw-compile-diagnostic.sh')
      with tempfile.TemporaryDirectory(dir=output) as publication:
          for path, built in products:
-@@ -1176,6 +1178,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
+@@ -1176,6 +1179,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  '-v', f'{stage}:{stage}', '-v', f'{REPO}:{REPO}:ro', *mounts, '-w', output, '-e', f'HOME={stage}',
                  '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', '-e', f'PROJECT_REVISION={revision}',
                  '-e', f'BOARD_DIR={board["DIR"]}',
@@ -250,7 +271,7 @@ index daaf6b68..968c4d28 100644
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
  MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
 diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
-index 4b316173..2f74e1e5 100644
+index 4b316173..6238db5f 100644
 --- a/tools/build-support/desktop.py
 +++ b/tools/build-support/desktop.py
 @@ -25,9 +25,10 @@ BUNDLE = 'TurnipMetal.bundle'
@@ -297,7 +318,7 @@ index 4b316173..2f74e1e5 100644
              raise ValueError(f'GPU firmware differs from the board pin: {src}')
          yield src, 'Library/Firmware/Adreno830/' + name
  
-@@ -137,17 +152,38 @@ def driver_firmware():
+@@ -137,17 +152,47 @@ def driver_firmware():
          pin, = [f for f in pins['file'] if f['path'] == member]
          src = board['FIRMWARE'] / member
          data = src.read_bytes()
@@ -312,7 +333,16 @@ index 4b316173..2f74e1e5 100644
 +            and b'Elden Attestation CA1' in data
 +            and b'Elden Root CA1' in data
 +        )
-+        if not ((len(data) == pin['size'] and hashlib.sha256(data).hexdigest() in allowed) or is_elden_vpu_pil):
++        is_elden_touch_fw = (
++            member == 'novatek/novatek_ts_csot_3k_fw.bin'
++            and os.environ.get('ERHAI_BOARD') == 'elden'
++            and 0x250 <= len(data) <= 524288
++            and hashlib.sha256(data).hexdigest() != '3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b'
++            and data[0:0x20] == data[0x100:0x120]
++            and struct.unpack_from('<II', data, 0) == (0x250, 0)
++            and struct.unpack_from('<I', data, 0x10)[0] == 0x100000
++        )
++        if not ((len(data) == pin['size'] and hashlib.sha256(data).hexdigest() in allowed) or is_elden_vpu_pil or is_elden_touch_fw):
              raise ValueError(f'Vendor firmware differs from its pin: {src}')
          yield src, 'Library/Firmware/' + member
  
@@ -338,7 +368,7 @@ index 4b316173..2f74e1e5 100644
      vendor, product = hidpi['vendor_id'], hidpi['product_id']
      modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
               for pct in hidpi['scales_percent']]
-@@ -186,12 +222,21 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -186,12 +231,21 @@ def desktop_recipe(output, recipe, work, development=False):
          for file, mode in runpy.run_path(str(SUPPORT / 'rotate.py'))['install_entries'](rot):
              add(file, str(file.relative_to(rot)), mode=mode)
      utilities = output / 'utilities/install'
@@ -360,7 +390,7 @@ index 4b316173..2f74e1e5 100644
      for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
          target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
          add(src, str(target), mode=src.stat().st_mode & 0o777)
-@@ -205,9 +250,10 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -205,9 +259,10 @@ def desktop_recipe(output, recipe, work, development=False):
      add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
      add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
      add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')

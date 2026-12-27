@@ -97,6 +97,10 @@ def _make_clean_synthetic_out(root: Path, cfg: dict, profile_name: str) -> tuple
         bytes.fromhex(h)
         for h in [cfg["firmware"]["vpu35_mbn_sha256"], *cfg["firmware"].get("vpu35_mbn_alt_sha256", ())]
     )
+    touch_pins = b"".join(
+        bytes.fromhex(h)
+        for h in [cfg["firmware"]["touch_fw_sha256"], *cfg["firmware"].get("touch_fw_alt_sha256", ())]
+    )
     for mod in cfg["profiles"][profile_name]["modules"]:
         if mod == "NativeUfs":
             for base in (out / "persistent-kexts", out / "native-kexts"):
@@ -123,6 +127,12 @@ def _make_clean_synthetic_out(root: Path, cfg: dict, profile_name: str) -> tuple
                 (d / "coalesced/VendorFirmware.o").write_bytes(b"VENDORFW" + zap_pins)
             elif mod == "Sm8750Video":
                 (d / "Sm8750Video.o").write_bytes(b"SM8750VIDEO" + vpu_pins)
+            elif mod == "ErhaiTouch":
+                (d / "Nt36536.o").write_bytes(
+                    b"NT36536\x00ErhaiTouch: fw header ilm=\x00"
+                    b"ErhaiTouch: accepting unlisted Lenovo ZUXOS touch FW\x00"
+                    + touch_pins
+                )
             else:
                 (d / f"{mod}.o").write_bytes(b"OBJ" + mod.encode())
 
@@ -334,6 +344,61 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             vf.write_bytes(vf.read_bytes() + bytes.fromhex(self.cfg["firmware"]["oplus_zap_sha256_banned"]))
             with self.assertRaisesRegex(ValueError, "BANNED OnePlus gen80000_zap.mbn"):
                 PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+    def test_pitfall76_nt36536_dynamic_header_and_multi_zuxos_touch_guards(self) -> None:
+        # 1. Stale Nt36536.o missing .073 alt digest or embedding hardcoded .096 ILM CRC 0xc9bbe411 must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (out / "native-kexts/ErhaiTouch/Nt36536.o").write_bytes(
+                b"NT36536" + bytes.fromhex(self.cfg["firmware"]["touch_fw_sha256"]) + struct.pack("<I", 0xC9BBE411)
+            )
+            with self.assertRaisesRegex(ValueError, "Pitfall #76"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+        # 2. Raw banned OnePlus touch SHA-256 in Nt36536.o must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            nt = out / "native-kexts/ErhaiTouch/Nt36536.o"
+            nt.write_bytes(nt.read_bytes() + bytes.fromhex(self.cfg["firmware"]["oplus_touch_fw_sha256_banned"]))
+            with self.assertRaisesRegex(ValueError, "BANNED OnePlus touch"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+        # 3. Patch invariant check passes on real patches/v0.17.0-elden and rejects hardcoded 0xc9bbe411 regression
+        patch_all = VERIFY.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")
+        self.assertEqual(VERIFY.check_touch_dynamic_fw_header_patch(patch_all), [])
+        bad_nt = patch_all.replace("nt36536_parse_fw_parts(", "hardcoded_0xc9bbe411(")
+        self.assertTrue(VERIFY.check_touch_dynamic_fw_header_patch(bad_nt))
+
+        # 4. Unlisted Lenovo ZUXOS touch FW with valid NT36536 header passes check_firmware_pins & assembler,
+        #    while truncated/corrupt Novatek header is rejected
+        def _synth_nt36536_fw(ilm_sz: int, ilm_crc: int, dlm_sz: int, dlm_crc: int, total: int = 253952) -> bytes:
+            buf = bytearray(total)
+            struct.pack_into("<8I", buf, 0x000, 0x250, 0, ilm_sz - 1, 0x22000, 0x100000, dlm_sz - 1, ilm_crc, dlm_crc)
+            info1 = 0x100000 + dlm_sz
+            struct.pack_into("<3I", buf, 0x0F0, info1, 0xFF, 0)
+            buf[0x100:0x120] = buf[0x000:0x020]
+            struct.pack_into("<3I", buf, 0x1F0, info1 + 0x100, 0xFF, 0x100)
+            return bytes(buf)
+
+        cfp = _load("check_fw_pins_p76", "scripts/check_firmware_pins.py")
+        with tempfile.TemporaryDirectory() as td:
+            p_ok = Path(td) / "good_future_zuxos.bin"
+            p_ok.write_bytes(_synth_nt36536_fw(0x1F0A8, 0xB4FDADF3, 0x158C0, 0x2D408D74))
+            ok, msg = cfp._verify_unlisted_novatek_touch_fw(p_ok)
+            self.assertTrue(ok, msg)
+            ok2, msg2 = ASSEMBLER._verify_novatek_touch_fw_header(p_ok)
+            self.assertTrue(ok2, msg2)
+
+            p_bad = Path(td) / "corrupt_touch.bin"
+            bad_bytes = bytearray(_synth_nt36536_fw(0x1F0A8, 0xB4FDADF3, 0x158C0, 0x2D408D74))
+            bad_bytes[0x118] ^= 0x01  # break redundant backup header copy
+            p_bad.write_bytes(bytes(bad_bytes))
+            ok_b, _ = cfp._verify_unlisted_novatek_touch_fw(p_bad)
+            self.assertFalse(ok_b)
+            ok_b2, _ = ASSEMBLER._verify_novatek_touch_fw_header(p_bad)
+            self.assertFalse(ok_b2)
 
 
 class TestMacOSAssemblerAndRuntimeAcfGuards(unittest.TestCase):

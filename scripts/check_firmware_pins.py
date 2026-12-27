@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import struct
 import sys
 import tomllib
 from pathlib import Path
@@ -39,6 +40,31 @@ def _verify_unlisted_lenovo_pil(path: Path, rel: str) -> tuple[bool, str]:
     if b"Elden Attestation CA1" not in data or b"Elden Root CA1" not in data:
         return False, "missing Lenovo 'Elden Attestation CA1' + 'Elden Root CA1' X.509 cert chain"
     return True, f"Lenovo TB322FC PIL ELF ({size:,} B, Elden CA1 cert chain verified)"
+
+
+def _verify_unlisted_novatek_touch_fw(path: Path) -> tuple[bool, str]:
+    """Validate an unlisted Lenovo TB322FC Novatek NT36536 touch FW header (mirrors Nt36536FwHeader.h)."""
+    data = path.read_bytes()
+    size = len(data)
+    if not (0x250 <= size <= 512 * 1024):
+        return False, f"size {size} B outside Novatek NT36536 range 0x250..524288 B"
+    if data[0:0x20] != data[0x100:0x120]:
+        return False, "Novatek redundant header copy [0x000..0x01f] != [0x100..0x11f]"
+    p0_off, p0_addr, p0_szm1, p1_off, p1_addr, p1_szm1, p0_crc, p1_crc = struct.unpack_from("<8I", data, 0)
+    p2_addr, p2_szm1, p2_off = struct.unpack_from("<3I", data, 0xF0)
+    p3_addr, p3_szm1, p3_off = struct.unpack_from("<3I", data, 0x1F0)
+    p0_sz, p1_sz, p2_sz, p3_sz = p0_szm1 + 1, p1_szm1 + 1, p2_szm1 + 1, p3_szm1 + 1
+    if p0_addr != 0 or p0_off != 0x250 or p0_sz < 0x1000 or p0_crc == 0:
+        return False, f"invalid Novatek ILM header (addr={p0_addr:#x} off={p0_off:#x} sz={p0_sz:#x} crc={p0_crc:#010x})"
+    if p1_addr != 0x100000 or p1_sz < 0x1000 or p1_crc == 0 or p1_off < p0_off + p0_sz:
+        return False, f"invalid Novatek DLM header (addr={p1_addr:#x} off={p1_off:#x} sz={p1_sz:#x} crc={p1_crc:#010x})"
+    if p2_off != 0 or p2_sz != 0x100 or p2_addr != p1_addr + p1_sz:
+        return False, f"invalid Novatek INFO1 header (addr={p2_addr:#x} off={p2_off:#x} sz={p2_sz:#x})"
+    if p3_off != 0x100 or p3_sz != 0x100 or p3_addr != p2_addr + p2_sz:
+        return False, f"invalid Novatek INFO2 header (addr={p3_addr:#x} off={p3_off:#x} sz={p3_sz:#x})"
+    if p0_off + p0_sz > size or p1_off + p1_sz > size:
+        return False, f"Novatek partition extends past image size {size}"
+    return True, f"NT36536 header verified ({size:,} B, ilm={p0_sz:#x}/{p0_crc:#010x}, dlm={p1_sz:#x}/{p1_crc:#010x})"
 
 
 def sha256_file(path: Path) -> str:
@@ -92,6 +118,7 @@ def check_firmware_dir(
             ("oplus_zap_sha256_banned", "OnePlus Pad 2 Pro (erhai) gen80000_zap.mbn"),
             ("oplus_amss_sha256_banned", "OnePlus Pad 2 Pro (erhai) amss20.bin"),
             ("oplus_vpu35_sha256_banned", "OnePlus Pad 2 Pro (erhai) vpu35_4v.mbn"),
+            ("oplus_touch_fw_sha256_banned", "OnePlus Pad 2 Pro (erhai) nt36536-xn242.bin"),
             ("oplus_aw88261_acf_sha256_banned", "OnePlus Pad 2 Pro (erhai) AW88261 aw882xx_acf.bin"),
         )
         if k in fw
@@ -103,7 +130,7 @@ def check_firmware_dir(
         ("elden_gpu_fw/gen80000_gmu.bin", fw["gmu_bin_sha256"], None, ()),
         ("elden_gpu_fw/gen80000_sqe.fw", fw["sqe_fw_sha256"], fw.get("sqe_fw_lenovo_stock_sha256"), ()),
         ("elden_gpu_fw/gen80000_aqe.fw", fw["aqe_fw_sha256"], fw.get("aqe_fw_lenovo_stock_sha256"), ()),
-        ("elden_touch_fw/novatek_ts_csot_3k_fw.bin", fw["touch_fw_sha256"], None, ()),
+        ("elden_touch_fw/novatek_ts_csot_3k_fw.bin", fw["touch_fw_sha256"], None, tuple(fw.get("touch_fw_alt_sha256", ()))),
         ("elden_wifi_fw/amss20.bin", fw["wifi_amss_sha256"], None, ()),
         ("elden_wifi_fw/phy_ucode20.elf", fw["wifi_phy_ucode_sha256"], None, ()),
         ("elden_wifi_fw/aux_ucode20.elf", fw["wifi_aux_ucode_sha256"], None, ()),
@@ -160,6 +187,16 @@ def check_firmware_dir(
                 lines.append(f"[FAIL]    {rel}: got {got[:16]}... ({pil_msg})")
                 failed += 1
                 signed_mbn_mismatch = True
+        elif allow_unlisted_lenovo_mbn and rel == "elden_touch_fw/novatek_ts_csot_3k_fw.bin":
+            tch_ok, tch_msg = _verify_unlisted_novatek_touch_fw(p)
+            if tch_ok:
+                lines.append(
+                    f"[PASS*]   {rel} ({got[:16]}... — unlisted ZUXOS touch batch accepted via {tch_msg})"
+                )
+            else:
+                lines.append(f"[FAIL]    {rel}: got {got[:16]}... ({tch_msg})")
+                failed += 1
+                other_mismatch = True
         elif allow_unlisted_lenovo_mbn and rel in _FLEXIBLE_FW_MIN_BYTES:
             fsize = p.stat().st_size
             if rel == "elden_wifi_fw/amss20.bin" and fsize == oplus_amss_bytes:

@@ -953,3 +953,65 @@ def check_usb_power_only_pd_charger_patch(patch_text: str) -> list[str]:
         errors.append("USB PD CHARGER GUARD: mux_host.cpp missing pure PD charger alone regression test (Pitfall #69)")
     return errors
 
+
+def check_touch_dynamic_fw_header_patch(patch_text: str) -> list[str]:
+    """Ensure ErhaiTouch parses Novatek NT36536 ILM/DLM/INFO partition tables dynamically from the
+    firmware binary header (no hardcoded .096 0x1fc2c/0xc9bbe411/0x47059e2f table), supports
+    multi-ZUXOS (.073/.096/unlisted), and XOR-0x5A bans OnePlus nt36536-xn242.bin (Pitfall #76)."""
+    errors: list[str] = []
+    hdr = _extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536FwHeader.h")
+    if not hdr:
+        errors.append("TOUCH FW HEADER GUARD: missing drivers/board/erhai/touch/Nt36536FwHeader.h (Pitfall #76)")
+    else:
+        hdr_added = _active_diff_code(hdr, added_only=True)
+        for tok in (
+            "nt36536_parse_fw_parts(",
+            "NT36536_FW_MIN_BYTES",
+            "NT36536_FW_MAX_BYTES",
+        ):
+            if tok not in hdr_added:
+                errors.append(f"TOUCH FW HEADER GUARD: Nt36536FwHeader.h missing '{tok}' (Pitfall #76)")
+
+    nt = _extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp")
+    if not nt:
+        errors.append("TOUCH FW HEADER GUARD: missing drivers/board/erhai/touch/Nt36536.cpp (Pitfall #76)")
+    else:
+        nt_active = _active_diff_code(nt)
+        for tok in (
+            '#include "Nt36536FwHeader.h"',
+            "nt36536_parse_fw_parts(",
+            "isBannedOplusTouchDigest(",
+            "ErhaiTouch: accepting unlisted Lenovo ZUXOS touch FW",
+            "ErhaiTouch: fw header ilm=",
+        ):
+            if tok not in nt_active:
+                errors.append(f"TOUCH FW HEADER GUARD: Nt36536.cpp missing '{tok}' (Pitfall #76)")
+        for forbidden in ("0xc9bbe411", "0x47059e2f", "0x1fc2c"):
+            if forbidden in nt_active.lower():
+                errors.append(
+                    f"TOUCH FW HEADER GUARD: Nt36536.cpp still hardcodes .096 partition literal '{forbidden}' "
+                    f"(breaks ZUXOS .073 and other versions; Pitfall #76)"
+                )
+
+    cp = _extract_patch_section(patch_text, "drivers/board/erhai/touch/compile.py")
+    if not cp:
+        errors.append("TOUCH FW HEADER GUARD: missing drivers/board/erhai/touch/compile.py (Pitfall #76)")
+    else:
+        cp_added = _active_diff_code(cp, added_only=True)
+        for tok in ("alt_sha256", "kBannedOplusTouchSha256Xor5A", "kBannedOplusTouchXorMask"):
+            if tok not in cp_added:
+                errors.append(f"TOUCH FW HEADER GUARD: touch/compile.py missing '{tok}' (Pitfall #76)")
+
+    proto = _extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536Protocol.h")
+    if not proto or "nt36536_parse_fw_parts(" not in _active_diff_code(proto):
+        errors.append("TOUCH FW HEADER GUARD: Nt36536Protocol.h missing dynamic nt36536_parse_fw_parts() (Pitfall #76)")
+
+    bsd = _extract_patch_section(patch_text, "tools/boot-stage-darwin.py")
+    if not bsd or "Nt36536FwHeader.h" not in _active_diff_code(bsd, added_only=True):
+        errors.append("TOUCH FW HEADER GUARD: tools/boot-stage-darwin.py must copy Nt36536FwHeader.h for UEFI build (Pitfall #76)")
+
+    fht = _extract_patch_section(patch_text, "drivers/board/erhai/touch/tests/fw_header_host.cpp")
+    if not fht or "0xb4fdadf3" not in fht.lower():
+        errors.append("TOUCH FW HEADER GUARD: missing drivers/board/erhai/touch/tests/fw_header_host.cpp .073 regression test (Pitfall #76)")
+    return errors
+

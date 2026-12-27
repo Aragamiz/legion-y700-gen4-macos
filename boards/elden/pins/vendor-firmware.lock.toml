@@ -59,6 +59,9 @@ image = "vendor_a.img"
 member = "/firmware/novatek_ts_csot_3k_fw.bin"
 size = 253952
 sha256 = "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc"
+alt_sha256 = [
+  "1f8c12e827f42a0c84477549d451a49b99b1d2f51038f26489523c51f83b2bc6",
+]
 license = "LicenseRef-Lenovo-TB322FC-Stock"
 
 [[file]]

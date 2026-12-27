@@ -989,3 +989,18 @@ guards = [
   "verify_release.py::check_boot_a_avb",
   "test_prebuilt_and_macos_assembly.py::test_pitfall75_rejects_oneplus_3392x2400_uefi_fd_and_unixnu",
 ]
+
+[[pitfalls]]
+id = 76
+workspace_ids = [78]
+severity = "P0"
+subsystem = "touch_dynamic_novatek_fw_header_and_multi_zuxos_auth"
+summary = "ErhaiTouch (Nt36536.cpp::download & Nt36536Protocol.h::nt36536_load) hardcoded ZUXOS 1.5.10.096's Novatek NT36536 ILM/DLM partition table ({0, 0x250, 0x1fc2c, 0xc9bbe411}, {0x100000, 0x22000, 0x158c0, 0x47059e2f}), and Nt36536.cpp::loadImage() enforced a single compiled SHA-256 (.096 413216d0...). On stock ZUXOS 1.1.11.073 (novatek_ts_csot_3k_fw.bin 1f8c12e8..., ILM 0x1f0a8/0xb4fdadf3, DLM 0x158c0/0x2d408d74), NT36536 SPI trim succeeded but hardware CRC verification rejected the mismatched .096 CRCs ('ErhaiTouch: boot state failed, raw RX 00' on both SE-DMA and bit-bang fallback), leaving touch completely dead. Fix: parse ILM/DLM/INFO1/INFO2 offsets, sizes, SRAM addresses, and CRCs dynamically from the self-describing Novatek binary header (Nt36536FwHeader.h::nt36536_parse_fw_parts with redundant [0x000..0x01f]==[0x100..0x11f] copy & strict bounds checks), register .073 in vendor-firmware.lock.toml/elden_config.toml alt_sha256, implement 3-tier touch FW auth (XOR-0x5A ban on OnePlus nt36536-xn242.bin 3e359689... + dynamic header validation for any future Lenovo ZUXOS OTA), copy Nt36536FwHeader.h in tools/boot-stage-darwin.py, and enforce binary/patch/ASan+UBSan guards."
+enforcement = "automated_guard"
+guards = [
+  "patch_invariants.py::check_touch_dynamic_fw_header_patch",
+  "scripts/builder/elden-pack-prebuilt.py::_verify_nt36536_touch_object",
+  "run_upstream_host_tests.sh::suite:touch_fw_header_host",
+  "verify_release.py::check_boot_bin",
+  "test_prebuilt_and_macos_assembly.py::test_pitfall76_nt36536_dynamic_header_and_multi_zuxos_touch_guards",
+]
