@@ -13,7 +13,7 @@
 | **Y700 四代** | `TB322FC` (`elden`) | `SM8750P` / Adreno 830 / 8.8" LCD 165Hz | ✅ **已完整支持（可直接装机）** | 脱机独立启动 + 绿锁/解 BL + 6 秒 OTA | [FIRST_INSTALL.md](../FIRST_INSTALL.md) |
 | **Y700 五代** | `TB323FU` (`baldur`) | `SM8850P` / Adreno 840 / 8.8" LCD 165Hz | 🟢 **上游已跑通桌面**（需解 BL + Root） | 联机 `fastboot boot`；缺真深睡，仅单机样本 | [COMPARISON.md](COMPARISON.md) |
 | **Y700 无极** | `TB324ZC` (`wuji`) | `SM8850P` / Adreno 840v2 / 8.4" OLED 5G | 🟡 **高可行 / 暂不可刷（M0 阶段）** | 缺 ZUXOS 2.5 线刷包与 DTB；`UniXNU-wuji-macos` CI 联调中 | [TB324ZC-wuji.md](TB324ZC-wuji.md) |
-| **Y700 二代** | `TB320FC` (`asphalt`) | `SM8475` / Adreno 730 / 8.8" LCD 144Hz | 🟡 **有条件可推进 / 暂不可刷（M0 阶段）** | 需解 BL + Header v4 三镜像；缺 `asphaltPkg` 与实机 DTB/GPT 锚点 | [TB320FC-gen2.md](TB320FC-gen2.md) |
+| **Y700 二代** | `TB320FC` (`asphalt`) | `SM8475` / Adreno 730 / 8.8" LCD 144Hz | 🟡 **有条件可推进（M0 实机数据齐备，待进 M1）** | 需解 BL + Header v4 三镜像；实机 GPT/AVB/DTB/固件锚点已齐，待建 `asphaltPkg` | [TB320FC-gen2.md](TB320FC-gen2.md) |
 | **Y700 三代** | `TB321FU` | `SM8650` / Adreno 750 / 8.8" LCD 165Hz | 🔍 **征集实机只读体检** | 社区已有探索，尚缺本帖实机体检档案 | [Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7) |
 
 ---

@@ -1,9 +1,9 @@
 # Y700 二代（`TB320FC` / `asphalt`）原生 macOS 可行性档案
 
-[返回跨代总览](README.md) ｜ [交互式看板](index.html#gen2) ｜ [跨机型源码对比](COMPARISON.md) ｜ [原始评估与体检评论](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7#issuecomment-8094880146)
+[返回跨代总览](README.md) ｜ [交互式看板](index.html#gen2) ｜ [跨机型源码对比](COMPARISON.md) ｜ [原始评估](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7#issuecomment-8094880146) ｜ [M0 实机只读数据](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7#issuecomment-8114103164)
 
-> **更新时间**：2026-12-27 ｜ **当前阶段**：**M0 实机只读补齐**（不写盘、不跨代复用四代脚本）  
-> **实机体检来源**：`@kapbale`（`TB320FC` 16+512 · 国行 PRC ZUI · 已解锁 BL + 已 Root · 100% 只读评估）
+> **更新时间**：2026-12-27 ｜ **当前阶段**：**M0 实机只读锚点已齐备，可进 M1 `asphaltPkg` 准备**（不写盘、不跨代复用四代脚本）  
+> **实机体检来源**：`@kapbale`（`TB320FC` 16+512 · 国行 PRC `ZUI 15.0.774_ST_240306` · 已解锁 BL + KernelSU Root · 100% 只读采集）
 
 ---
 
@@ -30,15 +30,29 @@
 
 ---
 
-## 3. 阶段 M0 本机只读补齐清单（ADB + Root + 9008 只读备份）
+## 3. 阶段 M0 实机只读采集成果（2026-12-27 `@kapbale` 实测补齐）
 
-当前 `@kapbale` 的实机已具备 **已解锁 BL + ADB + Root** 条件，补齐以下 5 项实机只读锚点后，即可进入 M1 `asphaltPkg`（`fastboot boot` 零写盘点屏）阶段：
+以下全部数据由 `@kapbale` 通过有线 ADB + KernelSU `su 0` 全程只读采集并核验，未写任何分区、未上传专有二进制：
 
-- [ ] **1. 本机身份与内核实测字段（ADB 只读）**：补齐具体 ZUI 版本号、`ro.product.device`/`ro.board.platform`、`ro.boot.verifiedbootstate`/`flash.locked`/`slot_suffix`、`/proc/cpuinfo` 与 `/sys/class/power_supply/*` 实测输出。
-- [ ] **2. 只读备份关键镜像与分区表**：通过 Root `dd`（或 9008 只读回读）将本机 `boot_a`、`vbmeta_a`、`vendor_boot_a`、`dtbo_a`、`gpt_main0.bin` 与 **`persist`** 备份至本地安全目录（**`persist` 仅备份禁写**，且严禁上传专有镜像）。
-- [ ] **3. AVB 与 LUN0 4K LBA 精确表**：对本机 `boot_a` / `vbmeta_a` 运行 `avbtool info_image`，并解析 `gpt_main0.bin` 锁定禁写分区起止 LBA 与 `userdata` 边界（**严禁套用四代 `elden_config.toml` LBA**）。
-- [ ] **4. `vendor_boot_a` / `dtbo_a` 设备树反编译**：使用 `unpack_bootimg` / `mkdtboimg` + `dtc` 反编译，锁定本机精确 `reserved-memory` 全表（含 `gunyah-hyp`、`cont-splash`、`ramoops`、`smem`）、`ktz8866` / `cs35l45` / `nt36523n` 引脚与地址。
-- [ ] **5. 专有固件指纹与官方 9008 救砖底线**：仅记录并核对本机 `vendor_a`/`modem_a` 中 Adreno 730 ZAP、`vpu20_4v.mbn`、WCN6855、触控与音频固件文件名及 SHA-256（**严禁上传原文件**），同时备妥对应版本的官方 9008 包并确认 Firehose 可只读通信。
+- [x] **1. 本机系统与启动身份**：
+  - `ro.product.device = TB320FC` · `ro.board.platform = taro` · `ro.build.display.id = TB320FC_CN_OPEN_USER_Q00031.0_T_ZUI_15.0.774_ST_240306`
+  - `ro.boot.verifiedbootstate = orange` · `ro.boot.flash.locked = 0` · `ro.boot.slot_suffix = _b`
+- [x] **2. GPT 4K LBA 精确表**（高通 UFS 4 KiB 逻辑扇区，与 `blockdev --getsize64` 全吻合；**严禁套用四代 LBA**）：
+  - **LUN0 (`sda`)**：`persist` `8..8199`（32 MiB，**永久禁写**）、`lenovolock` `8200..8327`（0.5 MiB，**禁写**）、`misc` `89480..89735`（1 MiB，**禁写**）、`super` `89992..3235719`（12 GiB）、`vbmeta_system_a` `3235720..3235735`（64 KiB）、`vbmeta_system_b` `3235736..3235751`（64 KiB）、`userdata` `3272616..121268218`（≈450 GiB）
+  - **Boot LUN (`sde`)**：`boot_a` `108422..132997`（96 MiB）、`boot_b` `374511..399086`（96 MiB）、`vendor_boot_a` `207663..232238`（96 MiB）、`vendor_boot_b` `473752..498327`（96 MiB）、`dtbo_a` `133066..139209`（24 MiB）、`dtbo_b` `399155..405298`（24 MiB）、`vbmeta_a` `133050..133065`（64 KiB）、`vbmeta_b` `399139..399154`（64 KiB）、`recovery_a` `239983..265582`（100 MiB）、`recovery_b` `498392..523991`（100 MiB）
+- [x] **3. AVB 实机结构解析**（实证二代**无**四代式 AOSP `testkey` 免解绿锁，必须走解 BL 路线）：
+  - `vbmeta_a`：`SHA256_RSA4096`，联想私有 OEM 公钥 `SHA1 = c4208b6bbaa2a69766120db130c0fc59a5703704`（非 AOSP `2597c218...`），`rollback_index = 0`，`flags = 0x0`，`chain: recovery(loc=1032)、vbmeta_system(loc=520)`，安全补丁 `2023-05-05`。
+  - `boot_a`（`original_size = 48,705,536`）与 `vendor_boot_a`（`original_size = 16,814,080`）：均含 AVB footer v1.0，内嵌 `vbmeta algorithm = NONE`、`rollback_index = 0`（带 HASH 描述符）。
+- [x] **4. 设备树锚点**（`vendor_boot_a` 主 DTB 3019 节点 + `dtbo_a` 72 overlay）：
+  - **`reserved-memory` 实测基址/大小**：`hyp_region@80000000` (6 MiB)、`smem_region@80900000` (2 MiB)、`video_region@85700000` (7 MiB)、`adsp_region@85e00000` (33 MiB)、`slpi_region@88000000` (25 MiB)、`cdsp_region@89900000` (32 MiB)、`mpss_region@8bc00000` (306 MiB)、`qheebsp_reserved@e0000000` (6 MiB)、`cpusys_vm@e0600000` (4 MiB)、`hyp_reserved@e0a00000` (1 MiB)、`trust_ui_vm@e0b00000` (≈74.9 MiB)、`qtee@e9b00000` (5 MiB)、`ramoops_region`（`shared-dma-pool` 动态保留；本机无 `gunyah-hyp` / `cont-splash` 命名节点，Hyp 对应 `hyp_region@80000000` + `hyp_reserved@e0a00000` + `cpusys_vm@e0600000`）。
+  - **高危外设实锤**：面板 `qcom,mdss_dsi_nt36523n_fhd_plus_cphy_144hz_vid`（144Hz DSC）；背光 `kinetic,ktz8866_bkl` @ I2C `0x11`（blob#14）；触控/主动笔 `novatek-nt36523n-spi`；双 `cirrus,cs35l45` @ I2C `0x30`/`0x31`、`qcom,wcd938x-codec`、`fsa4480` @ `0x42`；双 SMB139x 电荷泵（PMK8350 vadc `0x906/0x918/0x919`、`0xb06/0xb18/0xb19`）与双 UCSI；PMK8350 RTC `@0x6100,0x6200`、SDAM `@0x7400(0x74)`、`pon_hlos@1300`。
+- [x] **5. 专有固件指纹清单（`/vendor/firmware`，关键子系统 SHA-256）**：
+  - **Adreno 730 ZAP / GPU**：`a730_zap.elf` (12,088 B, `350967b8...`)、`a730_zap.mbn` (12,088 B, `f5277b9e...`)、`a730_zap.mdt` (4,044 B, `db649b03...`)、`a730_zap.b00/.b01/.b02`、`a730_sqe.fw` (74,484 B, `8df3e5ab...`)、`gmu_gen70000.bin` (57,272 B, `b2d3f0e2...`)
+  - **VPU20**：`vpu20_4v.mbn` (2,024,040 B, `834e8299...`)、`vpu20_1v.mbn` (2,019,944 B, `150df3dd...`)、`venus.mbn` (1,849,524 B, `009fa3b8...`)
+  - **触控（Novatek）**：`novatek_spi_fw.bin` (139,264 B, `b32283d2...`)、`novatek_ts_fw.bin` (196,608 B, `d08d4844...`)、`novatek_ts_ultra_fw.bin` (196,608 B, `094d9367...`)
+  - **音频（CS35L45 校准/保护，依赖 `persist`）**：`spk1/2-cs35l45-dsp1-spk-cali.bin` (2,656 B, `b99961ad...` / `299c97f5...`)、`spk1/2-cs35l45-dsp1-spk-prot.bin` (5,192 B, `c9a13fdb...` / `2f23655d...`)
+  - **WCN6855（`qca6490`）**：`/vendor/firmware/wlan/qca_cld/qca6490/` 为配置（`wlan_mac.bin` + `WCNSS_qcom_cfg.ini`），`/vendor/firmware/wlanmdsp.otaupdate` 为 34 B 占位（完整 264 项清单已由机主本地归档；WCN6855 运行时固件位于 `modem` 分区侧，后续 M2 Wi-Fi 阶段再只读核对 `modem_a/b` 对应文件即可）。
+- [ ] **进入 M1 前最后一项机主侧安全前提**：备妥对应版本官方 9008 救砖包并确认本机 `persist` / `boot_b` / `vendor_boot_b` / `dtbo_b` / `gpt_main0.bin` 已有离线冷备份，再开始构建 `asphaltPkg` 做零写盘 `fastboot boot` 内存试启。
 
 ---
 

@@ -1100,7 +1100,7 @@ dtc -I dtb -O dts -o wuji_zuxos25_dtbo.dts extracted_dtbo_35.dtbo</code></pre>
         name: "Y700 二代",
         sku: "TB320FC",
         dot: "dot-warn",
-        status: "有条件可推进 · M0 阶段",
+        status: "M0 锚点已齐 · 待进 M1",
         specs: ["8.8\" 144Hz LCD", "骁龙 8+ Gen 1", "16+512 样本", "已解 BL + Root"],
         images: [
           { label: "官方图", src: "assets/tb320fc-gen2.webp" }
@@ -1126,7 +1126,7 @@ dtc -I dtb -O dts -o wuji_zuxos25_dtbo.dts extracted_dtbo_35.dtbo</code></pre>
           ram: "16GB / 12GB（支持 16K 混合页表）",
           boot: "标准解 BL（无免解绿锁）；Header v4 三镜像",
           sleep: "Linux 1.3%/h 深睡，Darwin 待移植",
-          gap: "缺 TB320FC 板级包（asphaltPkg）与实机 DTB/GPT 锚点"
+          gap: "实机 GPT/AVB/DTB/固件锚点已齐（ZUI 15.0.774）；待建 TB320FC 板级包（asphaltPkg）"
         },
         engFields: {
           pages: "16 KiB CPU + 4 KiB GPU 混合页表（TGran16=0b0001，同 SoC 已实机）",
@@ -1168,7 +1168,7 @@ dtc -I dtb -O dts -o tb320fc_vendor_dtb.dts extracted_vendor_dtb.dtb</code></pre
           </div>
           <ul class="eng-list">
             <li><strong>上游实查</strong>：<a href="https://github.com/a414339491-source/xiaomi-pad6max-macos" target="_blank" rel="noopener">xiaomi-pad6max-macos</a>（SM8475 16K 桌面 macOS 27.3 标杆） · <a href="https://github.com/Lik-Msj/y700-2023-mainline-linux" target="_blank" rel="noopener">y700-2023-mainline-linux</a>（TB320FC 硬件契约） · <a href="https://github.com/Chengdong-Yu/UniXNU-pong" target="_blank" rel="noopener">UniXNU-pong</a>（SM8475 macOS 27.3）</li>
-            <li><strong>原始报告与档案</strong>：<a href="TB320FC-gen2.md">TB320FC-gen2.md</a> · <a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7#issuecomment-8094880146" target="_blank" rel="noopener">Issue #7 @kapbale 评论</a></li>
+            <li><strong>原始报告与档案</strong>：<a href="TB320FC-gen2.md">TB320FC-gen2.md</a> · <a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7#issuecomment-8094880146" target="_blank" rel="noopener">初始评估</a> · <a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7#issuecomment-8114103164" target="_blank" rel="noopener">M0 实机数据</a></li>
             <li><strong>红线</strong>：严禁套用四代 TB322FC 96 MiB boot_a / 绿锁 / AW88461 / AW99706；<code>persist</code> 永久禁写；Header v4 三镜像（boot + vendor_boot + dtbo）不可单刷 boot。</li>
           </ul>`
       }
