@@ -118,9 +118,9 @@ python3 scripts/elden_gpt_carve.py \
 
 ---
 
-## 4. 组装 `disk.img` 与 `BOOT.BIN`（路线 A：macOS 原生免 Linux，或路线 B：x86_64 Linux 从源码构建）
+## 4. 组装 `disk.img` 与 `BOOT.BIN`（路线 A1：macOS 预编译组装 / 路线 A2：Linux 预编译组装 / 路线 B：x86_64 Linux 从源码构建）
 
-### 路线 A（推荐 Mac 用户，免 Linux / Docker / KVM / Xcode / KDK，保留 `.096`/`.063`/`.073` 绿锁）
+### 路线 A1（Mac 用户推荐，免 Linux / Docker / KVM / Xcode / KDK）
 
 如果你使用 **Apple Silicon 或 Intel Mac**，配合 GitHub Release 发布的合规预构建包（`elden-prebuilt-{boot,kernel,userland}.tar.zst` + `PREBUILT-SHA256SUMS`，约 13 MB，零苹果文件、零联想固件）以及第 2 步从自己平板提取的 10 个本地固件，可直接用 [`scripts/elden-assemble-macos.py`](../scripts/elden-assemble-macos.py) 在 macOS 本机原生组装（需安装 `zstd` 与 Xcode Command Line Tools 的 `clang`；无需 `dtc`、Docker 或 KVM）：
 
@@ -143,9 +143,44 @@ sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
   --disk-size-mib <第3步打印的disk-size-mib>
 ```
 
+### 路线 A2（无 Mac 的 Linux / Windows WSL2-KVM 用户推荐，免 Docker / Xcode / KDK 与源码编译）
+
+如果你没有 Mac，只要有一台 **x86_64 Linux 电脑、云 Linux 主机或开启嵌套虚拟化 KVM 的 Windows WSL2**，同样可以直接使用 GitHub Release 发布的 `elden-prebuilt-{boot,kernel,userland}.tar.zst`（约 13 MB）+ 第 2 步提取的 10 个本机固件，通过 [`scripts/elden-assemble-linux.py`](../scripts/elden-assemble-linux.py) 在本地完成 APFS 建盘、TrustCache 生成、`BOOT.BIN` 打包与 GKI v4 规范化——**全程不需要 Mac、Docker、Xcode SDK、KDK，也不用编译 XNU 内核、UEFI 或驱动**：
+
+```bash
+# 1. 安装基础依赖（Ubuntu/Debian x86_64，确保当前用户在 kvm 组且 /dev/kvm 可读写）：
+sudo apt update && sudo apt install -y \
+  qemu-system-x86 busybox-static build-essential git zstd liblzfse1 python3-cryptography
+
+# 2. 拉取上游 v0.17.0 源码并打入 elden 补丁（无需编译）
+git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
+cd onepluspad-2pro-macos
+git checkout 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+git apply <legion-y700-gen4-macos>/patches/v0.17.0-elden/*.patch
+cp -r <legion-y700-gen4-macos>/boards/elden boards/
+
+# 3. 先跑 --dry-run 只读体检宿主机依赖、预编译包合规性与 10 个本地固件：
+python3 <legion-y700-gen4-macos>/scripts/elden-assemble-linux.py \
+  --prebuilt <下载的elden-prebuilt目录> \
+  --upstream <打完补丁的onepluspad-2pro-macos目录> \
+  --fw-dir <你提取的10个TB322FC本地固件目录> \
+  --work /tmp/elden-linux-work \
+  --dry-run
+
+# 4. 正式组装 disk.img、project.img、BOOT.BIN 与 GKI v4 boot-elden-esp-raw.img
+#    （后续升级复用已有 disk.img 可加 --existing-disk 与 --existing-root-inventory；
+#      若已有预编译 Linux APFS 工具可加 --apfs-prebuilt-dir；无 /dev/kvm 的 root 主机可加 --apfs-local）：
+python3 <legion-y700-gen4-macos>/scripts/elden-assemble-linux.py \
+  --prebuilt <下载的elden-prebuilt目录> \
+  --upstream <打完补丁的onepluspad-2pro-macos目录> \
+  --fw-dir <你提取的10个TB322FC本地固件目录> \
+  --work /tmp/elden-linux-work \
+  --disk-size-mib <第3步打印的disk-size-mib>
+```
+
 > 详细架构、合规红线与后续机内安装器（`installer.img`）规划见 [`docs/PREBUILT_AND_INSTALLER_SPEC.md`](PREBUILT_AND_INSTALLER_SPEC.md)。
 
-### 路线 B：在 x86_64 Linux 主机上从零编译 `$OUT` 并打包 `BOOT.BIN`
+### 路线 B：在 x86_64 Linux 主机上从零编译 `$OUT` 并打包 `BOOT.BIN`（仅二次开发内核/驱动时需要）
 
 > 构建环境要求与上游 **[yzddmr6/onepluspad-2pro-macos `v0.17.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/8ba1bacd308cd8c9f370867ffa0f331450a854c4)** 完全一致（Ubuntu/Debian `x86_64` + Docker + KVM + 本地 `$INPUTS` 目录准备好上游 `pins/apple.lock.toml` / `pins/kernel-build.lock.toml` 所需的 macOS 27.3 IPSW、KDK 与 Xcode SDK）。
 

@@ -42,7 +42,7 @@ BOOT_PARTITION_BYTES = 100_663_296  # 96 MiB (24,576 x 4096 B)
 MAX_PAYLOAD_BYTES = BOOT_PARTITION_BYTES - 65_536
 
 DEFAULT_RELEASE_URL = (
-    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v0.17.0-elden-toolkit5.0"
+    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v0.17.0-elden-toolkit5.2"
 )
 
 # Strictly banned patterns inside the zero-proprietary-firmware initramfs staging tree
@@ -872,6 +872,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         "config/elden_config.toml",
         "boards/elden/board.toml",
         "boards/elden/gop.toml",
+        "boards/elden/modules.toml",
     ):
         src = elden_repo / rel
         if src.is_file():
@@ -1213,16 +1214,42 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     print(json.dumps(meta, indent=2), flush=True)
     print(f"PASS ✅ Built zero-FW elden-installer.img ({len(payload):,} B; {BOOT_PARTITION_BYTES - len(payload):,} B free in 96 MiB)", flush=True)
 
+    # 13. Optional: pack TB322FC single-payload GKI v4 boot image (embedded initramfs + DTB, Pitfall #70)
+    gki_v4_kernel = options.get("gki_v4_image")
+    if gki_v4_kernel is not None:
+        gki_p = Path(gki_v4_kernel)
+        if not gki_p.is_file():
+            raise FileNotFoundError(f"Missing --gki-v4-image kernel Image: {gki_p}")
+        v4_payload = write_gki_v4_boot(gki_p.read_bytes())
+        if len(v4_payload) > MAX_PAYLOAD_BYTES:
+            raise RuntimeError(
+                f"elden-installer-gki-v4.img payload {len(v4_payload):,} B exceeds 96 MiB AVB ceiling ({MAX_PAYLOAD_BYTES:,} B)!"
+            )
+        v4_path = out_dir / "elden-installer-gki-v4.img"
+        v4_path.write_bytes(v4_payload)
+        v4_sha = hashlib.sha256(v4_payload).hexdigest()
+        (out_dir / "elden-installer-gki-v4.sha256").write_text(f"{v4_sha}  elden-installer-gki-v4.img\n", encoding="utf-8")
+        meta["gki_v4_payload_bytes"] = len(v4_payload)
+        meta["gki_v4_payload_sha256"] = v4_sha
+        meta["gki_v4_free_avb_bytes"] = BOOT_PARTITION_BYTES - len(v4_payload)
+        (out_dir / "elden-installer-build.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"PASS ✅ Built TB322FC GKI v4 elden-installer-gki-v4.img "
+            f"({len(v4_payload):,} B; {BOOT_PARTITION_BYTES - len(v4_payload):,} B free in 96 MiB)",
+            flush=True,
+        )
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build zero-proprietary-firmware TB322FC elden-installer.img")
     ap.add_argument("--work", type=Path, required=True, help="Working directory (with inputs/, apfsprogs/, out-modules/, Image, dtb, prebuilt.sha256)")
     ap.add_argument("--up-repo", type=Path, required=True, help="Upstream onepluspad-2pro-macos repo path")
     ap.add_argument("--elden-repo", type=Path, default=REPO_ROOT, help="legion-y700-gen4-macos repo path")
-    ap.add_argument("--version", default="v0.17.0-elden-toolkit5.0")
+    ap.add_argument("--version", default="v0.17.0-elden-toolkit5.2")
     ap.add_argument("--release-url", default=DEFAULT_RELEASE_URL)
     ap.add_argument("--session-seconds", type=int, default=1800)
     ap.add_argument("--aosp-testkey", type=Path, default=None, help="Optional public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...) for standalone locked-BL boot_a signing")
+    ap.add_argument("--gki-v4-image", type=Path, default=None, help="Optional uncompressed ARM64 Image-gki-v4 (with embedded initramfs & DTB) to emit dist/elden-installer-gki-v4.img directly")
     ap.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 4))
     args = ap.parse_args()
 
@@ -1235,6 +1262,7 @@ def main() -> int:
             "release_url": args.release_url,
             "session_seconds": args.session_seconds,
             "aosp_testkey": args.aosp_testkey,
+            "gki_v4_image": args.gki_v4_image,
             "jobs": args.jobs,
         },
     )

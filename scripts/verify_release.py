@@ -1416,6 +1416,16 @@ def check_boot_a_avb(
                         "TB322FC SHIM RAMOOPS REDLINE VIOLATION (Pitfall #71): boot_a esp-shim.bin missing TB322FC elden "
                         "ramoops 0xC2000000; rebuild esp-shim.bin with ERHAI_BOARD=elden."
                     )
+                if k_sz >= 4096 and len(shim) >= 64 and shim[56:60] == b"ARM\x64":
+                    image_bytes = struct.unpack_from("<Q", shim, 16)[0]
+                    if image_bytes < k_sz:
+                        compiled_fd_bytes = image_bytes - len(shim)
+                        errors.append(
+                            f"TB322FC SHIM FD_BYTES REDLINE VIOLATION (Pitfall #77): boot_a esp-shim.bin ARM64 "
+                            f"IMAGE_BYTES={image_bytes:#x} does not cover embedded UEFI FD (kernel_size={k_sz:#x}, "
+                            f"compiled FD_BYTES={compiled_fd_bytes} B -> instant Qualcomm CrashDump); rebuild "
+                            f"compile_esp_parts against the real ~2.78 MiB erhai-esp.fd file with ERHAI_BOARD=elden."
+                        )
                 # Pitfall #75: inspect embedded LZMA UEFI FV SimpleFbDxe for OnePlus 3392x2400 vs TB322FC 1904x3040.
                 lzma_guid = bytes.fromhex("98584eee143959429d6edc7bd79403cf")
                 fb_pos = 0

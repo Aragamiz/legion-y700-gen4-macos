@@ -74,15 +74,21 @@ def _make_clean_synthetic_out(root: Path, cfg: dict, profile_name: str) -> tuple
     # Boot artifacts
     (out / "elden-release").mkdir(parents=True)
     (out / "boot-inputs").mkdir(parents=True)
-    (out / "elden-release/elden-esp-v0.14.0.fd").write_bytes(_fake_uefi_fd(1904, 3040))
+    fake_fd = _fake_uefi_fd(1904, 3040).ljust(1 << 20, b"\x00")
+    (out / "elden-release/elden-esp-v0.14.0.fd").write_bytes(fake_fd)
     (out / "UniXNU.efi").write_bytes(_fake_unixnu_efi(0xC2000000, 1904, 3040))
     (out / "Ext4Dxe.efi").write_bytes(b"MZ" + b"\x00" * 62)
     (out / "stage0.bin").write_bytes(b"S0" * 32)
     (out / "boot-inputs/erhai-abl.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 60)
     (out / "boot-inputs/erhai-hw.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"lenovo,elden\x00" + b"\x00" * 48)
-    (out / "boot-inputs/esp-shim.bin").write_bytes(
-        b"UEFI SHIM armed\x00" + struct.pack("<QI", 0xC2000000, 0x200000) + b"\x00" * 36
-    )
+    fake_shim = bytearray(128)
+    struct.pack_into("<I", fake_shim, 0, 0x14000010)
+    struct.pack_into("<Q", fake_shim, 16, len(fake_shim) + len(fake_fd))
+    struct.pack_into("<Q", fake_shim, 24, 8)
+    fake_shim[56:60] = b"ARM\x64"
+    fake_shim[64:80] = b"UEFI SHIM armed\x00"
+    struct.pack_into("<QI", fake_shim, 80, 0xC2000000, 0x200000)
+    (out / "boot-inputs/esp-shim.bin").write_bytes(bytes(fake_shim))
 
     # Kernel + active profile unlinked modules
     (out / "builder/out/k27").mkdir(parents=True)
@@ -513,6 +519,72 @@ class TestMacOSAssemblerAndRuntimeAcfGuards(unittest.TestCase):
         self.assertTrue(any("ucsiIsPowerOnlyPdCharger" in e for e in errs), errs)
         self.assertTrue(any("long-edge UFP (fallback)" in e for e in errs), errs)
         self.assertTrue(any("muxSuppressedHost" in e for e in errs), errs)
+
+    def test_pitfall77_rejects_truncated_fd_bytes_esp_shim_and_boot_a(self) -> None:
+        """Pitfall #77: reject esp-shim.bin / boot_a compiled with FD_BYTES=4096 (0x3420 -> Stage 2A CrashDump)."""
+        sign_mod = _load("elden_sign_boot_p77", "scripts/elden-sign-boot.py")
+
+        def _make_shim(image_bytes: int, shim_len: int = 9264) -> bytes:
+            buf = bytearray(shim_len)
+            struct.pack_into("<I", buf, 0, 0x14000010)
+            struct.pack_into("<Q", buf, 16, image_bytes)
+            struct.pack_into("<Q", buf, 24, 8)
+            buf[56:60] = b"ARM\x64"
+            buf[952:960] = struct.pack("<Q", 0xC2000000)
+            buf[960:964] = struct.pack("<I", 0x200000)
+            buf[1024 : 1024 + len(b"UEFI SHIM armed")] = b"UEFI SHIM armed"
+            return bytes(buf)
+
+        fd_len = 2_785_280
+        bad_shim = _make_shim(9248 + 4096, shim_len=9248)
+        good_shim = _make_shim(9264 + fd_len, shim_len=9264)
+
+        # 1. elden-pack-prebuilt._verify_elden_esp_shim blocks truncated FD_BYTES=4096 both standalone and with fd_bytes
+        v_bad_standalone: list[str] = []
+        PREBUILT._verify_elden_esp_shim(bad_shim, v_bad_standalone)
+        self.assertTrue(any("Pitfall #77" in v and "4096" in v for v in v_bad_standalone), v_bad_standalone)
+
+        v_bad_pair: list[str] = []
+        PREBUILT._verify_elden_esp_shim(bad_shim, v_bad_pair, fd_bytes=fd_len)
+        self.assertTrue(any("Pitfall #77" in v for v in v_bad_pair), v_bad_pair)
+
+        v_good: list[str] = []
+        PREBUILT._verify_elden_esp_shim(good_shim, v_good, fd_bytes=fd_len)
+        self.assertEqual(v_good, [])
+
+        # Mismatch against a different FD size is also caught
+        v_mismatch: list[str] = []
+        PREBUILT._verify_elden_esp_shim(good_shim, v_mismatch, fd_bytes=fd_len + 4096)
+        self.assertTrue(any("Pitfall #77" in v for v in v_mismatch), v_mismatch)
+
+        # 2. elden-sign-boot.check_elden_boot_shim_payload and verify_release.check_boot_a_avb block truncated boot_a
+        fake_fd = bytearray(fd_len)
+        fake_fd[40:44] = b"_FVH"
+
+        def _make_v4_boot(shim_blob: bytes) -> bytes:
+            kernel = shim_blob + bytes(fake_fd)
+            hdr = bytearray(4096)
+            struct.pack_into("<8s4I", hdr, 0, b"ANDROID!", len(kernel), 0, 0, 1584)
+            struct.pack_into("<I", hdr, 40, 4)
+            return bytes(hdr) + kernel
+
+        bad_boot = _make_v4_boot(bad_shim)
+        good_boot = _make_v4_boot(good_shim)
+
+        bad_issues = sign_mod.check_elden_boot_shim_payload(bad_boot)
+        self.assertTrue(any(i.get("code") == "shim_fd_bytes_truncated" for i in bad_issues), bad_issues)
+        good_issues = sign_mod.check_elden_boot_shim_payload(good_boot)
+        self.assertFalse(any(i.get("code") == "shim_fd_bytes_truncated" for i in good_issues), good_issues)
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_p = Path(td) / "bad_boot_a.img"
+            good_p = Path(td) / "good_boot_a.img"
+            bad_p.write_bytes(bad_boot)
+            good_p.write_bytes(good_boot)
+            errs_bad, _ = VERIFY.check_boot_a_avb(bad_p, self.cfg, unlocked_bl=True)
+            self.assertTrue(any("Pitfall #77" in e for e in errs_bad), errs_bad)
+            errs_good, _ = VERIFY.check_boot_a_avb(good_p, self.cfg, unlocked_bl=True)
+            self.assertFalse(any("Pitfall #77" in e for e in errs_good), errs_good)
 
 
 if __name__ == "__main__":

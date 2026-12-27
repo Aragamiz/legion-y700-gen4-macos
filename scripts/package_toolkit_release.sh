@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.17.0-elden-toolkit5.2"
+VERSION="v0.17.0-elden-toolkit5.3"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -65,6 +65,7 @@ cp "$REPO_ROOT/tools/EldenPowerKeySleep/install_powerkey_sleep.sh" "$STAGE/tools
 
 for sc in \
   check_firmware_pins.py \
+  elden-assemble-linux.py \
   elden-assemble-macos.py \
   elden-installer-prep.py \
   elden-sign-boot.py \
@@ -228,7 +229,10 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ### 本次更新重点（通俗说明）
 
-- **修好不同安卓版本（含 ZUXOS \`1.1.11.073\`）进入 macOS 桌面后触控完全失灵**：
+- **紧急修好 v5.0 / v5.1 / v5.2 首次装机刷入启动分区后直接进 Qualcomm CrashDump（无法看到启动界面）**：
+  - 此前 v5.0–v5.2 预编译引导包里的启动垫片在打包时误将引导固件大小记成了 4 KB（实际应为 2.78 MB），导致新装机平板开机后只拷贝了前 4 KB 就跳转执行，256GB / 512GB / 1TB 机型在首次验证启动分区时都会立刻触发 CrashDump（此前老用户因为沿用旧启动分区未触发）；
+  - 现已用完整 2.78 MB 引导固件重新编译修复（与实机长期验证通过的引导垫片逐字节一致），并在打包、签名与刷前自检全部加入自动拦截检查，杜绝此类截断引导文件再次流出。受影响的新装机用户只需重新下载新版引导预编译包（约 283 KB）重新生成并刷入启动分区即可，无需重下 29 GB 苹果系统缓存。
+- **包含 v5.2 触控多版本修复（含 ZUXOS \`1.1.11.073\`）**：
   - 以前触控驱动把 \`1.5.10.096\` 原厂触控固件的内部校验码与分段长度写死在程序里，且只认这一版触控固件；导致停在 \`1.1.11.073\` 等其他 ZUXOS 版本的平板虽然能顺利进桌面，但触控芯片验签通不过、手指点屏幕完全没反应；
   - 现已改为自动读取每个联想原厂触控固件自带的头部校验信息与分段表，并在装机自检和内核里全面放行 \`073\`、\`096\` 以及未来任意版本联想原厂触控固件（同时依然严格拦截一加平板触控固件，防刷错）。遇到触控失效的用户只需用新版预编译内核包重新生成启动文件并更新启动分区，无需重刷整个 macOS 系统盘。
 - **包含 v5.1 全部首次装机与显示修复**：
@@ -278,7 +282,10 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ### What's New (Plain-Language Summary)
 
-- **Fixed Dead Touchscreen on Different Stock ZUXOS Versions (Including \`1.1.11.073\`)**:
+- **Critical Fix for Immediate Qualcomm CrashDump on Fresh v5.0 / v5.1 / v5.2 Installs**:
+  - The prebuilt boot shim shipped in v5.0–v5.2 mistakenly recorded the embedded boot firmware length as 4 KB instead of the full 2.78 MB, so fresh installs (256GB / 512GB / 1TB) copied only the first 4 KB before jumping into UEFI and immediately hit Qualcomm CrashDump (existing users who kept their earlier boot partition were unaffected);
+  - Rebuilt the boot shim against the full 2.78 MB boot firmware (byte-for-byte identical to the hardware-verified boot shim) and added strict automatic guards across packaging, signing, and pre-flash verification. Affected first-time installers only need to download the ~283 KB updated boot prebuilt archive and regenerate/re-sign the boot partition — no need to re-download the 29 GB Apple installer cache.
+- **Includes v5.2 Multi-ZUXOS Touchscreen Fix (Including \`1.1.11.073\`)**:
   - Previously, the touch driver hardcoded the internal section sizes, checksums, and file fingerprint from ZUXOS \`1.5.10.096\`, so tablets running \`1.1.11.073\` (or other ZUXOS builds with a different touch firmware revision) booted cleanly to the macOS desktop yet left the touchscreen completely unresponsive because the touch controller rejected the mismatched checksum;
   - The touch driver now dynamically reads the section layout and checksums directly from the firmware header itself and supports \`073\`, \`096\`, and future genuine Lenovo Y700 Gen 4 touch firmware revisions automatically (while still strictly blocking OnePlus touch firmware). Affected users only need to rebuild and update the boot partition with the new prebuilt kernel archive — no need to re-flash the macOS system disk.
 - **Includes All v5.1 First-Install & Early-Boot Display Fixes**:

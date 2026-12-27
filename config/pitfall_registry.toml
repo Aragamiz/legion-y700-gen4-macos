@@ -1004,3 +1004,18 @@ guards = [
   "verify_release.py::check_boot_bin",
   "test_prebuilt_and_macos_assembly.py::test_pitfall76_nt36536_dynamic_header_and_multi_zuxos_touch_guards",
 ]
+
+[[pitfalls]]
+id = 77
+workspace_ids = [79]
+severity = "P0"
+subsystem = "esp_shim_fd_bytes_truncation_crashdump"
+summary = "When $OUT/erhai-esp.fd was accidentally a 4096 B empty directory (e.g. Docker bind-mount auto-created dir), upstream tools/boot-build-kc.py::compile_esp_parts() called fd.stat().st_size without checking fd.is_file(), compiling boot-inputs/esp-shim.bin with FD_BYTES=4096 (0x1000) and ARM64 header IMAGE_BYTES=len(shim)+0x1000 (0x3420) instead of len(shim)+2785280 (0x2aa430). At boot, entry.S::enter_fd copied only the first 4 KiB of erhai-esp.fd to 0xA7000000 and branched into truncated RAM, causing an immediate Qualcomm CrashDump in Stage 2A and Stage 2B on every fresh-install tablet (256GB/512GB/1TB). Fix: enforce fd.is_file() and fd_size >= 1 MiB in tools/boot-build-kc.py (08-build-tools-and-signing.patch), rebuild esp-shim.bin against the real 2,785,280 B erhai-esp.fd (byte-identical to verified Day-1 shim 06dd056b), and hard-assert ARM64 IMAGE_BYTES == len(shim)+len(fd) (>= 1 MiB FD) across elden-pack-prebuilt.py, elden-sign-boot.py, elden-pack-boot.sh, and verify_release.py."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-pack-prebuilt.py::_verify_elden_esp_shim",
+  "scripts/elden-sign-boot.py::check_elden_boot_shim_payload",
+  "scripts/builder/elden-pack-boot.sh::token:Pitfall #77",
+  "verify_release.py::check_boot_a_avb",
+  "test_prebuilt_and_macos_assembly.py::test_pitfall77_rejects_truncated_fd_bytes_esp_shim_and_boot_a",
+]

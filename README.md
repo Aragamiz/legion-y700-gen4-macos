@@ -117,7 +117,7 @@
 ## 开始前需要准备什么？
 
 - 一台 **联想拯救者 Y700 四代（`TB322FC`）** 与一根支持数据传输的 USB-C 线；
-- 一台电脑（**有 Mac 可直接用预编译套装本地组装，免 Linux / Docker / KVM**；Windows / Linux 也可配合机内安装器或源码容器完成）；
+- 一台电脑（**Mac 或 Linux / WSL2(KVM) 均可直接用预编译套装本地组装，免 Docker / Xcode / KDK 与源码编译**；Windows 也可配合 WSL2(KVM) / 云 Linux 或后续机内安装器完成）；
 - **关于容量、槽位与系统版本（已全面去硬编码）**：
   - **12+256 / 16+512 与 A/B 槽通用**：前 15 个系统保护分区完全一致，首次安装用 `scripts/elden_gpt_carve.py` 即可自动切分 512GB（447.74 GiB）或 256GB（209.40 GiB）空间；若平板当前激活的是 B 槽，传入 `--slot b --gpt4 <原厂gpt_main4.bin>` 即可自动适配。
   - **不同 ZUXOS 版本自动识别**：无论平板是旧版还是后续新推送的联想官方系统，从本机提取的正版联想固件都会自动通过证书链核验，不再卡版本号；若是 `.259` / `.358` 等联想 OEM 密钥版本，**优先推荐免降级整机的 LUN4 安全重签方案**（详见 [首次安装指南](docs/FIRST_INSTALL.md) 与 [排错指南](docs/TROUBLESHOOTING.md#avb-rollback-index)），同时也支持已解锁 Bootloader 路线。
@@ -136,7 +136,7 @@
 先阅读 docs/FIRST_INSTALL.md、docs/TROUBLESHOOTING.md、docs/PREBUILT_AND_INSTALLER_SPEC.md、docs/MULTI_OS_COEXISTENCE_SPEC.md、SECURITY.md 和 config/elden_config.toml，再向我逐项确认：
 1. 容量与内存（12+256 或 16+512）、首次安装还是无损升级、单 macOS 还是多系统共存；
 2. 当前激活槽位（A 槽 / B 槽，B 槽需备份 gpt_main4.bin）与 Bootloader 状态（原厂绿锁 / .259-.358 免降级 LUN4 重签 / 已解锁 BL）；
-3. 构建方式：优先 Mac 预编译免 Linux 组装（scripts/elden-assemble-macos.py）或 Linux 源码构建（scripts/builder/elden-pack-boot.sh）。
+3. 构建方式：优先使用预编译套装免源码组装——Mac 用 scripts/elden-assemble-macos.py，Linux / WSL2(KVM) 用 scripts/elden-assemble-linux.py（均免 Docker/Xcode/KDK）；仅二次开发内核/驱动时走 Linux 源码构建（scripts/builder/elden-pack-boot.sh）。
 动手前先对我的备份做只读体检（不同 ZUXOS 版本的联想正版固件会自动按证书链放行）：
 - python3 scripts/elden-sign-boot.py inspect <原厂boot_a或boot_b.img>
 - python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
@@ -156,8 +156,8 @@
    python3 scripts/elden-sign-boot.py inspect <原厂boot镜像>
    python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video --require-audio
    ```
-2. **构建/组装 `BOOT.BIN`（二选一）**：
-   - **路线 A（推荐 · 有 Mac 免 Linux/Docker，直接用 Releases 预编译包组装）**：
+2. **构建/组装 `BOOT.BIN`（三选一）**：
+   - **路线 A1（Mac · 用 Releases 预编译包免 Linux/Docker/Xcode/KDK 本地组装）**：
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 8ba1bacd && git apply <本仓库>/patches/v0.17.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
@@ -165,7 +165,13 @@
      sudo python3 <本仓库>/scripts/elden-assemble-macos.py \
        --prebuilt <预编译包目录> --upstream . --fw-dir <本地固件目录> --work /tmp/elden-work --disk-size-mib 458472
      ```
-   - **路线 B（Linux / Docker 从源码完整构建）**：
+   - **路线 A2（Linux / WSL2-KVM · 用 Releases 预编译包免 Docker/Xcode/KDK/源码编译本地组装）**：
+     ```bash
+     # 依赖: sudo apt install -y qemu-system-x86 busybox-static build-essential git zstd liblzfse1 python3-cryptography
+     python3 <本仓库>/scripts/elden-assemble-linux.py \
+       --prebuilt <预编译包目录> --upstream . --fw-dir <本地固件目录> --work /tmp/elden-linux-work --disk-size-mib 458472
+     ```
+   - **路线 B（Linux / Docker 从源码完整编译，仅二次开发内核/驱动时需要）**：
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 8ba1bacd && git apply <本仓库>/patches/v0.17.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/

@@ -449,8 +449,8 @@ def _verify_elden_esp_fd(data: bytes, violations: list[str]) -> None:
         )
 
 
-def _verify_elden_esp_shim(data: bytes, violations: list[str]) -> None:
-    """Reject OnePlus erhai esp-shim.bin (CONSOLE_BASE=0xAFFFA0000 -> SEC system_reset boot loop, Pitfall #71)."""
+def _verify_elden_esp_shim(data: bytes, violations: list[str], *, fd_bytes: int | None = None) -> None:
+    """Reject OnePlus erhai esp-shim.bin (Pitfall #71) or truncated FD_BYTES/IMAGE_BYTES (Pitfall #77)."""
     if ERHAI_RAMOOPS_CONSOLE_U64 in data or ERHAI_RAMOOPS_BASE_U64 in data:
         violations.append(
             "boot-inputs/esp-shim.bin (Pitfall #71): embeds OnePlus erhai ramoops 0xAFFFA0000/0xAFFF00000; "
@@ -460,6 +460,25 @@ def _verify_elden_esp_shim(data: bytes, violations: list[str]) -> None:
         violations.append(
             "boot-inputs/esp-shim.bin (Pitfall #71): missing TB322FC elden ramoops 0xC2000000 / 0x200000; "
             "rebuild compile_esp_parts with ERHAI_BOARD=elden"
+        )
+    if len(data) < 64 or data[56:60] != b"ARM\x64":
+        violations.append(
+            "boot-inputs/esp-shim.bin (Pitfall #77): missing ARM64 Linux Image header magic 'ARM\\x64' at +0x38"
+        )
+        return
+    image_bytes = struct.unpack_from("<Q", data, 16)[0]
+    compiled_fd_bytes = image_bytes - len(data)
+    if compiled_fd_bytes < (1 << 20):
+        violations.append(
+            f"boot-inputs/esp-shim.bin (Pitfall #77): ARM64 IMAGE_BYTES={image_bytes:#x} implies truncated "
+            f"FD_BYTES={compiled_fd_bytes} B (< 1 MiB, e.g. 4096 B directory stat bug -> instant Qualcomm CrashDump); "
+            f"rebuild compile_esp_parts against the real ~2.78 MiB erhai-esp.fd file with ERHAI_BOARD=elden"
+        )
+    elif fd_bytes is not None and image_bytes != len(data) + fd_bytes:
+        violations.append(
+            f"boot-inputs/esp-shim.bin (Pitfall #77): ARM64 IMAGE_BYTES={image_bytes:#x} != "
+            f"len(shim)+len(erhai-esp.fd)={len(data) + fd_bytes:#x} (compiled FD_BYTES={compiled_fd_bytes} B vs "
+            f"erhai-esp.fd={fd_bytes} B); rebuild compile_esp_parts against the exact erhai-esp.fd"
         )
 
 
@@ -755,6 +774,8 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
     saw_shim = False
     saw_unixnu = False
     saw_turnip = False
+    boot_shim_data: bytes | None = None
+    boot_fd_size: int | None = None
 
     with tempfile.TemporaryDirectory(prefix=".verify-elden-prebuilt-") as tmp:
         tmp_dir = Path(tmp)
@@ -826,7 +847,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
                     elif member.name == "boot-inputs/esp-shim.bin":
                         saw_shim = True
                         sdata = fobj.read()
-                        _verify_elden_esp_shim(sdata, violations)
+                        boot_shim_data = sdata
                         if HOST_PATH_RE.search(sdata):
                             violations.append(f"{filename}:{member.name}: embeds build-host personal path")
                     elif member.name == "UniXNU.efi":
@@ -844,6 +865,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
                     elif member.name == "erhai-esp.fd":
                         saw_fd = True
                         fd_data = fobj.read()
+                        boot_fd_size = len(fd_data)
                         _verify_elden_esp_fd(fd_data, violations)
                         if HOST_PATH_RE.search(fd_data):
                             violations.append(f"{filename}:{member.name}: embeds build-host personal path")
@@ -854,6 +876,8 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
                             saw_turnip = True
                         _scan_stream_for_host_paths(filename, member.name, fobj, violations)
 
+    if boot_shim_data is not None:
+        _verify_elden_esp_shim(boot_shim_data, violations, fd_bytes=boot_fd_size)
     if not saw_fd:
         violations.append("boot archive missing erhai-esp.fd")
     if not saw_unixnu:

@@ -117,7 +117,7 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 ## What You'll Need
 
 - A **Lenovo Legion Y700 Gen 4 (`TB322FC`)** and a data-capable USB-C cable;
-- A computer (**Mac users can assemble directly using our prebuilt bundle with zero Linux / Docker / KVM**; Windows and Linux users are also supported via the on-device installer or source container);
+- A computer (**both Mac and Linux / WSL2(KVM) users can assemble directly from our prebuilt bundle with zero Docker / Xcode / KDK or kernel compilation**; Windows users can also use WSL2(KVM) / a Linux VM or the upcoming on-device installer);
 - **Storage, A/B Slots & ZUXOS Versions (De-Hardcoded)**:
   - **12+256 / 16+512 & Slot A/B**: The 15 protected system partitions are identical on both SKUs — `scripts/elden_gpt_carve.py` automatically carves 512 GB (447.74 GiB) or 256 GB (209.40 GiB) layouts, and Slot B devices are supported via `--slot b --gpt4 <stock-gpt_main4.bin>`.
   - **Automatic Multi-ZUXOS Recognition**: Genuine Lenovo firmware extracted from your own Y700 Gen 4 is recognized automatically via the Lenovo certificate chain across ZUXOS updates. On newer OEM-signed builds (`.259` / `.358`), **zero-downgrade LUN4 re-signing** is recommended over full ROM downgrades (see [First-Time Install](docs/FIRST_INSTALL.md) and [Troubleshooting](docs/TROUBLESHOOTING.md#avb-rollback-index)), alongside full Unlocked-BL support.
@@ -136,7 +136,7 @@ Help me install or update native macOS (v0.17.0 / b8cef017) on my Lenovo Legion 
 Read docs/FIRST_INSTALL.md, docs/TROUBLESHOOTING.md, docs/PREBUILT_AND_INSTALLER_SPEC.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, SECURITY.md, and config/elden_config.toml first, then confirm with me:
 1. Storage & RAM SKU (12+256 or 16+512), first install vs update, and single-OS vs multi-OS coexistence;
 2. Active A/B slot (Slot B needs backed-up gpt_main4.bin) and Bootloader mode (Locked BL green boot / .259-.358 zero-downgrade LUN4 re-sign / Unlocked BL);
-3. Build path: prefer Zero-Linux Mac prebuilt assembly (scripts/elden-assemble-macos.py) or Linux source build (scripts/builder/elden-pack-boot.sh).
+3. Build path: prefer prebuilt assembly without kernel/Xcode/KDK compilation — macOS via scripts/elden-assemble-macos.py or Linux/WSL2(KVM) via scripts/elden-assemble-linux.py; use full Linux source build (scripts/builder/elden-pack-boot.sh) only if modifying kernel/drivers.
 Run read-only pre-flight checks first (unlisted Lenovo ZUXOS batches auto-verify via the Lenovo cert chain):
 - python3 scripts/elden-sign-boot.py inspect <stock-boot_a-or-boot_b.img>
 - python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
@@ -157,7 +157,7 @@ Strictly protect LUN0 sda1..sda15, then walk me step by step through carving, as
    python3 scripts/check_firmware_pins.py --fw-root <local-fw-dir> --require-video --require-audio
    ```
 2. **Build / Assemble `BOOT.BIN` (choose one)**:
-   - **Path A (Recommended · Zero-Linux native Mac assembly using Releases prebuilt archives)**:
+   - **Path A1 (macOS · Zero-Linux native assembly using Releases prebuilt archives)**:
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 8ba1bacd && git apply <this-repo>/patches/v0.17.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
@@ -165,7 +165,13 @@ Strictly protect LUN0 sda1..sda15, then walk me step by step through carving, as
      sudo python3 <this-repo>/scripts/elden-assemble-macos.py \
        --prebuilt <prebuilt-dir> --upstream . --fw-dir <local-fw-dir> --work /tmp/elden-work --disk-size-mib 458472
      ```
-   - **Path B (Linux / Docker full source build)**:
+   - **Path A2 (Linux / WSL2-KVM · Zero-Docker / Zero-Xcode / Zero-KDK prebuilt assembly)**:
+     ```bash
+     # Ubuntu/Debian deps: sudo apt install -y qemu-system-x86 busybox-static build-essential git zstd liblzfse1 python3-cryptography
+     python3 <this-repo>/scripts/elden-assemble-linux.py \
+       --prebuilt <prebuilt-dir> --upstream . --fw-dir <local-fw-dir> --work /tmp/elden-linux-work --disk-size-mib 458472
+     ```
+   - **Path B (Linux / Docker full source build — only needed when editing kernel/drivers)**:
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 8ba1bacd && git apply <this-repo>/patches/v0.17.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/

@@ -424,7 +424,10 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             sqe_ok = b"SQE" + b"\x32" * 111889
             aqe_ok = b"AQE" + b"\x33" * 25337
             touch_096 = b"TCH" + b"\x41" * 20000
-            touch_ota = b"TCO" + b"\x42" * 20000
+            _t_buf = bytearray(253952)
+            struct.pack_into("<8I", _t_buf, 0x000, 0x250, 0, 0x1F0A8 - 1, 0x22000, 0x100000, 0x158C0 - 1, 0xB4FDADF3, 0x2D408D74)
+            _t_buf[0x100:0x120] = _t_buf[0x000:0x020]
+            touch_ota = bytes(_t_buf)
             amss_096 = b"AMS" + b"\x51" * 1_050_000
             phy_096 = b"PHY" + b"\x52" * 5000
             aux_096 = b"AUX" + b"\x53" * 5000
@@ -1012,6 +1015,61 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_planb_v52_release_closure_touch_ban_1tb_and_gki_v4_writer(self) -> None:
+        # 1. 1TB SKU layout split allocates 256 GiB to macOS (remaining to Android userdata)
+        self.assertGreaterEqual(ENG.userdata_gib_for_layout("android-macos", 1024), 700)
+        self.assertEqual(ENG.userdata_gib_for_layout("macos", 1024), 1)
+
+        # 2. DEFAULT_RELEASE_URL targets v0.17.0-elden-toolkit5.2 & write_gki_v4_boot passes PREP inspector
+        self.assertIn("v0.17.0-elden-toolkit5.2", BLD.DEFAULT_RELEASE_URL)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_img = bytearray(8192)
+            fake_img[56:60] = b"ARMd"
+            v4_blob = BLD.write_gki_v4_boot(bytes(fake_img))
+            v4_path = root / "elden-installer-gki-v4.img"
+            v4_path.write_bytes(v4_blob)
+            insp = PREP.inspect_installer_boot_image(v4_path)
+            self.assertEqual(insp["header_version"], 4)
+            self.assertEqual(insp["header_size"], 1584)
+            self.assertEqual(insp["ramdisk_size"], 0)
+
+        # 3. resolve_tb322fc_firmware blocks banned OnePlus touch FW & corrupt unlisted NT36536 headers (Pitfall #76)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fw_dir = root / "fw"
+            up_dir = root / "up"
+            dl_dir = root / "dl"
+            fw_dir.mkdir()
+            (up_dir / "firmware/vendor/erhai/Adreno830").mkdir(parents=True)
+            dl_dir.mkdir()
+            cfg = {"firmware": dict(CFG["firmware"])}
+            for sha_key, _alt, fname, _rel, sz_key in ENG.KERNEL_PINNED_FW:
+                blob = f"k-{fname}".encode()
+                (fw_dir / fname).write_bytes(blob)
+                cfg["firmware"][sha_key] = TAB.sha256_file(fw_dir / fname)
+                if sz_key:
+                    cfg["firmware"][sz_key] = len(blob)
+            for sha_key, fname, _rel, min_b in ENG.FLEXIBLE_TB322FC_FW:
+                blob = (f"f-{fname}".encode()).ljust(min_b + 64, b"\x00")
+                (fw_dir / fname).write_bytes(blob)
+                cfg["firmware"][sha_key] = TAB.sha256_file(fw_dir / fname)
+            for sha_key, fname, _rel in ENG.ADRENO_MICROCODE_SPECS:
+                blob = f"u-{fname}".encode()
+                (up_dir / "firmware/vendor/erhai/Adreno830" / fname).write_bytes(blob)
+                cfg["firmware"][sha_key] = TAB.sha256_file(up_dir / "firmware/vendor/erhai/Adreno830" / fname)
+
+            # Corrupt unlisted touch FW must fail Pitfall #76 header validation
+            bad_touch = fw_dir / "novatek_ts_csot_3k_fw.bin"
+            bad_touch.write_bytes(b"BAD_TOUCH".ljust(20000, b"\x00"))
+            with self.assertRaisesRegex(ValueError, "Pitfall #76"):
+                ENG.resolve_tb322fc_firmware(fw_dir, up_dir, dl_dir, cfg)
+
+            # Banned OnePlus touch FW hash must be hard-blocked
+            cfg["firmware"]["oplus_touch_fw_sha256_banned"] = TAB.sha256_file(bad_touch)
+            with self.assertRaisesRegex(ValueError, "一加"):
+                ENG.resolve_tb322fc_firmware(fw_dir, up_dir, dl_dir, cfg)
 
 
 if __name__ == "__main__":

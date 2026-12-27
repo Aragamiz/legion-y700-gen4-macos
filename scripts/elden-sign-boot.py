@@ -121,6 +121,20 @@ def check_elden_boot_shim_payload(payload: bytes) -> list[dict]:
                 "Rebuild esp-shim.bin with ERHAI_BOARD=elden (CONSOLE_BASE=0xC2000000) or use the updated elden-prebuilt-boot.tar.zst.",
             )
         )
+    if k_sz >= 4096 and len(shim) >= 64 and shim[56:60] == b"ARM\x64":
+        image_bytes = struct.unpack_from("<Q", shim, 16)[0]
+        if image_bytes < k_sz:
+            compiled_fd_bytes = image_bytes - len(shim)
+            issues.append(
+                _issue(
+                    "shim_fd_bytes_truncated",
+                    f"UEFI esp-shim.bin ARM64 IMAGE_BYTES={image_bytes:#x} does not cover embedded UEFI FD "
+                    f"(kernel_size={k_sz:#x}, compiled FD_BYTES={compiled_fd_bytes} B; enter_fd copies only a truncated "
+                    f"prefix to 0xA7000000 -> instant Qualcomm CrashDump; Pitfall #77)",
+                    "Re-download the fixed elden-prebuilt-boot.tar.zst (v0.17.0-elden-toolkit5.3+) or rebuild "
+                    "compile_esp_parts against the real ~2.78 MiB erhai-esp.fd file (not a directory) with ERHAI_BOARD=elden.",
+                )
+            )
     fb_imms = _scan_simplefb_movz_imms(kernel)
     if fb_imms is not None:
         if {3392, 2400}.issubset(fb_imms) or 13568 in fb_imms:

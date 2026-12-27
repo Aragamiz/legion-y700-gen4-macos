@@ -259,6 +259,12 @@ if struct.pack("<Q", 0xAFFFA0000) in shim or struct.pack("<Q", 0xAFFF00000) in s
         f"ABORT (Pitfall #71): {sys.argv[1]} is contaminated with OnePlus erhai ramoops 0xAFFFA0000 (or missing 0xC2000000); "
         f"rebuild compile_esp_parts with ERHAI_BOARD=elden!"
     )
+if len(fd) < (1 << 20) or len(shim) < 64 or shim[56:60] != b"ARM\x64" or struct.unpack_from("<Q", shim, 16)[0] != len(shim) + len(fd):
+    got_img = struct.unpack_from("<Q", shim, 16)[0] if len(shim) >= 24 else 0
+    sys.exit(
+        f"ABORT (Pitfall #77): {sys.argv[1]} ARM64 IMAGE_BYTES={got_img:#x} != len(shim)+len(fd)={len(shim)+len(fd):#x} "
+        f"(fd={len(fd)} B); rebuild compile_esp_parts against the real ~2.78 MiB erhai-esp.fd file with ERHAI_BOARD=elden!"
+    )
 if b"oneplus,erhai" in dtb or b"lenovo,elden" not in dtb:
     sys.exit(
         f"ABORT (Pitfall #71): {sys.argv[2]} is OnePlus erhai DTB (missing 'lenovo,elden'); "

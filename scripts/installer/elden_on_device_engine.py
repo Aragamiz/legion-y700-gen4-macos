@@ -44,6 +44,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -157,6 +158,7 @@ def resolve_tb322fc_firmware(
         fw_cfg.get("oplus_zap_sha256_banned", ""),
         fw_cfg.get("oplus_amss_sha256_banned", ""),
         fw_cfg.get("oplus_vpu35_sha256_banned", ""),
+        fw_cfg.get("oplus_touch_fw_sha256_banned", ""),
         fw_cfg.get("oplus_aw88261_acf_sha256_banned", ""),
     } - {""}
     oplus_amss_bytes = int(fw_cfg.get("oplus_amss_bytes_banned", 6840384))
@@ -229,7 +231,30 @@ def resolve_tb322fc_firmware(
             errors.append(f"本机固件 {fname} 长度异常 ({cand.stat().st_size} B < {min_bytes} B)")
             continue
         want = fw_cfg.get(sha_key)
-        if want and got != want:
+        alt_touches = list(fw_cfg.get("touch_fw_alt_sha256", ())) if fname == "novatek_ts_csot_3k_fw.bin" else []
+        if fname == "novatek_ts_csot_3k_fw.bin" and got != want and got not in alt_touches:
+            # Pitfall #76: validate NT36536 header structure on unlisted ZUXOS touch firmware
+            tdata = cand.read_bytes()
+            tsize = len(tdata)
+            valid_hdr = (
+                0x250 <= tsize <= 512 * 1024
+                and tdata[0:0x20] == tdata[0x100:0x120]
+            )
+            if valid_hdr:
+                p0_off, p0_addr, p0_szm1, p1_off, p1_addr, p1_szm1, p0_crc, p1_crc = struct.unpack_from("<8I", tdata, 0)
+                p0_sz, p1_sz = p0_szm1 + 1, p1_szm1 + 1
+                valid_hdr = (
+                    p0_addr == 0 and p0_off == 0x250 and p0_sz >= 0x1000 and p0_crc != 0
+                    and p1_addr == 0x100000 and p1_sz >= 0x1000 and p1_crc != 0
+                    and p1_off >= p0_off + p0_sz and p1_off + p1_sz <= tsize
+                )
+            if not valid_hdr:
+                errors.append(
+                    f"本机触控固件 {fname} ({got[:12]}..., {tsize} B) 未通过 NT36536 动态头部结构校验 (Pitfall #76)"
+                )
+                continue
+            warnings.append(f"{fname} 为未登记的新版 ZUXOS 触控固件 ({got[:12]}...)，已通过 NT36536 头部校验并放行")
+        elif want and got != want and got not in alt_touches:
             warnings.append(f"{fname} 为其他 ZUXOS 版本 ({got[:12]}... != .096 {want[:12]}...)，非黑名单已放行")
         verified[proj_rel] = cand
 
@@ -301,9 +326,14 @@ def userdata_gib_for_layout(layout_id: str, disk_gb: int) -> int:
     if layout_id == "macos":
         # Maximize macOS APFS space while keeping >= 1 GiB Android userdata (macos_esp >= LBA 6,000,000)
         return 1
-    # Balanced Android + macOS split: reserve 128 GiB macOS on 512 GB+ SKU, 64 GiB on 256 GB SKU
+    # Balanced Android + macOS split: 64 GiB macOS on 256 GB, 128 GiB on 512 GB, 256 GiB on 1 TB SKU
     usable = max(120, int(disk_gb) - 26)
-    mac_gib = 64 if disk_gb <= 256 else 128
+    if disk_gb <= 256:
+        mac_gib = 64
+    elif disk_gb >= 900:
+        mac_gib = 256
+    else:
+        mac_gib = 128
     return max(32, usable - mac_gib - 2)
 
 
@@ -455,7 +485,7 @@ class DeviceOps:
         )
         # Materialize recipe TOML compatible with upstream build_volumes.project() / build_volumes.system()
         profile_dict = {
-            "base": str(work_dir),
+            "base": work_dir,
             "settings": settings,
             "file": recipe_files,
             "project_mounts": project_mounts,
@@ -637,6 +667,16 @@ class DeviceOps:
         # Decompress KernelCache -> desktop_collection.bin & link elden kernelcollection-persistent.bin
         up_tablet.base_collection(kc_archive, hydrated_out)
         kc_archive.unlink(missing_ok=True)
+        # Align link order with boards/elden/modules.toml when present (Sm8750Thermal before NativeUfs).
+        modules_toml = elden_repo / "boards/elden/modules.toml"
+        if modules_toml.is_file():
+            mod_order = {m: i for i, m in enumerate(tomllib.loads(modules_toml.read_text(encoding="utf-8")).get("modules", []))}
+            mods = sorted(mods, key=lambda m: mod_order.get(m, len(mod_order)))
+        elif "Sm8750Thermal" in mods and "NativeUfs" in mods:
+            ti_idx, ui_idx = mods.index("Sm8750Thermal"), mods.index("NativeUfs")
+            if ti_idx > ui_idx:
+                mods.pop(ti_idx)
+                mods.insert(ui_idx, "Sm8750Thermal")
         link_env = dict(
             os.environ,
             ERHAI_BOARD="elden",
@@ -657,27 +697,32 @@ class DeviceOps:
         out_dir.mkdir(parents=True, exist_ok=True)
         raw_esp_boot = out_dir / "boot-elden-esp-raw.img"
         boot_bin = out_dir / "BOOT.BIN"
+        abl_dtb = hydrated_out / "boot-inputs/erhai-abl.dtb"
+        kc_cmd = [
+            sys.executable,
+            str(upstream / "tools/boot-build-kc.py"),
+            "--kc", str(kc_bin),
+            "--fd", str(hydrated_out / "erhai-esp.fd"),
+        ]
+        if abl_dtb.is_file():
+            kc_cmd.extend(["--dtb", str(abl_dtb)])
+        kc_cmd.extend([
+            "--abl-splash-region",
+            "--board-config", str(elden_repo / "boards/elden/board.toml"),
+            "--shim", str(hydrated_out / "boot-inputs/esp-shim.bin"),
+            "--board-dtb", str(hydrated_out / "boot-inputs/erhai-hw.dtb"),
+            "--root-image", str(anchor),
+            "--trust-inventory", str(work_dir / "inventory.json"),
+            "--root-volume-uuid", root_uuid,
+            "--data-seed", str(seed),
+            "--trust-cache", str(graphics_tc),
+            "--project-image", str(scratch_proj),
+            "--boot-args", boot_args,
+            "--output", str(raw_esp_boot),
+            "--esp-bundle", str(boot_bin),
+        ])
         subprocess.run(
-            [
-                sys.executable,
-                str(upstream / "tools/boot-build-kc.py"),
-                "--kc", str(kc_bin),
-                "--fd", str(hydrated_out / "erhai-esp.fd"),
-                "--dtb", str(hydrated_out / "boot-inputs/erhai-abl.dtb"),
-                "--abl-splash-region",
-                "--board-config", str(elden_repo / "boards/elden/board.toml"),
-                "--shim", str(hydrated_out / "boot-inputs/esp-shim.bin"),
-                "--board-dtb", str(hydrated_out / "boot-inputs/erhai-hw.dtb"),
-                "--root-image", str(anchor),
-                "--trust-inventory", str(work_dir / "inventory.json"),
-                "--root-volume-uuid", root_uuid,
-                "--data-seed", str(seed),
-                "--trust-cache", str(graphics_tc),
-                "--project-image", str(scratch_proj),
-                "--boot-args", boot_args,
-                "--output", str(raw_esp_boot),
-                "--esp-bundle", str(boot_bin),
-            ],
+            kc_cmd,
             cwd=str(upstream),
             env=link_env,
             check=True,
