@@ -180,6 +180,22 @@ struct EldenSnapshot {
         }
     }
 
+    // Mirrors PowerSourceMap.h dual-port input selection: requires at least one online USB-C sink
+    // and prefers whichever online port has fast-charge HV (>= 7.5 V) or higher measured power.
+    @MainActor
+    private mutating func applyLenovoIbusTelemetry(ep: [String: Any], longV lv: Double) {
+        guard (longOnline || shortOnline),
+              let totalMa = IOKitReader.int64(ep, "LenovoIbusTotalMA"),
+              totalMa > 0, totalMa <= 10_000 else { return }
+        lenovoIbusTotalMa = Int(totalMa)
+        let sv = Double(IOKitReader.int64(ep, "ShortPortVoltageUV") ?? 0) / 1_000_000.0
+        let useShort = shortOnline && (!longOnline || (sv >= 7.5 && lv < 7.5) || shortPowerW > longPowerW)
+        let activeV = useShort ? sv : lv
+        if activeV >= 3.5 {
+            lenovoTotalInW = activeV * Double(totalMa) / 1000.0
+        }
+    }
+
     var batteryHealthPct: Int {
         guard designCapacityMah > 0, fullCapacityMah > 0 else { return 0 }
         return min(100, Int(round(Double(fullCapacityMah) * 100.0 / Double(designCapacityMah))))
@@ -272,14 +288,7 @@ struct EldenSnapshot {
                 let sa = Double(max(0, IOKitReader.int64(ep, "ShortPortCurrentUA") ?? 0)) / 1_000_000.0
                 s.shortPowerW = sv * sa
             }
-            if let totalMa = IOKitReader.int64(ep, "LenovoIbusTotalMA"), totalMa > 0, totalMa <= 10_000 {
-                s.lenovoIbusTotalMa = Int(totalMa)
-                let sv = Double(IOKitReader.int64(ep, "ShortPortVoltageUV") ?? 0) / 1_000_000.0
-                let activeV = (s.shortOnline && sv >= 3.5) ? sv : lv
-                if activeV >= 3.5 {
-                    s.lenovoTotalInW = activeV * Double(totalMa) / 1000.0
-                }
-            }
+            s.applyLenovoIbusTelemetry(ep: ep, longV: lv)
         }
 
         if let role = IOKitReader.property(ofClass: "Sm8750UsbHost", key: "sm8750-usbhost-role") as? String {
@@ -342,14 +351,7 @@ struct EldenSnapshot {
                 let sa = Double(max(0, IOKitReader.int64(ep, "ShortPortCurrentUA") ?? 0)) / 1_000_000.0
                 s.shortPowerW = sv * sa
             }
-            if let totalMa = IOKitReader.int64(ep, "LenovoIbusTotalMA"), totalMa > 0, totalMa <= 10_000 {
-                s.lenovoIbusTotalMa = Int(totalMa)
-                let sv = Double(IOKitReader.int64(ep, "ShortPortVoltageUV") ?? 0) / 1_000_000.0
-                let activeV = (s.shortOnline && sv >= 3.5) ? sv : lv
-                if activeV >= 3.5 {
-                    s.lenovoTotalInW = activeV * Double(totalMa) / 1000.0
-                }
-            }
+            s.applyLenovoIbusTelemetry(ep: ep, longV: lv)
             s.lenovoCp1IbusMa = Int(max(0, IOKitReader.int64(ep, "LenovoCp1IbusMA") ?? 0))
             s.lenovoCp2IbusMa = Int(max(0, IOKitReader.int64(ep, "LenovoCp2IbusMA") ?? 0))
             s.lenovoPpsStatus = Int(IOKitReader.int64(ep, "LenovoPpsStatus") ?? 0)

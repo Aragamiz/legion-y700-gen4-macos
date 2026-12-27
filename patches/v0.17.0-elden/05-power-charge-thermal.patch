@@ -2729,7 +2729,7 @@ index 754fbf82..8d0414a1 100644
  
  
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.c b/drivers/soc/power/protocol/BatteryBattmgr.c
-index 19f97781..e53d7755 100644
+index 19f97781..6a8d1a43 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.c
 +++ b/drivers/soc/power/protocol/BatteryBattmgr.c
 @@ -11,6 +11,7 @@
@@ -2752,7 +2752,7 @@ index 19f97781..e53d7755 100644
      [PbmCycles] = {PBM_OP_BATTERY_GET, 15, 16, F_LAYOUT | F_SLOW},
      [PbmDesign] = {PBM_OP_BATTERY_GET, 16, 17, F_LAYOUT | F_SLOW},
      [PbmFull] = {PBM_OP_BATTERY_GET, 17, 18, F_LAYOUT | F_SLOW},
-@@ -50,12 +55,51 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
+@@ -50,12 +55,52 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
      [PbmProbe12] = {PBM_OP_BATTERY_GET, 12, 12, F_PROBE},
      [PbmProbe13] = {PBM_OP_BATTERY_GET, 13, 13, F_PROBE},
      [PbmChargeLimitMax] = {PBM_OP_BATTERY_GET, 11, 11, F_SLOW},
@@ -2774,10 +2774,11 @@ index 19f97781..e53d7755 100644
 +    [PbmLenovoChgEn] = {PBM_OP_LENOVO_GET, 28, 28, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoBpNormal] = {PBM_OP_LENOVO_GET, 29, 29, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoBpEu] = {PBM_OP_LENOVO_GET, 30, 30, F_SLOW | F_OPTIONAL},
-+    /* Read-only TB322FC dual-SC8541 charge-pump input telemetry (Lenovo 0x60 props 0x30/0x2e/0x2f in mA, 0x34 PPS status). */
++    /* Read-only TB322FC dual-SC8541 charge-pump input telemetry (Lenovo 0x60 props 0x30/0x2e/0x2f in mA, 0x34 PPS status).
++     * Keep total IBUS (0x30) on fast poll for live wattage; per-pump split (0x2e/0x2f) & PPS status (0x34) stay on F_SLOW. */
 +    [PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, 0x30u, 0x30u, F_OPTIONAL},
-+    [PbmLenovoCp1Ibus] = {PBM_OP_LENOVO_GET, 0x2eu, 0x2eu, F_OPTIONAL},
-+    [PbmLenovoCp2Ibus] = {PBM_OP_LENOVO_GET, 0x2fu, 0x2fu, F_OPTIONAL},
++    [PbmLenovoCp1Ibus] = {PBM_OP_LENOVO_GET, 0x2eu, 0x2eu, F_SLOW | F_OPTIONAL},
++    [PbmLenovoCp2Ibus] = {PBM_OP_LENOVO_GET, 0x2fu, 0x2fu, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoPpsStatus] = {PBM_OP_LENOVO_GET, 0x34u, 0x34u, F_SLOW | F_OPTIONAL},
 +#else
      [PbmAuth] = {PBM_OP_BATTERY_GET, 30, NA, F_LAYOUT | F_SLOW},
@@ -2797,14 +2798,14 @@ index 19f97781..e53d7755 100644
 +    [PbmLenovoBpNormal] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoBpEu] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, NA, NA, F_OPTIONAL},
-+    [PbmLenovoCp1Ibus] = {PBM_OP_LENOVO_GET, NA, NA, F_OPTIONAL},
-+    [PbmLenovoCp2Ibus] = {PBM_OP_LENOVO_GET, NA, NA, F_OPTIONAL},
++    [PbmLenovoCp1Ibus] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
++    [PbmLenovoCp2Ibus] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
 +    [PbmLenovoPpsStatus] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
 +#endif
  };
  
  static void header(uint8_t *out, uint32_t type, uint32_t opcode)
-@@ -192,6 +236,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
+@@ -192,6 +237,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
                            property == PbmPropOplusOtgVbus || property == PbmPropOplusOtgCurrent));
      if (opcode != PBM_OP_BATTERY_SET) return 0;
      if (property == PbmPropFloatVoltage || property == PbmPropChargeControlLimit) return 1;
@@ -2815,7 +2816,7 @@ index 19f97781..e53d7755 100644
      return oplus && (property == PbmPropOplusChargeEnable || property == PbmPropOplusSetPdo ||
                       property == PbmPropOplusFullPara || property == PbmPropOplusSetFull ||
                       property == PbmPropOplusSetQc || property == PbmPropOplusFastchgAllow);
-@@ -200,6 +248,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
+@@ -200,6 +249,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
  int pagani_bm_set(PbmState *b, uint32_t opcode, uint32_t property, uint32_t value, uint32_t tag)
  {
      if (!set_allowed(b, opcode, property)) return -2;
@@ -2826,7 +2827,7 @@ index 19f97781..e53d7755 100644
      if (b->queued >= PBM_PENDING_SETS) {b->sets_dropped++; return -1;}
      PbmSet *s = &b->queue[b->queued++];
      s->opcode = opcode;
-@@ -282,7 +334,8 @@ int pagani_bm_receive(PbmState *b, const uint8_t *data, uint32_t length)
+@@ -282,7 +335,8 @@ int pagani_bm_receive(PbmState *b, const uint8_t *data, uint32_t length)
      if (opcode != kFields[b->cursor].opcode || property != pagani_bm_property(b, b->cursor)) {b->ignored++; return PbmIgnored;}
      b->responses++;
      if (result) {
@@ -3634,10 +3635,10 @@ index 750618d2..4be76e89 100644
      testSupervoocPump();
      testPpsPump();
 diff --git a/drivers/soc/power/tests/wire.c b/drivers/soc/power/tests/wire.c
-index d67be223..46420c24 100644
+index d67be223..dd131512 100644
 --- a/drivers/soc/power/tests/wire.c
 +++ b/drivers/soc/power/tests/wire.c
-@@ -54,5 +54,101 @@ int main(void)
+@@ -54,5 +54,115 @@ int main(void)
      pbat_put32(r+524, 12); pbat_put32(r+20, 0);
      assert(erhai_source_pdos(r, 528, pdos) == 0);
      puts("PASS board frame validation, scalar and SET correlation, OPLUS source PDOs");
@@ -3707,6 +3708,20 @@ index d67be223..46420c24 100644
 +        }
 +        /* Non-zero firmware result on optional field must NOT inflate BatteryErrors */
 +        assert(lb.ignored == 0 && lb.errors == 0 && lb.optional_errors == 1);
++
++        /* Fast cycle (slow_due == 0) at PbmLenovoIbusTotal skips Cp1/Cp2/PpsStatus (F_SLOW) straight to PbmCycleDone */
++        lb.slow_due = 0;
++        lb.cursor = PbmLenovoIbusTotal;
++        assert(pagani_bm_next(&lb, lq) == PBM_REQUEST_BYTES);
++        assert(pbat_le32(lq + 8) == PBM_OP_LENOVO_GET && pbat_le32(lq + 16) == 0x30u);
++        pbat_put32(lr, PBM_OWNER);
++        pbat_put32(lr + 4, PBM_TYPE_REQUEST);
++        pbat_put32(lr + 8, PBM_OP_LENOVO_GET);
++        pbat_put32(lr + 12, 0x30u);
++        pbat_put32(lr + 16, 5800u);
++        pbat_put32(lr + 20, 0u);
++        assert(erhai_battery_receive(&lb, lr, sizeof lr) == PbmCycleDone);
++        assert(lb.value[PbmLenovoIbusTotal] == 5800);
 +
 +        /* Option 2A wire redline: 0x31 prop=24 ONLY accepts value==0 (disable), even on QTI layout;
 +         * value!=0 MUST be refused with -2! */

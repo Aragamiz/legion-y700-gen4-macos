@@ -994,8 +994,20 @@ def check_elden_pen_f1_and_sc8541_ibus_patch(patch_text: str) -> list[str]:
         errors.append("AP501U PEN GUARD: missing drivers/board/erhai/touch/EldenPen.h (Pitfall #75)")
     else:
         pen_added = _active_diff_code(pen, added_only=True)
-        if "0xf1u" not in pen_added or "lastInfoBattery" not in pen_added:
-            errors.append("AP501U PEN GUARD: EldenPen.h must decode stock 0xF1 pen info opcode and lastInfoBattery (Pitfall #75)")
+        if "0xf1u" not in pen_added or "lastPenType" not in pen_added:
+            errors.append("AP501U PEN GUARD: EldenPen.h must decode stock 0xF1 pen info opcode and lastPenType (Pitfall #75)")
+        if "lastInfoBattery" in pen_added:
+            errors.append("AP501U PEN GUARD: 0xF1 byte p[9] is pen_type (e.g. 2=PICASSO), NOT battery (Pitfall #75)")
+
+    nt_cpp = _extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp")
+    if not nt_cpp:
+        errors.append("AP501U PEN GUARD: missing drivers/board/erhai/touch/Nt36536.cpp (Pitfall #75)")
+    else:
+        nt_cpp_added = _active_diff_code(nt_cpp, added_only=True)
+        if "eldenPenVendorId" not in nt_cpp_added or "EldenPenType" not in nt_cpp_added:
+            errors.append("AP501U PEN GUARD: Nt36536.cpp must cache/deduplicate EldenPenVendorId/ProductId/Type (Pitfall #75)")
+        if "lastInfoBattery" in nt_cpp_added:
+            errors.append("AP501U PEN GUARD: Nt36536.cpp must never overwrite EldenPenLastBattery from 0xF1 p[9] (Pitfall #75)")
 
     aw = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461Logic.h")
     if not aw:
@@ -1023,8 +1035,8 @@ def check_elden_pen_f1_and_sc8541_ibus_patch(patch_text: str) -> list[str]:
         bm_added = _active_diff_code(bm, added_only=True)
         for tok in (
             "[PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, 0x30u, 0x30u, F_OPTIONAL}",
-            "[PbmLenovoCp1Ibus] = {PBM_OP_LENOVO_GET, 0x2eu, 0x2eu, F_OPTIONAL}",
-            "[PbmLenovoCp2Ibus] = {PBM_OP_LENOVO_GET, 0x2fu, 0x2fu, F_OPTIONAL}",
+            "[PbmLenovoCp1Ibus] = {PBM_OP_LENOVO_GET, 0x2eu, 0x2eu, F_SLOW | F_OPTIONAL}",
+            "[PbmLenovoCp2Ibus] = {PBM_OP_LENOVO_GET, 0x2fu, 0x2fu, F_SLOW | F_OPTIONAL}",
             "[PbmLenovoPpsStatus] = {PBM_OP_LENOVO_GET, 0x34u, 0x34u, F_SLOW | F_OPTIONAL}",
         ):
             if tok not in bm_added:

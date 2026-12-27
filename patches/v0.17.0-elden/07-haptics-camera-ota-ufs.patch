@@ -11621,10 +11621,10 @@ index 00000000..89766bc5
 +}
 diff --git a/drivers/soc/input/ErhaiButtons/EldenHaptics.h b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
 new file mode 100644
-index 00000000..b9c20b32
+index 00000000..39414452
 --- /dev/null
 +++ b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,301 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room Dual Awinic AW86937 (ID 0x9370) Linear Haptics driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 +// Hardware contract (dtbo_51.dts fragment@31 + vendor_dtb_06.dts):
@@ -11700,6 +11700,7 @@ index 00000000..b9c20b32
 +constexpr uint8_t kPlayCfg3BrkBstMdMask = 0x04u;
 +constexpr uint8_t kPlayCfg3AutoBstMask = 0x10u;
 +constexpr uint8_t kContBrkTimeDefault = 0x04u;
++constexpr uint8_t kSysCtrl3StandbyMask = 0x20u;
 +constexpr uint8_t kVbatModeMask = 0x40u;
 +constexpr uint8_t kVbatModeSw = 0x00u;
 +constexpr uint8_t kD2sGainMask = 0x07u;
@@ -11896,10 +11897,12 @@ index 00000000..b9c20b32
 +        return true;
 +    }
 +
-+    // Single-shot SRAM playback: plays wave once (SEQ1LOOP=0) and auto-returns to STANDBY.
++    // Single-shot SRAM playback: wakes from STANDBY if parked, plays wave once (SEQ1LOOP=0).
 +    bool playOnce(uint8_t addr, uint8_t wave, uint8_t gain) {
 +        if (wave < 1u || wave > kWaveCount || gain == 0u) return false;
 +        if (gain > kMaxGain) gain = kMaxGain;
++        // Ensure STANDBY bit (SYSCTRL3 bit 5) is cleared if standby() was called earlier
++        if (!updateBits(addr, kRegSysCtrl3, kSysCtrl3StandbyMask, 0x00u)) return false;
 +        // Abort any in-flight click cleanly before triggering new one
 +        if (!stopMotor(addr)) return false;
 +        // Select RAM mode (PLAY_MODE=0), clear BRK_BST_MD (bit 2), enable AUTO_BST (bit 4) for 7.0V transient
@@ -11918,7 +11921,7 @@ index 00000000..b9c20b32
 +        (void)io_.writeReg(addr, kRegPlayCfg2, 0x00u);
 +        (void)stopMotor(addr);
 +        (void)updateBits(addr, kRegPlayCfg3, kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask, 0x00u);
-+        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u);
++        return updateBits(addr, kRegSysCtrl3, kSysCtrl3StandbyMask, kSysCtrl3StandbyMask);
 +    }
 +};
 +
@@ -12155,10 +12158,10 @@ index 88cc39c9..d30a0649 100644
 +}
 diff --git a/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
 new file mode 100644
-index 00000000..34185a80
+index 00000000..100c3f44
 --- /dev/null
 +++ b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,130 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <cassert>
 +#include <cstdio>
@@ -12269,7 +12272,12 @@ index 00000000..34185a80
 +        assert(ctrl.standby(kAddrLeft));
 +        assert(bus.left.regs[kRegPlayCfg2] == 0u);
 +        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask)) == 0u);
-+        assert((bus.left.regs[kRegSysCtrl3] & 0x20u) == 0x20u);
++        assert((bus.left.regs[kRegSysCtrl3] & kSysCtrl3StandbyMask) == kSysCtrl3StandbyMask);
++
++        // Subsequent playOnce() after standby() must clear SYSCTRL3 STANDBY (bit 5) before firing GO
++        assert(ctrl.playOnce(kAddrLeft, 2, 0x40));
++        assert((bus.left.regs[kRegSysCtrl3] & kSysCtrl3StandbyMask) == 0u);
++        assert(bus.left.goCount == 2);
 +    }
 +
 +    // 3. Wrong Chip ID rejected
