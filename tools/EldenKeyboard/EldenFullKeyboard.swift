@@ -3,7 +3,7 @@
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
 // Design rules:
-//   - STRICT ZERO EMOJI: every icon is a monochrome vector macOS SF Symbol tinted dynamically.
+//   - Every toolbar icon is a monochrome vector macOS SF Symbol tinted dynamically.
 //   - Primary transport: Kernel Virtual Hardware HID (EldenVirtualKbdHID / EldenKbdCtrlHID, zero TCC, Secure Input ready).
 //   - Fallback transport: Isolated CGEventSource(stateID: .privateState): zero stuck modifiers, clean SCIM Pinyin.
 //   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
@@ -12,6 +12,7 @@
 private let kEldenKeyboardVersion = "3.4"
 
 import AppKit
+import SwiftUI
 import ApplicationServices
 import AVFoundation
 import Carbon
@@ -40,6 +41,7 @@ private enum KeyAction {
     case modifier(ModKind)
     case capsLock
     case globe
+    case tool(String), text(String)
 }
 
 private enum ModKind: CaseIterable {
@@ -62,11 +64,24 @@ private enum KeyStyle {
     case space
 }
 
+// The legend and its physical key chord travel together. Let the current
+// input source handle punctuation just as it does for the number row.
+private struct HoldKey {
+    let legend: String
+    let code: CGKeyCode
+    let flags: CGEventFlags
+    init(_ legend: String, _ code: Int, _ flags: CGEventFlags = []) {
+        self.legend = legend
+        self.code = CGKeyCode(code)
+        self.flags = flags
+    }
+}
+
 private struct KeyDef {
     let id: String
     let label: String
     let shiftLabel: String?
-    let secondaryTop: String?
+    let hold: HoldKey?
     let subLabel: String?
     let fnVk: CGKeyCode?
     let sfSymbol: String?
@@ -80,7 +95,7 @@ private struct KeyDef {
         _ id: String,
         _ label: String = "",
         shift: String? = nil,
-        top: String? = nil,
+        hold: HoldKey? = nil,
         sub: String? = nil,
         fnVk: CGKeyCode? = nil,
         symbol: String? = nil,
@@ -93,7 +108,13 @@ private struct KeyDef {
         self.id = id
         self.label = label
         self.shiftLabel = shift
-        self.secondaryTop = top
+        if let hold {
+            self.hold = hold
+        } else if let shift, case .vk(let code) = action, label.first?.isLetter == false {
+            self.hold = HoldKey(shift, Int(code), .maskShift)
+        } else {
+            self.hold = nil
+        }
         self.subLabel = sub
         self.fnVk = fnVk
         self.sfSymbol = symbol
@@ -111,51 +132,117 @@ private enum StickyState {
     case locked
 }
 
-// MARK: - Synthesized 8 ms Mechanical Click Sound
+// MARK: - Keyboard feedback
 
 private final class KeyClickPlayer {
-    var enabled: Bool = true
-    private let queue = DispatchQueue(label: "org.elden.keyboard.sound", qos: .userInteractive)
+    var enabled = true
+    private let queue = DispatchQueue(label:"org.elden.keyboard.sound", qos:.userInteractive)
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
-    private var clickBuf: AVAudioPCMBuffer?
+    private var click: AVAudioPCMBuffer?
 
-    init() {
-        queue.async { [weak self] in self?.setup() }
-    }
-
-    private func setup() {
+    private func start() -> Bool {
+        if engine?.isRunning == true { return true }
         let eng = AVAudioEngine()
         let node = AVAudioPlayerNode()
-        let sr: Double = 44100
-        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1) else { return }
-        let frames = AVAudioFrameCount(sr * 0.008)
-        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else { return }
-        buf.frameLength = frames
-        if let ch = buf.floatChannelData?[0] {
-            for i in 0..<Int(frames) {
-                let t = Double(i) / sr
-                let env = exp(-t * 520.0)
-                let wave = sin(2.0 * .pi * 1650.0 * t) * 0.65 + sin(2.0 * .pi * 3400.0 * t) * 0.35
-                ch[i] = Float(wave * env * 0.20)
-            }
+        let rate = 48000.0
+        let frames = AVAudioFrameCount(rate * 0.039)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate:rate,channels:2),
+              let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:frames),
+              let channels = buffer.floatChannelData else { return false }
+        buffer.frameLength = frames
+        for i in 0..<Int(frames) {
+            let t = Double(i) / rate
+            // Short impact followed by the more muted return of the key.
+            let strike = sin(2 * .pi * 1430 * t) + 0.38 * sin(2 * .pi * 2370 * t)
+            let u = max(0, t - 0.011)
+            let tap = strike * exp(-166 * t) + 0.54 * sin(2 * .pi * 920 * u) * exp(-138 * u)
+            let x = Float(0.62 * tap * min(1, t * 3600) * min(1, (0.039 - t) * 1000))
+            channels[0][i] = x
+            channels[1][i] = x
         }
         eng.attach(node)
-        eng.connect(node, to: eng.mainMixerNode, format: fmt)
+        eng.connect(node,to:eng.mainMixerNode,format:format)
         eng.prepare()
-        try? eng.start()
-        self.engine = eng
-        self.player = node
-        self.clickBuf = buf
+        do { try eng.start() } catch {
+            NSLog("[EldenKeyboard] Audio start failed (%ld)",(error as NSError).code)
+            return false
+        }
+        engine = eng
+        player = node
+        click = buffer
+        return true
+    }
+
+    func prepare() {
+        if enabled { queue.async { _ = self.start() } }
+    }
+
+    func stop() {
+        queue.async {
+            self.player?.stop()
+            self.engine?.stop()
+            self.player = nil
+            self.engine = nil
+            self.click = nil
+        }
     }
 
     func playClick() {
         guard enabled else { return }
-        queue.async { [weak self] in
-            guard let self, let eng = self.engine, let node = self.player, let buf = self.clickBuf else { return }
-            if !eng.isRunning { try? eng.start() }
+        queue.async {
+            guard self.start(), let node = self.player, let click = self.click else { return }
+            node.scheduleBuffer(click,at:nil,options:.interrupts,completionHandler:nil)
             if !node.isPlaying { node.play() }
-            node.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
+        }
+    }
+}
+
+private final class KeyHaptics {
+    var enabled = true
+    private let queue = DispatchQueue(label:"org.elden.keyboard.feedback",qos:.userInteractive)
+    // Bound the queue during a stalled driver without dropping ordinary two-finger taps.
+    private let slots = DispatchSemaphore(value: 10)
+    private var nextPulse: TimeInterval = 0  // feedback queue only
+
+    private func sendPulse() -> kern_return_t {
+        guard let match = IOServiceMatching("ErhaiButtons") else { return kIOReturnNotReady }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, match)
+        guard service != IO_OBJECT_NULL else { return kIOReturnNotReady }
+        defer { IOObjectRelease(service) }
+        let request: NSDictionary = ["elden-haptic-pulse": NSNumber(value:2)]
+        return IORegistryEntrySetCFProperties(service, request)
+    }
+
+    func pulse() {
+        guard enabled, slots.wait(timeout: .now()) == .success else { return }
+        let expires = Date().addingTimeInterval(0.40)
+        queue.async { [self] in
+            defer { slots.signal() }
+            let wait = nextPulse - CACurrentMediaTime()
+            if wait > 0 {
+                // Ordinary thread sleeps coalesce by tens of ms on battery.
+                let gate = DispatchSemaphore(value: 0)
+                let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInteractive))
+                timer.setEventHandler { gate.signal() }
+                timer.schedule(deadline: .now() + wait, leeway: .nanoseconds(0))
+                timer.activate()
+                gate.wait()
+                timer.cancel()
+            }
+            guard Date() < expires else { return }
+            var result = sendPulse()
+            // NotReady means neither motor started. Never replay a partial I/O failure.
+            if result == kIOReturnNotReady {
+                Thread.sleep(forTimeInterval: 0.035)
+                guard Date() < expires else { return }
+                result = sendPulse()
+            }
+            // Preset 2 lasts 12 ms. The next GO stops the previous waveform.
+            nextPulse = CACurrentMediaTime() + 0.012
+            if result != KERN_SUCCESS {
+                NSLog("[EldenKeyboard] haptic request failed 0x%08x", result)
+            }
         }
     }
 }
@@ -163,18 +250,22 @@ private final class KeyClickPlayer {
 // MARK: - Carbon Input Source Helper
 
 private final class InputSourceHelper {
-    static func currentShortBadge() -> String {
-        guard let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-              let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else {
-            return ""
+    static func current() -> (id: String, name: String, mode: TypingMode) {
+        guard let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+            return ("", "系统", .system)
         }
-        let sid = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-        let lower = sid.lowercased()
-        if lower.contains("pinyin") || lower.contains("chinese") || lower.contains("zh") ||
-           lower.contains("scim") || lower.contains("rime") || lower.contains("squirrel") || lower.contains("wubi") {
-            return "中"
+        func property(_ key: CFString) -> String? {
+            guard let raw = TISGetInputSourceProperty(src, key) else { return nil }
+            return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
         }
-        return "EN"
+        let id = property(kTISPropertyInputSourceID) ?? ""
+        let name = property(kTISPropertyLocalizedName) ?? "系统"
+        var language = ""
+        if let languages = TISGetInputSourceProperty(src, kTISPropertyInputSourceLanguages) {
+            let list = Unmanaged<CFArray>.fromOpaque(languages).takeUnretainedValue() as NSArray
+            language = list.firstObject as? String ?? ""
+        }
+        return (id, name, TypingMode.resolve(id: id, language: language))
     }
 
     static func cycleInputSource() {
@@ -440,6 +531,19 @@ private final class KeyInjector {
         }
     }
 
+    func text(_ value: String) {
+        queue.async {
+            let source = CGEventSource(stateID: .privateState)
+            let units = Array(value.utf16)
+            for down in [true, false] {
+                guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { return }
+                event.flags = []
+                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                event.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
     func tapMediaKey(_ key: MediaKeyType) {
         queue.async {
             let cu = KernelHidBridge.consumerUsage(from: key)
@@ -522,67 +626,67 @@ private enum FullMacLayout {
         ],
         // Row 2: Number Row
         [
-            KeyDef("grave", "`", shift: "~", top: "~", action: .vk(CGKeyCode(kVK_ANSI_Grave))),
-            KeyDef("n1",    "1", shift: "!", top: "!", action: .vk(CGKeyCode(kVK_ANSI_1))),
-            KeyDef("n2",    "2", shift: "@", top: "@", action: .vk(CGKeyCode(kVK_ANSI_2))),
-            KeyDef("n3",    "3", shift: "#", top: "#", action: .vk(CGKeyCode(kVK_ANSI_3))),
-            KeyDef("n4",    "4", shift: "$", top: "$", action: .vk(CGKeyCode(kVK_ANSI_4))),
-            KeyDef("n5",    "5", shift: "%", top: "%", action: .vk(CGKeyCode(kVK_ANSI_5))),
-            KeyDef("n6",    "6", shift: "^", top: "^", action: .vk(CGKeyCode(kVK_ANSI_6))),
-            KeyDef("n7",    "7", shift: "&", top: "&", action: .vk(CGKeyCode(kVK_ANSI_7))),
-            KeyDef("n8",    "8", shift: "*", top: "*", action: .vk(CGKeyCode(kVK_ANSI_8))),
-            KeyDef("n9",    "9", shift: "(", top: "(", action: .vk(CGKeyCode(kVK_ANSI_9))),
-            KeyDef("n0",    "0", shift: ")", top: ")", action: .vk(CGKeyCode(kVK_ANSI_0))),
-            KeyDef("minus", "-", shift: "_", top: "_", action: .vk(CGKeyCode(kVK_ANSI_Minus))),
-            KeyDef("equal", "=", shift: "+", top: "+", action: .vk(CGKeyCode(kVK_ANSI_Equal))),
+            KeyDef("grave", "`", shift: "~", action: .vk(CGKeyCode(kVK_ANSI_Grave))),
+            KeyDef("n1",    "1", shift: "!", action: .vk(CGKeyCode(kVK_ANSI_1))),
+            KeyDef("n2",    "2", shift: "@", action: .vk(CGKeyCode(kVK_ANSI_2))),
+            KeyDef("n3",    "3", shift: "#", action: .vk(CGKeyCode(kVK_ANSI_3))),
+            KeyDef("n4",    "4", shift: "$", action: .vk(CGKeyCode(kVK_ANSI_4))),
+            KeyDef("n5",    "5", shift: "%", action: .vk(CGKeyCode(kVK_ANSI_5))),
+            KeyDef("n6",    "6", shift: "^", action: .vk(CGKeyCode(kVK_ANSI_6))),
+            KeyDef("n7",    "7", shift: "&", action: .vk(CGKeyCode(kVK_ANSI_7))),
+            KeyDef("n8",    "8", shift: "*", action: .vk(CGKeyCode(kVK_ANSI_8))),
+            KeyDef("n9",    "9", shift: "(", action: .vk(CGKeyCode(kVK_ANSI_9))),
+            KeyDef("n0",    "0", shift: ")", action: .vk(CGKeyCode(kVK_ANSI_0))),
+            KeyDef("minus", "-", shift: "_", action: .vk(CGKeyCode(kVK_ANSI_Minus))),
+            KeyDef("equal", "=", shift: "+", action: .vk(CGKeyCode(kVK_ANSI_Equal))),
             KeyDef("bs",    symbol: "delete.left", w: 1.7, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true),
         ],
         // Row 3: Tab + QWERTY + Brackets
         [
             KeyDef("tab", symbol: "arrow.right.to.line", w: 1.5, action: .vk(CGKeyCode(kVK_Tab)), style: .function),
-            KeyDef("q", "q", shift: "Q", action: .vk(CGKeyCode(kVK_ANSI_Q))),
-            KeyDef("w", "w", shift: "W", action: .vk(CGKeyCode(kVK_ANSI_W))),
-            KeyDef("e", "e", shift: "E", action: .vk(CGKeyCode(kVK_ANSI_E))),
-            KeyDef("r", "r", shift: "R", action: .vk(CGKeyCode(kVK_ANSI_R))),
-            KeyDef("t", "t", shift: "T", action: .vk(CGKeyCode(kVK_ANSI_T))),
-            KeyDef("y", "y", shift: "Y", action: .vk(CGKeyCode(kVK_ANSI_Y))),
-            KeyDef("u", "u", shift: "U", action: .vk(CGKeyCode(kVK_ANSI_U))),
-            KeyDef("i", "i", shift: "I", action: .vk(CGKeyCode(kVK_ANSI_I))),
-            KeyDef("o", "o", shift: "O", action: .vk(CGKeyCode(kVK_ANSI_O))),
-            KeyDef("p", "p", shift: "P", action: .vk(CGKeyCode(kVK_ANSI_P))),
-            KeyDef("lb", "[", shift: "{", top: "{", action: .vk(CGKeyCode(kVK_ANSI_LeftBracket))),
-            KeyDef("rb", "]", shift: "}", top: "}", action: .vk(CGKeyCode(kVK_ANSI_RightBracket))),
-            KeyDef("bsl", "\\", shift: "|", top: "|", w: 1.2, action: .vk(CGKeyCode(kVK_ANSI_Backslash))),
+            KeyDef("q", "q", shift: "Q", hold: HoldKey("1", kVK_ANSI_1), action: .vk(CGKeyCode(kVK_ANSI_Q))),
+            KeyDef("w", "w", shift: "W", hold: HoldKey("2", kVK_ANSI_2), action: .vk(CGKeyCode(kVK_ANSI_W))),
+            KeyDef("e", "e", shift: "E", hold: HoldKey("3", kVK_ANSI_3), action: .vk(CGKeyCode(kVK_ANSI_E))),
+            KeyDef("r", "r", shift: "R", hold: HoldKey("4", kVK_ANSI_4), action: .vk(CGKeyCode(kVK_ANSI_R))),
+            KeyDef("t", "t", shift: "T", hold: HoldKey("5", kVK_ANSI_5), action: .vk(CGKeyCode(kVK_ANSI_T))),
+            KeyDef("y", "y", shift: "Y", hold: HoldKey("6", kVK_ANSI_6), action: .vk(CGKeyCode(kVK_ANSI_Y))),
+            KeyDef("u", "u", shift: "U", hold: HoldKey("7", kVK_ANSI_7), action: .vk(CGKeyCode(kVK_ANSI_U))),
+            KeyDef("i", "i", shift: "I", hold: HoldKey("8", kVK_ANSI_8), action: .vk(CGKeyCode(kVK_ANSI_I))),
+            KeyDef("o", "o", shift: "O", hold: HoldKey("9", kVK_ANSI_9), action: .vk(CGKeyCode(kVK_ANSI_O))),
+            KeyDef("p", "p", shift: "P", hold: HoldKey("0", kVK_ANSI_0), action: .vk(CGKeyCode(kVK_ANSI_P))),
+            KeyDef("lb", "[", shift: "{", action: .vk(CGKeyCode(kVK_ANSI_LeftBracket))),
+            KeyDef("rb", "]", shift: "}", action: .vk(CGKeyCode(kVK_ANSI_RightBracket))),
+            KeyDef("bsl", "\\", shift: "|", w: 1.2, action: .vk(CGKeyCode(kVK_ANSI_Backslash))),
         ],
         // Row 4: Caps + ASDF + Punctuation + Return
         [
             KeyDef("caps", symbol: "capslock", activeSymbol: "capslock.fill", w: 1.75, action: .capsLock, style: .function),
-            KeyDef("a", "a", shift: "A", action: .vk(CGKeyCode(kVK_ANSI_A))),
-            KeyDef("s", "s", shift: "S", action: .vk(CGKeyCode(kVK_ANSI_S))),
-            KeyDef("d", "d", shift: "D", action: .vk(CGKeyCode(kVK_ANSI_D))),
-            KeyDef("f", "f", shift: "F", action: .vk(CGKeyCode(kVK_ANSI_F))),
-            KeyDef("g", "g", shift: "G", action: .vk(CGKeyCode(kVK_ANSI_G))),
-            KeyDef("h", "h", shift: "H", action: .vk(CGKeyCode(kVK_ANSI_H))),
-            KeyDef("j", "j", shift: "J", action: .vk(CGKeyCode(kVK_ANSI_J))),
-            KeyDef("k", "k", shift: "K", action: .vk(CGKeyCode(kVK_ANSI_K))),
-            KeyDef("l", "l", shift: "L", action: .vk(CGKeyCode(kVK_ANSI_L))),
-            KeyDef("semi", ";", shift: ":", top: ":", action: .vk(CGKeyCode(kVK_ANSI_Semicolon))),
-            KeyDef("quot", "'", shift: "\"", top: "\"", action: .vk(CGKeyCode(kVK_ANSI_Quote))),
+            KeyDef("a", "a", shift: "A", hold: HoldKey("~", kVK_ANSI_Grave, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_A))),
+            KeyDef("s", "s", shift: "S", hold: HoldKey("!", kVK_ANSI_1, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_S))),
+            KeyDef("d", "d", shift: "D", hold: HoldKey("@", kVK_ANSI_2, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_D))),
+            KeyDef("f", "f", shift: "F", hold: HoldKey("#", kVK_ANSI_3, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_F))),
+            KeyDef("g", "g", shift: "G", hold: HoldKey("%", kVK_ANSI_5, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_G))),
+            KeyDef("h", "h", shift: "H", hold: HoldKey("“", kVK_ANSI_LeftBracket, .maskAlternate), action: .vk(CGKeyCode(kVK_ANSI_H))),
+            KeyDef("j", "j", shift: "J", hold: HoldKey("”", kVK_ANSI_LeftBracket, [.maskAlternate, .maskShift]), action: .vk(CGKeyCode(kVK_ANSI_J))),
+            KeyDef("k", "k", shift: "K", hold: HoldKey("*", kVK_ANSI_8, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_K))),
+            KeyDef("l", "l", shift: "L", hold: HoldKey("?", kVK_ANSI_Slash, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_L))),
+            KeyDef("semi", ";", shift: ":", action: .vk(CGKeyCode(kVK_ANSI_Semicolon))),
+            KeyDef("quot", "'", shift: "\"", action: .vk(CGKeyCode(kVK_ANSI_Quote))),
             KeyDef("ret", symbol: "return", w: 1.95, action: .vk(CGKeyCode(kVK_Return)), style: .accent),
         ],
         // Row 5: Shift + ZXCV + Shift
         [
             KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 2.25, action: .modifier(.shift), style: .function),
-            KeyDef("z", "z", shift: "Z", action: .vk(CGKeyCode(kVK_ANSI_Z))),
-            KeyDef("x", "x", shift: "X", action: .vk(CGKeyCode(kVK_ANSI_X))),
-            KeyDef("c", "c", shift: "C", action: .vk(CGKeyCode(kVK_ANSI_C))),
-            KeyDef("v", "v", shift: "V", action: .vk(CGKeyCode(kVK_ANSI_V))),
-            KeyDef("b", "b", shift: "B", action: .vk(CGKeyCode(kVK_ANSI_B))),
-            KeyDef("n", "n", shift: "N", action: .vk(CGKeyCode(kVK_ANSI_N))),
-            KeyDef("m", "m", shift: "M", action: .vk(CGKeyCode(kVK_ANSI_M))),
-            KeyDef("comma", ",", shift: "<", top: "<", action: .vk(CGKeyCode(kVK_ANSI_Comma))),
-            KeyDef("dot",   ".", shift: ">", top: ">", action: .vk(CGKeyCode(kVK_ANSI_Period))),
-            KeyDef("slash", "/", shift: "?", top: "?", action: .vk(CGKeyCode(kVK_ANSI_Slash))),
+            KeyDef("z", "z", shift: "Z", hold: HoldKey("(", kVK_ANSI_9, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_Z))),
+            KeyDef("x", "x", shift: "X", hold: HoldKey(")", kVK_ANSI_0, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_X))),
+            KeyDef("c", "c", shift: "C", hold: HoldKey("-", kVK_ANSI_Minus), action: .vk(CGKeyCode(kVK_ANSI_C))),
+            KeyDef("v", "v", shift: "V", hold: HoldKey("_", kVK_ANSI_Minus, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_V))),
+            KeyDef("b", "b", shift: "B", hold: HoldKey(":", kVK_ANSI_Semicolon, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_B))),
+            KeyDef("n", "n", shift: "N", hold: HoldKey(";", kVK_ANSI_Semicolon), action: .vk(CGKeyCode(kVK_ANSI_N))),
+            KeyDef("m", "m", shift: "M", hold: HoldKey("\\", kVK_ANSI_Backslash), action: .vk(CGKeyCode(kVK_ANSI_M))),
+            KeyDef("comma", ",", shift: "<", action: .vk(CGKeyCode(kVK_ANSI_Comma))),
+            KeyDef("dot",   ".", shift: ">", action: .vk(CGKeyCode(kVK_ANSI_Period))),
+            KeyDef("slash", "/", shift: "?", action: .vk(CGKeyCode(kVK_ANSI_Slash))),
             KeyDef("rshift", symbol: "shift", activeSymbol: "shift.fill", w: 2.45, action: .modifier(.shift), style: .function),
         ],
         // Row 6: Globe + Modifiers + Space + Arrow Cluster
@@ -653,7 +757,6 @@ private final class CalloutBubbleView: NSView {
 private final class KeyCalloutPopup {
     private let panel: FloatingKeyboardPanel
     private let bubble = CalloutBubbleView(frame: NSRect(x: 0, y: 0, width: 54, height: 54))
-    private var hideTimer: Timer?
 
     init() {
         let p = FloatingKeyboardPanel(
@@ -674,8 +777,6 @@ private final class KeyCalloutPopup {
     }
 
     func show(text: String, symbol: String?, aboveScreenRect keyScreenRect: NSRect) {
-        hideTimer?.invalidate()
-        hideTimer = nil
         bubble.text = text
         bubble.symbolName = symbol
         let w: CGFloat = symbol != nil ? 54 : max(52, min(96, CGFloat(text.count) * 16 + 26))
@@ -686,16 +787,7 @@ private final class KeyCalloutPopup {
         panel.orderFrontRegardless()
     }
 
-    func hideSoon(_ delay: TimeInterval = 0.08) {
-        hideTimer?.invalidate()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.panel.orderOut(nil) }
-        }
-    }
-
     func hideNow() {
-        hideTimer?.invalidate()
-        hideTimer = nil
         panel.orderOut(nil)
     }
 }
@@ -756,9 +848,15 @@ private final class ActiveTouchSlot {
     let token: Int
     var key: KeyDef?
     var rect: CGRect = .zero
+    var origin = ""
+    var path = [CGPoint]()
+    var startSize: CGSize = .zero
+    var gliding = false, scrubbing = false
+    var steps = 0
     var chordUsed: Bool = false
     var didAutoRepeat: Bool = false
-    var repeatStartTimer: Timer?
+    var holdTimer: Timer?
+    var holdReady = false
     var repeatTickTimer: Timer?
 
     init(token: Int, key: KeyDef?, rect: CGRect) {
@@ -767,16 +865,37 @@ private final class ActiveTouchSlot {
         self.rect = rect
     }
 
+    func cancelHold() {
+        holdTimer?.invalidate()
+        holdTimer = nil
+        holdReady = false
+    }
+
     func stopRepeat() {
-        repeatStartTimer?.invalidate(); repeatStartTimer = nil
+        cancelHold()
         repeatTickTimer?.invalidate(); repeatTickTimer = nil
     }
 }
 
 @MainActor
 private final class FullKeyboardCanvasView: NSView {
+    var model:KeyboardState!
+    var lexicon:Lexicon?
+    var external:((String)->Void)?
+    private var group = 0, selecting = false
+    private let trail = CAShapeLayer()
     private let injector = KeyInjector()
     private let sound = KeyClickPlayer()
+    private let haptics = KeyHaptics()
+
+    func prepareSound() { sound.prepare() }
+    func stopSound() { sound.stop() }
+    func previewSound() { sound.playClick() }
+    func previewHaptics() { haptics.pulse() }
+    var hapticEnabled: Bool {
+        get { haptics.enabled }
+        set { haptics.enabled = newValue }
+    }
     private let callout = KeyCalloutPopup()
 
     private var stickyMods: [ModKind: StickyState] = [
@@ -791,7 +910,15 @@ private final class FullKeyboardCanvasView: NSView {
     private var activeSlots: [Int: ActiveTouchSlot] = [:]
     private var releaseFlashKeyIds: Set<String> = []
     private var keyRects: [(KeyDef, CGRect)] = []
-    private var globeBadge: String = InputSourceHelper.currentShortBadge()
+    private var layoutRows = [[KeyDef]]()
+    private var sourceID: String?
+    // AppKit can vend different wrappers for the same contact. Identity is
+    // defined by isEqual:, not by the object's address.
+    private var contacts: [Int: NSObjectProtocol] = [:]
+    private var nextContact = 0
+    private func contactID(_ touch: NSTouch) -> Int? {
+        contacts.first { $0.value.isEqual(touch.identity) }?.key
+    }
     private var lastDirectTouchTime: TimeInterval = 0
 
     var soundEnabled: Bool {
@@ -808,12 +935,24 @@ private final class FullKeyboardCanvasView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
         allowedTouchTypes = [.direct]
 
+        trail.frame = bounds
+        trail.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        trail.zPosition = 1
+        trail.lineWidth = 5
+        trail.lineCap = .round
+        trail.lineJoin = .round
+        trail.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.68).cgColor
+        trail.fillColor = nil
+        layer?.addSublayer(trail)
         let gr = DirectMultiTouchGR()
         gr.onTouchesBegan = { [weak self] ts, v in
             guard let self else { return }
             self.lastDirectTouchTime = CACurrentMediaTime()
+            if self.activeSlots[-1] != nil { self.pointerUp(token: -1,point: .zero,cancelled: true) }
             for t in ts {
-                let tok = ObjectIdentifier(t.identity as AnyObject).hashValue
+                self.nextContact &+= 1
+                let tok = self.nextContact
+                self.contacts[tok] = t.identity
                 self.pointerDown(token: tok, point: t.location(in: v))
             }
         }
@@ -821,7 +960,7 @@ private final class FullKeyboardCanvasView: NSView {
             guard let self else { return }
             self.lastDirectTouchTime = CACurrentMediaTime()
             for t in ts {
-                let tok = ObjectIdentifier(t.identity as AnyObject).hashValue
+                guard let tok = self.contactID(t) else { continue }
                 self.pointerMoved(token: tok, point: t.location(in: v))
             }
         }
@@ -829,7 +968,8 @@ private final class FullKeyboardCanvasView: NSView {
             guard let self else { return }
             self.lastDirectTouchTime = CACurrentMediaTime()
             for t in ts {
-                let tok = ObjectIdentifier(t.identity as AnyObject).hashValue
+                guard let tok = self.contactID(t) else { continue }
+                self.contacts.removeValue(forKey: tok)
                 self.pointerUp(token: tok, point: t.location(in: v), cancelled: cancelled)
             }
         }
@@ -846,9 +986,22 @@ private final class FullKeyboardCanvasView: NSView {
 
     required init?(coder: NSCoder) { fatalError("unused") }
 
-    @objc private func inputSourceChanged() {
-        globeBadge = InputSourceHelper.currentShortBadge()
-        needsDisplay = true
+    @objc func inputSourceChanged() {
+        guard let model else { return }
+        let source = InputSourceHelper.current()
+        guard sourceID != source.id else { return }
+        sourceID = source.id
+        model.sourceName = source.name
+        model.sourceMode = source.mode
+        switchPage()
+    }
+
+    private func cycleSource() {
+        InputSourceHelper.cycleInputSource()
+        inputSourceChanged()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            self?.inputSourceChanged()
+        }
     }
 
     override func layout() {
@@ -858,7 +1011,9 @@ private final class FullKeyboardCanvasView: NSView {
 
     private func recomputeRects() {
         keyRects.removeAll(keepingCapacity: true)
-        let rows = FullMacLayout.rows
+        guard model != nil else { return }
+        if layoutRows.isEmpty { layoutRows = rows() }
+        let rows = layoutRows
         let padX: CGFloat = 10
         let padY: CGFloat = 8
         let gapX: CGFloat = 5
@@ -866,7 +1021,7 @@ private final class FullKeyboardCanvasView: NSView {
         let availW = max(100, bounds.width - padX * 2)
         let availH = max(80, bounds.height - padY * 2)
 
-        let rowWeights: [CGFloat] = [0.76, 1.0, 1.0, 1.0, 1.0, 1.05]
+        let rowWeights: [CGFloat] = rows.count == 6 ? [0.76, 1.0, 1.0, 1.0, 1.0, 1.05] : Array(repeating:1,count:rows.count)
         let totalRowW = rowWeights.reduce(0, +)
         let usableH = availH - gapY * CGFloat(rows.count - 1)
 
@@ -941,19 +1096,27 @@ private final class FullKeyboardCanvasView: NSView {
         return key.label
     }
 
-    private func showCallout(for key: KeyDef, rect: CGRect) {
+    private func showCallout(for key: KeyDef, rect: CGRect, alternate: Bool = false) {
         guard key.style != .space, let w = window else { return }
         let winRect = convert(rect, to: nil)
         let screenRect = w.convertToScreen(winRect)
-        callout.show(text: displayText(for: key), symbol: key.sfSymbol, aboveScreenRect: screenRect)
+        let text = alternate ? holdLegend(key) : nil
+        callout.show(text: text ?? displayText(for: key), symbol: key.sfSymbol, aboveScreenRect: screenRect)
     }
 
-    private func flashKeyBriefly(_ keyId: String) {
-        releaseFlashKeyIds.insert(keyId)
-        needsDisplay = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) { [weak self] in
-            self?.releaseFlashKeyIds.remove(keyId)
-            self?.needsDisplay = true
+    private func invalidateKey(_ key: KeyDef?, _ rect: CGRect) {
+        if let key, case .modifier = key.action {
+            needsDisplay = true
+        } else {
+            setNeedsDisplay(rect.insetBy(dx: -1, dy: -1))
+        }
+    }
+
+    private func flashKeyBriefly(_ key: KeyDef, _ rect: CGRect) {
+        guard releaseFlashKeyIds.insert(key.id).inserted else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self] in
+            self?.releaseFlashKeyIds.remove(key.id)
+            self?.invalidateKey(key, rect)
         }
     }
 
@@ -968,7 +1131,10 @@ private final class FullKeyboardCanvasView: NSView {
         }
 
         switch key.action {
+        case .tool(let id):performTool(id)
+        case .text(let text):_ = commit(text)
         case .vk(let vk):
+            if intercept(key,flags:flags) { clearOneShotStickyModifiers(); return }
             var finalFlags = flags
             if capsOn && !finalFlags.contains(.maskShift) && !finalFlags.contains(.maskCommand) && !finalFlags.contains(.maskControl) {
                 if key.label.count == 1 && key.label.first!.isLetter {
@@ -990,76 +1156,123 @@ private final class FullKeyboardCanvasView: NSView {
             needsDisplay = true
 
         case .globe:
-            InputSourceHelper.cycleInputSource()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                self?.globeBadge = InputSourceHelper.currentShortBadge()
-                self?.needsDisplay = true
-            }
+            cycleSource()
 
         case .modifier:
             break
         }
     }
 
-    private func startRepeatIfApplicable(token: Int) {
-        guard let slot = activeSlots[token] else { return }
-        slot.stopRepeat()
-        guard let key = slot.key, key.repeatable else { return }
-        let keyId = key.id
-        slot.repeatStartTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, let cur = self.activeSlots[token], cur.key?.id == keyId else { return }
-                cur.didAutoRepeat = true
-                self.sound.playClick()
-                self.emitKeyAction(key)
-                cur.repeatTickTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, let cur2 = self.activeSlots[token], cur2.key?.id == keyId else { return }
-                        self.sound.playClick()
-                        self.emitKeyAction(key)
-                    }
-                }
+    private func holdLegend(_ key: KeyDef) -> String? {
+        guard model.prefs.alternate else { return nil }
+        if key.id == "m", model.mode == .pinyin, model.prefs.punctuation { return "、" }
+        return key.hold?.legend
+    }
+
+    // Preview at the threshold. Commit on release so sliding away always cancels.
+    private func armHold(_ slot: ActiveTouchSlot, key: KeyDef) {
+        guard model.prefs.alternate,key.hold != nil, effectiveFlags().isEmpty else { return }
+        let timer = Timer(timeInterval: model.prefs.delay, repeats: false) { [weak self, weak slot] timer in
+            MainActor.assumeIsolated {
+                guard let self, let slot, self.activeSlots[slot.token] === slot,
+                      slot.holdTimer === timer, slot.key?.id == key.id,
+                      self.effectiveFlags().isEmpty else { return }
+                slot.holdReady = true
+                self.showCallout(for: key, rect: slot.rect, alternate: true)
+                self.invalidateKey(key, slot.rect)
             }
         }
+        slot.holdTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func startPress(token: Int) {
+        guard let slot = activeSlots[token] else { return }
+        slot.stopRepeat()
+        guard let key = slot.key else { return }
+        if case .modifier = key.action {
+            for other in activeSlots.values {
+                if other.holdReady { callout.hideNow() }
+                other.cancelHold()
+            }
+        }
+        if !key.repeatable || (key.id == "space" && !model.raw.isEmpty) {
+            armHold(slot, key: key)
+            return
+        }
+        // A default-mode timer stalls for the entire touch tracking loop.
+        // One common-mode timer covers both the delay and the repeat cadence.
+        let deleting = key.id == "bs" || key.id == "del"
+        let timer = Timer(fire: Date(timeIntervalSinceNow: deleting ? 0.32 : 0.42),
+                          interval: deleting ? 0.072 : 0.065, repeats: true) { [weak self, weak slot] timer in
+            MainActor.assumeIsolated {
+                guard let self, let slot, self.activeSlots[token] === slot,
+                      slot.repeatTickTimer === timer, slot.key?.id == key.id else {
+                    timer.invalidate()
+                    return
+                }
+                self.emitKeyAction(key)
+                self.haptics.pulse()
+                slot.didAutoRepeat = true
+                self.sound.playClick()
+            }
+        }
+        slot.repeatTickTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func pointerDown(token: Int, point: CGPoint) {
-        if let prev = activeSlots.removeValue(forKey: token) { prev.stopRepeat() }
+        if model.strip != .normal { model.strip = .normal }
+        if let prev = activeSlots.removeValue(forKey: token) {
+            prev.stopRepeat()
+            invalidateKey(prev.key,prev.rect)
+        }
         guard let (key, rect) = hitKeyAndRect(at: point) else { return }
-        activeSlots[token] = ActiveTouchSlot(token: token, key: key, rect: rect)
-        showCallout(for: key, rect: rect)
-        needsDisplay = true
-        startRepeatIfApplicable(token: token)
+        let slot = ActiveTouchSlot(token: token, key: key, rect: rect)
+        slot.origin = key.id
+        slot.startSize = rect.size
+        slot.path = [point]
+        activeSlots[token] = slot
+        invalidateKey(key,rect)
+        startPress(token: token)
     }
 
     private func pointerMoved(token: Int, point: CGPoint) {
         guard let slot = activeSlots[token] else { return }
-        if let cur = slot.key, case .modifier = cur.action { return }
-        if let (newKey, newRect) = hitKeyAndRect(at: point) {
-            if slot.key?.id != newKey.id {
-                slot.stopRepeat()
-                slot.key = newKey
-                slot.rect = newRect
-                slot.didAutoRepeat = false
-                showCallout(for: newKey, rect: newRect)
-                startRepeatIfApplicable(token: token)
-                needsDisplay = true
-            }
-        } else {
-            slot.stopRepeat()
-            slot.key = nil
-            callout.hideNow()
-            needsDisplay = true
+        if track(slot,point) || slot.gliding || slot.scrubbing { return }
+        if let cur = slot.key {
+            if case .modifier = cur.action { return }
+            if slot.rect.insetBy(dx: -2,dy: -2).contains(point) { return }
+        }
+        let hit = hitKeyAndRect(at: point)
+        guard hit?.0.id != slot.key?.id else { return }
+        if slot.holdReady { callout.hideNow() }
+        invalidateKey(slot.key,slot.rect)
+        slot.stopRepeat()
+        slot.key = hit?.0
+        if let (newKey,newRect) = hit {
+            slot.rect = newRect
+            slot.didAutoRepeat = false
+            invalidateKey(newKey,newRect)
+            startPress(token: token)
         }
     }
 
     private func pointerUp(token: Int, point: CGPoint, cancelled: Bool) {
         guard let slot = activeSlots.removeValue(forKey: token) else { return }
+        let held = slot.holdReady && effectiveFlags().isEmpty
+        if slot.holdReady { callout.hideNow() }
         slot.stopRepeat()
-        callout.hideSoon(0.08)
+        invalidateKey(slot.key, slot.rect)
 
-        guard !cancelled, let key = slot.key else {
-            needsDisplay = true
+        if slot.gliding {
+            clearTrail()
+            if !cancelled && effectiveFlags().isEmpty { finishGlide(slot,point:point) }
+            return
+        }
+        if slot.scrubbing { clearOneShotStickyModifiers(); return }
+        guard !cancelled, let key = slot.key,
+              !held || slot.rect.insetBy(dx: -2, dy: -2).contains(point) else {
             return
         }
 
@@ -1077,32 +1290,47 @@ private final class FullKeyboardCanvasView: NSView {
                 case .locked:  stickyMods[m] = .off
                 }
                 lastModTapTime[m] = now
+                haptics.pulse()
                 sound.playClick()
             }
             needsDisplay = true
 
         default:
             if !slot.didAutoRepeat {
+                if held, let alternate = key.hold {
+                    if model.mode != .pinyin || !CGPreflightPostEventAccess() { injector.tapKey(alternate.code, flags: alternate.flags) }
+                    else if model.raw.isEmpty { _ = commit(holdLegend(key) ?? alternate.legend) }
+                    else if let n = Int(alternate.legend), (1...model.pageSize).contains(n) { choose(model.page*model.pageSize+n-1) }
+                    else {
+                        while !model.raw.isEmpty {
+                            let count = model.raw.count
+                            if model.choices.isEmpty { performTool("原文") } else { choose(model.page * model.pageSize) }
+                            if model.raw.count >= count { break }
+                        }
+                        if model.raw.isEmpty { _ = commit(holdLegend(key) ?? alternate.legend) }
+                    }
+                } else {
+                    emitKeyAction(key)
+                }
+                flashKeyBriefly(key,slot.rect)
+                haptics.pulse()
                 sound.playClick()
-                flashKeyBriefly(key.id)
-                emitKeyAction(key)
             }
-            needsDisplay = true
         }
     }
 
     override func mouseDown(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
+        if activeSlots.keys.contains(where: { $0 != -1 }) || (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
         pointerDown(token: -1, point: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseDragged(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
+        if activeSlots.keys.contains(where: { $0 != -1 }) || (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
         pointerMoved(token: -1, point: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseUp(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
+        if activeSlots.keys.contains(where: { $0 != -1 }) || (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
         pointerUp(token: -1, point: convert(event.locationInWindow, from: nil), cancelled: false)
     }
 
@@ -1113,12 +1341,13 @@ private final class FullKeyboardCanvasView: NSView {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let shiftActive = isShiftEffective()
         let heldMods = heldModifiers()
+        let heldIds = Set(activeSlots.values.compactMap { $0.holdReady ? $0.key?.id : nil })
         var pressedIds: Set<String> = releaseFlashKeyIds
         for slot in activeSlots.values {
             if let id = slot.key?.id { pressedIds.insert(id) }
         }
 
-        for (key, rect) in keyRects {
+        for (key, rect) in keyRects where rect.intersects(dirtyRect) {
             let pressed = pressedIds.contains(key.id)
             var modHeld = false
             var sticky: StickyState = .off
@@ -1128,6 +1357,7 @@ private final class FullKeyboardCanvasView: NSView {
             }
             if case .capsLock = key.action { sticky = capsOn ? .locked : .off }
 
+            if case .tool = key.action,key.style == .accent { sticky = .locked }
             let drawRect = pressed ? rect.insetBy(dx: 1.0, dy: 1.0) : rect
             let radius: CGFloat = min(8.0, drawRect.height * 0.22)
             let path = NSBezierPath(roundedRect: drawRect, xRadius: radius, yRadius: radius)
@@ -1179,6 +1409,7 @@ private final class FullKeyboardCanvasView: NSView {
                     .font: NSFont.systemFont(ofSize: min(11.5, drawRect.height * 0.28), weight: .medium),
                     .foregroundColor: fg.withAlphaComponent(0.85),
                 ]
+                let globeBadge = model.badge
                 let bsz = (globeBadge as NSString).size(withAttributes: attrs)
                 (globeBadge as NSString).draw(
                     at: NSPoint(x: drawRect.midX + 2, y: drawRect.midY - bsz.height / 2),
@@ -1217,28 +1448,33 @@ private final class FullKeyboardCanvasView: NSView {
                     renderSymbol(sym, in: drawRect, pointSize: pt, weight: active ? .semibold : .regular, color: fg)
                 }
             } else {
-                let mainText = displayText(for: key)
+                let alternate = heldIds.contains(key.id)
+                let legend = shiftActive ? nil : holdLegend(key)
+                let top = alternate ? nil : legend
+                let mainText = alternate ? (legend ?? displayText(for: key)) : displayText(for: key)
                 if !mainText.isEmpty {
-                    let fontSize: CGFloat = min(16.5, max(11.0, drawRect.height * (key.style == .function ? 0.33 : 0.41)))
+                    let scale: CGFloat = alternate ? 0.55 : (key.style == .function ? 0.33 : 0.41)
+                    let fontSize: CGFloat = model.panel == "表情" && key.style == .normal ? min(26,drawRect.height*0.65) : min(alternate ? 22 : 17, max(10, drawRect.height * scale))
                     let font = NSFont.systemFont(ofSize: fontSize, weight: active ? .medium : .regular)
                     let attrs: [NSAttributedString.Key: Any] = [
                         .font: font,
                         .foregroundColor: fg,
                     ]
                     let sz = (mainText as NSString).size(withAttributes: attrs)
-                    let yOffset: CGFloat = (key.secondaryTop != nil && !shiftActive) ? 3.5 : 0.0
+                    let yOffset: CGFloat = top != nil ? drawRect.height * 0.135 : 0
                     (mainText as NSString).draw(
                         at: NSPoint(x: drawRect.midX - sz.width / 2, y: drawRect.midY - sz.height / 2 + yOffset),
                         withAttributes: attrs
                     )
                 }
-                if let top = key.secondaryTop, !shiftActive {
+                if let top {
                     let topAttrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.systemFont(ofSize: max(9.0, drawRect.height * 0.22), weight: .regular),
-                        .foregroundColor: fg.withAlphaComponent(0.48),
+                        .font: NSFont.systemFont(ofSize: min(12, max(8, drawRect.height * 0.255)), weight: .medium),
+                        .foregroundColor: fg.withAlphaComponent(active ? 0.86 : 0.61),
                     ]
+                    let size = (top as NSString).size(withAttributes: topAttrs)
                     (top as NSString).draw(
-                        at: NSPoint(x: drawRect.minX + 5, y: drawRect.minY + 3),
+                        at: NSPoint(x: drawRect.midX - size.width / 2, y: drawRect.minY + drawRect.height * 0.20 - size.height / 2),
                         withAttributes: topAttrs
                     )
                 }
@@ -1253,199 +1489,468 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     func cleanup() {
+        model.panel = ""
+        switchPage()
+        sound.stop()
+        releaseFlashKeyIds.removeAll()
+        injector.releaseAllStuckModifiers()
+    }
+}
+
+@MainActor
+private extension FullKeyboardCanvasView {
+    static let groups = [
+        ("笑脸", "😀😃😄😁😆😅😂🤣🥲🙂🙃😉😊😇🥰😍🤩😘😋😜🤪🤗🤔🫡🤫😴🥹😭😤😡😱🤯😎🥳🙄😬🤭😏😢😮"),
+        ("手势", "👍👎👏🙌🫶🤝🙏✌️🤞👌🤌🤏🤟🤘🤙👋✋🖐️🫰💪👊🤛🤜👆👇👈👉☝️✍️🫵🙋🤷🤦🙇💃🕺👶👧👦🧑"),
+        ("自然", "🐶🐱🐭🐹🐰🦊🐻🐼🐨🐯🦁🐮🐷🐸🐵🐔🐧🐦🦆🦉🐝🦋🐢🐬🐳🌸🌹🌻🌲🌵🍀🍁☀️🌙⭐️🌈☁️❄️🔥💧"),
+        ("饮食", "🍎🍊🍋🍉🍇🍓🍒🍑🥭🍍🥝🍅🥑🌽🥕🍞🥐🥯🥚🍳🥓🍔🍟🍕🌭🥗🍜🍣🍙🥟🍦🍰🎂🍫🍭🧋☕️🍵🍺🥂"),
+        ("活动", "⚽️🏀🏈⚾️🎾🏐🏉🎱🏓🏸🥅⛳️🪁🏹🎣🥊⛸️🛹🎿🏂🏄🚴🏅🏆🎯🎮🎲🧩🎭🎨🎬🎤🎧🎼🎹🥁🎷🎸🎻🎺"),
+        ("出行", "🚗🚕🚙🚌🚎🏎️🚓🚑🚒🚚🚲🛴🏍️🚆🚄🚇✈️🚀🛸🚁⛵️🚢⚓️⛽️🚦🗺️🏔️🏕️🏝️🏠🏢🏫🏥🏰🗼🗽🌅🌃🌍🌌"),
+        ("物品", "⌚️📱💻⌨️🖥️🖨️🖱️📷🎥☎️💡🔦🔋💰💎🔧🔨🧲🔑🔒🎁🎈🎉🎊📦📚📖📝✏️📌📎✂️📅📈🔍💌📢🔔⏰🧸"),
+        ("符号", "❤️🧡💛💚💙💜🖤🤍🤎💔💕💞💖💘💝💯💢💥💫💦💨💬💭✨✅❌⭕️❗️❓⚠️🚫🔴🟡🟢🔵⬆️⬇️⬅️➡️♻️"),
+    ]
+    static let edits: [String: (Int, CGEventFlags)] = [
+        "复制": (kVK_ANSI_C, .maskCommand), "剪切": (kVK_ANSI_X, .maskCommand), "粘贴": (kVK_ANSI_V, .maskCommand),
+        "全选": (kVK_ANSI_A, .maskCommand), "撤销": (kVK_ANSI_Z, .maskCommand),
+        "重做": (kVK_ANSI_Z, [.maskShift, .maskCommand]),
+        "关闭标签": (kVK_ANSI_W, .maskCommand), "删除": (kVK_Delete, []),
+        "上词": (kVK_LeftArrow, .maskAlternate), "下词": (kVK_RightArrow, .maskAlternate),
+        "行首": (kVK_LeftArrow, .maskCommand), "行尾": (kVK_RightArrow, .maskCommand),
+        "开头": (kVK_UpArrow, .maskCommand), "末尾": (kVK_DownArrow, .maskCommand),
+        "←": (kVK_LeftArrow, []), "→": (kVK_RightArrow, []), "↑": (kVK_UpArrow, []), "↓": (kVK_DownArrow, []),
+    ]
+
+    func rows() -> [[KeyDef]] {
+        let base = FullMacLayout.rows
+        let all = base.flatMap { $0 }
+        func key(_ id: String) -> KeyDef { all.first { $0.id == id }! }
+        func button(_ label: String, active: Bool = false) -> KeyDef {
+            KeyDef(
+                label, label, action: .tool(label), style: active ? .accent : .function,
+                repeat: ["←", "→", "↑", "↓", "上词", "下词", "删除"].contains(label))
+        }
+        func text(_ chars: String) -> [KeyDef] {
+            chars.map { KeyDef(String($0), String($0), action: .text(String($0))) }
+        }
+        switch model.panel {
+        case "表情":
+            let symbols = text(Self.groups[group].1)
+            return [Self.groups.enumerated().map { button($1.0, active: $0 == group) } + [button("返回")]]
+                + stride(from: 0, to: symbols.count, by: 10).map { Array(symbols.dropFirst($0).prefix(10)) }
+                + [[button("上类"), key("space"), key("bs"), button("下类")]]
+        case "选择":
+            return [
+                ["撤销", "重做", "剪切", "复制", "粘贴", "全选", "返回"],
+                ["开头", "上词", "↑", "下词", "末尾"],
+                ["行首", "←", selecting ? "扩选中" : "扩选", "→", "行尾"],
+                ["选左词", "选整行", "↓", "选右词", "删除"],
+            ].map { row in row.map { button($0, active: $0 == "扩选中") } }
+        default: break
+        }
+        switch model.board {
+        case .full: return base
+        case .touch:
+            return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + [
+                Array(base[2][1...10]), Array(base[3][1...9]),
+                [key("lshift")] + Array(base[4][1...7]) + [key("bs")],
+                [button("123"), button("表情"), key("comma"), key("space"), key("dot"), key("ret")],
+            ]
+        case .digits:
+            return [
+                [key("n7"), key("n8"), key("n9"), key("bs")],
+                [key("n4"), key("n5"), key("n6"), key("minus")],
+                [key("n1"), key("n2"), key("n3"), key("ret")],
+                [button("ABC"), key("n0"), key("dot"), button("符号")],
+            ]
+        case .symbols:
+            return [
+                text("，。？！：；、…—～"), text("（）【】《》「」“”"), text("+-×÷=<>%#@"),
+                text("~^&*|_$€¥£"), [button("ABC"), button("123"), key("space"), key("bs"), key("ret")],
+            ]
+        }
+    }
+
+    func switchPage() {
+        if model.strip != .normal { model.strip = .normal }
         for slot in activeSlots.values { slot.stopRepeat() }
         activeSlots.removeAll()
-        releaseFlashKeyIds.removeAll()
-        for m in ModKind.allCases { stickyMods[m] = .off }
+        contacts.removeAll()
+        stickyMods.removeAll()
+        capsOn = false
+        selecting = false
         callout.hideNow()
-        injector.releaseAllStuckModifiers()
+        clearTrail()
+        model.clear()
+        if model.secure || model.board != .full { fnMode = false; model.fn = false }
+        layoutRows = rows()
+        recomputeRects()
+        needsDisplay = true
+        if window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !model.secure {
+            let transition = CATransition()
+            transition.type = .fade
+            transition.duration = 0.14
+            layer?.add(transition, forKey: "layout")
+        } else {
+            layer?.removeAnimation(forKey: "layout")
+        }
+    }
+
+    func performTool(_ id: String) {
+        if let (code, flags) = Self.edits[id] {
+            let move = [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow].contains(code)
+            injector.tapKey(CGKeyCode(code), flags: selecting && move ? flags.union(.maskShift) : flags)
+            if !move && selecting { selecting = false; layoutRows = rows(); recomputeRects(); needsDisplay = true }
+        } else if let item = model.prefs.shortcuts.first(where: { $0.id == id }), let code = model.keys[item.key] {
+            injector.tapKey(code, flags: item.flags)
+        } else if model.panel != "表情" || model.strip == .layouts, let layout = Board(rawValue: id) {
+            model.panel = ""
+            if layout == model.board { switchPage() } else { model.prefs.board = layout }
+        } else if let i = Self.groups.firstIndex(where: { $0.0 == id }) {
+            group = i
+            switchPage()
+        } else {
+            switch id {
+            case "ABC": model.prefs.board = model.prefs.letters
+            case "123": model.prefs.board = .digits
+            case "上类", "下类":
+                group = (group + (id == "上类" ? -1 : 1) + Self.groups.count) % Self.groups.count
+                switchPage()
+            case "扩选", "扩选中":
+                selecting.toggle()
+                layoutRows = rows()
+                recomputeRects()
+                needsDisplay = true
+            case "选左词", "选右词":
+                injector.tapKey(
+                    CGKeyCode(id == "选左词" ? kVK_LeftArrow : kVK_RightArrow), flags: [.maskShift, .maskAlternate])
+            case "选整行":
+                injector.tapKey(CGKeyCode(kVK_LeftArrow), flags: .maskCommand)
+                injector.tapKey(CGKeyCode(kVK_RightArrow), flags: [.maskCommand, .maskShift])
+            case "键盘": model.strip = .layouts
+            case "返回", "选择", "表情":
+                model.panel = id == "返回" || model.panel == id ? "" : id
+                switchPage()
+            case "模式": cycleSource()
+            case "声音": model.prefs.sounds.toggle()
+            case "振动": model.prefs.haptics.toggle()
+            case "简繁": model.prefs.traditional.toggle()
+            case "滑行": model.prefs.glide.toggle()
+            case "Fn": fnMode.toggle(); model.fn = fnMode
+            case "原文": if commit(model.raw) { model.clear() }
+            case "取消": model.clear()
+            default: external?(id)
+            }
+        }
+    }
+
+    func commit(_ value: String) -> Bool {
+        guard !model.secure, !value.isEmpty, CGPreflightPostEventAccess() else {
+            model.needsAccess = true
+            model.requiresPosting = true
+            return false
+        }
+        // Keep each Unicode event within the Quartz UTF-16 limit without
+        // splitting a composed emoji or surrogate pair.
+        var chunk = ""
+        for scalar in value {
+            if chunk.utf16.count + String(scalar).utf16.count > 20 {
+                injector.text(chunk)
+                chunk = ""
+            }
+            chunk.append(scalar)
+        }
+        injector.text(chunk)
+        return true
+    }
+    func choose(_ index: Int) {
+        guard model.choices.indices.contains(index) else { return }
+        let item = model.choices[index]
+        let space = model.mode == .english && model.prefs.autoSpace
+        guard commit(item.text + (space ? " " : "")) else { return }
+        model.raw = String(model.raw.dropFirst(item.consumed))
+        refreshChoices()
+    }
+    func refreshChoices() {
+        model.page = 0
+        model.choices =
+            model.raw.isEmpty
+            ? [] : lexicon?.lookup(model.raw, rules: model.prefs.fuzzy, traditional: model.prefs.traditional) ?? []
+    }
+    func intercept(_ key: KeyDef, flags: CGEventFlags) -> Bool {
+        guard model.mode != .system, model.panel.isEmpty else { return false }
+        // Leave ordinary layout keystrokes and unsupported input sources to macOS.
+        if model.mode == .english && model.raw.isEmpty { return false }
+        if model.raw.isEmpty && !CGPreflightPostEventAccess() { return false }
+        if !flags.intersection([.maskCommand, .maskAlternate, .maskControl]).isEmpty {
+            model.clear()
+            return false
+        }
+        if !model.raw.isEmpty {
+            switch key.id {
+            case "bs":
+                if model.mode == .english { model.clear() } else { model.raw.removeLast(); refreshChoices() }
+                return true
+            case "esc": model.clear(); return true
+            case "ret": performTool("原文"); return true
+            case "space":
+                if model.choices.isEmpty {
+                    if !model.loading { performTool("原文") }
+                } else {
+                    choose(model.page * model.pageSize)
+                }
+                return true
+            default:
+                if let number = Int(key.label), (1...model.pageSize).contains(number), flags.isEmpty {
+                    choose(model.page * model.pageSize + number - 1)
+                    return true
+                }
+            }
+        }
+        let label = displayText(for: key)
+        if model.mode == .pinyin && label.count == 1 && label.first!.isLowercase {
+            if model.raw.count < 30 { model.raw += label; refreshChoices() }
+            return true
+        }
+        while !model.raw.isEmpty {
+            let count = model.raw.count
+            if model.choices.isEmpty { performTool("原文") } else { choose(model.page * model.pageSize) }
+            if model.raw.count >= count { return true }
+        }
+        if model.mode == .english { return false }
+        if label.count == 1 {
+            let marks = [
+                ",": "，", ".": "。", "?": "？", "!": "！", ":": "：", ";": "；", "(": "（", ")": "）", "[": "【", "]": "】",
+                "<": "《", ">": "》", "\\": "、",
+            ]
+            _ = commit(model.mode == .pinyin && model.prefs.punctuation ? marks[label] ?? label : label)
+            return true
+        }
+        return false
+    }
+    func clearTrail() {
+        trail.path = nil
+        trail.removeAllAnimations()
+    }
+
+    func track(_ slot: ActiveTouchSlot, _ point: CGPoint) -> Bool {
+        guard let first = slot.path.first, !slot.holdReady, !slot.didAutoRepeat else { return false }
+        if slot.origin == "space" && model.prefs.spaceCursor && model.raw.isEmpty && !model.secure {
+            let steps = Int((point.x - first.x) / 15)
+            if steps != 0 || slot.scrubbing {
+                slot.stopRepeat()
+                markHeldModifiersAsChordUsed()
+                slot.scrubbing = true
+                for _ in 0..<min(12, abs(steps - slot.steps)) {
+                    injector.tapKey(
+                        CGKeyCode(steps > slot.steps ? kVK_RightArrow : kVK_LeftArrow), flags: effectiveFlags())
+                }
+                slot.steps = steps
+                return true
+            }
+        }
+        guard slot.origin.count == 1, slot.origin.first!.isLowercase, model.panel.isEmpty,
+            model.canGlide, model.prefs.glide, !model.secure, model.raw.isEmpty,
+            !capsOn, effectiveFlags().isEmpty, activeSlots.count == 1, lexicon != nil
+        else { return false }
+        let last = slot.path.last!
+        if hypot(point.x - last.x, point.y - last.y) > 3 && slot.path.count < 512 { slot.path.append(point) }
+        // Recognizing a gesture doesn't inject text. Only check event access at commit.
+        if !slot.gliding && GlideGesture.started(from: first, to: point, key: slot.startSize) {
+            slot.gliding = true
+            slot.stopRepeat()
+        }
+        guard slot.gliding else { return false }
+        let line = CGMutablePath()
+        line.addLines(between: Array(slot.path.suffix(48)))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trail.path = line
+        CATransaction.commit()
+        return true
+    }
+
+    func finishGlide(_ slot: ActiveTouchSlot, point: CGPoint) {
+        guard let lexicon, !model.secure, bounds.contains(point) else { return }
+        var centers = [Character: CGPoint]()
+        for (key, rect) in keyRects where key.id.count == 1 && key.id.first!.isLowercase {
+            centers[key.id.first!] = CGPoint(x: rect.midX, y: rect.midY)
+        }
+        guard let end = GlideGesture.endpoint(point, centers: centers, key: slot.startSize) else { return }
+        let chinese = model.mode == .pinyin
+        let words = lexicon.glide(
+            path: slot.path + [point], ends: slot.origin + String(end), centers: centers, chinese: chinese)
+        guard let first = words.first else { return }
+        model.requiresPosting = !CGPreflightPostEventAccess()
+        model.raw = first
+        model.page = 0
+        if chinese {
+            var list = [Suggestion]()
+            var seen = Set<String>()
+            for code in words {
+                let candidates = lexicon.lookup(code, rules: model.prefs.fuzzy, traditional: model.prefs.traditional)
+                for item in candidates.prefix(3) where item.consumed == code.count && seen.insert(item.text).inserted
+                {
+                    list.append(Suggestion(text: item.text, consumed: first.count))
+                }
+            }
+            model.choices =
+                list
+                + lexicon.lookup(first, rules: model.prefs.fuzzy, traditional: model.prefs.traditional).filter {
+                    !seen.contains($0.text)
+                }
+        } else {
+            model.choices = words.map { Suggestion(text: $0, consumed: first.count) }
+        }
+        haptics.pulse()
+        sound.playClick()
+    }
+}
+
+@MainActor
+private final class HeaderBarView: NSView {
+    let model: KeyboardState
+    init(frame: NSRect, model: KeyboardState) {
+        self.model = model
+        super.init(frame: frame)
+        let strip = NSHostingView(rootView: TopStrip(model: model))
+        strip.frame = bounds.insetBy(dx: 20, dy: 1)
+        strip.autoresizingMask = [.width, .height]
+        strip.sizingOptions = []
+        addSubview(strip)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    func refreshTrustState() {
+        model.requiresPosting = !CGPreflightPostEventAccess()
+        model.needsAccess = model.requiresPosting || (model.prefs.auto && !AXIsProcessTrusted())
+    }
+    func setSizeTitle(_ title: String) { model.size = title }
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        model.updatePageSize(for: newSize.width)
         needsDisplay = true
     }
 }
 
-// MARK: - Minimalist macOS Top Header Bar (Pure SF Symbols, Zero Emoji)
-
+// The center grip moves the parent panel. Corner grips resize their own panel.
 @MainActor
-private final class HeaderBarView: NSView {
-    var onClose: (() -> Void)?
-    var onCycleSize: (() -> Void)?
-    var onToggleSound: (() -> Bool)?
-    var onToggleFn: (() -> Bool)?
-    var onShortcut: ((CGKeyCode, CGEventFlags) -> Void)?
-    var onOpenAccessibility: (() -> Void)?
+private final class KeyboardGrip: NSView {
+    private var drag: (point: CGPoint, frame: CGRect, limit: CGRect)?
+    private var touchID: NSObjectProtocol?
+    private var lastTouch: CFTimeInterval = 0
+    var corner: KeyboardGeometry.Corner?
+    var onResize: ((CGSize) -> Void)?
+    var onRelease: (() -> Void)?
+    var dragging: Bool { drag != nil }
 
-    private var dragStartScreen: NSPoint = .zero
-    private var windowStartOrigin: NSPoint = .zero
-    private let trustBtn = NSButton()
-    private let sizeBtn = NSButton()
-    private let soundBtn = NSButton()
-    private let fnBtn = NSButton()
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        buildControls()
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        toolTip = "拖动键盘"
+        allowedTouchTypes = [.direct]
+        let gr = DirectMultiTouchGR()
+        gr.onTouchesBegan = { [weak self] touches, view in
+            guard let self, self.touchID == nil, let touch = touches.first else { return }
+            self.lastTouch = CACurrentMediaTime()
+            self.touchID = touch.identity
+            self.begin(touch.location(in: view))
+        }
+        gr.onTouchesMoved = { [weak self] touches, view in
+            guard let self, let touch = touches.first(where: {
+                self.touchID?.isEqual($0.identity) == true
+            }) else { return }
+            self.move(touch.location(in: view))
+        }
+        gr.onTouchesEnded = { [weak self] touches, _, _ in
+            guard let self, touches.contains(where: {
+                self.touchID?.isEqual($0.identity) == true
+            }) else { return }
+            self.lastTouch = CACurrentMediaTime()
+            self.end()
+        }
+        addGestureRecognizer(gr)
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
-
-    private func makeTextBtn(_ title: String, action: Selector) -> NSButton {
-        let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .recessed
-        b.isBordered = true
-        b.controlSize = .small
-        b.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        return b
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: corner == nil ? .openHand : .crosshair)
     }
 
-    private func makeSymbolBtn(_ symbol: String, tooltip: String, action: Selector) -> NSButton {
-        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
-        let b = NSButton(image: img ?? NSImage(), target: self, action: action)
-        b.bezelStyle = .recessed
-        b.isBordered = true
-        b.controlSize = .small
-        b.imagePosition = .imageOnly
-        b.toolTip = tooltip
-        b.translatesAutoresizingMaskIntoConstraints = false
-        return b
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let corner else { return super.hitTest(point) }
+        let local = convert(point, from: superview)
+        let x = corner.left ? local.x : bounds.width - local.x
+        // The lower grips border the globe and arrow keys. Keep their faces tappable.
+        if !corner.top && x >= 10 && local.y >= 8 { return nil }
+        return super.hitTest(point)
     }
 
-    private func buildControls() {
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.spacing = 6
-        stack.alignment = .centerY
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+    private var keyboardWindow: NSWindow? { corner == nil ? window?.parent : window }
 
-        let gripIcon = NSImageView()
-        gripIcon.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "Drag")
-        gripIcon.contentTintColor = .secondaryLabelColor
-        gripIcon.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(gripIcon)
 
-        let titleLbl = NSTextField(labelWithString: "键盘")
-        titleLbl.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        titleLbl.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(titleLbl)
-
-        stack.addArrangedSubview(makeTextBtn("⌘C", action: #selector(doCopy)))
-        stack.addArrangedSubview(makeTextBtn("⌘V", action: #selector(doPaste)))
-        stack.addArrangedSubview(makeTextBtn("⌘A", action: #selector(doAll)))
-        stack.addArrangedSubview(makeTextBtn("⌘Z", action: #selector(doUndo)))
-        stack.addArrangedSubview(makeTextBtn("⌘W", action: #selector(doCloseTab)))
-
-        trustBtn.title = "授权辅助功能"
-        trustBtn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Accessibility")
-        trustBtn.imagePosition = .imageLeading
-        trustBtn.bezelStyle = .recessed
-        trustBtn.controlSize = .small
-        trustBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        trustBtn.target = self
-        trustBtn.action = #selector(doOpenAX)
-        trustBtn.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(trustBtn)
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        stack.addArrangedSubview(spacer)
-
-        fnBtn.title = "fn"
-        fnBtn.bezelStyle = .recessed
-        fnBtn.setButtonType(.pushOnPushOff)
-        fnBtn.controlSize = .small
-        fnBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        fnBtn.toolTip = "切换顶行：媒体功能 / F1–F12"
-        fnBtn.target = self
-        fnBtn.action = #selector(doToggleFn)
-        stack.addArrangedSubview(fnBtn)
-
-        soundBtn.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: "Sound")
-        soundBtn.imagePosition = .imageOnly
-        soundBtn.bezelStyle = .recessed
-        soundBtn.controlSize = .small
-        soundBtn.toolTip = "按键音开关"
-        soundBtn.target = self
-        soundBtn.action = #selector(doToggleSound)
-        stack.addArrangedSubview(soundBtn)
-
-        sizeBtn.title = "标准"
-        sizeBtn.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: "Resize")
-        sizeBtn.imagePosition = .imageLeading
-        sizeBtn.bezelStyle = .recessed
-        sizeBtn.controlSize = .small
-        sizeBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        sizeBtn.target = self
-        sizeBtn.action = #selector(doCycleSize)
-        stack.addArrangedSubview(sizeBtn)
-
-        let closeBtn = makeSymbolBtn("xmark", tooltip: "关闭键盘", action: #selector(doClose))
-        closeBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
-        stack.addArrangedSubview(closeBtn)
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
-        ])
-        refreshTrustState()
+    private func begin(_ location: CGPoint) {
+        guard let window, let keyboard = keyboardWindow, let screen = keyboard.screen else { return }
+        drag = (window.convertPoint(toScreen: convert(location, to: nil)), keyboard.frame,
+                screen.visibleFrame.insetBy(dx: 8, dy: 8))
+        needsDisplay = true
     }
 
-    func refreshTrustState() {
-        if KernelHidBridge.shared.isConnected {
-            trustBtn.isHidden = false
-            trustBtn.title = "内核 HID"
-            trustBtn.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Kernel HID")
-            trustBtn.contentTintColor = .systemGreen
-            trustBtn.isEnabled = false
-            trustBtn.toolTip = "硬件级内核虚拟键盘已就绪（免辅助功能授权 · 支持密码框）"
-        } else {
-            trustBtn.isEnabled = true
-            trustBtn.title = "授权辅助功能"
-            trustBtn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Accessibility")
-            trustBtn.contentTintColor = nil
-            trustBtn.isHidden = AXIsProcessTrusted()
+    private func move(_ location: CGPoint) {
+        guard let drag, let window, let keyboard = keyboardWindow else { return }
+        let point = window.convertPoint(toScreen: convert(location, to: nil))
+        if let corner {
+            let delta = CGPoint(x: point.x - drag.point.x, y: point.y - drag.point.y)
+            let frame = KeyboardGeometry.resized(drag.frame, corner: corner, delta: delta, in: drag.limit)
+            if keyboard.frame != frame { keyboard.setFrame(frame, display: false) }
+            return
         }
+        let x = drag.frame.minX + point.x - drag.point.x
+        let y = drag.frame.minY + point.y - drag.point.y
+        keyboard.setFrameOrigin(CGPoint(
+            x: max(drag.limit.minX, min(x, drag.limit.maxX - drag.frame.width)),
+            y: max(drag.limit.minY, min(y, drag.limit.maxY - drag.frame.height))))
     }
 
-    func setSizeTitle(_ label: String) {
-        sizeBtn.title = label
-    }
-
-    @objc private func doCopy()        { onShortcut?(CGKeyCode(kVK_ANSI_C), .maskCommand) }
-    @objc private func doPaste()       { onShortcut?(CGKeyCode(kVK_ANSI_V), .maskCommand) }
-    @objc private func doAll()         { onShortcut?(CGKeyCode(kVK_ANSI_A), .maskCommand) }
-    @objc private func doUndo()        { onShortcut?(CGKeyCode(kVK_ANSI_Z), .maskCommand) }
-    @objc private func doCloseTab()    { onShortcut?(CGKeyCode(kVK_ANSI_W), .maskCommand) }
-    @objc private func doCycleSize()   { onCycleSize?() }
-    @objc private func doClose()       { onClose?() }
-    @objc private func doOpenAX()      { onOpenAccessibility?() }
-    @objc private func doToggleSound() {
-        let on = onToggleSound?() ?? true
-        soundBtn.image = NSImage(systemSymbolName: on ? "speaker.wave.2" : "speaker.slash", accessibilityDescription: "Sound")
-    }
-    @objc private func doToggleFn() {
-        let on = onToggleFn?() ?? false
-        fnBtn.state = on ? .on : .off
+    func end() {
+        if let drag, let size = keyboardWindow?.frame.size, size != drag.frame.size { onResize?(size) }
+        touchID = nil
+        drag = nil
+        needsDisplay = true
+        onRelease?()
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard let w = window else { return }
-        dragStartScreen = NSEvent.mouseLocation
-        windowStartOrigin = w.frame.origin
+        if touchID == nil && CACurrentMediaTime() - lastTouch > 0.3 {
+            begin(convert(event.locationInWindow, from: nil))
+        }
+    }
+    override func mouseDragged(with event: NSEvent) {
+        if touchID == nil { move(convert(event.locationInWindow, from: nil)) }
+    }
+    override func mouseUp(with event: NSEvent) {
+        if touchID == nil && dragging { end() }
     }
 
-    override func mouseDragged(with event: NSEvent) {
-        guard let w = window else { return }
-        let cur = NSEvent.mouseLocation
-        w.setFrameOrigin(NSPoint(
-            x: windowStartOrigin.x + (cur.x - dragStartScreen.x),
-            y: windowStartOrigin.y + (cur.y - dragStartScreen.y)
-        ))
+    override func draw(_ dirtyRect: NSRect) {
+        if let corner {
+            let center = NSPoint(x: corner.left ? 18 : bounds.width - 18,
+                                 y: corner.top ? bounds.height - 18 : 18)
+            let start: CGFloat = corner.top ? (corner.left ? 90 : 0) : (corner.left ? 180 : 270)
+            let arc = NSBezierPath()
+            arc.appendArc(withCenter: center, radius: 13, startAngle: start, endAngle: start + 90)
+            arc.lineCapStyle = .round
+            arc.lineWidth = dragging ? 4 : 3
+            (dragging ? NSColor.controlAccentColor : NSColor.labelColor.withAlphaComponent(0.52)).setStroke()
+            arc.stroke()
+            return
+        }
+        let r = bounds.insetBy(dx: dragging ? 9 : 14, dy: 10)
+        let pill = NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5)
+        NSColor(white: 0.12, alpha: dragging ? 0.98 : 0.78).setFill()
+        pill.fill()
+        NSColor.white.withAlphaComponent(0.78).setStroke()
+        pill.lineWidth = 1
+        pill.stroke()
     }
 }
 
@@ -1520,19 +2025,214 @@ private final class LockTriggerPillView: NSView {
     }
 }
 
+// Query focus metadata only. No text, selection, keyboard events or clipboard.
+private enum InputFocus {
+    case unavailable, outside, editor(AXUIElement,Bool)
+
+    static func sample(_ pid: pid_t) -> InputFocus {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.10)
+        var ref: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &ref)
+        if result == .cannotComplete { return .unavailable }
+        guard result == .success, let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return .outside }
+        let item = ref as! AXUIElement
+        AXUIElementSetMessagingTimeout(item, 0.08)
+        func attribute(_ key: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(item, key as CFString, &value) == .success else { return nil }
+            return value
+        }
+        guard let role = attribute(kAXRoleAttribute) as? String else { return .unavailable }
+        let editable = attribute("AXEditable") as? Bool
+        guard editable != false else { return .outside }
+        switch role {
+        case "AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField", "AXComboBox":
+            break
+        default:
+            guard editable == true else { return .outside }
+        }
+        guard attribute(kAXEnabledAttribute) as? Bool != false else { return .outside }
+        return .editor(item,role == "AXSecureTextField" || attribute(kAXSubroleAttribute) as? String == "AXSecureTextField")
+    }
+}
+
 @main
 @MainActor
 final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingKeyboardPanel!
+    private var gripPanel: FloatingKeyboardPanel!
+    private var corners = [KeyboardGrip]()
+    private let grip = KeyboardGrip(frame: CGRect(origin: .zero, size: KeyboardGeometry.gripSize))
     private var headerBar: HeaderBarView!
     private var canvas: FullKeyboardCanvasView!
     private var lockPillPanel: FloatingKeyboardPanel?
     private var statusItem: NSStatusItem?
-    private let shortcutInjector = KeyInjector()
-    private var sizePreset: PanelSizePreset = .standard
+    private let model = KeyboardState()
+    private var settings: NSWindow?
+    private var lastEditor: AXUIElement?
+
+    private func restartKeyboard() {
+        guard !model.restarting, !screenLocked else { return }
+        model.restarting = true
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.activates = false
+        configuration.arguments = CommandLine.arguments.filter { ["--input-status", "--background"].contains($0) }
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] app, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let app, app.processIdentifier != getpid(), !app.isTerminated else {
+                    self.model.restarting = false
+                    let alert = NSAlert()
+                    alert.messageText = "无法重启输入法"
+                    alert.informativeText = error?.localizedDescription ?? "当前键盘仍可使用，请稍后重试。"
+                    if let window = self.settings { alert.beginSheetModal(for: window) }
+                    else { alert.runModal() }
+                    return
+                }
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    @objc private func openSettings() {
+        guard !screenLocked else { return }
+        if settings == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 540, height: 510),
+                styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            window.title = "触控键盘设置"
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: KeyboardSettings(model: model))
+            window.contentMinSize = NSSize(width: 480, height: 410)
+            window.center()
+            window.setFrameAutosaveName("KeyboardPreferences")
+            settings = window
+        }
+        hidePanel()
+        NSApp.activate()
+        settings?.makeKeyAndOrderFront(nil)
+    }
+    private var sizePreset =
+        PanelSizePreset(rawValue: UserDefaults.standard.object(forKey: "PanelSize") as? Int ?? 1) ?? .standard
+    private var customSize: NSSize? = UserDefaults.standard.string(forKey: "CustomPanelSize").map(NSSizeFromString)
+    private var usingCustom = UserDefaults.standard.bool(forKey: "UsesCustomSize")
+    private var sizeTitle: String { usingCustom && customSize != nil ? "自定" : sizePreset.title }
+    private func preferredSize(for screen: NSScreen) -> NSSize {
+        let preferred = usingCustom ? customSize ?? sizePreset.size(for: screen) : sizePreset.size(for: screen)
+        return KeyboardGeometry.fit(preferred, in: screen.visibleFrame.insetBy(dx: 8, dy: 8).size)
+    }
     private var trustPollTimer: Timer?
     private var screenLocked: Bool = false
     private var openedForLock: Bool = false
+
+    private var autoEnabled: Bool {
+        UserDefaults.standard.object(forKey: "AutoShowOnFocus") as? Bool ?? true
+    }
+    private var focus = FocusPolicy<AXUIElement>()
+    private var focusTimer: Timer?
+    private var checking = false
+    private var epoch = 0
+    private var timeouts = 0
+    private var trusted = false
+    private var sleeping = false
+
+    private func resetFocus() {
+        epoch &+= 1
+        timeouts = 0
+        if focus.reset() == .hide { hidePanel() }
+    }
+
+    @objc private func pauseFocus() {
+        canvas.cleanup()
+        sleeping = true
+        resetFocus()
+    }
+
+    @objc private func resumeFocus() {
+        sleeping = false
+        if panel.isVisible { canvas.prepareSound() }
+        if !Self.isLoginWindowOrLockedSession() { onScreenUnlocked() }
+    }
+
+    private func startFocusChecks() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            center.addObserver(self, selector: #selector(pauseFocus), name: name, object: nil)
+        }
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.addObserver(self, selector: #selector(resumeFocus), name: name, object: nil)
+        }
+        let timer = Timer(timeInterval: 0.15, target: self, selector: #selector(checkFocus), userInfo: nil, repeats: true)
+        timer.tolerance = 0.02
+        RunLoop.main.add(timer, forMode: .default)
+        focusTimer = timer
+        if autoEnabled && CommandLine.arguments.contains("--request-accessibility") && !AXIsProcessTrusted() {
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        }
+    }
+
+    @objc private func checkFocus() {
+        guard !checking, !sleeping, !screenLocked, autoEnabled || panel.isVisible else { return }
+        let allowed = AXIsProcessTrusted()
+        if trusted != allowed {
+            trusted = allowed
+            headerBar.refreshTrustState()
+            if !allowed { resetFocus() }
+            NSLog("[EldenKeyboard] AutoShow AX=%d", allowed ? 1 : 0)
+        }
+        guard allowed, !Self.isLoginWindowOrLockedSession(),
+              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid != getpid() else { return }
+        let ticket = epoch
+        checking = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = InputFocus.sample(pid)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.checking = false
+                guard self.epoch == ticket, !self.sleeping, !self.screenLocked,
+                      !Self.isLoginWindowOrLockedSession(),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                var editor: AXUIElement?
+                switch result {
+                case .unavailable:
+                    self.timeouts += 1
+                    if self.timeouts < 3 { return }
+                case .outside:
+                    self.timeouts = 0
+                    self.setSecure(false)
+                case .editor(let item,let secure):
+                    self.timeouts = 0
+                    editor = item
+                    self.setSecure(secure)
+                }
+                if editor != self.lastEditor {
+                    self.lastEditor = editor
+                    self.model.clear()
+                }
+                guard self.autoEnabled else { return }
+                switch self.focus.update(editor, visible: self.panel.isVisible) {
+                case .show: self.showPanel()
+                case .hide: self.hidePanel()
+                case .none: break
+                }
+            }
+        }
+    }
+
+    private func dismissManually() {
+        if !screenLocked { focus.manualHide() }
+        hidePanel()
+    }
+
+    @objc private func menuAuto() {
+        let enabled = !autoEnabled
+        model.prefs.auto = enabled
+        if enabled && !AXIsProcessTrusted() { openAccessibilitySettings() }
+    }
 
     static func main() {
         let app = NSApplication.shared
@@ -1554,6 +2254,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         buildPanel()
         buildLockPill()
         buildStatusItem()
+        startFocusChecks()
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(
             self, selector: #selector(menuToggle),
@@ -1567,9 +2268,17 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(onScreenUnlocked),
             name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil
         )
+        NotificationCenter.default.addObserver(self, selector: #selector(refit),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         if Self.isLoginWindowOrLockedSession() {
             screenLocked = true
+            setSecure(true)
             showLockPill()
+        } else {
+            if focus.launch(auto: autoEnabled, trusted: AXIsProcessTrusted(), arguments: CommandLine.arguments) == .show {
+                showPanel()
+            }
+            checkFocus()
         }
         NSLog("[EldenKeyboard] v%@ Kernel Virtual HID + LockScreen (level=1500, KernelHID=%d, locked=%d)",
               kEldenKeyboardVersion,
@@ -1613,8 +2322,18 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         p.orderFrontRegardless()
     }
 
+    private func setSecure(_ value:Bool) {
+        guard model.secure != value else { return }
+        model.secure = value
+        model.panel = ""
+        canvas.switchPage()
+    }
+
     @objc private func onScreenLocked() {
+        resetFocus()
         screenLocked = true
+        settings?.orderOut(nil)
+        setSecure(true)
         showLockPill()
         // Automatically bring up keyboard on lock screen so user can type password immediately
         if !panel.isVisible {
@@ -1625,6 +2344,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onScreenUnlocked() {
         screenLocked = false
+        setSecure(false)
         lockPillPanel?.orderOut(nil)
         if openedForLock {
             openedForLock = false
@@ -1633,12 +2353,13 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        focusTimer?.invalidate()
         canvas.cleanup()
     }
 
     private func buildPanel() {
         let screen = NSScreen.main ?? NSScreen.screens.first!
-        let sz = sizePreset.size(for: screen)
+        let sz = preferredSize(for: screen)
         let origin = NSPoint(
             x: screen.visibleFrame.midX - sz.width / 2,
             y: screen.visibleFrame.minY + 14
@@ -1676,34 +2397,138 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             container = vfx
         }
 
-        let headerH: CGFloat = 34
-        let hb = HeaderBarView(frame: NSRect(x: 0, y: sz.height - headerH, width: sz.width, height: headerH))
+        let headerH: CGFloat = 44
+        let hb = HeaderBarView(
+            frame: NSRect(x: 0, y: sz.height - headerH, width: sz.width, height: headerH), model: model)
         hb.autoresizingMask = [.width, .minYMargin]
-        hb.onClose = { [weak self] in self?.hidePanel() }
-        hb.onCycleSize = { [weak self] in self?.cycleSize() }
-        hb.onShortcut = { [weak self] vk, flags in self?.shortcutInjector.tapKey(vk, flags: flags) }
-        hb.onOpenAccessibility = { [weak self] in self?.openAccessibilitySettings() }
-
+        model.updatePageSize(for: sz.width)
+        hb.setSizeTitle(sizeTitle)
+        let saveSize: (CGSize) -> Void = { [weak self] size in
+            guard let self else { return }
+            self.customSize = size
+            self.usingCustom = true
+            UserDefaults.standard.set(NSStringFromSize(size), forKey: "CustomPanelSize")
+            UserDefaults.standard.set(true, forKey: "UsesCustomSize")
+            self.headerBar.setSizeTitle(self.sizeTitle)
+        }
         let cv = FullKeyboardCanvasView(frame: NSRect(x: 0, y: 0, width: sz.width, height: sz.height - headerH))
         cv.autoresizingMask = [.width, .height]
-        hb.onToggleSound = { [weak cv] in
-            guard let cv else { return true }
-            cv.soundEnabled.toggle()
-            return cv.soundEnabled
+        cv.model = model
+        cv.inputSourceChanged()
+        cv.soundEnabled = model.prefs.sounds
+        cv.hapticEnabled = model.prefs.haptics
+        let names = [
+            "bs": "⌫", "del": "⌦", "esc": "Esc", "space": "Space", "ret": "Return", "tab": "Tab", "up": "↑",
+            "down": "↓", "left": "←", "right": "→",
+        ]
+        for key in FullMacLayout.rows.flatMap({ $0 }) {
+            if case .vk(let code) = key.action { model.keys[names[key.id] ?? key.label.uppercased()] = code }
+            if let code = key.fnVk, let name = key.subLabel { model.keys[name] = code }
         }
-        hb.onToggleFn = { [weak cv] in
-            guard let cv else { return false }
-            cv.fnMode.toggle()
-            return cv.fnMode
+        model.action = { [weak cv] id in cv?.performTool(id) }
+        model.pick = { [weak cv] index in cv?.choose(index) }
+        cv.external = { [weak self] id in
+            switch id {
+            case "输入名称": self?.togglePanel()
+            case "结束命名": self?.hidePanel()
+            case "收起": self?.dismissManually()
+            case "设置": self?.openSettings()
+            case "重启输入法": self?.restartKeyboard()
+            case "授权": self?.openAccessibilitySettings()
+            case "尺寸": self?.cycleSize()
+            default: break
+            }
+        }
+        model.changed = { [weak self, weak cv, weak hb] previous in
+            guard let self, let cv else { return }
+            let prefs = self.model.prefs
+            if prefs.sounds != previous.sounds {
+                cv.soundEnabled = prefs.sounds
+                if prefs.sounds { cv.previewSound() } else { cv.stopSound() }
+            }
+            if prefs.haptics != previous.haptics {
+                cv.hapticEnabled = prefs.haptics
+                if prefs.haptics { cv.previewHaptics() }
+            }
+            if prefs.auto != previous.auto {
+                self.resetFocus()
+                if prefs.auto && !self.screenLocked { self.hidePanel() }
+                hb?.refreshTrustState()
+            }
+            if prefs.board != previous.board { self.model.panel = "" }
+            if prefs.board != previous.board || prefs.numberRow != previous.numberRow
+                || prefs.alternate != previous.alternate || prefs.traditional != previous.traditional
+                || prefs.fuzzy != previous.fuzzy || prefs.glide != previous.glide
+            {
+                cv.switchPage()
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak cv] in
+            let lexicon = Bundle.main.url(forResource: "Pinyin", withExtension: "txt").flatMap {
+                try? Lexicon(url: $0)
+            }
+            DispatchQueue.main.async { [weak cv] in
+                cv?.lexicon = lexicon
+                if CommandLine.arguments.contains("--input-status"), let cv {
+                    let status: [String: Any] = ["source": cv.model.sourceMode.rawValue, "lexicon": lexicon != nil,
+                        "autoShow": cv.model.prefs.auto, "axTrusted": AXIsProcessTrusted(),
+                        "postAccess": CGPreflightPostEventAccess(), "glide": cv.model.prefs.glide,
+                        "layout": cv.model.board.rawValue, "secure": cv.model.secure]
+                    UserDefaults.standard.set(status, forKey: "LastInputStatus")
+                }
+                cv?.model.loading = false
+                cv?.refreshChoices()
+            }
         }
 
-        container.addSubview(hb)
-        container.addSubview(cv)
+        let content = NSView(frame: NSRect(origin: .zero, size: sz))
+        content.autoresizingMask = [.width, .height]
+        content.addSubview(hb)
+        content.addSubview(cv)
+        for corner in KeyboardGeometry.Corner.allCases {
+            let view = KeyboardGrip(frame: NSRect(x: corner.left ? 0 : sz.width - 26,
+                                                  y: corner.top ? sz.height - 26 : 0, width: 26, height: 26))
+            view.corner = corner
+            view.toolTip = "拖动调整键盘大小"
+            view.autoresizingMask = [corner.left ? .maxXMargin : .minXMargin,
+                                     corner.top ? .minYMargin : .maxYMargin]
+            view.onResize = saveSize
+            corners.append(view)
+            content.addSubview(view)
+        }
+        if #available(macOS 26.0, *), let glass = container as? NSGlassEffectView {
+            glass.contentView = content
+        } else {
+            container.addSubview(content)
+        }
         p.contentView = container
 
         self.panel = p
         self.headerBar = hb
         self.canvas = cv
+
+        let handle = FloatingKeyboardPanel(contentRect: grip.bounds, styleMask: [.borderless, .nonactivatingPanel],
+                                           backing: .buffered, defer: false)
+        handle.isOpaque = false
+        handle.backgroundColor = .clear
+        handle.hasShadow = false
+        handle.isFloatingPanel = true
+        handle.hidesOnDeactivate = false
+        handle.canBecomeVisibleWithoutLogin = true
+        handle.level = p.level
+        handle.collectionBehavior = p.collectionBehavior
+        handle.contentView = grip
+        gripPanel = handle
+        grip.onRelease = { [weak self] in self?.positionGrip() }
+        for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(positionGrip), name: name, object: p)
+        }
+    }
+
+    @objc private func positionGrip() {
+        guard !grip.dragging, let screen = panel.screen ?? NSScreen.main else { return }
+        let frame = KeyboardGeometry.gripFrame(for: panel.frame, in: screen.visibleFrame)
+        if gripPanel.frame != frame { gripPanel.setFrame(frame, display: false) }
     }
 
     private func buildStatusItem() {
@@ -1721,21 +2546,43 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateIcon() {
         guard let btn = statusItem?.button else { return }
+        btn.toolTip = panel.isVisible ? "收起键盘" : "显示键盘"
         let name = panel.isVisible ? "keyboard.chevron.compact.down" : "keyboard"
         btn.image = NSImage(systemSymbolName: name, accessibilityDescription: "EldenKeyboard")
         btn.image?.isTemplate = true
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !screenLocked && !panel.isVisible { showPanel() }
+        return false
+    }
+
+    @objc private func refit() {
+        guard let screen = panel.screen ?? NSScreen.main else { return }
+        let f = screen.visibleFrame
+        let size = preferredSize(for: screen)
+        let x = max(f.minX+8, min(panel.frame.midX-size.width/2, f.maxX-size.width-8))
+        let y = max(f.minY+8, min(panel.frame.minY, f.maxY-size.height-8))
+        panel.setFrame(NSRect(origin: NSPoint(x:x,y:y),size:size), display:true)
+        if screenLocked { showLockPill() }
+    }
+
     private func showPanel() {
+        refit()
+        canvas.inputSourceChanged()
+        canvas.prepareSound()
         headerBar.refreshTrustState()
         panel.orderFrontRegardless()
+        positionGrip()
+        if gripPanel.parent == nil { panel.addChildWindow(gripPanel, ordered: .above) }
+        gripPanel.orderFrontRegardless()
         updateIcon()
-        if !KernelHidBridge.shared.isConnected && !AXIsProcessTrusted() && trustPollTimer == nil {
+        if !CGPreflightPostEventAccess() && trustPollTimer == nil {
             trustPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
                     guard let self else { t.invalidate(); return }
                     self.headerBar.refreshTrustState()
-                    if KernelHidBridge.shared.isConnected || AXIsProcessTrusted() {
+                    if CGPreflightPostEventAccess() {
                         t.invalidate()
                         self.trustPollTimer = nil
                     }
@@ -1745,27 +2592,42 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func hidePanel() {
+        trustPollTimer?.invalidate()
+        trustPollTimer = nil
         canvas.cleanup()
+        grip.end()
+        for corner in corners where corner.dragging { corner.end() }
+        if gripPanel.parent != nil { panel.removeChildWindow(gripPanel) }
+        gripPanel.orderOut(nil)
         panel.orderOut(nil)
         updateIcon()
     }
 
     private func togglePanel() {
-        if panel.isVisible { hidePanel() } else { showPanel() }
+        if panel.isVisible { dismissManually() } else { showPanel() }
     }
 
     private func cycleSize() {
         let all = PanelSizePreset.allCases
-        sizePreset = all[(sizePreset.rawValue + 1) % all.count]
-        headerBar.setSizeTitle(sizePreset.title)
+        if usingCustom {
+            usingCustom = false
+            sizePreset = .compact
+        } else if sizePreset == .wide && customSize != nil {
+            usingCustom = true
+        } else {
+            sizePreset = all[(sizePreset.rawValue + 1) % all.count]
+        }
+        UserDefaults.standard.set(usingCustom,forKey:"UsesCustomSize")
+        UserDefaults.standard.set(sizePreset.rawValue, forKey: "PanelSize")
+        headerBar.setSizeTitle(sizeTitle)
         let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first!
-        let newSz = sizePreset.size(for: screen)
+        let newSz = preferredSize(for: screen)
         let oldF = panel.frame
         let newX = min(max(oldF.midX - newSz.width / 2, screen.visibleFrame.minX + 8),
                        screen.visibleFrame.maxX - newSz.width - 8)
         let newY = min(max(oldF.minY, screen.visibleFrame.minY + 8),
                        screen.visibleFrame.maxY - newSz.height - 8)
-        panel.setFrame(NSRect(x: newX, y: newY, width: newSz.width, height: newSz.height), display: true, animate: true)
+        panel.setFrame(NSRect(x: newX, y: newY, width: newSz.width, height: newSz.height), display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 
     private func openAccessibilitySettings() {
@@ -1782,14 +2644,23 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             let t = NSMenuItem(title: panel.isVisible ? "隐藏键盘" : "显示键盘", action: #selector(menuToggle), keyEquivalent: "")
             t.target = self; menu.addItem(t)
 
-            let s = NSMenuItem(title: "切换尺寸（当前: \(sizePreset.title)）", action: #selector(menuSize), keyEquivalent: "")
+            let s = NSMenuItem(title: "切换尺寸（\(sizeTitle)）", action: #selector(menuSize), keyEquivalent: "")
             s.target = self; menu.addItem(s)
 
-            let ax = NSMenuItem(title: AXIsProcessTrusted() ? "辅助功能已授权" : "打开辅助功能授权页…", action: #selector(menuAX), keyEquivalent: "")
-            ax.target = self; ax.isEnabled = !AXIsProcessTrusted(); menu.addItem(ax)
+            let preferences = NSMenuItem(title:"键盘设置…",action:#selector(openSettings),keyEquivalent:",")
+            preferences.target = self
+            menu.addItem(preferences)
+            let auto = NSMenuItem(title: "输入时自动显示", action: #selector(menuAuto), keyEquivalent: "")
+            auto.target = self
+            auto.state = autoEnabled ? .on : .off
+            menu.addItem(auto)
+            if autoEnabled || !KernelHidBridge.shared.isConnected {
+                let ax = NSMenuItem(title: AXIsProcessTrusted() ? "辅助功能已授权" : "打开辅助功能授权页…", action: #selector(menuAX), keyEquivalent: "")
+                ax.target = self; ax.isEnabled = !AXIsProcessTrusted(); menu.addItem(ax)
+            }
 
             menu.addItem(.separator())
-            let q = NSMenuItem(title: "退出 EldenKeyboard", action: #selector(menuQuit), keyEquivalent: "q")
+            let q = NSMenuItem(title: "退出触控键盘", action: #selector(menuQuit), keyEquivalent: "q")
             q.target = self; menu.addItem(q)
 
             statusItem?.menu = menu

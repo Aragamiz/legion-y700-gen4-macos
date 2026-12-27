@@ -34,7 +34,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "[1/2] Compiling EldenKeyboard v3.4 (Full 6-Row Mac Liquid Glass + Kernel Virtual HID)..."
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
-  "$SCRIPT_DIR/EldenFullKeyboard.swift" \
+  "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/FocusPolicy.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" \
   -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices -framework AVFoundation -framework IOKit \
   -o "$APP/Contents/MacOS/EldenKeyboard"
 
@@ -43,6 +43,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
@@ -69,7 +70,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+cp "$SCRIPT_DIR/Pinyin.txt" "$SCRIPT_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
+
 echo "[2/2] Signing EldenKeyboard.app (ad-hoc)..."
+ICON_DIR="$(mktemp -d)"
+trap 'rm -rf "$ICON_DIR"' EXIT
+mkdir "$ICON_DIR/AppIcon.iconset"
+swift "$SCRIPT_DIR/../EldenIcon.swift" EldenKeyboard "$ICON_DIR/AppIcon.iconset"
+iconutil -c icns "$ICON_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 codesign --force --sign - --deep "$APP"
 ls -lh "$APP/Contents/MacOS/EldenKeyboard"
 echo "PASS ✅ Built $APP"
