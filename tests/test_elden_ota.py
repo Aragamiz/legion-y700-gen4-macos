@@ -303,6 +303,48 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             self.assertNotEqual(r_bad.returncode, 0, "SmartSens inside MH_FILESET must be blocked!")
             self.assertIn("sc820cs", r_bad.stderr)
 
+    def test_pitfalls_63_69_72_73_v017_parity_guards(self) -> None:
+        v17_head = (
+            "sheng-smp=1 erhai-boot-guard=300 sm8750-usb=2 sm8750-usb-cold-steps=0x15 "
+            "native-gop-display-builtin=1 native-gop-display-rotate=0 erhai-touch-fixed-rotate=0 "
+            "elden-audio=2 elden-audio-atten=115 sm8750-wifi-country=US "
+            "sm8750-dp=1 erhai-port-events=1 sm8750-usbhost=1 sm8750-dpu-still=0"
+        )
+        v17_markers = (
+            "onepluspad-2pro-macos-0.17.0",
+            "org.erhai.driver.Sm8750Dpu",
+            "org.erhai.driver.Backlight",
+            "org.erhai.driver.ErhaiTouch",
+            "org.erhai.driver.ErhaiAudio",
+            "EldenAw88461:",
+            "EldenDpFsa4480:",
+            "sm8750-backlight",
+            "sm8750-touch",
+            "sm8750-usbhost-mux-why",
+            "UCSI: power-only PD charger",
+            "long-edge device (power-only PD charger)",
+        )
+        with tempfile.TemporaryDirectory(prefix="elden-ota-v17-") as td:
+            tdir = Path(td)
+            ok_v17 = _make_sparse_boot_bin(tdir / "ok_v17.bin", boot_args_head=v17_head, markers=v17_markers)
+            r_ok = self._run_verify(ok_v17)
+            self.assertEqual(r_ok.returncode, 0, f"Clean v0.17.0 BOOT.BIN should pass: {r_ok.stdout}\n{r_ok.stderr}")
+
+            bad_cases = [
+                ("tianma_leak", v17_head, v17_markers + ("Tianma NT36532",), "Tianma NT36532"),
+                ("ktz8866_leak", v17_head, v17_markers + ("KTZ8866_BL",), "ktz8866"),
+                ("usb_ufp_fallback", v17_head, v17_markers + ("long-edge UFP (fallback)",), "PITFALL #69"),
+                ("v17_ifpc", v17_head + " sm8750-gpu-ifpc=1", v17_markers, "Pitfall #72"),
+                ("v17_no_bl_name", v17_head, tuple(m for m in v17_markers if m != "sm8750-backlight"), "Pitfall #73"),
+                ("v17_no_touch_name", v17_head, tuple(m for m in v17_markers if m != "sm8750-touch"), "Pitfall #73"),
+            ]
+            for name, head, marks, expect in bad_cases:
+                with self.subTest(v17_case=name):
+                    p = _make_sparse_boot_bin(tdir / f"{name}.bin", boot_args_head=head, markers=marks)
+                    res = self._run_verify(p)
+                    self.assertNotEqual(res.returncode, 0, f"Case {name} should have been blocked!")
+                    self.assertIn(expect, res.stderr, f"Case {name} stderr={res.stderr!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

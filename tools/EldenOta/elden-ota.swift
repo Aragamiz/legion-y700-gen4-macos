@@ -324,6 +324,170 @@ func readUInt64LE(_ data: Data, at offset: Int) -> UInt64 {
     return lo | (hi << 32)
 }
 
+func containsAsciiCaseInsensitive(_ data: Data, _ lowerNeedle: String) -> Bool {
+    let bytes = Array(lowerNeedle.utf8)
+    guard !bytes.isEmpty && data.count >= bytes.count else { return false }
+    let upper = bytes.map { (b: UInt8) -> UInt8 in (b >= 97 && b <= 122) ? (b - 32) : b }
+    let n = bytes.count
+    return data.withUnsafeBytes { raw in
+        guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+        let limit = raw.count - n
+        var i = 0
+        while i <= limit {
+            let c0 = p[i]
+            if c0 == bytes[0] || c0 == upper[0] {
+                var matched = true
+                for j in 1..<n {
+                    let cj = p[i + j]
+                    if cj != bytes[j] && cj != upper[j] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+/// Extract the concatenated LC_SEGMENT_64 payload for a specific kext inside an MH_FILESET
+/// kernelcollection (mirroring verify_release.py Pitfall #73). For synthetic non-MH_FILESET
+/// buffers, returns the full buffer; returns nil if an MH_FILESET exists without that entry.
+func filesetEntryPayload(_ data: Data, bundleId: String) -> Data? {
+    let magic = Data([0xcf, 0xfa, 0xed, 0xfe])
+    let scanLimit = min(data.endIndex, 65536)
+    var searchStart = data.startIndex
+    while searchStart < scanLimit,
+          let range = data.range(of: magic, options: [], in: searchStart..<scanLimit) {
+        let pos = range.lowerBound
+        if pos + 32 <= data.endIndex {
+            let ftype = readUInt32LE(data, at: pos + 12)
+            let ncmds = Int(readUInt32LE(data, at: pos + 16))
+            if ftype == 12 { // MH_FILESET
+                var off = pos + 32
+                for _ in 0..<ncmds {
+                    if off + 8 > data.endIndex { break }
+                    let cmd = readUInt32LE(data, at: off)
+                    let csz = Int(readUInt32LE(data, at: off + 4))
+                    if csz < 8 || off + csz > data.endIndex { break }
+                    if cmd == 0x80000035 && off + 32 <= data.endIndex { // LC_FILESET_ENTRY
+                        let foff = Int(readUInt64LE(data, at: off + 16))
+                        let nameOff = Int(readUInt32LE(data, at: off + 24))
+                        let nstart = off + nameOff
+                        if nstart < off + csz {
+                            let nend = data.range(of: Data([0]), options: [], in: nstart..<(off + csz))?.lowerBound ?? (off + csz)
+                            let name = String(decoding: data[nstart..<nend], as: UTF8.self)
+                            if name == bundleId && pos + foff + 32 <= data.endIndex {
+                                let kpos = pos + foff
+                                if readUInt32LE(data, at: kpos) == 0xFEEDFACF {
+                                    let n2 = Int(readUInt32LE(data, at: kpos + 16))
+                                    var o2 = kpos + 32
+                                    var parts = Data()
+                                    for _ in 0..<n2 {
+                                        if o2 + 8 > data.endIndex { break }
+                                        let c2 = readUInt32LE(data, at: o2)
+                                        let s2 = Int(readUInt32LE(data, at: o2 + 4))
+                                        if s2 < 8 || o2 + s2 > data.endIndex { break }
+                                        if c2 == 0x19 && o2 + 56 <= data.endIndex {
+                                            let segOff = Int(readUInt64LE(data, at: o2 + 40))
+                                            let segSz = Int(readUInt64LE(data, at: o2 + 48))
+                                            if segSz > 0 && pos + segOff + segSz <= data.endIndex {
+                                                parts.append(data[(pos + segOff)..<(pos + segOff + segSz)])
+                                            }
+                                        }
+                                        o2 += s2
+                                    }
+                                    return parts
+                                }
+                            }
+                        }
+                    }
+                    off += csz
+                }
+                return nil
+            }
+        }
+        searchStart = pos + 4
+    }
+    return data
+}
+
+/// Verify embedded fields[2] second DBRDISK1 Project image carries Sm8750Video-elden and
+/// zero OnePlus vpu35_4v.mbn 4 KiB header pages (Pitfall #66).
+func verifyEmbeddedProjectImage(_ data: Data) throws {
+    guard data.count > 1040 else { return }
+    let kcLen = Int(readUInt32LE(data, at: 0))
+    let adtLen = Int(readUInt32LE(data, at: 4))
+    let seedProjLen = Int(readUInt32LE(data, at: 8))
+    let trustLen = Int(readUInt32LE(data, at: 12))
+    guard kcLen > 0, adtLen > 0, seedProjLen > 0,
+          1040 + kcLen + adtLen + seedProjLen + trustLen == data.count else {
+        return
+    }
+    let base = 1040 + kcLen + adtLen
+    let end = base + seedProjLen
+    let magic = Data("DBRDISK1".utf8)
+    guard seedProjLen >= 32 && data[base..<(base + 8)] == magic else { return }
+
+    var pos = base
+    var streams: [(rawRange: Range<Int>, pageRange: Range<Int>, pageSz: Int)] = []
+    while pos < end {
+        guard pos + 32 <= end else {
+            throw OtaError.safetyCheckFailed("PROJECT IMAGE REDLINE (Pitfall #66): truncated DBRDISK1 header")
+        }
+        guard data[pos..<(pos + 8)] == magic else {
+            throw OtaError.safetyCheckFailed("PROJECT IMAGE REDLINE (Pitfall #66): invalid DBRDISK1 magic")
+        }
+        let ver = readUInt32LE(data, at: pos + 8)
+        let pageSz = Int(readUInt32LE(data, at: pos + 12))
+        let nExt = Int(readUInt64LE(data, at: pos + 24))
+        guard ver == 1 && pageSz == 4096 && nExt <= 65536 else {
+            throw OtaError.safetyCheckFailed("PROJECT IMAGE REDLINE (Pitfall #66): invalid DBRDISK1 parameters")
+        }
+        let tblEnd = pos + 32 + nExt * 16
+        guard tblEnd <= end else {
+            throw OtaError.safetyCheckFailed("PROJECT IMAGE REDLINE (Pitfall #66): truncated DBRDISK1 extent table")
+        }
+        var payloadLen = 0
+        for i in 0..<nExt {
+            let extLen = Int(readUInt64LE(data, at: pos + 32 + i * 16 + 8))
+            guard extLen > 0 && extLen % pageSz == 0 else {
+                throw OtaError.safetyCheckFailed("PROJECT IMAGE REDLINE (Pitfall #66): unaligned DBRDISK1 extent")
+            }
+            payloadLen += extLen
+        }
+        let streamEnd = tblEnd + payloadLen
+        guard streamEnd <= end else {
+            throw OtaError.safetyCheckFailed("PROJECT IMAGE REDLINE (Pitfall #66): truncated DBRDISK1 payload")
+        }
+        streams.append((pos..<streamEnd, tblEnd..<streamEnd, pageSz))
+        pos = streamEnd
+    }
+    guard streams.count >= 2 else {
+        throw OtaError.safetyCheckFailed("PROJECT IMAGE REDLINE (Pitfall #66): project-image=1 requires second DBRDISK1 stream")
+    }
+    let proj = streams[1]
+    let projRaw = data[proj.rawRange]
+    guard containsAscii(projRaw, "Sm8750Video-elden") else {
+        throw OtaError.safetyCheckFailed("PROJECT IMAGE REDLINE (Pitfall #66): embedded Project image missing 'Sm8750Video-elden' (rebuild with --rebuild-project)")
+    }
+    let bannedHead4k = "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15"
+    let zeroPage = Data(repeating: 0, count: 4096)
+    var pOff = proj.pageRange.lowerBound
+    while pOff + proj.pageSz <= proj.pageRange.upperBound {
+        let page = data[pOff..<(pOff + proj.pageSz)]
+        if page != zeroPage {
+            let digest = SHA256.hash(data: page).map { String(format: "%02x", $0) }.joined()
+            if digest == bannedHead4k {
+                throw OtaError.safetyCheckFailed("PROJECT IMAGE REDLINE (Pitfall #66): BANNED OnePlus vpu35_4v.mbn 4 KiB header leaked into Project image!")
+            }
+        }
+        pOff += proj.pageSz
+    }
+}
+
 /// Scope SmartSens marker checks to the Mach-O MH_FILESET kernelcollection payload
 /// (excluding appended project.img APFS NOTICE/LICENSE prose); synthetic buffers
 /// without an MH_FILESET header fall back to scanning the full buffer.
@@ -476,8 +640,9 @@ func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
         }
     }
 
-    // 7. DP-0 read-only FSA4480 & erhai-port-events redline
+    // 7. DP-0 read-only FSA4480 & erhai-port-events redline (supports both v0.15.0 elden-dp=1 and v0.17.0 sm8750-dp=1..3)
     let dpVals = tokenValues(tokens, prefix: "elden-dp=")
+    let smDpVals = tokenValues(tokens, prefix: "sm8750-dp=")
     if let dp = dpVals.first {
         if dp != "0" && dp != "1" {
             throw OtaError.safetyCheckFailed("DP-0 REDLINE: unsupported elden-dp=\(dp) (only 0 or 1 read-only allowed)")
@@ -486,11 +651,20 @@ func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
             throw OtaError.safetyCheckFailed("DP-0 REDLINE: elden-dp=1 requires 'EldenDpFsa4480:' marker")
         }
     }
+    if let smdp = smDpVals.first {
+        if smdp != "0" && smdp != "1" && smdp != "2" && smdp != "3" {
+            throw OtaError.safetyCheckFailed("DP REDLINE: unsupported sm8750-dp=\(smdp) (only 0..3 allowed)")
+        }
+        if smdp != "0" && !containsAscii(data, "EldenDpFsa4480:") {
+            throw OtaError.safetyCheckFailed("DP REDLINE: sm8750-dp=\(smdp) requires 'EldenDpFsa4480:' marker (no WCD9390-USBSS on elden)")
+        }
+    }
     let peVals = tokenValues(tokens, prefix: "erhai-port-events=")
     if let pe = peVals.first, pe != "0" {
-        let dp0Ok = (pe == "1") && (dpVals.first == "1") && containsAscii(data, "EldenDpFsa4480:")
+        let dpArgOk = (dpVals.first == "1") || (smDpVals.first == "1" || smDpVals.first == "2" || smDpVals.first == "3")
+        let dp0Ok = (pe == "1") && dpArgOk && containsAscii(data, "EldenDpFsa4480:")
         if !dp0Ok {
-            throw OtaError.safetyCheckFailed("FORBIDDEN: erhai-port-events=\(pe) requires elden-dp=1 + EldenDpFsa4480: marker (no WCD9390-USBSS on elden)")
+            throw OtaError.safetyCheckFailed("FORBIDDEN: erhai-port-events=\(pe) requires elden-dp=1 or sm8750-dp=1 + EldenDpFsa4480: marker (no WCD9390-USBSS on elden)")
         }
     }
 
@@ -571,6 +745,53 @@ func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
         }
         if (sv == "1" || sv == "2") && !containsAscii(data, "EldenSdhc:") {
             throw OtaError.safetyCheckFailed("SDHC REDLINE: elden-sdhc=\(sv) requires 'EldenSdhc:' marker")
+        }
+    }
+
+    // 11. Pitfall #63/#66: OnePlus panel/backlight board-leak ban & embedded Project image VPU staging
+    let kcBoard = kernelPayloadSlice(data)
+    if containsAscii(data, "org.erhai.driver.Sm8750Dpu") && containsAscii(kcBoard, "Tianma NT36532") {
+        throw OtaError.safetyCheckFailed("DISPLAY BOARD-LEAK REDLINE (Pitfall #63): banned OnePlus panel 'Tianma NT36532' leaked into \(path.lastPathComponent)")
+    }
+    if containsAscii(data, "org.erhai.driver.Backlight") && containsAsciiCaseInsensitive(kcBoard, "ktz8866") {
+        throw OtaError.safetyCheckFailed("BACKLIGHT BOARD-LEAK REDLINE (Pitfall #63): banned OnePlus backlight 'ktz8866' leaked into \(path.lastPathComponent)")
+    }
+    if tokenSet.contains("project-image=1"),
+       let vidRaw = tokenValues(tokens, prefix: "sm8750-video=").first,
+       let vidLvl = parseIntAuto(vidRaw), vidLvl >= 3 {
+        try verifyEmbeddedProjectImage(data)
+    }
+
+    // 12. Pitfall #69: USB PD power-only charger guard (must never route pure wall charger to xHCI UFP fallback)
+    if let uh = tokenValues(tokens, prefix: "sm8750-usbhost=").first, uh != "0" {
+        if containsAscii(data, "long-edge UFP (fallback)") {
+            throw OtaError.safetyCheckFailed("PITFALL #69 USB PD CHARGER GUARD: buggy 'long-edge UFP (fallback)' mux branch present in \(path.lastPathComponent)")
+        }
+        if containsAscii(data, "sm8750-usbhost-mux-why") {
+            for marker in ["UCSI: power-only PD charger", "long-edge device (power-only PD charger)"] {
+                if !containsAscii(data, marker) {
+                    throw OtaError.safetyCheckFailed("PITFALL #69 USB PD CHARGER GUARD: missing '\(marker)' marker in \(path.lastPathComponent)")
+                }
+            }
+        }
+    }
+
+    // 13. Pitfall #72 & #73: upstream v0.17.0+ GPU IFPC ban & canonical sm8750-backlight/sm8750-touch names
+    let isV017 = containsAscii(data, "onepluspad-2pro-macos-0.17") || containsAscii(data, "sm8750-dpu-still")
+    if isV017 {
+        if let ifpcRaw = tokenValues(tokens, prefix: "sm8750-gpu-ifpc=").first,
+           let ifpcVal = parseIntAuto(ifpcRaw), ifpcVal != 0 {
+            throw OtaError.safetyCheckFailed("FORBIDDEN (Pitfall #72): sm8750-gpu-ifpc=\(ifpcRaw) conflicts with v0.17.0+ 2-ring GPU preemption")
+        }
+        for (bundleId, svcName) in [
+            ("org.erhai.driver.Backlight", "sm8750-backlight"),
+            ("org.erhai.driver.ErhaiTouch", "sm8750-touch"),
+        ] {
+            if containsAscii(data, bundleId),
+               let ent = filesetEntryPayload(data, bundleId: bundleId),
+               !containsAscii(ent, svcName) {
+                throw OtaError.safetyCheckFailed("SERVICE NAME REDLINE (Pitfall #73): \(bundleId) in v0.17.0+ \(path.lastPathComponent) missing canonical setName('\(svcName)')")
+            }
         }
     }
 

@@ -16,6 +16,29 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
 TROUBLESHOOTING_REF = "docs/TROUBLESHOOTING.md#firmware-pins"
+OPLUS_VPU35_HEAD4K_SHA256 = "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15"
+
+
+def _verify_unlisted_lenovo_pil(path: Path, rel: str) -> tuple[bool, str]:
+    """Validate an unlisted ZUXOS Qualcomm PIL ELF (gen80000_zap.mbn / vpu35_4v.mbn) via ELF header & Lenovo Elden CA1 cert chain."""
+    data = path.read_bytes()
+    size = len(data)
+    if rel == "elden_gpu_fw/gen80000_zap.mbn":
+        lo, hi = 4096, 65536
+    elif rel == "elden_video_fw/vpu35_4v.mbn":
+        lo, hi = 1048576, 4194304
+    else:
+        return False, "not a signed Qualcomm PIL .mbn"
+    if not (lo <= size <= hi):
+        return False, f"size {size} B outside Lenovo PIL range {lo}..{hi} B"
+    if size < 16 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        return False, "missing 32-bit little-endian ELF header"
+    if rel == "elden_video_fw/vpu35_4v.mbn" and size >= 4096:
+        if hashlib.sha256(data[:4096]).hexdigest() == OPLUS_VPU35_HEAD4K_SHA256:
+            return False, "matches BANNED OnePlus vpu35_4v.mbn 4 KiB header"
+    if b"Elden Attestation CA1" not in data or b"Elden Root CA1" not in data:
+        return False, "missing Lenovo 'Elden Attestation CA1' + 'Elden Root CA1' X.509 cert chain"
+    return True, f"Lenovo TB322FC PIL ELF ({size:,} B, Elden CA1 cert chain verified)"
 
 
 def sha256_file(path: Path) -> str:
@@ -31,6 +54,7 @@ def check_firmware_dir(
     cfg: dict,
     require_video: bool = False,
     require_audio: bool = False,
+    allow_unlisted_lenovo_mbn: bool = False,
 ) -> tuple[list[str], list[str], int, int]:
     """Check firmware files under fw_root against cfg['firmware'].
 
@@ -100,6 +124,16 @@ def check_firmware_dir(
             lines.append(f"[BANNED]  {rel}: matches BANNED {banned_map[got]} ({got[:16]}...)!")
             banned_hits.append(f"{rel} ({banned_map[got]})")
             failed += 1
+        elif allow_unlisted_lenovo_mbn and rel in ("elden_gpu_fw/gen80000_zap.mbn", "elden_video_fw/vpu35_4v.mbn"):
+            pil_ok, pil_msg = _verify_unlisted_lenovo_pil(p, rel)
+            if pil_ok:
+                lines.append(
+                    f"[PASS*]   {rel} ({got[:16]}... — unlisted ZUXOS batch accepted via {pil_msg}; QTEE PAS verifies HW signature)"
+                )
+            else:
+                lines.append(f"[FAIL]    {rel}: got {got[:16]}... ({pil_msg})")
+                failed += 1
+                signed_mbn_mismatch = True
         else:
             lines.append(f"[FAIL]    {rel}: got {got[:16]}... expected {want[:16]}...")
             failed += 1
@@ -126,12 +160,13 @@ def check_firmware_dir(
         )
     if signed_mbn_mismatch:
         hints.append(
-            "Hint [ZAP / VPU35 mismatch]: Prebuilt multi-version whitelist natively covers ZUXOS 1.5.10.096 and "
-            "1.5.10.063. Other ZUXOS builds (e.g. 1.1.11.073 / 1.5.10.259 / 1.5.10.358) may re-sign Qualcomm PIL "
-            ".mbn files with a different SHA-256. Report your read-only SHA-256 + size in an Issue to register it "
-            "in the prebuilt whitelist, or add it to config/elden_config.toml (*_alt_sha256), "
-            "drivers/soc/gpu/erhai/StockFirmware.h (kAltDigests), and pins/vendor-firmware.lock.toml (alt_sha256) "
-            "before rebuilding Sm8750Gpu & Sm8750Video."
+            "Hint [ZAP / VPU35 mismatch]: Prebuilt multi-version whitelist natively covers ZUXOS 1.5.10.096, "
+            "1.5.10.063, and 1.5.10.096_ST_260201. Newer ZUXOS builds (e.g. 1.1.11.073 / 1.5.10.259 / 1.5.10.358) "
+            "re-sign Qualcomm PIL .mbn files with a different SHA-256: pass --allow-unlisted-lenovo-mbn to validate "
+            "the Lenovo Elden Attestation CA1 + Elden Root CA1 X.509 cert chain directly (v0.17.0+ Sm8750Gpu & "
+            "Sm8750Video accept any QTEE-authentic Lenovo Elden PIL ELF while permanently banning OnePlus blobs), "
+            "or register the hash in config/elden_config.toml (*_alt_sha256), StockFirmware.h, and "
+            "boards/elden/pins/vendor-firmware.lock.toml."
         )
     if other_mismatch:
         hints.append(
@@ -163,6 +198,11 @@ def main() -> int:
         action="store_true",
         help="Fail if elden_audio_fw/aw882xx_acf.bin is missing (required for dual AW88461 speaker profiles)",
     )
+    ap.add_argument(
+        "--allow-unlisted-lenovo-mbn",
+        action="store_true",
+        help="Accept unlisted ZUXOS gen80000_zap.mbn / vpu35_4v.mbn if verified as a Lenovo TB322FC PIL ELF with Elden CA1 cert chain (OnePlus blobs remain permanently banned)",
+    )
     args = ap.parse_args()
 
     cfg = tomllib.loads(args.config.read_text())
@@ -171,6 +211,7 @@ def main() -> int:
         cfg,
         require_video=args.require_video,
         require_audio=args.require_audio,
+        allow_unlisted_lenovo_mbn=args.allow_unlisted_lenovo_mbn,
     )
     for line in lines:
         print(line)

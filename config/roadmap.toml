@@ -211,11 +211,11 @@ acceptance = [
 id = "on_device_installer_img"
 tier = "T2_mid"
 priority = "P1"
-status = "planned"
+status = "in_progress"
 risk = "high"
 scope = ["firmware", "linux", "build", "infra", "docs"]
 title = "Plan B: TB322FC On-Device Linux RAM Installer (installer.img, Locked-BL 9008 & Unlocked Fastboot)"
-summary = "Port upstream on-device touch Linux RAM installer (installer-build + tablet.py) to TB322FC using refs/elden-linux SM8750P mainline kernel (CSOT 3K display, NT36536 touch, WCN7851 Wi-Fi, UFS, battery) + arm64 apfs.ko/mkapfs/macho-inventory within the 96 MiB boot_a budget. Supports both Route 1 locked-BL green boot (AOSP testkey signed installer.img flashed via 6 s 9008 after stock backup) and Route 2 unlocked-BL zero-write fastboot boot, with automatic read-only stock firmware extraction from local vendor_a/modem_a and elden_gpt_carve.py sda1..sda15 redline enforcement."
+summary = "LIVE HARDWARE B5 UI/HW VERIFIED + E2E INSTALL ENGINE COMPLETE (#119; pending destructive clean-tablet install soak): Single-payload zero-FW GKI v4 elden-installer.img (~67.7 MiB raw, ~28.3 MiB free in 96 MiB; Linux 7.4-rc6-elden-inst + embedded DTB/initramfs + 6 stripped .ko incl. apfs.ko/ath12k*/novatek-nvt36xxx-spi) cold-booted on locked-BL TB322FC in 16.48 s to 3K drm_msm + purpose-built FreeType 2 3040x1904 LVGL UI (1-tap 180-deg flip, async Wi-Fi, performance governor, user-approved on glass), PASS 14/14 RO stock FW extraction (adsp=60, sda_ro=1), Wi-Fi 7 scan, and clean 3.2 s macOS restore. Complete end-to-end on-device install engine (scripts/installer/elden_on_device_engine.py + verified public AOSP testkey closure) passes full synthetic 512 GB LUN0 GPT + live HTTP Plan A .tar.zst + RSA-4096 GKI v4 AVB (.096 rb=0 & .073 rb=1738713600) + 96 MiB readback + QEMU aarch64 smoke gates."
 references = [
   "repo:docs/PREBUILT_AND_INSTALLER_SPEC.md (Section 3, Plan B)",
   "upstream:tools/installer-build & tools/build-support/tablet.py",

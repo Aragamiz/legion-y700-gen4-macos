@@ -4761,10 +4761,10 @@ index 6ad4465..27ca296 100644
      OSDictionary *expected = nullptr;
      files->retain();
 diff --git a/drivers/soc/gpu/erhai/StockFirmware.h b/drivers/soc/gpu/erhai/StockFirmware.h
-index d64d039..804f37b 100644
+index d64d039..9318dca 100644
 --- a/drivers/soc/gpu/erhai/StockFirmware.h
 +++ b/drivers/soc/gpu/erhai/StockFirmware.h
-@@ -1,10 +1,27 @@
+@@ -1,10 +1,29 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
 -// OnePlus Pad 2 Pro C.34 stock vendor partition, /firmware.
 +// Lenovo Legion Y700 Gen 4 (TB322FC / elden) stock vendor partition, /firmware.
@@ -4785,6 +4785,8 @@ index d64d039..804f37b 100644
 +static constexpr FirmwareAltDigest kAltDigests[] = {
 +    // ZUXOS 1.5.10.063 (Android 16, BQ2A.250610, Issue #9)
 +    {"gen80000_zap.mbn", {0x17, 0x6c, 0x79, 0x33, 0xa9, 0x3d, 0xe4, 0x7a, 0x5b, 0xd9, 0xdd, 0xac, 0x62, 0x0e, 0xbf, 0xaa, 0x97, 0x47, 0xa9, 0xf4, 0x60, 0xeb, 0xa9, 0x07, 0xcf, 0x1c, 0x53, 0x85, 0xd8, 0xa3, 0xa4, 0xdc}},
++    // ZUXOS 1.5.10.096_ST_260201 (Android 16, Issue #10)
++    {"gen80000_zap.mbn", {0x3e, 0xe3, 0x0c, 0xc1, 0x24, 0x90, 0x3c, 0x93, 0x0f, 0x87, 0xb0, 0xd0, 0x03, 0x71, 0x0c, 0x59, 0xcd, 0xd6, 0xab, 0x09, 0xbe, 0xb4, 0x8e, 0x5a, 0x78, 0x47, 0x42, 0x4d, 0x3a, 0xff, 0x33, 0x78}},
 +};
 +inline bool stockFirmwareDigestMatches(const FirmwareFile &spec, const uint8_t digest[32])
 +{
@@ -4796,10 +4798,10 @@ index d64d039..804f37b 100644
 +}
 diff --git a/drivers/soc/gpu/tests/vendor_firmware_host.cpp b/drivers/soc/gpu/tests/vendor_firmware_host.cpp
 new file mode 100644
-index 0000000..23a0a61
+index 0000000..14a9e58
 --- /dev/null
 +++ b/drivers/soc/gpu/tests/vendor_firmware_host.cpp
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,67 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit test verifying TB322FC multi-version firmware SHA-256 whitelists for GPU ZAP & Iris VPU35.
 +#include <cstdio>
@@ -4829,15 +4831,17 @@ index 0000000..23a0a61
 +  const FirmwareFile &zap = kFiles[3];
 +  CHECK(std::strcmp(zap.name, "gen80000_zap.mbn") == 0 && zap.length == 12088u);
 +
-+  uint8_t zap096[32], zap063[32], zapOplus[32], zapFlip[32];
++  uint8_t zap096[32], zap063[32], zap096St[32], zapOplus[32], zapFlip[32];
 +  parseHex("fe464b2249e03fbe9a60e14e5cc7f3747cabcec34d166bda22972678c7c2db47", zap096);
 +  parseHex("176c7933a93de47a5bd9ddac620ebfaa9747a9f460eba907cf1c5385d8a3a4dc", zap063);
++  parseHex("3ee30cc124903c930f87b0d003710c59cdd6ab09beb48e5a7847424d3aff3378", zap096St);
 +  parseHex("06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7f75cc6b3746", zapOplus);
 +  std::memcpy(zapFlip, zap063, 32);
 +  zapFlip[31] ^= 0x01u;
 +
 +  CHECK(stockFirmwareDigestMatches(zap, zap096));
 +  CHECK(stockFirmwareDigestMatches(zap, zap063));
++  CHECK(stockFirmwareDigestMatches(zap, zap096St));
 +  CHECK(!stockFirmwareDigestMatches(zap, zapOplus));
 +  CHECK(!stockFirmwareDigestMatches(zap, zapFlip));
 +  // Alt ZAP digest must NOT match a different firmware entry (e.g. GMU)
@@ -4845,17 +4849,19 @@ index 0000000..23a0a61
 +
 +  // VPU35 whitelist: .096 primary + .063 alt accepted; OnePlus & bit-flip rejected
 +  CHECK(sm8750video::kFirmwareBytes == 2392776u);
-+  CHECK(sm8750video::kFirmwareSha256Count >= 2u);
++  CHECK(sm8750video::kFirmwareSha256Count >= 3u);
 +
-+  uint8_t vpu096[32], vpu063[32], vpuOplus[32], vpuFlip[32];
++  uint8_t vpu096[32], vpu063[32], vpu096St[32], vpuOplus[32], vpuFlip[32];
 +  parseHex("a4ffc2ce4d35e0a7d3af8a5047a240ea2e00631dc933decc92037df14ecd1d3e", vpu096);
 +  parseHex("65ef76383b70fbd6b6965660b6fb736b68317222523e40b93f7fb2b38a659fde", vpu063);
++  parseHex("10ead4eae61ec6e499b957aee8c79376bffbcd5ce80c12430a39a29e43f6eedb", vpu096St);
 +  parseHex("4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65", vpuOplus);
 +  std::memcpy(vpuFlip, vpu063, 32);
 +  vpuFlip[0] ^= 0x80u;
 +
 +  CHECK(sm8750video::matchesAnyPin(vpu096, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
 +  CHECK(sm8750video::matchesAnyPin(vpu063, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++  CHECK(sm8750video::matchesAnyPin(vpu096St, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
 +  CHECK(!sm8750video::matchesAnyPin(vpuOplus, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
 +  CHECK(!sm8750video::matchesAnyPin(vpuFlip, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
 +

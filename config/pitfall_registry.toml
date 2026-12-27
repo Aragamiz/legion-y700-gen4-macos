@@ -933,3 +933,29 @@ guards = [
   "test_prebuilt_and_macos_assembly.py::test_pitfall71_rejects_oneplus_erhai_shim_unixnu_and_hw_dtb",
   "test_diagnostics.py::test_pitfall71_rejects_erhai_shim_ramoops_in_boot_a",
 ]
+
+[[pitfalls]]
+id = 72
+workspace_ids = [74]
+severity = "P0"
+subsystem = "v017_gpu_ifpc_two_ring_preemption_conflict"
+summary = "Upstream v0.17.0 introduced 2-ring GPU preemption (A830Rings.cpp, commits 36ccd54c/19c12ee3/2fadf217) where A830Rings::leave() writes A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE and preemption registers without holding OOB_GPU against an IFPC-collapsed GX. Passing legacy v0.15.0 boot-arg sm8750-gpu-ifpc=1 on v0.17.0 boots cleanly until slumber #1 switches IFPC ON (wakeLocked(A830WakeIfpc)), after which Ring 1 immediately hits watchdog ('CX on GX off, RPTR 0 WPTR 0') and CP HW error (BR/BV int 0x100 = A8XX_CP_SW_FAULT_OPCODE_ERROR) spiraling to 50 recoveries / 40 jobs_failed / 10 watchdogs within 2 min (#120, 52c39388). Single-variable A/B removal of sm8750-gpu-ifpc=1 (upstream v0.17.0 default 0; #121, d9fbd361) dropped GPU recoveries/failures/watchdogs to 0/0/0 across 6,719 submits. Hard-block sm8750-gpu-ifpc!=0 on v0.17.0+ images/profiles in verify_release.py::check_boot_bin and fail non-zero GPU recoveries in tablet_selfcheck.py::chunk:GPU_PERF."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "tablet_selfcheck.py::chunk:GPU_PERF",
+  "test_verify_release.py::test_pitfall72_v017_gpu_ifpc_two_ring_conflict_guard",
+]
+
+[[pitfalls]]
+id = 73
+workspace_ids = [75]
+severity = "P0"
+subsystem = "v017_board_service_names_backlight_and_touch"
+summary = "Upstream v0.17.0 commit 78081e9e switched NativeGopDisplay (backlightCallout + swapBrightness), ErhaiBacklightClient, and sm8750-rotated from class-based serviceMatching() to canonical nameMatching('sm8750-backlight' / 'sm8750-touch'). Because Backlight.cpp's Lenovo AW99706 #if branch omitted setName(SM8750_BACKLIGHT_SERVICE) (applied only to upstream's KTZ8868 #else branch) and Nt36536.cpp lost setName(SM8750_TOUCH_SERVICE) during rebase (#121, d9fbd361), NativeGopDisplay::backlightCallout(false) failed to find ErhaiBacklight on power-key sleep: the LCD went black immediately while AW99706 stayed lit for ~6.5 s until system setPowerState(0), and on wake setPowerState(1) turned AW99706 on early (before WindowServer drew) because policy.displayPower had remained stuck true; the macOS brightness slider was also disconnected. Fix: call setName(SM8750_BACKLIGHT_SERVICE) in AW99706 start() and setName(SM8750_TOUCH_SERVICE) in ErhaiTouchHID::start(), use 'ioreg -rc ErhaiTouchHID' (class match, never -rn) in tablet_selfcheck.py, and enforce per-kext LC_FILESET_ENTRY payload presence of 'sm8750-backlight' and 'sm8750-touch' on v0.17.0+ images in verify_release.py::check_boot_bin."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "tablet_selfcheck.py::chunk:TOUCH_DMA",
+  "test_verify_release.py::test_pitfall73_v017_canonical_board_service_names_guard",
+]

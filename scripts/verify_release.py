@@ -38,6 +38,19 @@ _ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = _ROOT / "config/elden_config.toml" if (_ROOT / "config/elden_config.toml").is_file() else _ROOT / "elden_config.toml"
 DRIVER_RE = re.compile(rb"org\.erhai\.driver\.[A-Za-z0-9_]+")
 
+# User-tunable profile boot-arg keys: matched by key presence + dedicated format/safety range
+# validation rather than brittle exact default value equality (allows regional Wi-Fi country,
+# safer higher audio attenuation >= 107, 12 GB RAM reserve tuning, DP/SDHC/DPU mode selection).
+TUNABLE_PROFILE_BOOT_ARG_KEYS = frozenset({
+    "sm8750-wifi-country",
+    "elden-audio-atten",
+    "sm8750-gpu-mem-ws-reserve-mib",
+    "sm8750-dp",
+    "elden-sdhc",
+    "sm8750-dpu-mode",
+    "sm8750-dpu-still",
+})
+
 KNOWN_BOARD_BOOT_ARG_PREFIXES = (
     "sm8750-",
     "elden-",
@@ -140,6 +153,7 @@ KNOWN_BOARD_BOOT_ARG_KEYS = frozenset({
     "sm8750-cpuidle-pc",
     "sm8750-cpuidle-pd",
     "sm8750-cpuidle-period",
+    "sm8750-dp",
     "sm8750-dpu",
     "sm8750-dpu-ahb-vote",
     "sm8750-dpu-cadence",
@@ -157,6 +171,7 @@ KNOWN_BOARD_BOOT_ARG_KEYS = frozenset({
     "sm8750-dpu-sleep-scanout",
     "sm8750-dpu-smmu",
     "sm8750-dpu-status",
+    "sm8750-dpu-still",
     "sm8750-dpu-watch",
     "sm8750-glink-intent-grant",
     "sm8750-gpu",
@@ -171,7 +186,9 @@ KNOWN_BOARD_BOOT_ARG_KEYS = frozenset({
     "sm8750-gpu-llcc",
     "sm8750-gpu-logger-ms",
     "sm8750-gpu-mem",
+    "sm8750-gpu-mem-cap-mib",
     "sm8750-gpu-mem-ws-reserve-mib",
+    "sm8750-gpu-slumber",
     "sm8750-gpu-stop",
     "sm8750-gpu-survey",
     "sm8750-gpu-suspend",
@@ -525,7 +542,13 @@ def inspect_boot_bin(path: Path) -> dict:
     }
 
 
-def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: bool = False) -> tuple[list[str], list[str], dict]:
+def check_boot_bin(
+    path: Path,
+    cfg: dict,
+    profile_name: str,
+    strict_caution: bool = False,
+    allow_unlisted_lenovo_mbn: bool = False,
+) -> tuple[list[str], list[str], dict]:
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -569,10 +592,60 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
         errors.append(f"Could not locate boot-args string in {path.name}")
     else:
         tokens = set(info["boot_args_tokens"])
-        req_args = list(cfg["modules"].get("required_boot_args", [])) + list(prof.get("extra_boot_args", []))
-        missing_args = [a for a in req_args if a not in tokens]
+        token_map: dict[str, list[str]] = {}
+        for tok in info["boot_args_tokens"]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                token_map.setdefault(k, []).append(v)
+
+        missing_args: list[str] = []
+        for a in cfg["modules"].get("required_boot_args", []):
+            if a not in tokens:
+                missing_args.append(a)
+        for a in prof.get("extra_boot_args", []):
+            key = a.split("=", 1)[0]
+            if key in TUNABLE_PROFILE_BOOT_ARG_KEYS:
+                if key not in token_map:
+                    missing_args.append(a)
+            elif a not in tokens:
+                missing_args.append(a)
         if missing_args:
             errors.append(f"Required boot-arg(s) missing for profile '{profile_name}': {missing_args}")
+
+        # Format / safety range checks for tunable profile boot-args
+        for cc in token_map.get("sm8750-wifi-country", []):
+            if not re.fullmatch(r"[A-Z]{2}", cc):
+                errors.append(
+                    f"FORBIDDEN: invalid sm8750-wifi-country={cc!r} (must be 2-letter uppercase ISO-3166 country code, e.g. CN, US, JP)"
+                )
+        for ws_res in token_map.get("sm8750-gpu-mem-ws-reserve-mib", []):
+            try:
+                ws_mib = int(ws_res, 0)
+                if not (0 <= ws_mib <= 4096):
+                    errors.append(
+                        f"FORBIDDEN: sm8750-gpu-mem-ws-reserve-mib={ws_mib} out of safe range 0..4096 MiB"
+                    )
+            except ValueError:
+                errors.append(f"Unparseable sm8750-gpu-mem-ws-reserve-mib={ws_res}")
+        for dpu_m in token_map.get("sm8750-dpu-mode", []):
+            try:
+                dm_val = int(dpu_m, 0)
+                if not (0 <= dm_val <= 4):
+                    errors.append(f"FORBIDDEN: unsupported sm8750-dpu-mode={dm_val} (allowed 0..4)")
+            except ValueError:
+                errors.append(f"Unparseable sm8750-dpu-mode={dpu_m}")
+        for dpu_s in token_map.get("sm8750-dpu-still", []):
+            if dpu_s not in ("0", "1"):
+                errors.append(f"FORBIDDEN: unsupported sm8750-dpu-still={dpu_s} (only 0 or 1 allowed)")
+        for atten_raw in token_map.get("elden-audio-atten", []):
+            try:
+                atten_v = int(atten_raw, 0)
+                if atten_v < 107 or atten_v > 255:
+                    errors.append(
+                        f"AUDIO SAFETY REDLINE: elden-audio-atten={atten_v} outside safe range 107..255 (~-9 dB anti-burnout floor)!"
+                    )
+            except ValueError:
+                errors.append(f"Unparseable elden-audio-atten={atten_raw}")
 
         # Hard invariant: ErhaiTouch requires native-gop-display-builtin=1 (0 breaks direct touch routing)
         if "org.erhai.driver.ErhaiTouch" in req_mods and "native-gop-display-builtin=0" in tokens:
@@ -658,9 +731,10 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                         )
 
         # Hard invariant (Stage 4 N5): elden has no WCD9390-USBSS; block erhai-port-events != 0
-        # UNLESS DP-0 read-only FSA4480 observer (elden-dp=1 + EldenDpFsa4480: marker) is active.
+        # UNLESS DP-0 read-only FSA4480 observer (elden-dp=1 or v0.17.0 sm8750-dp=1 + EldenDpFsa4480: marker) is active.
         pe_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("erhai-port-events=")]
         dp_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("elden-dp=")]
+        sm_dp_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-dp=")]
         if dp_toks:
             if dp_toks[0] not in ("0", "1"):
                 errors.append(
@@ -671,12 +745,23 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                     f"DP-0 READ-ONLY REDLINE: elden-dp=1 requires 'EldenDpFsa4480:' marker in {path.name} "
                     f"(rebuild Sm8750Dp with ERHAI_BOARD=elden)"
                 )
+        if sm_dp_toks:
+            if sm_dp_toks[0] not in ("0", "1", "2", "3"):
+                errors.append(
+                    f"DP REDLINE: unsupported sm8750-dp={sm_dp_toks[0]} (only 0..3 allowed)"
+                )
+            elif sm_dp_toks[0] != "0" and b"EldenDpFsa4480:" not in data:
+                errors.append(
+                    f"DP REDLINE: sm8750-dp={sm_dp_toks[0]} requires 'EldenDpFsa4480:' marker in {path.name} "
+                    f"(rebuild Sm8750UsbHost/Sm8750Dp with ERHAI_BOARD=elden; forbids WCD939x USBSS)"
+                )
         if pe_toks and pe_toks[0] != "0":
-            dp0_ok = (pe_toks[0] == "1") and bool(dp_toks) and (dp_toks[0] == "1") and (b"EldenDpFsa4480:" in data)
+            dp_arg_ok = (bool(dp_toks) and dp_toks[0] == "1") or (bool(sm_dp_toks) and sm_dp_toks[0] in ("1", "2", "3"))
+            dp0_ok = (pe_toks[0] == "1") and dp_arg_ok and (b"EldenDpFsa4480:" in data)
             if not dp0_ok:
                 errors.append(
                     f"FORBIDDEN: erhai-port-events={pe_toks[0]} (elden has no WCD9390-USBSS; "
-                    f"requires elden-dp=1 + EldenDpFsa4480: marker or keep erhai-port-events=0)"
+                    f"requires elden-dp=1 or sm8750-dp=1 + EldenDpFsa4480: marker, or keep erhai-port-events=0)"
                 )
 
         # Hard invariant (Stage 4 N4): block sm8750-video >= 3 (firmware load) unless Lenovo vpu35 pin exists.
@@ -809,6 +894,90 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                         except ValueError:
                             errors.append(f"Unparseable sm8750-power-delay={pdelay_toks[0]}")
 
+        # Hard invariant (Pitfall #72): upstream v0.17.0+ 2-ring GPU preemption (A830Rings)
+        # conflicts with sm8750-gpu-ifpc=1 (A830Rings::leave writes preemption keepalive against
+        # IFPC-collapsed GX -> CX-on/GX-off watchdogs & CP_SW_FAULT_OPCODE_ERROR 0x100 storm).
+        ifpc_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-gpu-ifpc=")]
+        if ifpc_toks:
+            try:
+                ifpc_val = int(ifpc_toks[0], 0)
+            except ValueError:
+                ifpc_val = 0
+                errors.append(f"Unparseable sm8750-gpu-ifpc={ifpc_toks[0]}")
+            is_v017_gpu = (
+                b"onepluspad-2pro-macos-0.17" in data
+                or b"sm8750-dpu-still" in data
+                or "v017" in profile_name
+            )
+            if ifpc_val != 0 and is_v017_gpu:
+                errors.append(
+                    f"FORBIDDEN (Pitfall #72): sm8750-gpu-ifpc={ifpc_toks[0]} is incompatible with "
+                    f"v0.17.0+ 2-ring GPU preemption (triggers CX-on/GX-off watchdog & CP opcode 0x100 recovery storm); "
+                    f"omit sm8750-gpu-ifpc (defaults to 0)"
+                )
+
+        # Hard invariant (Pitfall #73): upstream v0.17.0+ (commit 78081e9e) looks up backlight and
+        # touch services by canonical IOService::nameMatching() ('sm8750-backlight' / 'sm8750-touch').
+        # Verify each kext's own MH_FILESET entry payload (or synthetic blob) publishes its canonical name.
+        is_v017_svc = (
+            b"onepluspad-2pro-macos-0.17" in data
+            or b"sm8750-dpu-still" in data
+            or "v017" in profile_name
+        )
+        if is_v017_svc:
+            def _fileset_entry_payload(blob: bytes, bundle_id: str) -> bytes | None:
+                pos = blob.find(b"\xcf\xfa\xed\xfe", 0, min(len(blob), 65536))
+                while pos >= 0 and pos + 32 <= len(blob):
+                    _m, _c, _s, ftype, ncmds, _sc, _fl, _r = struct.unpack_from("<IIIIIIII", blob, pos)
+                    if ftype == 12:
+                        kc = blob[pos:]
+                        off = 32
+                        for _ in range(ncmds):
+                            if off + 8 > len(kc):
+                                break
+                            cmd, csz = struct.unpack_from("<II", kc, off)
+                            if csz < 8:
+                                break
+                            if cmd == 0x80000035 and off + 32 <= len(kc):
+                                _vm, foff, name_off, _res = struct.unpack_from("<QQII", kc, off + 8)
+                                nstart = off + name_off
+                                nend = kc.find(b"\x00", nstart, off + csz)
+                                name = kc[nstart : (nend if nend >= 0 else off + csz)].decode("ascii", "replace")
+                                if name == bundle_id and foff + 32 <= len(kc):
+                                    m2, _, _, _, n2, _, _, _ = struct.unpack_from("<IIIIIIII", kc, foff)
+                                    if m2 == 0xFEEDFACF:
+                                        o2 = foff + 32
+                                        parts: list[bytes] = []
+                                        for _ in range(n2):
+                                            if o2 + 8 > len(kc):
+                                                break
+                                            c2, s2 = struct.unpack_from("<II", kc, o2)
+                                            if s2 < 8:
+                                                break
+                                            if c2 == 0x19 and o2 + 56 <= len(kc):
+                                                seg_foff, seg_fsz = struct.unpack_from("<QQ", kc, o2 + 40)
+                                                if seg_fsz > 0 and seg_foff + seg_fsz <= len(kc):
+                                                    parts.append(kc[seg_foff : seg_foff + seg_fsz])
+                                            o2 += s2
+                                        return b"".join(parts)
+                            off += csz
+                        return None
+                    pos = blob.find(b"\xcf\xfa\xed\xfe", pos + 4, min(len(blob), 65536))
+                return blob  # synthetic non-MH_FILESET buffer
+
+            for b_id, svc_tok in (
+                ("org.erhai.driver.Backlight", b"sm8750-backlight"),
+                ("org.erhai.driver.ErhaiTouch", b"sm8750-touch"),
+            ):
+                if b_id in drivers_set:
+                    ent = _fileset_entry_payload(data, b_id)
+                    if ent is not None and svc_tok not in ent:
+                        errors.append(
+                            f"SERVICE NAME REDLINE (Pitfall #73): {b_id} in v0.17.0+ {path.name} missing "
+                            f"canonical setName({svc_tok.decode('ascii')!r}) (breaks NativeGopDisplay sleep/wake "
+                            f"backlight sync, brightness slider, or sm8750-rotated touch discovery)"
+                        )
+
     # 5. Firmware digest checks
     fw = cfg["firmware"]
 
@@ -826,13 +995,19 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
         allowed_zap = _allowed_fw_hex("zap_mbn_sha256", "zap_mbn_alt_sha256")
         oplus_zap = bytes.fromhex(fw["oplus_zap_sha256_banned"])
         cert_marker = fw["zap_cert_marker"].encode("ascii")
-        if not any(bytes.fromhex(h) in data for h in allowed_zap):
-            shown = ", ".join(f"{h[:12]}..." for h in allowed_zap)
-            errors.append(f"Lenovo gen80000_zap.mbn SHA-256 ({shown}) NOT found in {path.name}")
         if oplus_zap in data:
             errors.append(f"BANNED OPLUS gen80000_zap.mbn SHA-256 ({fw['oplus_zap_sha256_banned'][:12]}...) still present!")
         if cert_marker not in data:
             errors.append(f"Lenovo ZAP certificate marker '{fw['zap_cert_marker']}' NOT found in {path.name}")
+        if not any(bytes.fromhex(h) in data for h in allowed_zap):
+            shown = ", ".join(f"{h[:12]}..." for h in allowed_zap)
+            if allow_unlisted_lenovo_mbn and cert_marker in data and oplus_zap not in data:
+                warnings.append(
+                    f"Unlisted ZUXOS gen80000_zap.mbn SHA-256 accepted under --allow-unlisted-lenovo-mbn "
+                    f"(Lenovo '{fw['zap_cert_marker']}' present, OnePlus ZAP absent; QTEE PAS verifies signature at boot)"
+                )
+            else:
+                errors.append(f"Lenovo gen80000_zap.mbn SHA-256 ({shown}) NOT found in {path.name}")
 
     if prof.get("require_touch_fw", False):
         touch_sha = bytes.fromhex(fw["touch_fw_sha256"])
@@ -870,18 +1045,23 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                 pass
     if prof.get("require_lenovo_video", False) or vid_lvl_loaded:
         allowed_vpu = _allowed_fw_hex("vpu35_mbn_sha256", "vpu35_mbn_alt_sha256")
-        if not allowed_vpu:
-            errors.append("Lenovo VPU firmware pin (firmware.vpu35_mbn_sha256) missing in elden_config.toml")
-        else:
-            if not any(bytes.fromhex(h) in data for h in allowed_vpu):
-                shown = ", ".join(f"{h[:12]}..." for h in allowed_vpu)
-                errors.append(f"Lenovo vpu35_4v.mbn SHA-256 ({shown}) NOT found in {path.name} (did you rebuild Sm8750Video with ERHAI_BOARD=elden?)")
         vpu_name = fw.get("vpu35_mbn_name", "Sm8750Video-elden/vpu35_4v.mbn").encode("ascii")
+        banned_vpu_hex = fw.get("oplus_vpu35_sha256_banned", "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65")
         if vpu_name not in data:
             errors.append(f"Lenovo VPU firmware path '{vpu_name.decode()}' NOT found in {path.name}")
-        banned_vpu_hex = fw.get("oplus_vpu35_sha256_banned", "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65")
         if bytes.fromhex(banned_vpu_hex) in data:
             errors.append(f"BANNED OnePlus vpu35_4v.mbn SHA-256 ({banned_vpu_hex[:12]}...) still present in {path.name}!")
+        if not allowed_vpu:
+            errors.append("Lenovo VPU firmware pin (firmware.vpu35_mbn_sha256) missing in elden_config.toml")
+        elif not any(bytes.fromhex(h) in data for h in allowed_vpu):
+            shown = ", ".join(f"{h[:12]}..." for h in allowed_vpu)
+            if allow_unlisted_lenovo_mbn and vpu_name in data and bytes.fromhex(banned_vpu_hex) not in data:
+                warnings.append(
+                    f"Unlisted ZUXOS vpu35_4v.mbn SHA-256 accepted under --allow-unlisted-lenovo-mbn "
+                    f"(Lenovo '{vpu_name.decode()}' path present, OnePlus VPU absent; QTEE PAS verifies signature at boot)"
+                )
+            else:
+                errors.append(f"Lenovo vpu35_4v.mbn SHA-256 ({shown}) NOT found in {path.name} (did you rebuild Sm8750Video with ERHAI_BOARD=elden?)")
         # Pitfall #66: inspect embedded fields[2] (data_seed + scratch-project.img DBRDISK1 streams) inside BOOT.BIN
         if len(data) > 1040:
             kc_len, adt_len, seed_proj_len, trust_len = struct.unpack_from("<4I", data, 0)
@@ -1162,7 +1342,13 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
     return errors, warnings, summary
 
 
-def check_boot_a_avb(path: Path, cfg: dict) -> tuple[list[str], dict]:
+def check_boot_a_avb(
+    path: Path,
+    cfg: dict,
+    *,
+    expected_rollback_index: int | None = None,
+    unlocked_bl: bool = False,
+) -> tuple[list[str], dict]:
     errors: list[str] = []
     if not path.is_file():
         return [f"boot_a image not found: {path}"], {}
@@ -1204,11 +1390,29 @@ def check_boot_a_avb(path: Path, cfg: dict) -> tuple[list[str], dict]:
 
     footer = data[-64:]
     magic = footer[:4]
+    if unlocked_bl and magic != b"AVBf":
+        return errors, {
+            "path": str(path),
+            "size": size,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "boot_header_version": boot_hv,
+            "unlocked_bl": True,
+            "avb_present": False,
+        }
     if magic != b"AVBf":
         return errors + [f"Missing AVB footer magic (got {magic!r}, expected b'AVBf')"], {}
 
     _, _, orig_sz, vb_off, vb_sz = struct.unpack(">IIQQQ", footer[4:36])
     if vb_off + vb_sz > size or vb_sz < 256:
+        if unlocked_bl:
+            return errors, {
+                "path": str(path),
+                "size": size,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "boot_header_version": boot_hv,
+                "unlocked_bl": True,
+                "avb_present": False,
+            }
         return errors + [f"Invalid VBMeta bounds: offset={vb_off}, size={vb_sz}"], {}
 
     vb = data[vb_off : vb_off + vb_sz]
@@ -1222,19 +1426,33 @@ def check_boot_a_avb(path: Path, cfg: dict) -> tuple[list[str], dict]:
     pubkey = vb[aux_start + pk_off : aux_start + pk_off + pk_sz]
     pk_sha1 = hashlib.sha1(pubkey).hexdigest()
 
-    if rb_idx != avb["required_rollback_index"]:
-        errors.append(f"GREEN LOCK REDLINE VIOLATION: rollback_index={rb_idx} (MUST be {avb['required_rollback_index']})")
-    if flags != avb["required_flags"]:
-        errors.append(f"GREEN LOCK REDLINE VIOLATION: flags={flags} (MUST be {avb['required_flags']})")
-    if rb_loc != avb["required_rollback_location"]:
-        errors.append(f"GREEN LOCK REDLINE VIOLATION: rollback_location={rb_loc} (MUST be {avb['required_rollback_location']})")
-    if pk_sha1 != avb["required_pubkey_sha1"]:
-        errors.append(f"GREEN LOCK REDLINE VIOLATION: pubkey SHA-1={pk_sha1} (MUST be {avb['required_pubkey_sha1']})")
+    if not unlocked_bl:
+        if expected_rollback_index is not None:
+            if rb_idx != expected_rollback_index:
+                errors.append(
+                    f"GREEN LOCK REDLINE VIOLATION: rollback_index={rb_idx} "
+                    f"(MUST match --expected-rollback-index={expected_rollback_index})"
+                )
+        else:
+            allowed_rbs = set(avb.get("allowed_rollback_indices", ())) | {avb["required_rollback_index"]}
+            if rb_idx not in allowed_rbs:
+                errors.append(
+                    f"GREEN LOCK REDLINE VIOLATION: rollback_index={rb_idx} "
+                    f"(MUST be in {sorted(allowed_rbs)}; pass --expected-rollback-index <N> to match your stock boot_a)"
+                )
+        if flags != avb["required_flags"]:
+            errors.append(f"GREEN LOCK REDLINE VIOLATION: flags={flags} (MUST be {avb['required_flags']})")
+        if rb_loc != avb["required_rollback_location"]:
+            errors.append(f"GREEN LOCK REDLINE VIOLATION: rollback_location={rb_loc} (MUST be {avb['required_rollback_location']})")
+        if pk_sha1 != avb["required_pubkey_sha1"]:
+            errors.append(f"GREEN LOCK REDLINE VIOLATION: pubkey SHA-1={pk_sha1} (MUST be {avb['required_pubkey_sha1']})")
 
     meta = {
         "path": str(path),
         "size": size,
         "sha256": hashlib.sha256(data).hexdigest(),
+        "boot_header_version": boot_hv,
+        "unlocked_bl": unlocked_bl,
         "original_image_size": orig_sz,
         "rollback_index": rb_idx,
         "flags": flags,
@@ -1244,7 +1462,12 @@ def check_boot_a_avb(path: Path, cfg: dict) -> tuple[list[str], dict]:
     return errors, meta
 
 
-def check_qdl_xml(xml_path: Path, cfg: dict, allow_boot_a: bool = False) -> tuple[list[str], list[dict]]:
+def check_qdl_xml(
+    xml_path: Path,
+    cfg: dict,
+    allow_boot_a: bool = False,
+    custom_gpt: bool = False,
+) -> tuple[list[str], list[dict]]:
     errors: list[str] = []
     programs: list[dict] = []
     if not xml_path.is_file():
@@ -1259,6 +1482,7 @@ def check_qdl_xml(xml_path: Path, cfg: dict, allow_boot_a: bool = False) -> tupl
     prot_s = part_cfg["lun0_protected_start"]
     prot_e = part_cfg["lun0_protected_end_inclusive"]
     allowed = part_cfg["allowed_targets"]
+    lun0_ranges: list[tuple[int, int, str]] = []
 
     root = tree.getroot()
     for idx, elem in enumerate(root.findall("program"), 1):
@@ -1300,11 +1524,42 @@ def check_qdl_xml(xml_path: Path, cfg: dict, allow_boot_a: bool = False) -> tupl
             errors.append(f"XML <program #{idx}> writes 'boot_a' without --allow-boot-a flag!")
 
         spec = allowed[label]
-        if lun != spec["lun"] or start != spec["start_sector"] or count != spec["num_sectors"]:
-            errors.append(
-                f"XML <program #{idx} {label}> mismatch: got LUN{lun} {start}+{count}, "
-                f"expected LUN{spec['lun']} {spec['start_sector']}+{spec['num_sectors']}"
-            )
+        if custom_gpt and label != "boot_a":
+            if lun != spec["lun"]:
+                errors.append(f"XML <program #{idx} {label}>: expected LUN{spec['lun']}, got LUN{lun}")
+            elif start < 6_000_000:
+                errors.append(
+                    f"REDLINE VIOLATION: XML <program #{idx} {label}> --custom-gpt LUN0 start_sector={start} "
+                    f"must be >= 6,000,000 (safely above protected sda1..sda15 end {prot_e})"
+                )
+            if label == "macos_esp" and count < 65_536:
+                errors.append(
+                    f"XML <program #{idx} {label}>: --custom-gpt macos_esp num_sectors={count} too small (require >= 65536 = 256 MiB)"
+                )
+            elif label == "macos_nvram" and count != 2048:
+                errors.append(
+                    f"XML <program #{idx} {label}>: --custom-gpt macos_nvram num_sectors={count} (MUST be 2048 = 8 MiB)"
+                )
+            elif label == "macos" and count < 4_194_304:
+                errors.append(
+                    f"XML <program #{idx} {label}>: --custom-gpt macos num_sectors={count} too small (require >= 4194304 = 16 GiB)"
+                )
+            elif count <= 0:
+                errors.append(f"XML <program #{idx} {label}>: num_sectors={count} must be > 0")
+            if lun == 0 and count > 0:
+                for prev_s, prev_e, prev_lbl in lun0_ranges:
+                    if not (end_incl < prev_s or start > prev_e):
+                        errors.append(
+                            f"XML <program #{idx} {label}> LUN0 [{start}..{end_incl}] overlaps "
+                            f"earlier <program {prev_lbl}> [{prev_s}..{prev_e}]!"
+                        )
+                lun0_ranges.append((start, end_incl, label))
+        else:
+            if lun != spec["lun"] or start != spec["start_sector"] or count != spec["num_sectors"]:
+                errors.append(
+                    f"XML <program #{idx} {label}> mismatch: got LUN{lun} {start}+{count}, "
+                    f"expected LUN{spec['lun']} {spec['start_sector']}+{spec['num_sectors']}"
+                )
 
     if not programs:
         errors.append(f"XML {xml_path} contains no <program> elements")
@@ -1646,7 +1901,8 @@ def format_error_hints(errors: list[str]) -> list[str]:
             )
         if "XML <program" in e and ("mismatch:" in e or "NOT in allowed_targets" in e):
             add(
-                "Partition LBA mismatch (256GB / custom GPT): Update BOTH config/elden_config.toml "
+                "Partition LBA mismatch (256GB / custom GPT): Pass `--custom-gpt` (still strictly protects "
+                "LUN0 sda1..sda15 and exact LUN4 boot_a) or update BOTH config/elden_config.toml "
                 "([partitions.allowed_targets.*]) AND templates/qdl/*.xml to match your tablet's actual LUN0/LUN4 GPT "
                 "(docs/TROUBLESHOOTING.md#qdl-xml-lba)."
             )
@@ -1695,9 +1951,13 @@ def main() -> int:
     ap.add_argument("--profile", default="gpu_touch_wifi_usb_s4b6b_dpuflip", help="Profile name in elden_config.toml")
     ap.add_argument("--diff-against", type=Path, help="Optional baseline BOOT.BIN for module/boot-arg diff")
     ap.add_argument("--boot-a", type=Path, help="Optional boot_a image to verify AVB Green Lock invariants")
+    ap.add_argument("--expected-rollback-index", type=int, default=None, help="Override expected AVB rollback_index for --boot-a (e.g. 1738713600)")
+    ap.add_argument("--unlocked-bl", action="store_true", help="Route 2 unlocked bootloader: skip Green-Lock AVB pubkey/rollback checks (still enforces 96 MiB, GKI v4, and 0xC2000000 shim)")
     ap.add_argument("--esp-fat", type=Path, help="Optional esp.fat image to verify ::/EFI/DARWIN/BOOT.BIN matches --boot-bin byte-for-byte")
     ap.add_argument("--xml", type=Path, help="Optional qdl XML to verify partition whitelist & protected LBA redline")
     ap.add_argument("--allow-boot-a", action="store_true", help="Allow XML to target boot_a (requires explicit opt-in)")
+    ap.add_argument("--custom-gpt", action="store_true", help="Allow custom LUN0 start/count >= 6,000,000 (for 256 GB / 1 TB / custom GPT while still hard-protecting sda1..sda15 and LUN4 boot_a)")
+    ap.add_argument("--allow-unlisted-lenovo-mbn", action="store_true", help="Allow unlisted Lenovo TB322FC ZUXOS ZAP/VPU35 hashes when Elden cert/path markers pass and OnePlus hashes are absent")
     ap.add_argument("--strict-caution", action="store_true", help="Treat caution modules as hard failures")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary")
     args = ap.parse_args()
@@ -1713,7 +1973,13 @@ def main() -> int:
     report: dict = {"profile": args.profile, "checks": {}}
 
     if args.boot_bin:
-        errs, warns, info = check_boot_bin(args.boot_bin, cfg, args.profile, strict_caution=args.strict_caution)
+        errs, warns, info = check_boot_bin(
+            args.boot_bin,
+            cfg,
+            args.profile,
+            strict_caution=args.strict_caution,
+            allow_unlisted_lenovo_mbn=args.allow_unlisted_lenovo_mbn,
+        )
         all_errors.extend(errs)
         all_warnings.extend(warns)
         report["checks"]["boot_bin"] = info
@@ -1743,12 +2009,22 @@ def main() -> int:
             }
 
     if args.boot_a:
-        errs, meta = check_boot_a_avb(args.boot_a, cfg)
+        errs, meta = check_boot_a_avb(
+            args.boot_a,
+            cfg,
+            expected_rollback_index=args.expected_rollback_index,
+            unlocked_bl=args.unlocked_bl,
+        )
         all_errors.extend(errs)
         report["checks"]["boot_a"] = meta
 
     if args.xml:
-        errs, progs = check_qdl_xml(args.xml, cfg, allow_boot_a=args.allow_boot_a)
+        errs, progs = check_qdl_xml(
+            args.xml,
+            cfg,
+            allow_boot_a=args.allow_boot_a,
+            custom_gpt=args.custom_gpt,
+        )
         all_errors.extend(errs)
         report["checks"]["xml"] = {"path": str(args.xml), "programs": progs}
 
@@ -1779,7 +2055,10 @@ def main() -> int:
             print(f"[esp.fat] {ef['path']} ::/EFI/DARWIN/BOOT.BIN ({ef['embedded_size']:,} B, {ef['embedded_sha256'][:12]}...) — {status}")
         if "boot_a" in report["checks"] and report["checks"]["boot_a"]:
             ba = report["checks"]["boot_a"]
-            print(f"[boot_a] {ba['path']} | rb={ba['rollback_index']} flags={ba['flags']} loc={ba['rollback_location']} pk={ba['pubkey_sha1'][:12]}...")
+            if ba.get("unlocked_bl") and not ba.get("avb_present", True):
+                print(f"[boot_a] {ba['path']} | unlocked-bl (no AVB footer, hv={ba.get('boot_header_version')})")
+            else:
+                print(f"[boot_a] {ba['path']} | rb={ba['rollback_index']} flags={ba['flags']} loc={ba['rollback_location']} pk={ba['pubkey_sha1'][:12]}...")
         if "xml" in report["checks"]:
             progs = report["checks"]["xml"]["programs"]
             print(f"[qdl XML] {args.xml} ({len(progs)} <program> entries): " +

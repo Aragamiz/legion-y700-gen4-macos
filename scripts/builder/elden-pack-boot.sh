@@ -43,7 +43,10 @@ ROOT_UUID="${ELDEN_ROOT_UUID:-}"
 if [[ -z "$ROOT_UUID" && -f "$OUT/desktop/volumes/disk.json" ]]; then
   ROOT_UUID="$(python3 -c 'import json, sys; d = json.loads(open(sys.argv[1]).read()); print(next(v["uuid"] for v in d["main"]["volumes"] if v["role"] == 1))' "$OUT/desktop/volumes/disk.json")"
 fi
-ROOT_UUID="${ROOT_UUID:-A1F403C5-3F35-493E-9265-223E2549ECF9}"
+if [[ -z "$ROOT_UUID" ]]; then
+  echo "ERROR: could not determine APFS System volume UUID. Set ELDEN_ROOT_UUID=<uuid> or ensure $OUT/desktop/volumes/disk.json exists." >&2
+  exit 1
+fi
 
 if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
   # shellcheck disable=SC1090
@@ -51,8 +54,8 @@ if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
 fi
 cd "$REPO"
 
-# Prebuilt XNU 27.3 kernel.macho from upstream v0.15.0 archive layout.
-if [[ ! -f "$OUT/builder/out/k27/kernel.macho" ]]; then
+# Prebuilt XNU 27.3 kernel.macho from upstream archive layout (if not already present).
+if [[ ! -f "$OUT/builder/out/k27/kernel.macho" && -f "$INP/prebuilt/v0.15.0/erhai-prebuilt-kernel.tar.zst" ]]; then
   echo "[1/5] Restoring prebuilt kernel.macho from v0.15.0 erhai-prebuilt-kernel.tar.zst..."
   tar --zstd -xf "$INP/prebuilt/v0.15.0/erhai-prebuilt-kernel.tar.zst" -C "$OUT" builder/out/k27/kernel.macho
 fi
@@ -97,7 +100,18 @@ with open(cfg_path, "rb") as f:
 if prof_name not in cfg["profiles"]:
     sys.exit(f"Unknown profile {prof_name}; available: {sorted(cfg['profiles'])}")
 prof = cfg["profiles"][prof_name]
-mods = prof["modules"]
+mods = list(prof["modules"])
+# Align link order with boards/elden/modules.toml when present (v0.17.0+ Sm8750Gpu -> Sm8750Thermal -> NativeUfs).
+from pathlib import Path
+_mt = Path("boards/elden/modules.toml")
+if _mt.is_file():
+    _ord = {m: i for i, m in enumerate(tomllib.loads(_mt.read_text()).get("modules", []))}
+    mods.sort(key=lambda m: _ord.get(m, len(_ord)))
+elif "Sm8750Thermal" in mods and "NativeUfs" in mods:
+    ti, ui = mods.index("Sm8750Thermal"), mods.index("NativeUfs")
+    if ti > ui:
+        mods.pop(ti)
+        mods.insert(ui, "Sm8750Thermal")
 banned = set(cfg["modules"]["banned_module_names"])
 allow_aw88461 = bool(prof.get("require_elden_aw88461", False))
 if not allow_aw88461:
@@ -220,7 +234,9 @@ PY
 echo "[4/5] Packing BOOT.BIN..."
 mkdir -p "$REL"
 FD_IMG="$OUT/elden-release/elden-esp-v0.14.0.fd"
+[[ -f "$FD_IMG" ]] || FD_IMG="$OUT/erhai-esp.fd/erhai-esp.fd"
 [[ -f "$FD_IMG" ]] || FD_IMG="$OUT/erhai-esp.fd"
+[[ -f "$FD_IMG" ]] || { echo "ERROR: UEFI FD image not found under $OUT" >&2; exit 1; }
 SHIM_BIN="$OUT/elden-release/esp-shim.bin"
 [[ -f "$SHIM_BIN" ]] || SHIM_BIN="$OUT/boot-inputs/esp-shim.bin"
 BOARD_DTB="$OUT/elden-release/erhai-hw.dtb"
@@ -242,11 +258,15 @@ if b"oneplus,erhai" in dtb or b"lenovo,elden" not in dtb:
         f"rebuild compile_esp_parts with ERHAI_BOARD=elden!"
     )
 PY
+DTB_ARGS=()
+if python3 -c 'import tomllib; from pathlib import Path; b=tomllib.loads(Path("boards/elden/board.toml").read_text()); raise SystemExit(0 if b.get("boot", {}).get("device_tree") else 1)'; then
+  DTB_ARGS=(--dtb "$OUT/boot-inputs/erhai-abl.dtb")
+fi
 RAW_ESP_BOOT="$REL/boot-elden-esp-raw.img"
 ERHAI_BOARD=elden PYTHONDONTWRITEBYTECODE=1 python3 tools/boot-build-kc.py \
   --kc "$OUT/elden-release/kernelcollection-elden.bin" \
   --fd "$FD_IMG" \
-  --dtb "$OUT/boot-inputs/erhai-abl.dtb" \
+  ${DTB_ARGS[@]+"${DTB_ARGS[@]}"} \
   --abl-splash-region \
   --board-config boards/elden/board.toml \
   --shim "$SHIM_BIN" \

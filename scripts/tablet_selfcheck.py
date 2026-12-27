@@ -316,7 +316,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("VPU", "sysctl -n kern.sm8750_video_vt 2>/dev/null || true"),
         ("ISC", "mount | grep -m1 iSCPreboot || true"),
         ("SIP", "csrutil status 2>&1 | head -n 2"),
-        ("THERM", "dmesg | grep 'Sm8750Thermal: thermal state' | tail -n 1; dmesg | grep 'Sm8750Thermal: XO ' | tail -n 1"),
+        ("THERM", "dmesg|grep 'Sm8750Thermal: thermal state'|tail -n 1;ioreg -rc Sm8750Thermal -d 1|grep -E 'cpu[01]-temp-deci-c|xo-mC'|head -n 4"),
         ("BT", "ioreg -rc Sm8750Bluetooth -d 1 | grep -E 'bt-state|ibs|resyncs' | head -n 6"),
         ("BL", "ioreg -rc ErhaiBacklight -d 1 | grep -E 'backlight-chip|aw99706-code|aw99706-error' | head -n 6"),
         ("AUDIO", "ioreg -rc ErhaiAudio -d 1 | grep -E 'EldenAudio|PlaybackAmplifiers|PlaybackLastDroppedFrames' | head -n 6"),
@@ -326,7 +326,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("CAM_C1", "ioreg -rc Sm8750Camera -d 1 | grep -E 'EldenCamC1|ZeroLeak|EndEnable' | head -n 6"),
         ("HAPTICS", "ioreg -rc ErhaiButtons -d 1 | grep -E 'EldenHapticsReadyMask|EldenHapticsErrors' | head -n 4"),
         ("PEN", "ioreg -rc ErhaiTouch -d 1 | grep -E 'EldenPenEnabled|EldenPenRangeDrops' | head -n 4"),
-        ("TOUCH_DMA", "ioreg -rn ErhaiTouchHID | grep -E 'TouchSpiMode|TouchSpiReadMeanUs|TouchLastReloadMs|TouchDmaFails' | head -n 6"),
+        ("TOUCH_DMA", "ioreg -rc ErhaiTouchHID | grep -E 'TouchSpiMode|TouchSpiReadMeanUs|TouchLastReloadMs|TouchDmaFails' | head -n 6"),
         ("CHG_CTRL", "ioreg -rc ErhaiPower -d 1 | grep -E 'EldenChargeCtrlEnabled|EldenChargeWritesFailed' | head -n 4"),
         ("OTA_GUARD", "ls /Library/LaunchAgents/org.*.boot-healthy.plist 2>/dev/null | head -n 2; ioreg -rc ErhaiBootMailbox -d 1 | grep -c ErhaiBootMailbox"),
         ("GPU_PERF", "sysctl -n machdep.sm8750_gpu_recovery 2>/dev/null; ioreg -rc Sm8750Gpu -d 1 | grep -E 'llcc-island|gpu-suspend' | head -n 4"),
@@ -421,11 +421,17 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
 
     therm = section("THERM")
     m_cpu = re.search(r"CPU\s+(\d+)/(\d+)\s+deci-C", therm)
-    m_xo = re.search(r"XO\s+(\d+)\s+mC", therm)
-    if m_cpu:
-        c0, c1 = int(m_cpu.group(1)) / 10.0, int(m_cpu.group(2)) / 10.0
+    m_c0 = re.search(r'"cpu0-temp-deci-c"\s*=\s*(\d+)', therm)
+    m_c1 = re.search(r'"cpu1-temp-deci-c"\s*=\s*(\d+)', therm)
+    m_xo = re.search(r"(?:XO\s+(\d+)\s+mC|\"xo-mC\"\s*=\s*(\d+))", therm)
+    if m_cpu or (m_c0 and m_c1):
+        if m_cpu:
+            c0, c1 = int(m_cpu.group(1)) / 10.0, int(m_cpu.group(2)) / 10.0
+        else:
+            c0, c1 = int(m_c0.group(1)) / 10.0, int(m_c1.group(1)) / 10.0
         peak_c = max(c0, c1)
-        xo_str = f", XO {int(m_xo.group(1))/1000.0:.1f}°C" if m_xo else ""
+        xo_raw = (m_xo.group(1) or m_xo.group(2)) if m_xo else None
+        xo_str = f", XO {int(xo_raw)/1000.0:.1f}°C" if xo_raw else ""
         if peak_c >= 95.0:
             rep.fail("Thermal safety (Sm8750Thermal)", f"CRITICAL CPU {c0:.1f}/{c1:.1f}°C{xo_str} (risk of HW over-temp reset!)")
         elif peak_c >= 80.0:
@@ -456,6 +462,10 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
             rep.ok("Built-in Audio (AW88461)", f"AW88461 ready, atten={att_val} (>=107)")
         else:
             rep.fail("Built-in Audio (AW88461)", aud.replace("\n", " | ")[:140])
+    elif '"PlaybackAmplifiers" = "ready"' in aud:
+        m_dr = re.search(r'"PlaybackLastDroppedFrames"\s*=\s*(\d+)', aud)
+        dr = m_dr.group(1) if m_dr else "0"
+        rep.ok("Built-in Audio (AW88461)", f"PlaybackAmplifiers=ready, dropped={dr}")
 
     dpu = section("DPU_FLIP")
     if dpu:
@@ -549,10 +559,11 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
     gpu_p = section("GPU_PERF")
     if gpu_p:
         m_lost = re.search(r"\blost\s+(\d+)\s+recoveries\s+(\d+).*?\bfailures\s+(\d+)", gpu_p)
-        island_ok = '"sm8750-llcc-island" = "reserved"' in gpu_p
-        if m_lost and int(m_lost.group(1)) == 0 and int(m_lost.group(3)) == 0 and island_ok:
-            rep.ok("GPU LLCC/IFPC health (Sm8750Gpu)", "lost=0, failures=0, llcc-island=reserved")
-        elif m_lost and (int(m_lost.group(1)) > 0 or int(m_lost.group(3)) > 0):
+        island_ok = '"sm8750-llcc-island" = "reserved"' in gpu_p or '"sm8750-gpu-suspend"' in gpu_p
+        if m_lost and int(m_lost.group(1)) == 0 and int(m_lost.group(2)) == 0 and int(m_lost.group(3)) == 0 and island_ok:
+            isl_tag = "llcc-island=reserved" if '"sm8750-llcc-island" = "reserved"' in gpu_p else "gpu-suspend=ready"
+            rep.ok("GPU LLCC/IFPC health (Sm8750Gpu)", f"lost=0, recoveries=0, failures=0, {isl_tag}")
+        elif m_lost and (int(m_lost.group(1)) > 0 or int(m_lost.group(2)) > 0 or int(m_lost.group(3)) > 0):
             rep.fail("GPU LLCC/IFPC health (Sm8750Gpu)", gpu_p.replace("\n", " | ")[:140])
         else:
             rep.warn("GPU LLCC/IFPC health (Sm8750Gpu)", gpu_p.replace("\n", " | ")[:140])

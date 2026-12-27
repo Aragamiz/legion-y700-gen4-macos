@@ -2669,6 +2669,280 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertEqual(passed, 13)
             self.assertTrue(any("registered TB322FC alternate ZUXOS batch" in l for l in lines), lines)
 
+    def test_pitfall72_v017_gpu_ifpc_two_ring_conflict_guard(self) -> None:
+        """Pitfall #72: block sm8750-gpu-ifpc=1 on v0.17.0+ 2-ring GPU builds while keeping v0.15.0 baseline green."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1. v0.17.0 profile without sm8750-gpu-ifpc passes cleanly
+            v17_ok = td_p / "BOOT_V17_OK.BIN"
+            v17_blob = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_v017_dpuflip",
+                extra_blobs=[
+                    b"onepluspad-2pro-macos-0.17.0\x00",
+                    b"EldenDpFsa4480:\x00",
+                    b"sm8750-backlight\x00",
+                    b"sm8750-touch\x00",
+                ],
+            )
+            v17_ok.write_bytes(v17_blob)
+            errs_ok, _, _ = vr.check_boot_bin(v17_ok, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertEqual(errs_ok, [], f"Clean v0.17.0 BOOT.BIN should pass: {errs_ok}")
+
+            # 2. v0.17.0 with sm8750-gpu-ifpc=1 MUST FAIL (Pitfall #72)
+            v17_bad = td_p / "BOOT_V17_IFPC.BIN"
+            v17_bad.write_bytes(v17_blob.replace(b"sm8750-gpu=2", b"sm8750-gpu=2 sm8750-gpu-ifpc=1", 1))
+            errs_bad, _, _ = vr.check_boot_bin(v17_bad, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("Pitfall #72" in e and "sm8750-gpu-ifpc=1" in e for e in errs_bad), errs_bad)
+
+            # 3. v0.15.0 baseline profile WITH sm8750-gpu-ifpc=1 STILL passes (1-ring GPU)
+            v15_ok = td_p / "BOOT_V15_OK.BIN"
+            v15_ok.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_dpuflip"))
+            errs_15, _, _ = vr.check_boot_bin(v15_ok, self.cfg, "gpu_touch_wifi_usb_s4b6b_dpuflip")
+            self.assertEqual(errs_15, [], f"v0.15.0 1-ring baseline with IFPC must remain green: {errs_15}")
+
+    def test_pitfall73_v017_canonical_board_service_names_guard(self) -> None:
+        """Pitfall #73: v0.17.0+ Backlight/ErhaiTouch must publish canonical sm8750-backlight / sm8750-touch names (commit 78081e9e)."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            base_v17 = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_v017_dpuflip",
+                extra_blobs=[
+                    b"onepluspad-2pro-macos-0.17.0\x00",
+                    b"EldenDpFsa4480:\x00",
+                    b"sm8750-backlight\x00",
+                    b"sm8750-touch\x00",
+                ],
+            )
+            p_ok = td_p / "BOOT_OK.BIN"
+            p_ok.write_bytes(base_v17)
+            errs_ok, _, _ = vr.check_boot_bin(p_ok, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertEqual(errs_ok, [], errs_ok)
+
+            # Missing sm8750-backlight MUST FAIL
+            p_nobl = td_p / "BOOT_NOBL.BIN"
+            p_nobl.write_bytes(base_v17.replace(b"sm8750-backlight", b"missing-backligh"))
+            errs_nobl, _, _ = vr.check_boot_bin(p_nobl, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("Pitfall #73" in e and "sm8750-backlight" in e for e in errs_nobl), errs_nobl)
+
+            # Missing sm8750-touch MUST FAIL
+            p_notch = td_p / "BOOT_NOTCH.BIN"
+            p_notch.write_bytes(base_v17.replace(b"sm8750-touch", b"missing-touc"))
+            errs_notch, _, _ = vr.check_boot_bin(p_notch, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("Pitfall #73" in e and "sm8750-touch" in e for e in errs_notch), errs_notch)
+
+        # tablet_selfcheck.py must query ErhaiTouchHID by class (-rc), never by name (-rn)
+        sc_txt = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
+        self.assertIn("ioreg -rc ErhaiTouchHID", sc_txt)
+        self.assertNotIn("ioreg -rn ErhaiTouchHID", sc_txt)
+
+    def test_real_user_dehardcoding_issue10_custom_gpt_unlocked_bl_tunable_args(self) -> None:
+        """Verify Issue #10 hashes, unlisted Lenovo PIL opt-in, multi-RB/unlocked-BL AVB, custom GPT, tunable boot-args, and pack-script hygiene."""
+        import hashlib
+        import struct
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        diag_spec = importlib.util.spec_from_file_location("test_diag_helper", REPO_ROOT / "tests/test_diagnostics.py")
+        assert diag_spec and diag_spec.loader
+        diag_mod = importlib.util.module_from_spec(diag_spec)
+        diag_spec.loader.exec_module(diag_mod)
+        _build_avb_image, esb = diag_mod._build_avb_image, diag_mod.esb
+
+        fw = self.cfg["firmware"]
+        zap10 = "3ee30cc124903c930f87b0d003710c59cdd6ab09beb48e5a7847424d3aff3378"
+        vpu10 = "10ead4eae61ec6e499b957aee8c79376bffbcd5ce80c12430a39a29e43f6eedb"
+        self.assertIn(zap10, fw.get("zap_mbn_alt_sha256", []))
+        self.assertIn(vpu10, fw.get("vpu35_mbn_alt_sha256", []))
+        self.assertIn(1738713600, self.cfg["avb_redlines"].get("allowed_rollback_indices", []))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # 1. Issue #10 ZAP/VPU35 hashes + tunable boot-args pass check_boot_bin
+            v17_blob = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_v017_dpuflip",
+                extra_blobs=[
+                    b"onepluspad-2pro-macos-0.17.0\x00",
+                    b"EldenDpFsa4480:\x00",
+                    b"sm8750-backlight\x00",
+                    b"sm8750-touch\x00",
+                ],
+            )
+            blob10 = v17_blob.replace(bytes.fromhex(fw["zap_mbn_sha256"]), bytes.fromhex(zap10))
+            blob10 = blob10.replace(bytes.fromhex(fw["vpu35_mbn_sha256"]), bytes.fromhex(vpu10))
+            blob_tuned = (
+                blob10
+                .replace(b"sm8750-wifi-country=CN", b"sm8750-wifi-country=US")
+                .replace(b"elden-audio-atten=110", b"elden-audio-atten=115")
+                .replace(b"sm8750-gpu-mem-ws-reserve-mib=1536", b"sm8750-gpu-mem-ws-reserve-mib=1024")
+                .replace(b"sm8750-dp=1", b"sm8750-dp=2")
+                .replace(b"elden-sdhc=1", b"elden-sdhc=2")
+                .replace(b"sm8750-dpu-mode=1", b"sm8750-dpu-mode=0")
+                .replace(b"sm8750-dpu-still=0", b"sm8750-dpu-still=1")
+            )
+            p_tuned = td_p / "BOOT_TUNED.BIN"
+            p_tuned.write_bytes(blob_tuned)
+            errs, _, _ = vr.check_boot_bin(p_tuned, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertEqual(errs, [], f"Issue #10 + tunable args should pass: {errs}")
+
+            # Invalid tunable values must still fail
+            for bad_old, bad_new, needle in (
+                (b"sm8750-wifi-country=US", b"sm8750-wifi-country=123", "sm8750-wifi-country"),
+                (b"elden-audio-atten=115", b"elden-audio-atten=50", "AUDIO SAFETY REDLINE"),
+                (b"sm8750-gpu-mem-ws-reserve-mib=1024", b"sm8750-gpu-mem-ws-reserve-mib=9999", "ws-reserve-mib"),
+                (b"sm8750-dpu-mode=0", b"sm8750-dpu-mode=9", "sm8750-dpu-mode"),
+                (b"sm8750-dpu-still=1", b"sm8750-dpu-still=2", "sm8750-dpu-still"),
+            ):
+                p_bad = td_p / "BOOT_BAD_TUNE.BIN"
+                p_bad.write_bytes(blob_tuned.replace(bad_old, bad_new, 1))
+                e_bad, _, _ = vr.check_boot_bin(p_bad, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+                self.assertTrue(any(needle in x for x in e_bad), f"{bad_new!r}: {e_bad}")
+
+            # 2. --allow-unlisted-lenovo-mbn in verify_release & check_firmware_pins (OnePlus stays hard-banned)
+            blob_unlisted = (
+                blob10
+                .replace(bytes.fromhex(zap10), b"\xcd" * 32)
+                .replace(bytes.fromhex(vpu10), b"\xef" * 32)
+            )
+            p_un = td_p / "BOOT_UNLISTED.BIN"
+            p_un.write_bytes(blob_unlisted)
+            e_strict, _, _ = vr.check_boot_bin(p_un, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertGreaterEqual(len(e_strict), 2)
+            e_opt, w_opt, _ = vr.check_boot_bin(
+                p_un, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip", allow_unlisted_lenovo_mbn=True
+            )
+            self.assertEqual(e_opt, [], f"--allow-unlisted-lenovo-mbn should allow unlisted Lenovo PIL: {e_opt}")
+            self.assertTrue(any("Unlisted ZUXOS gen80000_zap.mbn" in w for w in w_opt), w_opt)
+            self.assertTrue(any("Unlisted ZUXOS vpu35_4v.mbn" in w for w in w_opt), w_opt)
+
+            # Even with allow_unlisted_lenovo_mbn=True, OnePlus ZAP/VPU35 remains hard-banned
+            p_op = td_p / "BOOT_OPLUS.BIN"
+            p_op.write_bytes(blob_unlisted + bytes.fromhex(fw["oplus_zap_sha256_banned"]))
+            e_op, _, _ = vr.check_boot_bin(
+                p_op, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip", allow_unlisted_lenovo_mbn=True
+            )
+            self.assertTrue(any("BANNED OPLUS" in x for x in e_op), e_op)
+
+            cfp_spec = importlib.util.spec_from_file_location("cfp_unlisted", REPO_ROOT / "scripts/check_firmware_pins.py")
+            assert cfp_spec and cfp_spec.loader
+            cfp = importlib.util.module_from_spec(cfp_spec)
+            cfp_spec.loader.exec_module(cfp)
+            fw_root = td_p / "fw_unlisted"
+            cfg_fw = {"firmware": dict(fw)}
+            for rel, key in (
+                ("elden_gpu_fw/gen80000_gmu.bin", "gmu_bin_sha256"),
+                ("elden_gpu_fw/gen80000_sqe.fw", "sqe_fw_sha256"),
+                ("elden_gpu_fw/gen80000_aqe.fw", "aqe_fw_sha256"),
+                ("elden_touch_fw/novatek_ts_csot_3k_fw.bin", "touch_fw_sha256"),
+                ("elden_wifi_fw/amss20.bin", "wifi_amss_sha256"),
+                ("elden_wifi_fw/phy_ucode20.elf", "wifi_phy_ucode_sha256"),
+                ("elden_wifi_fw/aux_ucode20.elf", "wifi_aux_ucode_sha256"),
+                ("elden_wifi_fw/bdwlan.elf", "wifi_bdwlan_sha256"),
+                ("elden_wifi_fw/regdb.bin", "wifi_regdb_sha256"),
+                ("elden_wifi_fw/qdss_trace_config_v2.cfg", "wifi_qdss_sha256"),
+                ("elden_audio_fw/aw882xx_acf.bin", "aw88461_acf_sha256"),
+            ):
+                fp = fw_root / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                raw_b = f"u-{rel}".encode()
+                fp.write_bytes(raw_b)
+                cfg_fw["firmware"][key] = hashlib.sha256(raw_b).hexdigest()
+            elf_hdr = b"\x7fELF\x01\x01\x01" + b"\x00" * 9
+            cert_tail = b"Elden Attestation CA1" + b"\x00" * 16 + b"Elden Root CA1"
+            zap_pil = elf_hdr + b"\x55" * (12088 - len(elf_hdr) - len(cert_tail)) + cert_tail
+            vpu_pil = elf_hdr + b"\x66" * (1200000 - len(elf_hdr) - len(cert_tail)) + cert_tail
+            (fw_root / "elden_gpu_fw/gen80000_zap.mbn").write_bytes(zap_pil)
+            (fw_root / "elden_video_fw").mkdir(parents=True, exist_ok=True)
+            (fw_root / "elden_video_fw/vpu35_4v.mbn").write_bytes(vpu_pil)
+            lines_u, _, passed_u, failed_u = cfp.check_firmware_dir(
+                fw_root, cfg_fw, require_video=True, require_audio=True, allow_unlisted_lenovo_mbn=True
+            )
+            self.assertEqual(failed_u, 0, lines_u)
+            self.assertEqual(passed_u, 13)
+            # Missing Elden Root CA1 must fail even with allow_unlisted_lenovo_mbn=True
+            (fw_root / "elden_gpu_fw/gen80000_zap.mbn").write_bytes(zap_pil.replace(b"Elden Root CA1", b"Other Root CA1"))
+            _, _, _, failed_nocert = cfp.check_firmware_dir(
+                fw_root, cfg_fw, require_video=True, require_audio=True, allow_unlisted_lenovo_mbn=True
+            )
+            self.assertEqual(failed_nocert, 1)
+
+            # 3. check_boot_a_avb: multi-rollback (0 & 1738713600), --expected-rollback-index, --unlocked-bl
+            priv = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+            pk_sha1 = hashlib.sha1(esb.encode_avb_pubkey(priv.public_key())).hexdigest()
+            part_bytes = 65536
+            cfg_avb = {"avb_redlines": dict(self.cfg["avb_redlines"])}
+            cfg_avb["avb_redlines"]["boot_partition_bytes"] = part_bytes
+            cfg_avb["avb_redlines"]["required_pubkey_sha1"] = pk_sha1
+
+            def _v4_payload(console_base: int = 0xC2000000) -> bytes:
+                shim = b"\x10\x00\x00\x14" + b"\x00" * 52 + b"ARMdUEFI SHIM armed\x00" + struct.pack("<QI", console_base, 0x200000) + b"\x00" * 64
+                kern = shim + b"\x00" * 40 + b"_FVH" + b"\x00" * 128
+                hdr = bytearray(4096)
+                struct.pack_into("<8sIIII16sI", hdr, 0, b"ANDROID!", len(kern), 0, 0, 1584, b"\x00" * 16, 4)
+                return bytes(hdr) + kern + b"\x00" * ((-len(kern)) % 4096)
+
+            for rb_ok in (0, 1738713600):
+                img_p = td_p / f"boot_rb_{rb_ok}.img"
+                img_p.write_bytes(_build_avb_image(priv, part_bytes, rollback_index=rb_ok, payload=_v4_payload()))
+                e_rb, _ = vr.check_boot_a_avb(img_p, cfg_avb)
+                self.assertEqual(e_rb, [], f"rb={rb_ok} should pass default allowed_rollback_indices: {e_rb}")
+
+            img_42 = td_p / "boot_rb_42.img"
+            img_42.write_bytes(_build_avb_image(priv, part_bytes, rollback_index=42, payload=_v4_payload()))
+            e_42, _ = vr.check_boot_a_avb(img_42, cfg_avb)
+            self.assertTrue(any("rollback_index=42" in x for x in e_42), e_42)
+            e_42_ok, _ = vr.check_boot_a_avb(img_42, cfg_avb, expected_rollback_index=42)
+            self.assertEqual(e_42_ok, [], e_42_ok)
+
+            # Route 2 unlocked BL accepts unsigned GKI v4 with valid elden shim, still blocks Pitfall #71
+            img_un = td_p / "boot_unlocked.img"
+            img_un.write_bytes(_v4_payload(0xC2000000).ljust(part_bytes, b"\x00"))
+            e_un_ok, meta_un = vr.check_boot_a_avb(img_un, cfg_avb, unlocked_bl=True)
+            self.assertEqual(e_un_ok, [], e_un_ok)
+            self.assertTrue(meta_un["unlocked_bl"])
+
+            img_un_bad = td_p / "boot_unlocked_erhai.img"
+            img_un_bad.write_bytes(_v4_payload(0xAFFFA0000).ljust(part_bytes, b"\x00"))
+            e_un_bad, _ = vr.check_boot_a_avb(img_un_bad, cfg_avb, unlocked_bl=True)
+            self.assertTrue(any("Pitfall #71" in x for x in e_un_bad), e_un_bad)
+
+            # 4. check_qdl_xml --custom-gpt (256 GB layout passes, sda1..15 / bad boot_a / overlap still blocked)
+            xml_256 = td_p / "custom_256.xml"
+            xml_256.write_text(
+                '<?xml version="1.0"?>\n<data>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="esp.fat" label="macos_esp" num_partition_sectors="262144" physical_partition_number="0" start_sector="25000000"/>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="nvram.img" label="macos_nvram" num_partition_sectors="2048" physical_partition_number="0" start_sector="25262144"/>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="boot_a.img" label="boot_a" num_partition_sectors="24576" physical_partition_number="4" start_sector="113318"/>\n'
+                '</data>\n'
+            )
+            e_256, _ = vr.check_qdl_xml(xml_256, self.cfg, allow_boot_a=True, custom_gpt=True)
+            self.assertEqual(e_256, [], e_256)
+
+            xml_bad_prot = td_p / "custom_prot.xml"
+            xml_bad_prot.write_text(
+                '<?xml version="1.0"?>\n<data>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="esp.fat" label="macos_esp" num_partition_sectors="262144" physical_partition_number="0" start_sector="5000000"/>\n'
+                '</data>\n'
+            )
+            e_prot, _ = vr.check_qdl_xml(xml_bad_prot, self.cfg, custom_gpt=True)
+            self.assertTrue(any("protected sda1..sda15" in x for x in e_prot), e_prot)
+
+            xml_bad_boota = td_p / "custom_bad_boota.xml"
+            xml_bad_boota.write_text(
+                '<?xml version="1.0"?>\n<data>\n'
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="boot_a.img" label="boot_a" num_partition_sectors="24576" physical_partition_number="4" start_sector="999999"/>\n'
+                '</data>\n'
+            )
+            e_ba, _ = vr.check_qdl_xml(xml_bad_boota, self.cfg, allow_boot_a=True, custom_gpt=True)
+            self.assertTrue(any("mismatch" in x for x in e_ba), e_ba)
+
+        # 5. elden-pack-boot.sh has zero hardcoded personal UUID fallback and orders Sm8750Thermal before NativeUfs
+        pack_src = (REPO_ROOT / "scripts/builder/elden-pack-boot.sh").read_text()
+        self.assertNotIn("A1F403C5-3F35-493E-9265-223E2549ECF9", pack_src)
+        self.assertIn("Sm8750Thermal", pack_src)
+        self.assertIn("DTB_ARGS", pack_src)
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

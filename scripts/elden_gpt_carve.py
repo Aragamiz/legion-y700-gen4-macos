@@ -51,6 +51,7 @@ MIN_MACOS_GIB = 64
 
 GUID_EFI_SYSTEM = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 GUID_BASIC_DATA = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+GUID_MACOS_NVRAM = uuid.UUID("7E0056A9-C6BC-4A77-BDBA-D5535F1C827B")
 GUID_APPLE_APFS = uuid.UUID("7C3457EF-0000-11AA-AA11-00306543ECAC")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -334,7 +335,7 @@ def carve_lun0_gpt(
         "macos_esp",
     )
     s18_entry = _pack_entry(
-        GUID_BASIC_DATA,
+        GUID_MACOS_NVRAM,
         _deterministic_part_guid(disk_uuid, "macos_nvram", nvram_start),
         nvram_start,
         nvram_end,
