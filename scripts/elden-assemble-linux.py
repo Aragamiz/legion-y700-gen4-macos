@@ -40,6 +40,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import ctypes.util
 import datetime
@@ -303,6 +304,34 @@ def order_modules_for_elden(mods: list[str], repo_root: Path = REPO_ROOT) -> lis
             ordered.pop(ti)
             ordered.insert(ui, "Sm8750Thermal")
     return ordered
+
+
+@contextmanager
+def guest_safe_scanner_context(apfs_vm_mod, scanner: Path):
+    """Map macho-inventory to /usr/bin/macho-inventory inside KVM guest if host path lies under /tmp (mounted tmpfs in guest)."""
+    scanner_str = str(scanner)
+    masked_prefixes = ("/tmp/", "/dev/", "/proc/", "/sys/", "/m/")
+    if not scanner_str.startswith(masked_prefixes):
+        yield
+        return
+
+    guest_bin = "/usr/bin/macho-inventory"
+    orig_job = apfs_vm_mod.job
+
+    def wrapped_job(tools, name, script, disks, log, *jargs, **jkwargs):
+        if name == "macho-inventory" and not isinstance(tools, apfs_vm_mod.Local):
+            script = script.replace(apfs_vm_mod.q(scanner), apfs_vm_mod.q(guest_bin))
+            script = script.replace(scanner_str, guest_bin)
+            bins = dict(jkwargs.get("binaries") or {})
+            bins[guest_bin] = scanner
+            jkwargs["binaries"] = bins
+        return orig_job(tools, name, script, disks, log, *jargs, **jkwargs)
+
+    apfs_vm_mod.job = wrapped_job
+    try:
+        yield
+    finally:
+        apfs_vm_mod.job = orig_job
 
 
 def create_linux_apfs_tools(
@@ -569,16 +598,17 @@ def main(argv: list[str] | None = None) -> int:
         root_inv_for_scan = vol_work / "root-inventory-rebound.json"
         trust_mod.write_inventory(root_inv_for_scan, rebound)
 
-    inventory = trust_mod.scan(
-        disk_img,
-        scratch_disk,
-        vol_work,
-        scanner,
-        root_inventory=root_inv_for_scan,
-        project_image=scratch_proj,
-        tools=apfs_tools,
-        layout=layout,
-    )
+    with guest_safe_scanner_context(apfs_vm_mod, scanner):
+        inventory = trust_mod.scan(
+            disk_img,
+            scratch_disk,
+            vol_work,
+            scanner,
+            root_inventory=root_inv_for_scan,
+            project_image=scratch_proj,
+            tools=apfs_tools,
+            layout=layout,
+        )
     graphics_tc = vol_work / "graphics.trustcache"
     graphics_tc.write_bytes(trust_mod.make_trust(inventory["records"], apple_tc_path.read_bytes()))
     print(f"    graphics.trustcache: {graphics_tc.stat().st_size:,} B ({len(inventory['records']):,} Mach-O slices)")

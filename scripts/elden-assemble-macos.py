@@ -647,6 +647,7 @@ def build_elden_recipe_files(
             {
                 "Library/LaunchAgents/org.erhai.osk.plist",
                 "Library/LaunchAgents/org.erhai.status.plist",
+                "Library/LaunchAgents/org.erhai.panel-rate.plist",
             },
         ),
     ):
@@ -706,6 +707,7 @@ def build_elden_recipe_files(
         ("usr/local/libexec/", "opt/erhai/libexec/", False),
         ("Library/PrivilegedHelperTools/", "opt/erhai/libexec/", False),
         ("Applications/", "opt/erhai/Applications/", True),
+        ("Library/Input Methods/", "opt/erhai/Applications/", True),
         ("Library/LaunchDaemons/", "System/Library/LaunchDaemons/", False),
         ("Library/LaunchAgents/", "System/Library/LaunchAgents/", False),
         ("Library/Displays/", "opt/erhai/share/Displays/", True),
@@ -720,7 +722,7 @@ def build_elden_recipe_files(
                 target = new + item["path"][len(old) :]
                 moved["/" + item["path"]] = "/" + target
                 if link:
-                    parts = 2 if old == "Applications/" else None
+                    parts = old.count("/") + 1 if new == "opt/erhai/Applications/" else None
                     head = "/".join(item["path"].split("/")[:parts])
                     links[head] = new + head[len(old) :]
                 item["path"] = target
@@ -751,18 +753,25 @@ def build_elden_recipe_files(
     files.extend(dict(path=old, link="/" + new, volume="Data") for old, new in sorted(links.items()))
     add(listing, "opt/erhai/share/relocated", volume="Project", mode=0o644)
 
-    project_mounts = (
-        "Library/Application Support/onepluspad-2pro-macos",
-        "Library/Firmware/Adreno830",
-        "Library/Firmware/EldenAudio",
-        "Library/Firmware/Sm8750Video-elden",
-        "Library/Firmware/WCN7860",
-        "Library/Firmware/novatek",
-        "System/Library/Extensions",
-        "System/Library/LaunchAgents",
-        "System/Library/LaunchDaemons",
-        "System/Library/Video/Plug-Ins",
-        "opt/erhai",
+    id_dir = str(identity_mod.get("DIRECTORY", "Library/Application Support/onepluspad-2pro-macos")).strip("/")
+    project_mounts = tuple(
+        dict.fromkeys(
+            (
+                id_dir,
+                "Library/Application Support/legion-y700-gen4-macos",
+                "Library/Application Support/onepluspad-2pro-macos",
+                "Library/Firmware/Adreno830",
+                "Library/Firmware/EldenAudio",
+                "Library/Firmware/Sm8750Video-elden",
+                "Library/Firmware/WCN7860",
+                "Library/Firmware/novatek",
+                "System/Library/Extensions",
+                "System/Library/LaunchAgents",
+                "System/Library/LaunchDaemons",
+                "System/Library/Video/Plug-Ins",
+                "opt/erhai",
+            )
+        )
     )
     used_mounts = [
         m for m in project_mounts if any(f["volume"] == "Project" and PurePosixPath(f["path"]).is_relative_to(m) for f in files)

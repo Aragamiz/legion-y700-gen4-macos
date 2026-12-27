@@ -165,6 +165,32 @@ class TestLinuxPrebuiltAssembler(unittest.TestCase):
             self.assertEqual(res, out_p)
             self.assertEqual(out_p.read_bytes(), macho)
 
+    def test_guest_safe_scanner_context_remaps_tmp_scanner_for_kvm(self) -> None:
+        captured: dict = {}
+
+        class FakeLocal:
+            pass
+
+        class FakeVm:
+            Local = FakeLocal
+
+            @staticmethod
+            def q(v):
+                return f"'{v}'"
+
+            @staticmethod
+            def job(tools, name, script, disks, log, *args, **kwargs):
+                captured["script"] = script
+                captured["binaries"] = kwargs.get("binaries")
+                return "OK"
+
+        scanner = Path("/tmp/elden-linux-work/macho-inventory-linux")
+        with LINUX_ASM.guest_safe_scanner_context(FakeVm, scanner):
+            FakeVm.job(object(), "macho-inventory", f"'{scanner}' /image/Project > /dev/vdb", [], Path("/tmp/a.log"))
+        self.assertIn("/usr/bin/macho-inventory", captured["script"])
+        self.assertNotIn("/tmp/elden-linux-work/macho-inventory-linux", captured["script"])
+        self.assertEqual(captured["binaries"], {"/usr/bin/macho-inventory": scanner})
+
     def test_dry_run_end_to_end_with_mocked_linux_prereqs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
