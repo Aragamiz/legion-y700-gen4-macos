@@ -485,10 +485,10 @@ index 00000000..478ab472
 +}  // namespace erhai
 diff --git a/drivers/soc/audio/Aw88461Logic.h b/drivers/soc/audio/Aw88461Logic.h
 new file mode 100644
-index 00000000..94ac5c8f
+index 00000000..b364a64b
 --- /dev/null
 +++ b/drivers/soc/audio/Aw88461Logic.h
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,310 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Pure, host-testable register and power-sequencing logic for dual Awinic AW88461 (PID 0x2308)
 +// SmartPAs on Lenovo Legion Y700 Gen 4 (TB322FC / elden).
@@ -553,6 +553,24 @@ index 00000000..94ac5c8f
 +
 +constexpr uint32_t rd32le(const uint8_t *p) {
 +    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++}
++
++// CRC-8/MAXIM (poly 0x31, reflected 0x8C, init 0x00) matching stock aw882xx_dlkm aw_dev_parse_crc8_check.
++constexpr uint8_t crc8Maxim(const uint8_t *data, size_t len, uint8_t crc = 0u) {
++    for (size_t i = 0; i < len; ++i) {
++        crc ^= data[i];
++        for (unsigned b = 0; b < 8u; ++b) {
++            crc = (crc & 1u) ? uint8_t((crc >> 1u) ^ 0x8cu) : uint8_t(crc >> 1u);
++        }
++    }
++    return crc;
++}
++
++// Plain 32-bit byte-sum over section[4..len) matching stock aw_dev_parse_reg_bin_with_hdr check_sum @+0x00.
++constexpr uint32_t acfSectionByteSum(const uint8_t *sec, size_t len) {
++    uint32_t sum = 0u;
++    for (size_t i = 4u; i < len; ++i) sum += uint32_t(sec[i]);
++    return sum;
 +}
 +
 +inline bool sameSha256(const uint8_t a[32], const uint8_t b[32]) {
@@ -750,6 +768,9 @@ index 00000000..94ac5c8f
 +            if (entry[4u + k] != static_cast<uint8_t>(kChipName[k])) return false;
 +        }
 +        if (length < 68u || offset > len || length > len - offset) return false;
++        const uint8_t expectedCrc = uint8_t(rd32le(entry + 40u) & 0xffu);
++        if (crc8Maxim(data + offset, length) != expectedCrc) return false;
++        if (rd32le(data + offset) != acfSectionByteSum(data + offset, length)) return false;
 +        const uint32_t n = rd32le(data + offset + 60u);
 +        if (n != kProfileRegCount + 1u) return false;
 +        if (64u + 4u * n != length) return false;
@@ -1527,10 +1548,10 @@ index 85f00589..7f5cf8b7 100644
 +)
 diff --git a/drivers/soc/audio/tests/aw88461_host.cpp b/drivers/soc/audio/tests/aw88461_host.cpp
 new file mode 100644
-index 00000000..d239780d
+index 00000000..03b740b9
 --- /dev/null
 +++ b/drivers/soc/audio/tests/aw88461_host.cpp
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,230 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for Aw88461Logic.h: attenuation ceiling, register sanitization,
 +// Noise-Gate SYSST mask, sticky fault abort, soft-reset configure, and pop-free fade stop.
@@ -1695,6 +1716,8 @@ index 00000000..d239780d
 +            }
 +            put16(payloadOff + 64u + 4u * kProfileRegCount, kSentinelReg);
 +            put16(payloadOff + 64u + 4u * kProfileRegCount + 2u, 0u);
++            put32(payloadOff, acfSectionByteSum(&buf[payloadOff], payloadLen));
++            put32(ent + 40u, uint32_t(crc8Maxim(&buf[payloadOff], payloadLen)));
 +        }
 +        return buf;
 +    };
@@ -1717,8 +1740,20 @@ index 00000000..d239780d
 +        // Out-of-range eFuse register (0x74)
 +        bad = valid; bad[256u + 64u + 4u * 5u] = 0x74;
 +        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
-+        // Bad SYSCTRL2 attenuation (0 instead of 11)
++        // Bad SYSCTRL2 attenuation (0 instead of 11) — recompute checksums to test semantic guard too
 +        bad = valid; bad[256u + 64u + 4u * 2u + 2u] = 0u;
++        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
++        // Corrupted entry CRC-8/MAXIM @ entry+40 must be rejected
++        bad = valid; bad[68u + 40u] ^= 0x01u;
++        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
++        // Corrupted inner reg-bin byte-sum @ payload+0 (with valid outer CRC-8) must be rejected
++        bad = valid; bad[256u] ^= 0x01u;
++        {
++            const uint32_t payloadLen = 64u + 4u * (kProfileRegCount + 1u);
++            const uint8_t newCrc = crc8Maxim(&bad[256u], payloadLen);
++            bad[68u + 40u] = newCrc;
++            bad[68u + 41u] = bad[68u + 42u] = bad[68u + 43u] = 0u;
++        }
 +        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
 +        // Truncated buffer
 +        assert(!parseAcfProfile(valid.data(), 64u, parsed));

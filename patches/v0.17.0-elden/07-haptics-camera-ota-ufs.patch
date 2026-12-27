@@ -11621,10 +11621,10 @@ index 00000000..89766bc5
 +}
 diff --git a/drivers/soc/input/ErhaiButtons/EldenHaptics.h b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
 new file mode 100644
-index 00000000..041106c5
+index 00000000..b9c20b32
 --- /dev/null
 +++ b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,298 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room Dual Awinic AW86937 (ID 0x9370) Linear Haptics driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 +// Hardware contract (dtbo_51.dts fragment@31 + vendor_dtb_06.dts):
@@ -11680,10 +11680,30 @@ index 00000000..041106c5
 +constexpr uint8_t kRegPwmCfg1 = 0x48u;
 +constexpr uint8_t kRegPwmCfg3 = 0x4au;
 +constexpr uint8_t kRegPwmCfg4 = 0x4bu;
++constexpr uint8_t kRegVbatCtrl = 0x4cu;
 +constexpr uint8_t kRegDetCfg1 = 0x4du;
++constexpr uint8_t kRegDetCfg2 = 0x4eu;
 +constexpr uint8_t kRegChipIdH = 0x57u;
 +constexpr uint8_t kRegChipIdL = 0x58u;
 +constexpr uint8_t kRegTmCfg = 0x5eu;
++
++// Verified AW86937 bitfields (stock haptic.ko aw8693x_auto_bst_enable/vbat_mode_config/bst_mode_config + dtbo_51.dts):
++//   PLAYCFG1 (0x06): [6:5] BST_MODE (0=BYPASS, 1=BOOST -> 0x20), [4:0] BST_VOUT_VREFSET (0x09 = 7.0 V cap)
++//   PLAYCFG3 (0x08): [4] AUTO_BST (0x10), [2] BRK_BST_MD (0x04), [1:0] PLAY_MODE (0=RAM, 3=STOP)
++//   CONTCFG10(0x21): aw8693x_cont_brk_time = 4 on TB322FC (AW86927 used 8)
++//   VBATCTRL (0x4c): [6] VBAT_MODE (0 = SW VBAT mode)
++//   DETCFG2  (0x4e): [2:0] D2S_GAIN (aw8693x_d2s_gain = 2 on TB322FC)
++constexpr uint8_t kPlayCfg1BstModeMask = 0x60u;
++constexpr uint8_t kPlayCfg1BstModeBoost = 0x20u;
++constexpr uint8_t kPlayCfg1VoutMask = 0x1fu;
++constexpr uint8_t kPlayCfg3PlayModeMask = 0x03u;
++constexpr uint8_t kPlayCfg3BrkBstMdMask = 0x04u;
++constexpr uint8_t kPlayCfg3AutoBstMask = 0x10u;
++constexpr uint8_t kContBrkTimeDefault = 0x04u;
++constexpr uint8_t kVbatModeMask = 0x40u;
++constexpr uint8_t kVbatModeSw = 0x00u;
++constexpr uint8_t kD2sGainMask = 0x07u;
++constexpr uint8_t kD2sGainDefault = 0x02u;
 +
 +// Open-math 24 kHz 170 Hz resonant Hanning-windowed LRA SRAM table (version 1 + 3 waves: 6ms / 12ms / 18ms)
 +constexpr uint8_t kSramImage[] = {
@@ -11816,15 +11836,17 @@ index 00000000..041106c5
 +        if (!io_.writeReg(addr, kRegPlayCfg2, 0x00u)) return false;
 +        if (!stopMotor(addr)) return false;
 +
-+        // Verified aw8693x_haptic_init analog + digital setup
++        // Verified aw8693x_haptic_init analog + digital setup (stock haptic.ko + dtbo_51.dts)
 +        if (!updateBits(addr, kRegSysCtrl4, 0x61u, 0x01u)) return false; // 24 kHz RAM + gain bypass
 +        if (!updateBits(addr, kRegContCfg1, 0x80u, 0x00u)) return false;
 +        if (!updateBits(addr, kRegContCfg5, 0x0fu, 0x08u)) return false;
-+        if (!io_.writeReg(addr, kRegContCfg10, 0x08u)) return false;
++        if (!io_.writeReg(addr, kRegContCfg10, kContBrkTimeDefault)) return false;
 +        if (!updateBits(addr, kRegPwmCfg1, 0x80u, 0x00u)) return false;
 +        if (!io_.writeReg(addr, kRegPwmCfg3, 0xbfu)) return false;
 +        if (!io_.writeReg(addr, kRegPwmCfg4, 0x32u)) return false;
++        if (!updateBits(addr, kRegVbatCtrl, kVbatModeMask, kVbatModeSw)) return false; // SW VBAT mode
 +        if (!updateBits(addr, kRegDetCfg1, 0x70u, 0x30u)) return false;  // 4.2 V ref
++        if (!updateBits(addr, kRegDetCfg2, kD2sGainMask, kD2sGainDefault)) return false;
 +
 +        // Analog trim block under TMCFG unlock/lock
 +        if (!io_.writeReg(addr, kRegTmCfg, 0x7du)) return false;
@@ -11837,9 +11859,10 @@ index 00000000..041106c5
 +        bool lockOk = io_.writeReg(addr, kRegTmCfg, 0x00u);
 +        if (!analogOk || !lockOk) return false;
 +
-+        // Hard 7.0 V boost cap + disable continuous auto-boost at idle
-+        if (!updateBits(addr, kRegPlayCfg1, 0x1fu, kBoost7000mV)) return false;
-+        if (!updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u)) return false;
++        // Explicit BOOST mode with hard 7.0 V cap + disable AUTO_BST (bit 4) and BRK_BST_MD (bit 2) at idle
++        if (!updateBits(addr, kRegPlayCfg1, kPlayCfg1BstModeMask | kPlayCfg1VoutMask,
++                        kPlayCfg1BstModeBoost | kBoost7000mV)) return false;
++        if (!updateBits(addr, kRegPlayCfg3, kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask, 0x00u)) return false;
 +
 +        // Load & readback-verify 3 resonant 170 Hz click waveforms into SRAM @ 0x0800
 +        if (!updateBits(addr, kRegSysCtrl3, 0x04u, 0x04u)) return false; // EN_RAMINIT=1
@@ -11879,8 +11902,10 @@ index 00000000..041106c5
 +        if (gain > kMaxGain) gain = kMaxGain;
 +        // Abort any in-flight click cleanly before triggering new one
 +        if (!stopMotor(addr)) return false;
-+        // Select RAM mode (PLAY_MODE=0) + enable AUTO_BST (bit 2) for crisp 7.0V transient
-+        if (!updateBits(addr, kRegPlayCfg3, 0x07u, 0x04u)) return false;
++        // Select RAM mode (PLAY_MODE=0), clear BRK_BST_MD (bit 2), enable AUTO_BST (bit 4) for 7.0V transient
++        if (!updateBits(addr, kRegPlayCfg3,
++                        kPlayCfg3PlayModeMask | kPlayCfg3BrkBstMdMask | kPlayCfg3AutoBstMask,
++                        kPlayCfg3AutoBstMask)) return false;
 +        if (!updateBits(addr, kRegWavCfg1, 0x7fu, wave)) return false;
 +        if (!updateBits(addr, kRegWavCfg2, 0x7fu, 0x00u)) return false;
 +        // Single-shot ONLY (SEQ1LOOP = 0 -> 1 playback, never infinite!)
@@ -11892,7 +11917,7 @@ index 00000000..041106c5
 +    bool standby(uint8_t addr) {
 +        (void)io_.writeReg(addr, kRegPlayCfg2, 0x00u);
 +        (void)stopMotor(addr);
-+        (void)updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u);
++        (void)updateBits(addr, kRegPlayCfg3, kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask, 0x00u);
 +        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u);
 +    }
 +};
@@ -12130,10 +12155,10 @@ index 88cc39c9..d30a0649 100644
 +}
 diff --git a/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
 new file mode 100644
-index 00000000..9869470b
+index 00000000..34185a80
 --- /dev/null
 +++ b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,125 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <cassert>
 +#include <cstdio>
@@ -12205,30 +12230,45 @@ index 00000000..9869470b
 +        assert(!decodePulse((3u << 16) | (0x40u << 8) | 4u).valid);
 +    }
 +
-+    // 2. Init + SRAM readback verify + 7.0V boost cap + single-shot click + standby
++    // 2. Init + SRAM readback verify + 7.0V boost cap + AW86937 bitfields + single-shot click + standby
 +    {
 +        MockBus bus;
++        // Seed dirty initial state to prove initMotor clears BRK_BST_MD (bit 2), AUTO_BST (bit 4), and HW VBAT mode (bit 6)
++        bus.left.regs[kRegPlayCfg3] = 0x14u;
++        bus.left.regs[kRegVbatCtrl] = 0x40u;
++        bus.left.regs[kRegDetCfg2] = 0x07u;
 +        Aw86937Controller<MockBus> ctrl(bus);
 +        uint16_t idL = 0, idR = 0;
 +        assert(ctrl.initMotor(kAddrLeft, idL) && idL == kExpectedChipId);
 +        assert(ctrl.initMotor(kAddrRight, idR) && idR == kExpectedChipId);
-+        assert((bus.left.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
-+        assert((bus.right.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
++        assert((bus.left.regs[kRegPlayCfg1] & (kPlayCfg1BstModeMask | kPlayCfg1VoutMask)) ==
++               (kPlayCfg1BstModeBoost | kBoost7000mV));
++        assert((bus.right.regs[kRegPlayCfg1] & (kPlayCfg1BstModeMask | kPlayCfg1VoutMask)) ==
++               (kPlayCfg1BstModeBoost | kBoost7000mV));
++        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask)) == 0u);
++        assert((bus.left.regs[kRegVbatCtrl] & kVbatModeMask) == kVbatModeSw);
++        assert(bus.left.regs[kRegContCfg10] == kContBrkTimeDefault);
++        assert((bus.left.regs[kRegDetCfg2] & kD2sGainMask) == kD2sGainDefault);
 +        assert(bus.left.regs[kRegTmCfg] == 0x00u);
 +        assert((bus.left.regs[kRegSysCtrl3] & 0x04u) == 0u); // EN_RAMINIT off
 +        assert(std::memcmp(bus.left.sram + kSramBase, kSramImage, kSramImageBytes) == 0);
 +
-+        // Single-shot click with over-max gain gets clamped to kMaxGain and uses SEQ1LOOP=0
++        // Single-shot click with over-max gain gets clamped to kMaxGain, sets AUTO_BST=bit4 (0x10),
++        // clears BRK_BST_MD=bit2 (0x04) & PLAY_MODE=0, and uses SEQ1LOOP=0
++        bus.left.regs[kRegPlayCfg3] = kPlayCfg3BrkBstMdMask; // dirty bit 2 must be cleared by playOnce
 +        assert(ctrl.playOnce(kAddrLeft, 1, 0xfe));
 +        assert(bus.left.goCount == 1);
 +        assert(bus.left.regs[kRegPlayCfg2] == kMaxGain);
++        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3PlayModeMask | kPlayCfg3BrkBstMdMask | kPlayCfg3AutoBstMask)) ==
++               kPlayCfg3AutoBstMask);
 +        assert((bus.left.regs[kRegWavCfg9] & 0xf0u) == 0u);
 +        assert((bus.left.regs[kRegWavCfg1] & 0x7fu) == 1u);
 +        assert((bus.left.regs[kRegWavCfg2] & 0x7fu) == 0u);
 +
-+        // Standby zeroes gain and sets STANDBY bit
++        // Standby zeroes gain, clears AUTO_BST (bit 4) + BRK_BST_MD (bit 2), and sets STANDBY bit
 +        assert(ctrl.standby(kAddrLeft));
 +        assert(bus.left.regs[kRegPlayCfg2] == 0u);
++        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask)) == 0u);
 +        assert((bus.left.regs[kRegSysCtrl3] & 0x20u) == 0x20u);
 +    }
 +

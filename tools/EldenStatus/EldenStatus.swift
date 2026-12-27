@@ -148,6 +148,11 @@ struct EldenSnapshot {
     var longPowerW: Double = 0
     var shortOnline: Bool = false
     var shortPowerW: Double = 0
+    var lenovoIbusTotalMa: Int = 0
+    var lenovoCp1IbusMa: Int = 0
+    var lenovoCp2IbusMa: Int = 0
+    var lenovoPpsStatus: Int = 0
+    var lenovoTotalInW: Double = 0
     var usbHostRole: String = "device"
     var usbMuxAvailable: Bool = false
     var usbMuxPolicyCode: Int = 0
@@ -165,11 +170,11 @@ struct EldenSnapshot {
     var refreshReason: String = ""
 
     var activeDisplayPowerW: Double {
+        let bestInW = max(systemInW, max(lenovoTotalInW, max(shortPowerW, longPowerW)))
         if isCharging {
-            let inW = max(systemInW, max(shortPowerW, longPowerW))
-            return max(inW, max(0, packPowerW))
-        } else if externalConnected && systemInW >= 0.5 {
-            return systemInW
+            return max(bestInW, max(0, packPowerW))
+        } else if externalConnected && bestInW >= 0.5 {
+            return bestInW
         } else {
             return systemLoadW >= 0.3 ? systemLoadW : abs(packPowerW)
         }
@@ -267,6 +272,14 @@ struct EldenSnapshot {
                 let sa = Double(max(0, IOKitReader.int64(ep, "ShortPortCurrentUA") ?? 0)) / 1_000_000.0
                 s.shortPowerW = sv * sa
             }
+            if let totalMa = IOKitReader.int64(ep, "LenovoIbusTotalMA"), totalMa > 0, totalMa <= 10_000 {
+                s.lenovoIbusTotalMa = Int(totalMa)
+                let sv = Double(IOKitReader.int64(ep, "ShortPortVoltageUV") ?? 0) / 1_000_000.0
+                let activeV = (s.shortOnline && sv >= 3.5) ? sv : lv
+                if activeV >= 3.5 {
+                    s.lenovoTotalInW = activeV * Double(totalMa) / 1000.0
+                }
+            }
         }
 
         if let role = IOKitReader.property(ofClass: "Sm8750UsbHost", key: "sm8750-usbhost-role") as? String {
@@ -329,6 +342,17 @@ struct EldenSnapshot {
                 let sa = Double(max(0, IOKitReader.int64(ep, "ShortPortCurrentUA") ?? 0)) / 1_000_000.0
                 s.shortPowerW = sv * sa
             }
+            if let totalMa = IOKitReader.int64(ep, "LenovoIbusTotalMA"), totalMa > 0, totalMa <= 10_000 {
+                s.lenovoIbusTotalMa = Int(totalMa)
+                let sv = Double(IOKitReader.int64(ep, "ShortPortVoltageUV") ?? 0) / 1_000_000.0
+                let activeV = (s.shortOnline && sv >= 3.5) ? sv : lv
+                if activeV >= 3.5 {
+                    s.lenovoTotalInW = activeV * Double(totalMa) / 1000.0
+                }
+            }
+            s.lenovoCp1IbusMa = Int(max(0, IOKitReader.int64(ep, "LenovoCp1IbusMA") ?? 0))
+            s.lenovoCp2IbusMa = Int(max(0, IOKitReader.int64(ep, "LenovoCp2IbusMA") ?? 0))
+            s.lenovoPpsStatus = Int(IOKitReader.int64(ep, "LenovoPpsStatus") ?? 0)
             s.chargeCtrlEnabled = IOKitReader.bool(ep, "EldenChargeCtrlEnabled") ?? false
             s.chargeModeCode = Int(IOKitReader.int64(ep, "EldenChargeModeCode") ?? 0)
             s.chargeHeld = IOKitReader.bool(ep, "EldenChargeHeld") ?? false
@@ -914,6 +938,20 @@ final class StatusPopoverController: NSViewController {
             powerState.toolTip = nil
         }
         power.stringValue = String(format: "%.1f W", s.activeDisplayPowerW)
+        if s.lenovoIbusTotalMa > 0 && s.externalConnected {
+            if s.lenovoCp1IbusMa > 0 || s.lenovoCp2IbusMa > 0 {
+                power.toolTip = String(
+                    format: "双电荷泵总输入 %.2f A (CP1 %.2f A + CP2 %.2f A)",
+                    Double(s.lenovoIbusTotalMa) / 1000.0,
+                    Double(s.lenovoCp1IbusMa) / 1000.0,
+                    Double(s.lenovoCp2IbusMa) / 1000.0
+                )
+            } else {
+                power.toolTip = String(format: "USB 总输入电流 %.2f A", Double(s.lenovoIbusTotalMa) / 1000.0)
+            }
+        } else {
+            power.toolTip = nil
+        }
         let tint: NSColor = s.isCharging
             ? NSColor(srgbRed: 0, green: 0.72, blue: 0.5, alpha: 1)
             : (s.percent <= 20 ? .systemOrange : .systemTeal)

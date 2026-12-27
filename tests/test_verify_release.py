@@ -2926,6 +2926,36 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("Sm8750Thermal", pack_src)
         self.assertIn("DTB_ARGS", pack_src)
 
+    def test_pitfall74_aw86937_haptics_bitfields_guard(self) -> None:
+        """Pitfall #74: AW86937 PLAYCFG3 AUTO_BST must be bit 4 (0x10), never bit 2 (0x04 = BRK_BST_MD)."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")
+        self.assertEqual(vr.check_aw86937_haptics_bitfields_patch(patch_text), [])
+        bad_bit2 = re.sub(
+            r"updateBits\(addr, kRegPlayCfg3,\n\+ +kPlayCfg3PlayModeMask \| kPlayCfg3BrkBstMdMask \| kPlayCfg3AutoBstMask,\n\+ +kPlayCfg3AutoBstMask\)",
+            "updateBits(addr, kRegPlayCfg3, 0x07u, 0x04u)",
+            patch_text,
+        )
+        self.assertNotEqual(bad_bit2, patch_text)
+        errs = vr.check_aw86937_haptics_bitfields_patch(bad_bit2)
+        self.assertTrue(any("BRK_BST_MD" in e for e in errs), errs)
+        bad_brk = patch_text.replace("kRegContCfg10, kContBrkTimeDefault", "kRegContCfg10, 0x08u")
+        errs2 = vr.check_aw86937_haptics_bitfields_patch(bad_brk)
+        self.assertTrue(any("CONTCFG10" in e for e in errs2), errs2)
+
+    def test_pitfall75_ap501u_f1_acf_crc_and_sc8541_ibus_guard(self) -> None:
+        """Pitfall #75: enforce AP501U 0xF1 decoding, AW88461 ACF CRC-8/byte-sum, NT36536 encoders, and SC8541 0x60/0x30."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")
+        self.assertEqual(vr.check_elden_pen_f1_and_sc8541_ibus_patch(patch_text), [])
+        bad_pen = patch_text.replace("kind == 0xf1u || kind == 0xf2u", "kind == 0xf2u")
+        errs1 = vr.check_elden_pen_f1_and_sc8541_ibus_patch(bad_pen)
+        self.assertTrue(any("0xF1" in e for e in errs1), errs1)
+        bad_acf = patch_text.replace("crc8Maxim(", "stubCrc(")
+        errs2 = vr.check_elden_pen_f1_and_sc8541_ibus_patch(bad_acf)
+        self.assertTrue(any("crc8Maxim" in e for e in errs2), errs2)
+        bad_ibus = patch_text.replace("[PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, 0x30u, 0x30u, F_OPTIONAL}", "[PbmLenovoIbusTotal] = {PBM_OP_LENOVO_GET, NA, NA, F_OPTIONAL}")
+        errs3 = vr.check_elden_pen_f1_and_sc8541_ibus_patch(bad_ibus)
+        self.assertTrue(any("PbmLenovoIbusTotal" in e for e in errs3), errs3)
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

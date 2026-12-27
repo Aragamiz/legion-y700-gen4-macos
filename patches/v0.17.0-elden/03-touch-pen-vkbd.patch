@@ -1,9 +1,9 @@
 diff --git a/drivers/board/erhai/touch/EldenPen.h b/drivers/board/erhai/touch/EldenPen.h
 new file mode 100644
-index 00000000..a6cbdf23
+index 00000000..1700de7f
 --- /dev/null
 +++ b/drivers/board/erhai/touch/EldenPen.h
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,318 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room Lenovo Legion Y700 Gen 4 (TB322FC / elden) AP501U SPI stylus decoder & HID codec.
 +// Hardware contract verified from stock TB322FC NT36536 firmware (109-byte buffer, pen bytes 65..78
@@ -110,6 +110,7 @@ index 00000000..a6cbdf23
 +    uint32_t lastSerial = 0;
 +    uint16_t lastVendor = 0;
 +    uint16_t lastProduct = 0;
++    uint8_t lastInfoBattery = 0;
 +
 +    static inline uint16_t be16(const uint8_t *p) {
 +        return uint16_t((uint16_t(p[0]) << 8u) | p[1]);
@@ -138,10 +139,13 @@ index 00000000..a6cbdf23
 +            for (unsigned i = 0; i < 6; ++i) lastIdentity[i] = p[1 + i];
 +            return DecodeKind::Identity;
 +        }
-+        if (kind == 0xf2u) {
++        // Stock TB322FC nvt_36xxx.ko (<nvt_ts_work_func> +0x48e8) emits 0xF1 for pen SN/VID/PID + p[9] battery;
++        // accept 0xF2 as backwards-compatible alias.
++        if (kind == 0xf1u || kind == 0xf2u) {
 +            lastSerial = uint32_t(p[1]) | (uint32_t(p[2]) << 8u) | (uint32_t(p[3] & 0x3fu) << 16u);
 +            lastVendor = uint16_t((p[3] >> 6u) | (uint16_t(p[4]) << 2u) | (uint16_t(p[5] & 0x3fu) << 10u));
 +            lastProduct = uint16_t((p[5] >> 6u) | (uint16_t(p[6]) << 2u) | (uint16_t(p[7] & 0x3fu) << 10u));
++            lastInfoBattery = p[9];
 +            return DecodeKind::Info;
 +        }
 +        if (kind != 0x01u) return DecodeKind::Ignore;
@@ -1191,7 +1195,7 @@ index 00000000..007edfe6
 +
 +}  // namespace erhaitouch::genispi
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index 9352e26c..5e7c4baf 100644
+index 9352e26c..a07f5dca 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
 @@ -1,6 +1,9 @@
@@ -3677,7 +3681,7 @@ index 9352e26c..5e7c4baf 100644
          recoveryPending = true;
          releasePen();
          cancelAllTouches();
-@@ -734,28 +2450,91 @@ bool ErhaiTouchHID::report() {
+@@ -734,28 +2450,99 @@ bool ErhaiTouchHID::report() {
      }
      // Validate the 65-byte touch half before parsing fingers or pen (yzddmr6/linux-sm8750@e87020348141
      // drivers/input/touchscreen/nt36536/nt36536.c:892-898, 1006).
@@ -3732,6 +3736,14 @@ index 9352e26c..5e7c4baf 100644
 +        } else if (ek == erhaitouch::eldenpen::DecodeKind::Identity || ek == erhaitouch::eldenpen::DecodeKind::Info) {
 +            const uint32_t idc = __atomic_add_fetch(&penIdFrames, 1u, __ATOMIC_RELAXED);
 +            if (idc == 1u || (idc & 15u) == 0u) setProperty("EldenPenIdFrames", uint64_t(idc), 32);
++            if (ek == erhaitouch::eldenpen::DecodeKind::Info) {
++                setProperty("EldenPenVendorId", uint64_t(eldenPenCodec.lastVendor), 32);
++                setProperty("EldenPenProductId", uint64_t(eldenPenCodec.lastProduct), 32);
++                if (eldenPenCodec.lastInfoBattery != 0u && eldenPenCodec.lastInfoBattery != eldenPenBatteryRaw) {
++                    eldenPenBatteryRaw = eldenPenCodec.lastInfoBattery;
++                    setProperty("EldenPenLastBattery", uint64_t(eldenPenBatteryRaw), 32);
++                }
++            }
 +        } else if (ek == erhaitouch::eldenpen::DecodeKind::RangeDrop) {
 +            const uint32_t dr = __atomic_add_fetch(&eldenPenRangeDrops, 1u, __ATOMIC_RELAXED);
 +            if (dr == 1u || (dr & 15u) == 0u) setProperty("EldenPenRangeDrops", uint64_t(dr), 32);
@@ -3778,7 +3790,7 @@ index 9352e26c..5e7c4baf 100644
      processContacts(pts, count);
      return true;
  }
-@@ -775,11 +2554,11 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -775,11 +2562,11 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
      switch (type) {
      case kIOMessageSystemWillSleep:
          __atomic_store_n(&self->systemAsleep, 1u, __ATOMIC_RELEASE);
@@ -3793,7 +3805,7 @@ index 9352e26c..5e7c4baf 100644
              if (stale) acknowledgeSleepWakeNotification(stale);
              // ErhaiPump.cpp kSleepAckUs: allow up to 5 s for the worker to park SPI before s2idle.
              note->returnValue = 5000000;
-@@ -787,7 +2566,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -787,7 +2574,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
          self->kickWorker();
          break;
      case kIOMessageSystemWillNotSleep:
@@ -3806,7 +3818,7 @@ index 9352e26c..5e7c4baf 100644
          __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
          self->kickWorker();
          break;
-@@ -798,27 +2582,60 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -798,27 +2590,60 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
  }
  
  void ErhaiTouchHID::ackPendingSleep() {
@@ -3874,7 +3886,7 @@ index 9352e26c..5e7c4baf 100644
      OSSafeReleaseNULL(owned);
      if (ok && irqPin.ok) irqPin.clear();
      recoveryPending = !ok;
-@@ -829,14 +2646,25 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
+@@ -829,14 +2654,25 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
  
  // Both execution paths serialize SPI transfers on their sole worker through TouchWakeMachine.
  uint32_t ErhaiTouchHID::serviceStep() {
@@ -3902,7 +3914,7 @@ index 9352e26c..5e7c4baf 100644
              self->ackPendingSleep();
          }
          void syncPen() {
-@@ -866,6 +2694,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -866,6 +2702,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
          }
      } ops{this};
  
@@ -3911,7 +3923,7 @@ index 9352e26c..5e7c4baf 100644
      if (recoveryPending) wakeState.requestRecovery();
      const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live());
      recoveryPending = wakeState.forceReload;
-@@ -883,7 +2713,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -883,7 +2721,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
          setProperty("TouchIrqLive", irqPin.live());
          setProperty("TouchIrqArmed", irqHwArmed());
      }
@@ -3920,7 +3932,7 @@ index 9352e26c..5e7c4baf 100644
  }
  
  void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
-@@ -891,21 +2721,21 @@ void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
+@@ -891,21 +2729,21 @@ void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
      if (__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE)) return;
      const uint32_t waitMs = dev->serviceStep();
      if (!__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE) && !dev->shouldSleep()) {
@@ -3946,7 +3958,7 @@ index 9352e26c..5e7c4baf 100644
      uint64_t waitAbs = 0, leewayAbs = 0;
      nanoseconds_to_absolutetime(uint64_t(clampedMs) * 1000000ULL, &waitAbs);
      nanoseconds_to_absolutetime(uint64_t(leewayMs) * 1000000ULL, &leewayAbs);
-@@ -915,7 +2745,7 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
+@@ -915,7 +2753,7 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
                                       mach_absolute_time() + waitAbs, leewayAbs);
      if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
          sm8750irq::generation(event) != seen ||
@@ -3955,7 +3967,7 @@ index 9352e26c..5e7c4baf 100644
          (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
          (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE))) {
          clear_wait(current_thread(), THREAD_AWAKENED);
-@@ -969,70 +2799,213 @@ void ErhaiTouchHID::releaseBus() {
+@@ -969,70 +2807,213 @@ void ErhaiTouchHID::releaseBus() {
      }
      ackPendingSleep();
      OSSafeReleaseNULL(firmware);
@@ -4197,7 +4209,7 @@ index 9352e26c..5e7c4baf 100644
  
      if (injectEnabled) {
          injectLock = IOLockAlloc();
-@@ -1051,8 +3024,8 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1051,8 +3032,8 @@ bool ErhaiTouchHID::start(IOService *provider) {
      }
      __atomic_store_n(&displayDark, displayFollow.dark() ? 1u : 0u, __ATOMIC_RELEASE);
      setName(SM8750_TOUCH_SERVICE);
@@ -4208,7 +4220,7 @@ index 9352e26c..5e7c4baf 100644
          publishNativeProps();
          if (watchingDisplay) {
              IOLog("ErhaiTouch: waiting for NativeGopDisplay IOMFBUUID before publishing native touch screen\n");
-@@ -1069,7 +3042,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1069,7 +3050,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
              IOLog("ErhaiTouch: polling worker setup failed\n");
              releaseBus(); IOService::stop(provider); return false;
          }
@@ -4218,7 +4230,7 @@ index 9352e26c..5e7c4baf 100644
          return true;
      }
 diff --git a/drivers/board/erhai/touch/Nt36536Protocol.h b/drivers/board/erhai/touch/Nt36536Protocol.h
-index 0268b8db..02a6c8fa 100644
+index 0268b8db..1b5250bb 100644
 --- a/drivers/board/erhai/touch/Nt36536Protocol.h
 +++ b/drivers/board/erhai/touch/Nt36536Protocol.h
 @@ -117,12 +117,21 @@ static inline int nt36536_reset_complete(uint8_t state)
@@ -4243,6 +4255,83 @@ index 0268b8db..02a6c8fa 100644
      uint8_t *state = reply->bytes;
  
      reply->length = 1;
+@@ -228,4 +237,76 @@ static inline unsigned nt36536_contacts(const uint8_t *report, int wide, int32_t
+     return count;
+ }
+ 
++/* Clean-room TB322FC NT36536 host-mailbox tuning encoders (verified from stock nvt_36xxx.ko):
++ *   - 0x75 report_threshold (v 0..3 -> arg v+1 in 1..4)
++ *   - 0x76 high_report_rate (v 0..1 -> arg v)
++ *   - 0x79 game_mode        (v 0..5 -> remap table {0,2,3,1,4,5})
++ *   - 0x7b support_pen      (v 0..3 -> arg v)
++ *   - 0x7c haptics_mode     (v 0..1 -> arg v)
++ *   - edge reject 1-byte    (dir 0..3 -> {0xBB, 0xBD, 0xBC, 0xBA})
++ * Pure encoders only: callers must keep default boot behavior unchanged unless explicitly opted in. */
++#define NT36536_CMD_REPORT_THRESHOLD  0x75u
++#define NT36536_CMD_HIGH_REPORT_RATE  0x76u
++#define NT36536_CMD_GAME_MODE         0x79u
++#define NT36536_CMD_SUPPORT_PEN       0x7bu
++#define NT36536_CMD_HAPTICS_MODE      0x7cu
++#define NT36536_CMD_EDGE_PORTRAIT     0xbbu
++#define NT36536_CMD_EDGE_LANDSCAPE_L  0xbdu
++#define NT36536_CMD_EDGE_LANDSCAPE_R  0xbcu
++#define NT36536_CMD_EDGE_INVERTED     0xbau
++
++static inline uint8_t nt36536_edge_reject_cmd(uint32_t direction)
++{
++    static const uint8_t kEdgeCmds[4] = {
++        NT36536_CMD_EDGE_PORTRAIT,
++        NT36536_CMD_EDGE_LANDSCAPE_L,
++        NT36536_CMD_EDGE_LANDSCAPE_R,
++        NT36536_CMD_EDGE_INVERTED,
++    };
++    return direction < 4u ? kEdgeCmds[direction] : 0u;
++}
++
++static inline uint8_t nt36536_edge_reject_for_rotation(uint32_t deg)
++{
++    switch (deg) {
++    case 0u:   return NT36536_CMD_EDGE_PORTRAIT;
++    case 90u:  return NT36536_CMD_EDGE_LANDSCAPE_L;
++    case 180u: return NT36536_CMD_EDGE_INVERTED;
++    case 270u: return NT36536_CMD_EDGE_LANDSCAPE_R;
++    default:   return 0u;
++    }
++}
++
++/* Packs a verified 2-byte LE host-mailbox word (low byte = cmd, high byte = mapped arg).
++ * Returns 1 on valid (cmd, level), 0 if out-of-range or unverified opcode. */
++static inline int nt36536_pack_ext_cmd(uint8_t cmd, uint8_t level, uint16_t *out_word)
++{
++    static const uint8_t kGameModeRemap[6] = {0u, 2u, 3u, 1u, 4u, 5u};
++    uint8_t arg = 0u;
++    if (!out_word) return 0;
++    switch (cmd) {
++    case NT36536_CMD_REPORT_THRESHOLD:
++        if (level > 3u) return 0;
++        arg = (uint8_t)(level + 1u);
++        break;
++    case NT36536_CMD_HIGH_REPORT_RATE:
++    case NT36536_CMD_HAPTICS_MODE:
++        if (level > 1u) return 0;
++        arg = level;
++        break;
++    case NT36536_CMD_GAME_MODE:
++        if (level > 5u) return 0;
++        arg = kGameModeRemap[level];
++        break;
++    case NT36536_CMD_SUPPORT_PEN:
++        if (level > 3u) return 0;
++        arg = level;
++        break;
++    default:
++        return 0;
++    }
++    *out_word = (uint16_t)((uint16_t)cmd | ((uint16_t)arg << 8u));
++    return 1;
++}
++
+ #endif
 diff --git a/drivers/board/erhai/touch/StylusHid.h b/drivers/board/erhai/touch/StylusHid.h
 new file mode 100644
 index 00000000..8d59d16d
@@ -5541,10 +5630,10 @@ index 076f5868..864e2421 100644
 +drivers['compile_driver']('ErhaiTouch', sources, [here, include, common], defines, here / 'ErhaiTouch.json')
 diff --git a/drivers/board/erhai/touch/tests/elden_pen_host.cpp b/drivers/board/erhai/touch/tests/elden_pen_host.cpp
 new file mode 100644
-index 00000000..b192dd7c
+index 00000000..fd56375a
 --- /dev/null
 +++ b/drivers/board/erhai/touch/tests/elden_pen_host.cpp
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,198 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include "../EldenPen.h"
 +#include <assert.h>
@@ -5598,11 +5687,39 @@ index 00000000..b192dd7c
 +    assert(getLe16(rep + 6) == 4095);
 +    assert(int8_t(rep[8]) == -40 && int8_t(rep[9]) == -25);
 +
-+    // 4. Identity (0xF0) & Info (0xF2) must not drop active contact
++    // 4. Identity (0xF0) & stock TB322FC Info (0xF1, plus 0xF2 compat) must decode SN/VID/PID/batt and keep active contact
 +    memset(pkt, 0, sizeof(pkt));
 +    pkt[65] = 0xf0; pkt[66] = 0xaa; pkt[71] = 0x55;
 +    assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::Identity);
 +    assert(dec.active && dec.lastIdentity[0] == 0xaa && dec.lastIdentity[5] == 0x55);
++
++    {
++        const uint32_t wantSn = 0x123456u & 0x3fffffu;
++        const uint16_t wantVid = 0x17efu; // Lenovo
++        const uint16_t wantPid = 0x617fu; // AP501U (Picasso)
++        memset(pkt, 0, sizeof(pkt));
++        pkt[65] = 0xf1u;
++        pkt[66] = uint8_t(wantSn & 0xffu);
++        pkt[67] = uint8_t((wantSn >> 8u) & 0xffu);
++        pkt[68] = uint8_t(((wantSn >> 16u) & 0x3fu) | ((wantVid & 0x03u) << 6u));
++        pkt[69] = uint8_t((wantVid >> 2u) & 0xffu);
++        pkt[70] = uint8_t(((wantVid >> 10u) & 0x3fu) | ((wantPid & 0x03u) << 6u));
++        pkt[71] = uint8_t((wantPid >> 2u) & 0xffu);
++        pkt[72] = uint8_t((wantPid >> 10u) & 0x3fu);
++        pkt[74] = 92u; // p[9] = buf[75] battery info
++        assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::Info);
++        assert(dec.active);
++        assert(dec.lastSerial == wantSn);
++        assert(dec.lastVendor == wantVid);
++        assert(dec.lastProduct == wantPid);
++        assert(dec.lastInfoBattery == 92u);
++
++        // Legacy 0xF2 alias remains accepted
++        pkt[65] = 0xf2u;
++        pkt[74] = 88u;
++        assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::Info);
++        assert(dec.active && dec.lastInfoBattery == 88u);
++    }
 +
 +    // 5. Out-of-range pressure (4096) or tilt (-61) MUST be rejected as RangeDrop
 +    memset(pkt, 0, sizeof(pkt));
@@ -5838,6 +5955,66 @@ index 00000000..37d84981
 +    printf("GENI_SPI_HOST_PASS\n");
 +    return 0;
 +}
+diff --git a/drivers/board/erhai/touch/tests/protocol.c b/drivers/board/erhai/touch/tests/protocol.c
+index 508464e7..fb33cce4 100644
+--- a/drivers/board/erhai/touch/tests/protocol.c
++++ b/drivers/board/erhai/touch/tests/protocol.c
+@@ -125,12 +125,55 @@ static void test_report(void)
+     }
+ }
+ 
++static void test_tuning_encoders(void)
++{
++    uint16_t word = 0u;
++    assert(nt36536_edge_reject_cmd(0u) == NT36536_CMD_EDGE_PORTRAIT);
++    assert(nt36536_edge_reject_cmd(1u) == NT36536_CMD_EDGE_LANDSCAPE_L);
++    assert(nt36536_edge_reject_cmd(2u) == NT36536_CMD_EDGE_LANDSCAPE_R);
++    assert(nt36536_edge_reject_cmd(3u) == NT36536_CMD_EDGE_INVERTED);
++    assert(nt36536_edge_reject_cmd(4u) == 0u);
++
++    assert(nt36536_edge_reject_for_rotation(0u) == 0xbbu);
++    assert(nt36536_edge_reject_for_rotation(90u) == 0xbdu);
++    assert(nt36536_edge_reject_for_rotation(180u) == 0xbau);
++    assert(nt36536_edge_reject_for_rotation(270u) == 0xbcu);
++    assert(nt36536_edge_reject_for_rotation(45u) == 0u);
++
++    /* 0x75 report_threshold: level 0..3 -> arg 1..4 */
++    assert(nt36536_pack_ext_cmd(NT36536_CMD_REPORT_THRESHOLD, 0u, &word) && word == 0x0175u);
++    assert(nt36536_pack_ext_cmd(NT36536_CMD_REPORT_THRESHOLD, 3u, &word) && word == 0x0475u);
++    assert(!nt36536_pack_ext_cmd(NT36536_CMD_REPORT_THRESHOLD, 4u, &word));
++
++    /* 0x76 high_report_rate: level 0..1 */
++    assert(nt36536_pack_ext_cmd(NT36536_CMD_HIGH_REPORT_RATE, 0u, &word) && word == 0x0076u);
++    assert(nt36536_pack_ext_cmd(NT36536_CMD_HIGH_REPORT_RATE, 1u, &word) && word == 0x0176u);
++    assert(!nt36536_pack_ext_cmd(NT36536_CMD_HIGH_REPORT_RATE, 2u, &word));
++
++    /* 0x79 game_mode: level 0..5 -> {0,2,3,1,4,5} */
++    const uint8_t want_gm[6] = {0u, 2u, 3u, 1u, 4u, 5u};
++    for (uint8_t lv = 0u; lv < 6u; ++lv) {
++        assert(nt36536_pack_ext_cmd(NT36536_CMD_GAME_MODE, lv, &word));
++        assert(word == (uint16_t)(0x79u | ((uint16_t)want_gm[lv] << 8u)));
++    }
++    assert(!nt36536_pack_ext_cmd(NT36536_CMD_GAME_MODE, 6u, &word));
++
++    /* 0x7b support_pen & 0x7c haptics_mode & unknown opcode rejection */
++    assert(nt36536_pack_ext_cmd(NT36536_CMD_SUPPORT_PEN, 3u, &word) && word == 0x037bu);
++    assert(!nt36536_pack_ext_cmd(NT36536_CMD_SUPPORT_PEN, 4u, &word));
++    assert(nt36536_pack_ext_cmd(NT36536_CMD_HAPTICS_MODE, 1u, &word) && word == 0x017cu);
++    assert(!nt36536_pack_ext_cmd(NT36536_CMD_HAPTICS_MODE, 2u, &word));
++    assert(!nt36536_pack_ext_cmd(0x7fu, 1u, &word));
++    assert(!nt36536_pack_ext_cmd(NT36536_CMD_HIGH_REPORT_RATE, 1u, NULL));
++}
++
+ int main(void)
+ {
+     test_download();
+     test_failures();
+     test_running();
+     test_report();
++    test_tuning_encoders();
+     puts("touch protocol: passed");
+     return 0;
+ }
 diff --git a/drivers/board/erhai/touch/tests/touch_dma_host.cpp b/drivers/board/erhai/touch/tests/touch_dma_host.cpp
 new file mode 100644
 index 00000000..e91cd7e4

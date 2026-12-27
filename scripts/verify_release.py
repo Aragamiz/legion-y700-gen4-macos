@@ -1859,6 +1859,8 @@ if _PATCH_INVARIANTS_MOD is not None:
         "check_video_pre_pas_powerdown_and_project_mount_patch",
         "check_cursor_superseded_retire_and_show_dirty_patch",
         "check_usb_power_only_pd_charger_patch",
+        "check_aw86937_haptics_bitfields_patch",
+        "check_elden_pen_f1_and_sc8541_ibus_patch",
     ):
         if hasattr(_PATCH_INVARIANTS_MOD, _sym):
             globals()[_sym] = getattr(_PATCH_INVARIANTS_MOD, _sym)
