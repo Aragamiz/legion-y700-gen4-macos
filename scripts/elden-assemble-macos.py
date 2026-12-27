@@ -917,6 +917,35 @@ def build_project_image_macos(
     return proj_img, scratch_proj
 
 
+def collect_seed_originals(tmpl_root: Path, seed_mod) -> dict[str, bytes]:
+    """Read original Apple Data-template files for upstream seed_settings.files().
+
+    Matches upstream image/build_volumes.py::original_settings(): recursively expands
+    directory entries (notably seed_mod.USERS so existing-account/UID collision checks
+    see every template user plist), reads regular preference files (STAFF, ADMIN,
+    LOGIN, DISABLED, GLOBAL), and collects localized User Template .GlobalPreferences.
+    """
+    originals: dict[str, bytes] = {}
+    for attr in ("USERS", "STAFF", "ADMIN", "LOGIN", "DISABLED", "GLOBAL"):
+        rel = getattr(seed_mod, attr, None)
+        if not rel:
+            continue
+        p = tmpl_root / rel
+        if p.is_file():
+            originals[rel] = p.read_bytes()
+        elif p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if child.is_file():
+                    originals[child.relative_to(tmpl_root).as_posix()] = child.read_bytes()
+    template_rel = getattr(seed_mod, "TEMPLATE", None)
+    global_rel = getattr(seed_mod, "GLOBAL", None)
+    if template_rel and global_rel:
+        for gp in sorted((tmpl_root / template_rel).glob(f"*/{global_rel}")):
+            if gp.is_file():
+                originals[gp.relative_to(tmpl_root).as_posix()] = gp.read_bytes()
+    return originals
+
+
 def build_system_disk_macos(
     *,
     upstream: Path,
@@ -1016,14 +1045,7 @@ def build_system_disk_macos(
 
         # Read original Apple template plists for seed_settings.py
         tmpl_root = mnt_sys / "System/Library/Templates/Data"
-        originals: dict[str, bytes] = {}
-        for rel in (seed_mod.USERS, seed_mod.STAFF, seed_mod.ADMIN, seed_mod.LOGIN, seed_mod.DISABLED, seed_mod.SETUP):
-            p = tmpl_root / rel
-            if p.is_file():
-                originals[rel] = p.read_bytes()
-        for gp in (tmpl_root / seed_mod.TEMPLATE).glob(f"*/{seed_mod.GLOBAL}"):
-            if gp.is_file():
-                originals[gp.relative_to(tmpl_root).as_posix()] = gp.read_bytes()
+        originals = collect_seed_originals(tmpl_root, seed_mod)
 
         # Copy Apple Data template natively via ditto
         subprocess.run(["ditto", str(tmpl_root), str(mnt_data)], check=True)

@@ -384,20 +384,26 @@ def _format_fat32_image(esp_path: Path, esp_mib: int) -> None:
         f.truncate(size_bytes)
 
     mkfs_fat = shutil.which("mkfs.fat") or shutil.which("mkfs.vfat")
-    newfs_msdos = shutil.which("newfs_msdos")
     mformat = shutil.which("mformat")
+    newfs_msdos = shutil.which("newfs_msdos")
 
+    # 1 GiB / 4096 B = 262,144 sectors; FAT32 requires >= 65,525 clusters.
+    # 8 sectors/cluster yields only 32,768 clusters and fails macOS newfs_msdos, so use 1 sector/cluster
+    # and prefer mformat over newfs_msdos (matching scripts/multiboot/esp_packager.py).
+    tot_4k = size_bytes // 4096
     if mkfs_fat:
-        subprocess.run([mkfs_fat, "-F", "32", "-S", "4096", "-s", "8", "-n", "MACOS_ESP", str(esp_path)], check=True)
+        subprocess.run([mkfs_fat, "-F", "32", "-S", "4096", "-s", "1", "-n", "MACOS_ESP", str(esp_path)], check=True)
+    elif mformat:
+        subprocess.run(
+            [mformat, "-i", str(esp_path), "-F", "-M", "4096", "-c", "1", "-T", str(tot_4k), "-v", "MACOS_ESP", "::"],
+            check=True,
+        )
     elif newfs_msdos:
         subprocess.run(
-            [newfs_msdos, "-F", "32", "-S", "4096", "-c", "8", "-v", "MACOS_ESP", str(esp_path)],
+            [newfs_msdos, "-F", "32", "-S", "4096", "-c", "1", "-s", str(tot_4k), "-v", "MACOS_ESP", str(esp_path)],
             check=True,
             stdout=subprocess.DEVNULL,
         )
-    elif mformat:
-        tot_4k = size_bytes // 4096
-        subprocess.run([mformat, "-i", str(esp_path), "-F", "-M", "4096", "-T", str(tot_4k), "-v", "MACOS_ESP", "::"], check=True)
     else:
         raise RuntimeError(
             "No FAT32 formatter found (install 'dosfstools' + 'mtools' on Linux, or 'brew install mtools' on macOS)"
