@@ -129,46 +129,59 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 
 ### Option 1 (Recommended): Let an AI Assistant Guide You
 
-Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this prompt and let it inspect your device read-only first, then guide you step by step:
+Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this prompt so it confirms your exact hardware/ZUXOS setup and runs read-only checks before guiding you step by step:
 
 ```text
-Help me set up or update native macOS (v0.17.0 / b8cef017) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
-Read docs/FIRST_INSTALL.md, docs/TROUBLESHOOTING.md, SECURITY.md, docs/DEVELOPERS.md, and config/elden_config.toml first, and run read-only checks first:
-- python3 scripts/elden-sign-boot.py inspect <boot_a.img>
+Help me install or update native macOS (v0.17.0 / b8cef017) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
+Read docs/FIRST_INSTALL.md, docs/TROUBLESHOOTING.md, docs/PREBUILT_AND_INSTALLER_SPEC.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, SECURITY.md, and config/elden_config.toml first, then confirm with me:
+1. Storage & RAM SKU (12+256 or 16+512), first install vs update, and single-OS vs multi-OS coexistence;
+2. Active A/B slot (Slot B needs backed-up gpt_main4.bin) and Bootloader mode (Locked BL green boot / .259-.358 zero-downgrade LUN4 re-sign / Unlocked BL);
+3. Build path: prefer Zero-Linux Mac prebuilt assembly (scripts/elden-assemble-macos.py) or Linux source build (scripts/builder/elden-pack-boot.sh).
+Run read-only pre-flight checks first (unlisted Lenovo ZUXOS batches auto-verify via the Lenovo cert chain):
+- python3 scripts/elden-sign-boot.py inspect <stock-boot_a-or-boot_b.img>
 - python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
 - python3 scripts/check_firmware_pins.py --fw-root <fw-dir> --require-video --require-audio
-Confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and walk me through building, verifying, and flashing step by step.
+Strictly protect LUN0 sda1..sda15, then walk me step by step through carving, assembly, verification, and flashing.
 ```
 
-### Option 2: DIY Source Build & CLI Commands
+### Option 2: DIY Prebuilt Assembly / Source Build CLI
 
 > **First-Time Installers Read First**: Stock LUN0 only has `sda1..sda16` — **never run `scripts/flash_esp.sh` before carving `sda17..sda19`**. Follow **[`docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** (`scripts/elden_gpt_carve.py` + `scripts/prepare_stage2b.py`) for initial install; Step 3 below is for updates on an already-partitioned tablet.
 
 <details>
-<summary><b>Expand manual build, flash, and lossless Android restore commands</b></summary>
+<summary><b>Expand manual assembly / source build, flash, and lossless Android restore commands</b></summary>
 
-1. **Inspect & verify your locally extracted stock firmware** (from your tablet's `vendor_a` and `modem_a`):
+1. **Inspect & verify your locally extracted stock firmware** (from your tablet's `vendor_a` and `modem_a`; unlisted Lenovo ZUXOS batches auto-verify via cert chain):
    ```bash
-   python3 scripts/elden-sign-boot.py inspect <stock-boot_a.img>
+   python3 scripts/elden-sign-boot.py inspect <stock-boot-img>
    python3 scripts/check_firmware_pins.py --fw-root <local-fw-dir> --require-video --require-audio
    ```
-2. **Clone upstream (`v0.17.0`), apply `elden` patches, and pack `BOOT.BIN`**:
-   ```bash
-   git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-   git checkout 8ba1bacd
-   git apply <this-repo>/patches/v0.17.0-elden/*.patch
-   cp -r <this-repo>/boards/elden boards/
-   <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip --rebuild-project
-   ```
-3. **Run pre-flash checks & write the boot partition** (~6 seconds; after initial install, use `scripts/ota_push.sh` on-device without 9008):
+2. **Build / Assemble `BOOT.BIN` (choose one)**:
+   - **Path A (Recommended · Zero-Linux native Mac assembly using Releases prebuilt archives)**:
+     ```bash
+     git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
+     git checkout 8ba1bacd && git apply <this-repo>/patches/v0.17.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
+     # Use --disk-size-mib 458486 (512GB) or 214422 (256GB); 12GB RAM users may add --gpu-ws-reserve-mib 1024
+     sudo python3 <this-repo>/scripts/elden-assemble-macos.py \
+       --prebuilt <prebuilt-dir> --upstream . --fw-dir <local-fw-dir> --work /tmp/elden-work --disk-size-mib 458486
+     ```
+   - **Path B (Linux / Docker full source build)**:
+     ```bash
+     git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
+     git checkout 8ba1bacd && git apply <this-repo>/patches/v0.17.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
+     <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip --rebuild-project
+     ```
+3. **Run pre-flash checks & write the boot partition** (add `--custom-gpt` to `flash_esp.sh` for 256GB/custom GPT; after initial install, use `ota_push.sh` without 9008):
    ```bash
    scripts/stage_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
    scripts/flash_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
+   # Daily cable-free on-device OTA update after initial install:
+   scripts/ota_push.sh --profile gpu_touch_wifi_usb_v017_dpuflip --reboot
    ```
    > Enter 9008 mode: power off completely (hold Power + Vol− ~10 s), then hold **only Vol+** while plugging into the long-edge USB-C port for 3–5 s.
 4. **Restore stock Android losslessly anytime** (`.096`/`.073`/`.063` are auto-accepted; add `--slot b --gpt4 <stock-gpt_main4.bin>` for Slot B or `--allow-stock-oem` for `.259`/`.358` OEM backups):
    ```bash
-   scripts/restore_android_boot.sh --boot-img <stock-boot_a.img> [--restore-gpt <stock-gpt_main0.bin>]
+   scripts/restore_android_boot.sh --boot-img <stock-boot-img> [--restore-gpt <stock-gpt_main0.bin>]
    ```
 
 </details>

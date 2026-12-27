@@ -129,46 +129,59 @@
 
 ### 方式一（推荐）：交给 AI 助手一步步带你完成
 
-在用 **Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI**？直接把下面这段话发给它，它会先只读体检你的设备和版本，再一步步引导你备份、构建或更新：
+在用 **Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI**？直接把下面这段话发给它，它会先逐项确认你的机型配置并做只读体检，再带你安全走完整个流程：
 
 ```text
-请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.17.0 / b8cef017）。
-先阅读 docs/FIRST_INSTALL.md、docs/TROUBLESHOOTING.md、SECURITY.md、docs/DEVELOPERS.zh.md 和 config/elden_config.toml，先对我的设备做只读体检：
-- python3 scripts/elden-sign-boot.py inspect <boot_a.img>
+请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v0.17.0 / b8cef017）。
+先阅读 docs/FIRST_INSTALL.md、docs/TROUBLESHOOTING.md、docs/PREBUILT_AND_INSTALLER_SPEC.md、docs/MULTI_OS_COEXISTENCE_SPEC.md、SECURITY.md 和 config/elden_config.toml，再向我逐项确认：
+1. 容量与内存（12+256 或 16+512）、首次安装还是无损升级、单 macOS 还是多系统共存；
+2. 当前激活槽位（A 槽 / B 槽，B 槽需备份 gpt_main4.bin）与 Bootloader 状态（原厂绿锁 / .259-.358 免降级 LUN4 重签 / 已解锁 BL）；
+3. 构建方式：优先 Mac 预编译免 Linux 组装（scripts/elden-assemble-macos.py）或 Linux 源码构建（scripts/builder/elden-pack-boot.sh）。
+动手前先对我的备份做只读体检（不同 ZUXOS 版本的联想正版固件会自动按证书链放行）：
+- python3 scripts/elden-sign-boot.py inspect <原厂boot_a或boot_b.img>
 - python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
 - python3 scripts/check_firmware_pins.py --fw-root <fw-dir> --require-video --require-audio
-确认容量与系统版本后，严格遵守保护分区禁写红线，一步步带我完成构建、验证与刷写。
+确认无误后，严格遵守保护分区 sda1..sda15 禁写红线，一步步带我完成切分、组装、校验与刷写。
 ```
 
-### 方式二：自己动手（源码构建与命令行）
+### 方式二：自己动手（预编译组装 / 源码构建命令行）
 
-> **首次从原厂安卓装机必读**：原厂 LUN0 只有 `sda1..sda16`，**切勿在未切分分区前直接跑 `scripts/flash_esp.sh`**！首次从零构建、切分分区（`scripts/elden_gpt_carve.py`）与打包 Stage 2B（`scripts/prepare_stage2b.py`）请按 **[首次安装完整指南 `docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** 操作；下方第 3 步适用于已完成首次分区后的更新。
+> **首次从原厂安卓装机必读**：原厂 LUN0 只有 `sda1..sda16`，**切勿在未切分分区前直接跑 `scripts/flash_esp.sh`**！首次分区雕刻（`scripts/elden_gpt_carve.py`）与 Stage 2B 打包（`scripts/prepare_stage2b.py`）请按 **[首次安装完整指南 `docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** 操作；下方第 3 步适用于已完成首次分区后的更新。
 
 <details>
-<summary><b>展开手动构建、刷写与一键还原原厂安卓命令</b></summary>
+<summary><b>展开手动组装 / 源码构建、刷写与一键还原原厂安卓命令</b></summary>
 
-1. **提取并核对本机固件**（从自己平板的 `vendor_a` 与 `modem_a` 提取）：
+1. **只读体检本机备份与提取的固件**（从本机 `vendor_a`/`modem_a` 提取，不同 ZUXOS 版本自动按联想证书链核验）：
    ```bash
-   python3 scripts/elden-sign-boot.py inspect <原厂boot_a.img>
+   python3 scripts/elden-sign-boot.py inspect <原厂boot镜像>
    python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video --require-audio
    ```
-2. **拉取上游源码（`v0.17.0`）、打入 `elden` 补丁并打包**：
-   ```bash
-   git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-   git checkout 8ba1bacd
-   git apply <本仓库>/patches/v0.17.0-elden/*.patch
-   cp -r <本仓库>/boards/elden boards/
-   <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip --rebuild-project
-   ```
-3. **自动体检并写入启动分区**（约 6 秒；装好后日常升级直接用 `scripts/ota_push.sh` 免 9008 更新）：
+2. **构建/组装 `BOOT.BIN`（二选一）**：
+   - **路线 A（推荐 · 有 Mac 免 Linux/Docker，直接用 Releases 预编译包组装）**：
+     ```bash
+     git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
+     git checkout 8ba1bacd && git apply <本仓库>/patches/v0.17.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
+     # 512GB 用 --disk-size-mib 458486，256GB 用 214422（12GB 内存可加 --gpu-ws-reserve-mib 1024）
+     sudo python3 <本仓库>/scripts/elden-assemble-macos.py \
+       --prebuilt <预编译包目录> --upstream . --fw-dir <本地固件目录> --work /tmp/elden-work --disk-size-mib 458486
+     ```
+   - **路线 B（Linux / Docker 从源码完整构建）**：
+     ```bash
+     git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
+     git checkout 8ba1bacd && git apply <本仓库>/patches/v0.17.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
+     <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip --rebuild-project
+     ```
+3. **自动体检并写入启动分区**（256GB/自定义分区给 `flash_esp.sh` 加 `--custom-gpt`；已装好日常更新直接用 `ota_push.sh` 免 9008）：
    ```bash
    scripts/stage_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
    scripts/flash_esp.sh --profile gpu_touch_wifi_usb_v017_dpuflip
+   # 已装好后的日常免 9008 机内更新：
+   scripts/ota_push.sh --profile gpu_touch_wifi_usb_v017_dpuflip --reboot
    ```
    > 进 9008 方法：长按「电源 + 音量减」彻底关机后，**只按住音量加键**，插上长边 USB-C 数据线 3～5 秒。
 4. **随时一键无损还原原厂安卓**（`.096`/`.073`/`.063` 自动识别；B 槽加 `--slot b --gpt4 <原厂gpt_main4.bin>`；`.259`/`.358` OEM 备份加 `--allow-stock-oem`）：
    ```bash
-   scripts/restore_android_boot.sh --boot-img <原厂boot_a.img> [--restore-gpt <原厂gpt_main0.bin>]
+   scripts/restore_android_boot.sh --boot-img <原厂boot镜像> [--restore-gpt <原厂gpt_main0.bin>]
    ```
 
 </details>
