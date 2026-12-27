@@ -161,9 +161,9 @@ Strictly protect LUN0 sda1..sda15, then walk me step by step through carving, as
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 8ba1bacd && git apply <this-repo>/patches/v0.17.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
-     # Use --disk-size-mib 458486 (512GB) or 214422 (256GB); 12GB RAM users may add --gpu-ws-reserve-mib 1024
+     # Use --disk-size-mib 458472 (512GB) or 214415 (256GB), reserving store header+bitmap; 12GB RAM users may add --gpu-ws-reserve-mib 1024
      sudo python3 <this-repo>/scripts/elden-assemble-macos.py \
-       --prebuilt <prebuilt-dir> --upstream . --fw-dir <local-fw-dir> --work /tmp/elden-work --disk-size-mib 458486
+       --prebuilt <prebuilt-dir> --upstream . --fw-dir <local-fw-dir> --work /tmp/elden-work --disk-size-mib 458472
      ```
    - **Path B (Linux / Docker full source build)**:
      ```bash

@@ -143,6 +143,17 @@ class TestFirstInstallTools(unittest.TestCase):
         self.assertEqual(lay512["macos_nvram"]["num_sectors"], 2_048)
         self.assertEqual(lay512["macos"]["start_sector"], 6_498_728)
         self.assertEqual(lay512["macos"]["num_sectors"], 117_372_499)
+        # Pitfall #74: --disk-size-mib MUST reserve 1 header + ceil(pages/32768) bitmap blocks!
+        self.assertEqual(lay512["macos"]["disk_size_mib"], 458_472)
+        self.assertEqual(lay512["macos"]["size_mib"], 458_472)
+        self.assertLessEqual(
+            s2b_mod.store_required_blocks(lay512["macos"]["disk_size_mib"] * 256),
+            lay512["macos"]["num_sectors"],
+        )
+        self.assertGreater(
+            s2b_mod.store_required_blocks((lay512["macos"]["disk_size_mib"] + 1) * 256),
+            lay512["macos"]["num_sectors"],
+        )
 
         # 1b. 512 GB dual-boot layout (explicit macos_esp_start_lba = 86,835,200 -> 140.27 GiB macos)
         res_512_dual = gpt_mod.carve_lun0_gpt(stock_512, board_toml=BOARD_TOML, macos_esp_start_lba=86_835_200)
@@ -152,6 +163,7 @@ class TestFirstInstallTools(unittest.TestCase):
         self.assertEqual(lay512_dual["macos_nvram"]["start_sector"], 87_097_344)
         self.assertEqual(lay512_dual["macos"]["start_sector"], 87_099_392)
         self.assertEqual(lay512_dual["macos"]["num_sectors"], 36_771_835)
+        self.assertEqual(lay512_dual["macos"]["disk_size_mib"], 143_635)
 
         # Generated qdl XMLs + updated elden_config.toml must pass verify_release.py::check_qdl_xml
         with tempfile.TemporaryDirectory() as td:
@@ -176,6 +188,11 @@ class TestFirstInstallTools(unittest.TestCase):
         self.assertEqual(lay256["sku_guess"], "256GB")
         self.assertEqual(lay256["macos"]["start_sector"], 6_498_728)
         self.assertEqual(lay256["macos"]["num_sectors"], 54_892_115)
+        self.assertEqual(lay256["macos"]["disk_size_mib"], 214_415)
+        self.assertLessEqual(
+            s2b_mod.store_required_blocks(lay256["macos"]["disk_size_mib"] * 256),
+            lay256["macos"]["num_sectors"],
+        )
 
         # 2b. 1 TB SKU (synthetic ~1 TB UFS LUN0 -> sku_guess == "1TB", sda1..sda15 untouched)
         stock_1tb = _make_synthetic_stock_lun0_gpt(247_742_458)
@@ -199,27 +216,40 @@ class TestFirstInstallTools(unittest.TestCase):
             gpt_mod.carve_lun0_gpt(bytes(tampered), board_toml=BOARD_TOML)
 
     def test_sparse_encoder_roundtrip_and_deferred_apfs_header(self) -> None:
+        """Pitfall #74: Stage 2B sparse pair MUST wrap disk.img in UniXNU SHNGDATA+SHNGEXT1 persistent store."""
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             raw_p = td_p / "disk.img"
             body_p = td_p / "disk.sparse"
             hdr_p = td_p / "disk-header.sparse"
 
-            # 64 blocks (256 KiB): blocks 0..15 hold "NXSB" header, 16..31 zeros, 32..35 data, 36..63 zeros
-            blocks = [b"\x00" * 4096 for _ in range(64)]
+            # 1 MiB (256 pages): pages 0, 15, 32, 35 hold non-zero APFS/GPT data; rest are zeros.
+            pages = 256
+            part_sectors = 300  # > 1 header + 1 bitmap + 256 pages = 258
+            blocks = [b"\x00" * 4096 for _ in range(pages)]
             blocks[0] = b"NXSB" + b"\xaa" * 4092
             blocks[15] = b"HEAD15" + b"\xbb" * 4090
             blocks[32] = b"DATA32" + b"\xcc" * 4090
             blocks[35] = b"DATA35" + b"\xdd" * 4090
-            expected_raw = b"".join(blocks)
-            raw_p.write_bytes(expected_raw)
+            raw_p.write_bytes(b"".join(blocks))
 
-            meta = s2b_mod.write_android_sparse_pair(raw_p, body_p, hdr_p)
-            self.assertEqual(meta["total_blocks"], 64)
+            meta = s2b_mod.write_android_sparse_pair(
+                raw_p,
+                body_p,
+                hdr_p,
+                partition_sectors=part_sectors,
+                require_mib_aligned=True,
+            )
+            self.assertEqual(meta["format"], "unixnu_persistent_store_v1")
+            self.assertEqual(meta["total_blocks"], part_sectors)
+            self.assertEqual(meta["disk_pages"], pages)
+            self.assertEqual(meta["bitmap_blocks"], 1)
+            self.assertEqual(meta["first_page_block"], 2)
+            self.assertEqual(meta["present_pages"], 4)
 
-            def _apply_sparse(target: bytearray, sp_bytes: bytes) -> None:
+            def _apply_sparse(target: bytearray, sp_bytes: bytes, expected_blocks: int) -> None:
                 magic, maj, min_v, fhdr, chdr, bsz, tblks, tchunks, _csum = struct.unpack_from("<I4H4I", sp_bytes, 0)
-                self.assertEqual((magic, maj, min_v, fhdr, chdr, bsz, tblks), (0xED26FF3A, 1, 0, 28, 12, 4096, 64))
+                self.assertEqual((magic, maj, min_v, fhdr, chdr, bsz, tblks), (0xED26FF3A, 1, 0, 28, 12, 4096, expected_blocks))
                 off = 28
                 out_blk = 0
                 for _ in range(tchunks):
@@ -234,18 +264,56 @@ class TestFirstInstallTools(unittest.TestCase):
                         self.fail(f"Unexpected sparse chunk type {ctype:#x}")
                     out_blk += cblks
                     off += tsz
-                self.assertEqual(out_blk, 64)
+                self.assertEqual(out_blk, expected_blocks)
 
-            # Applying ONLY disk.sparse must wipe block 0 (no premature NXSB magic!) while writing block 32..35
-            disk_buf = bytearray(b"\xff" * (64 * 4096))
-            _apply_sparse(disk_buf, body_p.read_bytes())
+            # 1. Applying ONLY disk.sparse must zero block 0 (no premature SHNGDATA), write bitmap at block 1,
+            #    and write non-zero pages at 1 + bitmap_blocks + page_index.
+            disk_buf = bytearray(b"\xff" * (part_sectors * 4096))
+            _apply_sparse(disk_buf, body_p.read_bytes(), part_sectors)
             self.assertEqual(disk_buf[:4096], b"\x00" * 4096)
-            self.assertEqual(disk_buf[32 * 4096 : 33 * 4096], blocks[32])
-
-            # Applying disk-header.sparse afterwards must reconstruct the exact original image
-            _apply_sparse(disk_buf, hdr_p.read_bytes())
+            bitmap = disk_buf[4096 : 2 * 4096]
+            for idx in range(pages):
+                bit = (bitmap[idx >> 3] >> (idx & 7)) & 1
+                self.assertEqual(bit, 1 if idx in (0, 15, 32, 35) else 0)
             for idx in (0, 15, 32, 35):
-                self.assertEqual(bytes(disk_buf[idx * 4096 : (idx + 1) * 4096]), blocks[idx])
+                blk_off = (2 + idx) * 4096
+                self.assertEqual(bytes(disk_buf[blk_off : blk_off + 4096]), blocks[idx])
+
+            # 2. Applying disk-header.sparse afterwards writes valid SHNGDATA+SHNGEXT1 header to block 0 ONLY.
+            _apply_sparse(disk_buf, hdr_p.read_bytes(), part_sectors)
+            self.assertEqual(disk_buf[:8], b"SHNGDATA")
+            self.assertEqual(disk_buf[64:72], b"SHNGEXT1")
+            magic, ver, hsz, stored_pages, _seed, gen, crc1 = struct.unpack_from("<8sIIQ32sII", disk_buf, 0)
+            ext_magic, flags, rsv, present = struct.unpack_from("<8sIIQ", disk_buf, 64)
+            crc2 = struct.unpack_from("<I", disk_buf, 124)[0]
+            self.assertEqual((magic, ver, hsz, stored_pages, gen), (b"SHNGDATA", 1, 64, pages, 1))
+            self.assertEqual((ext_magic, flags, rsv, present), (b"SHNGEXT1", 5, 0, 4))
+            self.assertEqual(crc1, zlib.crc32(disk_buf[:60]) & 0xFFFFFFFF)
+            self.assertEqual(crc2, zlib.crc32(bytes(disk_buf[:60]) + bytes(disk_buf[64:124])) & 0xFFFFFFFF)
+
+            # 3. verify_release.py::check_store_sparse_pair() MUST pass on valid store pair.
+            v_errs, v_meta = vr_mod.check_store_sparse_pair(body_p, hdr_p, expected_partition_sectors=part_sectors)
+            self.assertEqual(v_errs, [], v_errs)
+            self.assertEqual(v_meta["store_pages"], pages)
+            self.assertEqual(v_meta["present_pages"], 4)
+
+            # 4. Pitfall #74 negative test: partition smaller than 1 + bitmap + pages MUST raise ValueError!
+            with self.assertRaisesRegex(ValueError, "STORE OVERFLOW.*Pitfall #74"):
+                s2b_mod.write_android_sparse_pair(raw_p, body_p, hdr_p, partition_sectors=pages)
+
+            # 5. Pitfall #74 negative test: legacy raw APFS disk-header.sparse (holding 16 blocks, no SHNGDATA) MUST fail gate!
+            bad_hdr = td_p / "legacy-raw-header.sparse"
+            with bad_hdr.open("wb") as bf:
+                bf.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, part_sectors, 2, 0))
+                bf.write(struct.pack("<2H2I", 0xCAC1, 0, 16, 12 + 16 * 4096) + b"NXSB" + b"\x00" * (16 * 4096 - 4))
+                bf.write(struct.pack("<2H2I", 0xCAC3, 0, part_sectors - 16, 12))
+            bad_errs, _ = vr_mod.check_store_sparse_pair(body_p, bad_hdr, expected_partition_sectors=part_sectors)
+            self.assertTrue(any("Pitfall #74" in e for e in bad_errs), bad_errs)
+
+            # 6. Exact regression check for reported 256 GB shortage (214422 MiB needs 1594 more sectors than 54,892,115).
+            self.assertEqual(s2b_mod.store_required_blocks(214_422 * 256) - 54_892_115, 1594)
+            self.assertEqual(s2b_mod.max_store_disk_mib(54_892_115), 214_415)
+            self.assertEqual(s2b_mod.max_store_disk_mib(117_372_499), 458_472)
 
     def test_restore_android_boot_dry_run_supports_oem_259_and_rejects_corrupt(self) -> None:
         restore_sh = SCRIPTS_DIR / "restore_android_boot.sh"

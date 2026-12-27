@@ -11,28 +11,44 @@ requiring any redistributable proprietary archive:
        - `/EFI/DARWIN/IDENTITY.BIN` (per-device deterministic/random identity via `elden_identity.py`)
        - optional `/EFI/DARWIN/erhai-sensors.pack`
   2. `macos_nvram.img` (8 MiB zeroed boot-guard / NVRAM partition image)
-  3. Optional `disk.sparse` + `disk-header.sparse` (pure-Python streaming Android Sparse
-     encoder `0xed26ff3a`, 4096B blocks; zero external `img2simg` binary required; holds
-     blocks 0..15 back until `disk-header.sparse` so an interrupted flash never exposes
-     a half-written APFS container superblock)
+  3. Optional `disk.sparse` + `disk-header.sparse`: pure-Python UniXNU persistent store
+     encoder (`SHNGDATA` + `SHNGEXT1`, matching upstream `image/system_disk.py::store_image`
+     & `PersistOverlay.h`, 4096B blocks, zero external `img2simg` required):
+       - `disk.sparse` clears block 0 (invalidating any stale store), writes the presence
+         bitmap (`blocks 1..bitmap_blocks`), and writes every non-zero page of `disk.img`
+         at `1 + bitmap_blocks + page_index`, spanning the full `macos` partition.
+       - `disk-header.sparse` writes ONLY block 0 (`SHNGDATA` + `SHNGEXT1` header with
+         CRC32) and marks the rest of the partition `DONT_CARE` so an interrupted flash
+         never exposes a half-written system disk.
   4. Optional AVB-signed 96 MiB `boot-elden-esp-signed.img` (via `elden-sign-boot.py sign`,
-     supporting both `rb=0` `.096` and `--match-reference-rollback` `.073` locked-BL green boot)
-  5. Mandatory pre-flash gate verification (`verify_release.py --boot-bin ... --esp-fat ...`).
+     supporting both `rb=0` `.096` and `--match-reference-rollback` `.073`/`.063` locked-BL
+     green boot, plus `--unlocked-bl` Route 2).
+  5. Mandatory pre-flash gate verification (`verify_release.py`).
 """
 from __future__ import annotations
 
 import argparse
+import errno
+import hashlib
+import json
+import os
 import shutil
 import struct
 import subprocess
 import sys
+import tomllib
+import zlib
 from pathlib import Path
 
 SPARSE_MAGIC = 0xED26FF3A
 CHUNK_TYPE_RAW = 0xCAC1
 CHUNK_TYPE_DONT_CARE = 0xCAC3
 BLOCK_SIZE = 4096
-HEADER_HOLD_BLOCKS = 16  # Hold first 64 KiB (APFS NXSB superblock) for disk-header.sparse
+MIB = 1 << 20
+RUN_PAGES = 1024  # 4 MiB per RAW chunk (matches upstream image/system_disk.py)
+STORE_SELF_CONTAINED = 1
+STORE_SYSTEM = 4
+PLAIN_HASH_LIMIT = 2 * 1024**3
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPT_DIR.parent
@@ -78,106 +94,245 @@ action = "fastboot"
 """
 
 
+def store_bitmap_blocks(pages: int, block_size: int = BLOCK_SIZE) -> int:
+    bits_per_block = 8 * block_size
+    return (pages + bits_per_block - 1) // bits_per_block
+
+
+def store_required_blocks(pages: int, block_size: int = BLOCK_SIZE) -> int:
+    return 1 + store_bitmap_blocks(pages, block_size) + pages
+
+
+def max_store_disk_mib(partition_sectors: int, block_size: int = BLOCK_SIZE) -> int:
+    """Largest whole-MiB disk.img whose persistent store fits inside `partition_sectors`."""
+    if partition_sectors <= 2:
+        return 0
+    bits_per_block = 8 * block_size
+    pages = partition_sectors - 1 - -(-partition_sectors // (bits_per_block + 1))
+    while 1 + store_bitmap_blocks(pages, block_size) + pages > partition_sectors:
+        pages -= 1
+    pages_per_mib = MIB // block_size
+    return pages // pages_per_mib
+
+
+def empty_seed_hash(logical_bytes: int) -> bytes:
+    """Bit-exact equivalent of upstream `packed_ramdisk.logical_hash(logical_bytes, [])`."""
+    if logical_bytes > PLAIN_HASH_LIMIT:
+        return hashlib.sha256(b"SHNGSEED2" + struct.pack("<Q", logical_bytes)).digest()
+    digest = hashlib.sha256()
+    zero_mib = bytes(MIB)
+    rem = logical_bytes
+    while rem > 0:
+        n = min(MIB, rem)
+        digest.update(memoryview(zero_mib)[:n])
+        rem -= n
+    return digest.digest()
+
+
+def build_store_header(pages: int, present_pages: int, block_size: int = BLOCK_SIZE) -> bytes:
+    """Build UniXNU PersistOverlay v1 self-contained system-disk header (SHNGDATA + SHNGEXT1)."""
+    block = bytearray(block_size)
+    seed_digest = empty_seed_hash(pages * block_size)
+    struct.pack_into("<8sIIQ32sI", block, 0, b"SHNGDATA", 1, 64, pages, seed_digest, 1)
+    struct.pack_into("<I", block, 60, zlib.crc32(block[:60]) & 0xFFFFFFFF)
+    struct.pack_into("<8sIIQ", block, 64, b"SHNGEXT1", STORE_SELF_CONTAINED | STORE_SYSTEM, 0, present_pages)
+    struct.pack_into("<I", block, 124, zlib.crc32(block[:60] + block[64:124]) & 0xFFFFFFFF)
+    return bytes(block)
+
+
+def _iter_data_ranges(stream, logical_bytes: int):
+    """Yield (start, end) byte ranges holding non-hole data (uses SEEK_DATA/SEEK_HOLE when supported)."""
+    if not (hasattr(os, "SEEK_DATA") and hasattr(os, "SEEK_HOLE")):
+        yield 0, logical_bytes
+        return
+    fd = stream.fileno()
+    pos = 0
+    while pos < logical_bytes:
+        here = os.lseek(fd, 0, os.SEEK_CUR)
+        try:
+            start = os.lseek(fd, pos, os.SEEK_DATA)
+            end = min(os.lseek(fd, start, os.SEEK_HOLE), logical_bytes)
+        except OSError as exc:
+            if exc.errno == errno.ENXIO:
+                return
+            if exc.errno in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                yield pos, logical_bytes
+                return
+            raise
+        finally:
+            os.lseek(fd, here, os.SEEK_SET)
+        if end <= start:
+            break
+        yield start, end
+        pos = end
+
+
 def write_android_sparse_pair(
     raw_disk_path: Path,
     body_sparse_path: Path,
     header_sparse_path: Path,
     *,
+    partition_sectors: int | None = None,
     block_size: int = BLOCK_SIZE,
-    header_blocks: int = HEADER_HOLD_BLOCKS,
+    require_mib_aligned: bool = False,
 ) -> dict:
-    """Stream-encode a raw APFS disk.img into disk.sparse + disk-header.sparse (4096B blocks)."""
+    """Encode raw APFS `disk.img` into UniXNU persistent store `disk.sparse` + `disk-header.sparse`.
+
+    Produces bit-exact `SHNGDATA` + `SHNGEXT1` store images matching upstream `image/system_disk.py`:
+      - Block 0: store header (zeroed in `disk.sparse`, written last in `disk-header.sparse`)
+      - Blocks 1..bitmap_blocks: presence bitmap (1 bit per 4 KiB disk page)
+      - Blocks (1 + bitmap_blocks)..(1 + bitmap_blocks + pages - 1): non-zero disk pages
+    """
     total_bytes = raw_disk_path.stat().st_size
     if total_bytes == 0 or total_bytes % block_size != 0:
         raise ValueError(f"{raw_disk_path}: size {total_bytes} must be non-zero and {block_size}-byte aligned")
-    total_blocks = total_bytes // block_size
-    if total_blocks <= header_blocks:
-        raise ValueError(f"{raw_disk_path}: total_blocks={total_blocks} must exceed header_blocks={header_blocks}")
+    if require_mib_aligned and total_bytes % MIB != 0:
+        raise ValueError(
+            f"{raw_disk_path}: size {total_bytes} B must be whole-MiB aligned for UniXNU system disk"
+        )
 
-    zero_block = b"\x00" * block_size
-    header_bytes = header_blocks * block_size
+    pages = total_bytes // block_size
+    bmp_blocks = store_bitmap_blocks(pages, block_size)
+    first_page = 1 + bmp_blocks
+    min_blocks = first_page + pages
 
-    # 1. Write disk-header.sparse: blocks [0..header_blocks-1] RAW + [header_blocks..total_blocks-1] DONT_CARE.
-    with raw_disk_path.open("rb") as rf:
-        head_raw = rf.read(header_bytes)
-    if len(head_raw) != header_bytes:
-        raise ValueError(f"Short read on header of {raw_disk_path}")
+    part_blocks = min_blocks if partition_sectors is None else int(partition_sectors)
+    if part_blocks < min_blocks:
+        shortfall = min_blocks - part_blocks
+        max_mib = max_store_disk_mib(part_blocks, block_size)
+        raise ValueError(
+            f"STORE OVERFLOW (Pitfall #74): {raw_disk_path.name} ({total_bytes // MIB} MiB = {pages} pages) "
+            f"needs {min_blocks} x {block_size}B blocks (1 header + {bmp_blocks} bitmap + {pages} pages), "
+            f"exceeding macos partition ({part_blocks} sectors) by {shortfall} sectors "
+            f"({shortfall * block_size / MIB:.2f} MiB). Rebuild disk.img with --disk-size-mib {max_mib} "
+            f"(or enlarge sda19 macos partition)."
+        )
 
+    zero_block = bytes(block_size)
+    bitmap = bytearray(bmp_blocks * block_size)
+    chunks = 0
+    cursor = first_page
+    present = 0
+
+    # 1. Stream-write disk.sparse: zero block 0 + full bitmap + non-zero disk pages + trailing DONT_CARE.
+    with raw_disk_path.open("rb") as src, body_sparse_path.open("wb") as out:
+        out.write(bytes(28))
+        out.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, first_page, 12 + first_page * block_size))
+        meta_at = out.tell()
+        out.write(bytes(first_page * block_size))
+        chunks += 1
+
+        def _skip_to(target_block: int) -> None:
+            nonlocal chunks, cursor
+            if target_block > cursor:
+                out.write(struct.pack("<2H2I", CHUNK_TYPE_DONT_CARE, 0, target_block - cursor, 12))
+                chunks += 1
+                cursor = target_block
+
+        def _emit_raw(page_index: int, run: list[bytes]) -> None:
+            nonlocal chunks, cursor, present
+            _skip_to(first_page + page_index)
+            n = len(run)
+            out.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, n, 12 + n * block_size))
+            out.write(b"".join(run))
+            chunks += 1
+            cursor += n
+            present += n
+            for i in range(page_index, page_index + n):
+                bitmap[i >> 3] |= 1 << (i & 7)
+
+        for start, end in _iter_data_ranges(src, total_bytes):
+            page_start = start // block_size
+            if first_page + page_start < cursor:
+                page_start = cursor - first_page
+            page_end = (end + block_size - 1) // block_size
+            if page_start >= page_end:
+                continue
+            src.seek(page_start * block_size)
+            index = page_start
+            run: list[bytes] = []
+            run_start = 0
+            while index < page_end:
+                batch_pages = min(RUN_PAGES, page_end - index)
+                buf = src.read(batch_pages * block_size)
+                if len(buf) != batch_pages * block_size:
+                    raise ValueError(f"Short read on {raw_disk_path} at page {index}")
+                for at in range(0, len(buf), block_size):
+                    page = buf[at : at + block_size]
+                    if page != zero_block:
+                        if run and (run_start + len(run) != index or len(run) == RUN_PAGES):
+                            _emit_raw(run_start, run)
+                            run = []
+                        if not run:
+                            run_start = index
+                        run.append(page)
+                    index += 1
+            if run:
+                _emit_raw(run_start, run)
+
+        _skip_to(part_blocks)
+        out.seek(meta_at + block_size)
+        out.write(bitmap)
+        out.seek(0)
+        out.write(struct.pack("<I4H4I", SPARSE_MAGIC, 1, 0, 28, 12, block_size, part_blocks, chunks, 0))
+
+    # 2. Write disk-header.sparse: block 0 store header (RAW) + remaining partition (DONT_CARE).
+    header_block = build_store_header(pages, present, block_size)
     with header_sparse_path.open("wb") as hf:
-        hf.write(struct.pack("<I4H4I", SPARSE_MAGIC, 1, 0, 28, 12, block_size, total_blocks, 2, 0))
-        hf.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, header_blocks, 12 + header_bytes))
-        hf.write(head_raw)
-        rem = total_blocks - header_blocks
-        hf.write(struct.pack("<2H2I", CHUNK_TYPE_DONT_CARE, 0, rem, 12))
-
-    # 2. Stream-write disk.sparse:
-    #    - First chunk: blocks [0..header_blocks-1] as RAW zeros (wipes any stale NXSB superblock on UFS!).
-    #    - Remaining blocks [header_blocks..total_blocks-1]: coalesced RAW and DONT_CARE runs.
-    chunk_count = 0
-    raw_blocks_written = header_blocks
-
-    with raw_disk_path.open("rb") as rf, body_sparse_path.open("wb") as bf:
-        # Placeholder 28-byte sparse file header; patched with final chunk_count at end.
-        bf.write(b"\x00" * 28)
-
-        # Chunk #1: zero out the first header_blocks on target partition until disk-header.sparse runs last.
-        bf.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, header_blocks, 12 + header_bytes))
-        bf.write(zero_block * header_blocks)
-        chunk_count += 1
-
-        rf.seek(header_bytes)
-        cur_kind: int | None = None
-        cur_blocks = 0
-        raw_hdr_pos = 0
-        batch_bytes = 256 * block_size  # 1 MiB streaming buffer
-
-        def _flush_run() -> None:
-            nonlocal cur_kind, cur_blocks, raw_hdr_pos, chunk_count
-            if cur_kind is None or cur_blocks == 0:
-                return
-            if cur_kind == CHUNK_TYPE_RAW:
-                end_pos = bf.tell()
-                bf.seek(raw_hdr_pos)
-                bf.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, cur_blocks, 12 + cur_blocks * block_size))
-                bf.seek(end_pos)
-            else:
-                bf.write(struct.pack("<2H2I", CHUNK_TYPE_DONT_CARE, 0, cur_blocks, 12))
-            chunk_count += 1
-            cur_kind = None
-            cur_blocks = 0
-
-        while True:
-            buf = rf.read(batch_bytes)
-            if not buf:
-                break
-            n_blks = len(buf) // block_size
-            for i in range(n_blks):
-                blk = buf[i * block_size : (i + 1) * block_size]
-                is_zero = blk == zero_block
-                want_kind = CHUNK_TYPE_DONT_CARE if is_zero else CHUNK_TYPE_RAW
-                # Cap individual RAW chunks at 65536 blocks (256 MiB) so total_sz stays well under uint32 max.
-                if cur_kind != want_kind or (cur_kind == CHUNK_TYPE_RAW and cur_blocks >= 65536):
-                    _flush_run()
-                    cur_kind = want_kind
-                    if want_kind == CHUNK_TYPE_RAW:
-                        raw_hdr_pos = bf.tell()
-                        bf.write(b"\x00" * 12)
-                if want_kind == CHUNK_TYPE_RAW:
-                    bf.write(blk)
-                    raw_blocks_written += 1
-                cur_blocks += 1
-
-        _flush_run()
-        bf.seek(0)
-        bf.write(struct.pack("<I4H4I", SPARSE_MAGIC, 1, 0, 28, 12, block_size, total_blocks, chunk_count, 0))
+        hf.write(struct.pack("<I4H4I", SPARSE_MAGIC, 1, 0, 28, 12, block_size, part_blocks, 2, 0))
+        hf.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, 1, 12 + block_size))
+        hf.write(header_block)
+        hf.write(struct.pack("<2H2I", CHUNK_TYPE_DONT_CARE, 0, part_blocks - 1, 12))
 
     return {
-        "total_blocks": total_blocks,
-        "raw_blocks_written": raw_blocks_written,
-        "chunks": chunk_count,
+        "format": "unixnu_persistent_store_v1",
+        "total_blocks": part_blocks,
+        "partition_sectors": part_blocks,
+        "disk_pages": pages,
+        "bitmap_blocks": bmp_blocks,
+        "first_page_block": first_page,
+        "present_pages": present,
+        "raw_blocks_written": first_page + present,
+        "chunks": chunks,
+        "store_meta_sha256": hashlib.sha256(header_block + bytes(bitmap)).hexdigest(),
         "body_sparse_bytes": body_sparse_path.stat().st_size,
         "header_sparse_bytes": header_sparse_path.stat().st_size,
     }
+
+
+def _resolve_macos_partition_sectors(
+    *,
+    cli_partition_sectors: int | None,
+    config_path: Path,
+    work_dir: Path,
+) -> int:
+    if cli_partition_sectors is not None:
+        if cli_partition_sectors <= 2:
+            raise ValueError(f"--partition-sectors must be > 2 (got {cli_partition_sectors})")
+        return int(cli_partition_sectors)
+
+    cfg = tomllib.loads(config_path.resolve().read_text(encoding="utf-8"))
+    cfg_sectors = int(cfg["partitions"]["allowed_targets"]["macos"]["num_sectors"])
+    layout_path = work_dir / "layout_summary.json"
+    layout_sectors: int | None = None
+    if layout_path.is_file():
+        try:
+            lay = json.loads(layout_path.read_text(encoding="utf-8"))
+            layout_sectors = int(lay["macos"]["num_sectors"])
+        except (OSError, ValueError, KeyError, TypeError):
+            layout_sectors = None
+
+    config_is_default = config_path.resolve() == DEFAULT_CONFIG.resolve()
+    if layout_sectors is not None:
+        if config_is_default:
+            return layout_sectors
+        if layout_sectors != cfg_sectors:
+            raise ValueError(
+                f"Partition sector mismatch between {config_path} (macos.num_sectors={cfg_sectors}) and "
+                f"{layout_path} (macos.num_sectors={layout_sectors}). Pass --partition-sectors explicitly "
+                f"or pass the matching --config updated by elden_gpt_carve.py --update-config."
+            )
+    return cfg_sectors
 
 
 def _format_fat32_image(esp_path: Path, esp_mib: int) -> None:
@@ -250,7 +405,13 @@ def main() -> int:
     ap.add_argument("--unixnu-efi", type=Path, required=True, help="Path to built UniXNU.efi ($OUT/UniXNU.efi)")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to config/elden_config.toml")
     ap.add_argument("--profile", default="gpu_touch_wifi_usb_v017_dpuflip", help="Profile in elden_config.toml")
-    ap.add_argument("--disk-img", type=Path, default=None, help="Optional $OUT/desktop/volumes/disk.img to encode into disk.sparse + disk-header.sparse")
+    ap.add_argument("--disk-img", type=Path, default=None, help="Optional $OUT/desktop/volumes/disk.img to encode into UniXNU store disk.sparse + disk-header.sparse")
+    ap.add_argument(
+        "--partition-sectors",
+        type=int,
+        default=None,
+        help="Exact 4096B sector count of LUN0 sda19 macos partition (auto-read from layout_summary.json / --config when omitted)",
+    )
     ap.add_argument("--raw-esp-boot", type=Path, default=None, help="Optional unsigned ESP-loader boot image ($REL/boot-elden-esp-raw.img) to AVB-sign (or pad for --unlocked-bl)")
     ap.add_argument("--stock-boot", type=Path, default=None, help="Backed-up stock boot_a/boot_b.img (--reference for elden-sign-boot.py)")
     ap.add_argument("--avb-key", type=Path, default=None, help="AOSP testkey_rsa4096.pem private key for Route 1 locked-BL signing")
@@ -288,14 +449,35 @@ def main() -> int:
     with nvram_path.open("wb") as nf:
         nf.truncate(args.nvram_mib * 1024 * 1024)
 
+    disk_sparse_path: Path | None = None
+    disk_header_path: Path | None = None
+    part_sectors: int | None = None
     if args.disk_img:
         if not args.disk_img.is_file():
             sys.exit(f"ERROR: --disk-img not found: {args.disk_img}")
-        print(f"[2/4] Streaming {args.disk_img} into disk.sparse + disk-header.sparse...")
-        sp = write_android_sparse_pair(args.disk_img, work / "disk.sparse", work / "disk-header.sparse")
+        part_sectors = _resolve_macos_partition_sectors(
+            cli_partition_sectors=args.partition_sectors,
+            config_path=args.config,
+            work_dir=work,
+        )
         print(
-            f"  Encoded {sp['total_blocks']} x 4K blocks -> disk.sparse ({sp['body_sparse_bytes']:,} B, {sp['chunks']} chunks) "
-            f"+ disk-header.sparse ({sp['header_sparse_bytes']:,} B)"
+            f"[2/4] Encoding {args.disk_img} into UniXNU persistent store "
+            f"(disk.sparse + disk-header.sparse for {part_sectors} x 4K sectors)..."
+        )
+        disk_sparse_path = work / "disk.sparse"
+        disk_header_path = work / "disk-header.sparse"
+        sp = write_android_sparse_pair(
+            args.disk_img,
+            disk_sparse_path,
+            disk_header_path,
+            partition_sectors=part_sectors,
+            require_mib_aligned=True,
+        )
+        print(
+            f"  Store ready: {sp['disk_pages']} disk pages + 1 header + {sp['bitmap_blocks']} bitmap blocks "
+            f"(<= {sp['partition_sectors']} partition sectors), {sp['present_pages']} non-zero pages -> "
+            f"disk.sparse ({sp['body_sparse_bytes']:,} B, {sp['chunks']} chunks) + "
+            f"disk-header.sparse ({sp['header_sparse_bytes']:,} B)"
         )
     else:
         print("[2/4] Skipping disk.sparse (pass --disk-img $OUT/desktop/volumes/disk.img for full Stage 2B).")
@@ -370,6 +552,15 @@ def main() -> int:
                 gate_cmd.append("--unlocked-bl")
             elif match_rb and args.stock_boot:
                 gate_cmd.extend(["--match-reference", str(args.stock_boot)])
+        if disk_sparse_path and disk_header_path:
+            gate_cmd.extend([
+                "--disk-sparse",
+                str(disk_sparse_path),
+                "--disk-header-sparse",
+                str(disk_header_path),
+            ])
+            if part_sectors is not None:
+                gate_cmd.extend(["--macos-partition-sectors", str(part_sectors)])
         subprocess.run(gate_cmd, check=True)
 
     print(f"PASS ✅ Stage 2B artifacts ready in {work}")

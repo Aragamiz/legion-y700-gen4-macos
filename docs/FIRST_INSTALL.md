@@ -101,9 +101,9 @@ python3 scripts/check_firmware_pins.py --fw-root <你整理的本地固件目录
 使用纯 Python 工具 `scripts/elden_gpt_carve.py` 基于你备份的 `gpt_main0.bin` 生成分区表与配套 `qdl` XML。该工具会**强制校验 `sda1..sda15`（`LBA 6..5,972,391`）与 `boards/elden/board.toml` 100% 原字节一致**，且输出的主 GPT 严格只有 **24,576 B（`LBA 0..5`）**，物理上绝不会触碰 `LBA 6` 起步的 `proinfo`：
 
 ```bash
-# 默认 --userdata-gib 1（留 1 GiB userdata 占位，其余全部给 macOS APFS）：
-#   - 512GB 机型：sda17 macos_esp=6234536+262144(1GiB), sda18 macos_nvram=6496680+2048(8MiB), sda19 macos=6498728+117372499 (447.74 GiB / --disk-size-mib 458486)
-#   - 256GB 机型：sda17 macos_esp=6234536+262144(1GiB), sda18 macos_nvram=6496680+2048(8MiB), sda19 macos=6498728+54892115  (209.40 GiB / --disk-size-mib 214422)
+# 默认 --userdata-gib 1（留 1 GiB userdata 占位，其余全部给 macOS；--disk-size-mib 已自动扣除 UniXNU 持久化 store 的头块与位图块）：
+#   - 512GB 机型：sda17 macos_esp=6234536+262144(1GiB), sda18 macos_nvram=6496680+2048(8MiB), sda19 macos=6498728+117372499 (447.74 GiB / --disk-size-mib 458472)
+#   - 256GB 机型：sda17 macos_esp=6234536+262144(1GiB), sda18 macos_nvram=6496680+2048(8MiB), sda19 macos=6498728+54892115  (209.40 GiB / --disk-size-mib 214415)
 # 如需保留更大安卓空间做双系统备份，把 --userdata-gib 1 改成例如 --userdata-gib 128 即可。
 # 如果平板当前活动槽位是 B 槽（_b），额外加上 --slot b --gpt4 <你的gpt_main4.bin>（或 --rawprogram4 <rawprogram4.xml>）。
 cp config/elden_config.toml /tmp/elden_my_config.toml
@@ -114,7 +114,7 @@ python3 scripts/elden_gpt_carve.py \
   --update-config /tmp/elden_my_config.toml
 ```
 
-记住终端打印的 `--disk-size-mib <数值>`（例如 512GB 纯 macOS 为 `458486`，256GB 纯 macOS 为 `214422`），下一步构建系统盘时会用到，使 APFS 容器刚好填满 `sda19`。
+记住终端打印的 `--disk-size-mib <数值>`（例如 512GB 纯 macOS 为 `458472`，256GB 纯 macOS 为 `214415`；**切勿**直接拿分区总容量 `458486` / `214422` 传入，否则会因未预留 `1` 个 store 头块 + bitmap 位图块而被内核 `NativeRamBlock` 拒挂，见 Pitfall #74）。下一步构建系统盘时会用到该数值。
 
 ---
 
@@ -150,7 +150,7 @@ sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
 > 构建环境要求与上游 **[yzddmr6/onepluspad-2pro-macos `v0.17.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/8ba1bacd308cd8c9f370867ffa0f331450a854c4)** 完全一致（Ubuntu/Debian `x86_64` + Docker + KVM + 本地 `$INPUTS` 目录准备好上游 `pins/apple.lock.toml` / `pins/kernel-build.lock.toml` 所需的 macOS 27.3 IPSW、KDK 与 Xcode SDK）。
 
 ```bash
-# 1. 克隆上游 v0.17.0 并打入全部 8 个 elden 子系统补丁 + 板级描述（含 elden.dts 与 gop.toml）
+# 1. 克隆上游 v0.17.0 并打入全部 8 个 elden 子系统补丁 + 板级描述（含 elden.dts、gop.toml 与 uefi.patch，确保 UEFI 帧缓冲为 1904×3040）
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
 cd onepluspad-2pro-macos
 git checkout 8ba1bacd308cd8c9f370867ffa0f331450a854c4
@@ -191,7 +191,7 @@ ELDEN_CONFIG=/tmp/elden_my_config.toml \
 
 ## 5. 一键打包 Stage 2B 刷机物料并通过刷前硬门禁
 
-使用 `scripts/prepare_stage2b.py` 将上述产物自动打包为 `esp.fat`、`macos_nvram.img`、`disk.sparse` + `disk-header.sparse`（内置纯 Python 流式 Sparse 编码器，无需安装 `img2simg`，且自动延后写入前 64 KiB APFS 超块防止断电半残挂载）以及 AVB 签名的 96 MiB `boot-elden-esp-signed.img`：
+使用 `scripts/prepare_stage2b.py` 将上述产物自动打包为 `esp.fat`、`macos_nvram.img`、符合 UniXNU `SHNGDATA` 持久化 store 规范的 `disk.sparse` + `disk-header.sparse`（内置纯 Python 流式编码器，无需安装 `img2simg`，自动写入位图并延后写入块 0 store 头，同时强校验 `1 + bitmap + pages <= sda19` 扇区数）以及 AVB 签名的 96 MiB `boot-elden-esp-signed.img`：
 
 ```bash
 # 默认自动继承原厂参考 boot_a/boot_b 的 rollback_index（通吃 .096 rb=0 及 .063/.073/.096_ST_260201 rb=1738713600）；

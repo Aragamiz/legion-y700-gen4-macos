@@ -609,6 +609,21 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
         if gop_u64.get("framebuffer-base") != 0xFC800000 or gop_u64.get("framebuffer-size") != 0x2B00000:
             errors.append("boards/elden/gop.toml u64 framebuffer-base/size mismatch (expected 0xfc800000 / 0x2b00000)")
 
+    # 3d. Board UEFI framebuffer patch (Pitfall #75: overrides OnePlus erhai 3392x2400 -> TB322FC 1904x3040)
+    uefi_patch_path = repo_root / "boards/elden/uefi.patch"
+    if not uefi_patch_path.is_file():
+        errors.append("Missing required board UEFI framebuffer patch: boards/elden/uefi.patch (Pitfall #75)")
+    else:
+        up_txt = uefi_patch_path.read_text(errors="replace")
+        for tok in (
+            "+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|1904",
+            "+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|3040",
+            "-  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|3392",
+            "-  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|2400",
+        ):
+            if tok not in up_txt:
+                errors.append(f"boards/elden/uefi.patch missing '{tok}' (Pitfall #75)")
+
     # 4. Lean user-facing READMEs & DEVELOPERS.md: links, HTML assets, CLI flags, milestone sync, bloat caps
     script_flags = collect_script_cli_flags(repo_root)
     errors.extend(check_doc_bloat_caps(repo_root))

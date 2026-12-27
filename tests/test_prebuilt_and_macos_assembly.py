@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import lzma
 from pathlib import Path
 import shutil
 import struct
@@ -32,6 +33,33 @@ ASSEMBLER = _load("elden_assemble_macos", "scripts/elden-assemble-macos.py")
 VERIFY = _load("verify_release", "scripts/verify_release.py")
 
 
+def _arm64_movz_w(reg: int, imm16: int) -> bytes:
+    return struct.pack("<I", 0x52800000 | ((imm16 & 0xFFFF) << 5) | (reg & 0x1F))
+
+
+def _fake_uefi_fd(width: int, height: int) -> bytes:
+    """Build a minimal synthetic UEFI FD carrying an LZMA FV with SimpleFbDxe ARM64 MOVZ geometry."""
+    stride = width * 4
+    pe = b"MZ\x00\x00" + _arm64_movz_w(0, width) + _arm64_movz_w(1, height) + _arm64_movz_w(2, stride) + b"\x00" * 16 + b"SimpleFbDxe.dll\x00"
+    lz = lzma.compress(pe, format=lzma.FORMAT_ALONE)
+    guid = bytes.fromhex("98584eee143959429d6edc7bd79403cf")
+    # 4-byte common section header + 16-byte LZMA GUID + 2-byte data offset (24) + 2-byte attr
+    sec_hdr = struct.pack("<I16sHH", 0x02000000, guid, 24, 0)
+    return b"_FVH" + b"\x00" * 60 + sec_hdr + lz
+
+
+def _fake_unixnu_efi(ramoops_base: int, width: int, height: int) -> bytes:
+    stride = width * 4
+    return (
+        b"MZ\x00\x00"
+        + struct.pack("<Q", ramoops_base)
+        + _arm64_movz_w(0, width)
+        + _arm64_movz_w(1, height)
+        + _arm64_movz_w(2, stride)
+        + b"\x00" * 32
+    )
+
+
 def _fake_arm64_macho() -> bytes:
     # Minimal valid arm64 MH_EXECUTE Mach-O header (0 load commands, 64 B)
     return struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0) + b"\x00" * 32
@@ -46,8 +74,8 @@ def _make_clean_synthetic_out(root: Path, cfg: dict, profile_name: str) -> tuple
     # Boot artifacts
     (out / "elden-release").mkdir(parents=True)
     (out / "boot-inputs").mkdir(parents=True)
-    (out / "elden-release/elden-esp-v0.14.0.fd").write_bytes(b"FD" * 64)
-    (out / "UniXNU.efi").write_bytes(b"MZ" + struct.pack("<Q", 0xC2000000) + b"\x00" * 54)
+    (out / "elden-release/elden-esp-v0.14.0.fd").write_bytes(_fake_uefi_fd(1904, 3040))
+    (out / "UniXNU.efi").write_bytes(_fake_unixnu_efi(0xC2000000, 1904, 3040))
     (out / "Ext4Dxe.efi").write_bytes(b"MZ" + b"\x00" * 62)
     (out / "stage0.bin").write_bytes(b"S0" * 32)
     (out / "boot-inputs/erhai-abl.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 60)
@@ -224,7 +252,7 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Pitfall #71"):
                 PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
             # Placing clean elden-release/UniXNU.efi overrides stale $OUT/UniXNU.efi cleanly
-            (out / "elden-release/UniXNU.efi").write_bytes(b"MZ" + struct.pack("<Q", 0xC2000000) + b"\x00" * 54)
+            (out / "elden-release/UniXNU.efi").write_bytes(_fake_unixnu_efi(0xC2000000, 1904, 3040))
             dist = root / "dist_ok"
             PREBUILT.pack_prebuilt(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg), [])
@@ -236,6 +264,47 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             (out / "boot-inputs/erhai-hw.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"oneplus,erhai\x00" + b"\x00" * 48)
             with self.assertRaisesRegex(ValueError, "Pitfall #71"):
                 PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+    def test_pitfall75_rejects_oneplus_3392x2400_uefi_fd_and_unixnu(self) -> None:
+        # 1. OnePlus erhai 3392x2400 SimpleFbDxe inside erhai-esp.fd must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (out / "elden-release/elden-esp-v0.14.0.fd").write_bytes(_fake_uefi_fd(3392, 2400))
+            with self.assertRaisesRegex(ValueError, "Pitfall #75"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+        # 2. OnePlus erhai 3392x2400 DarwinLoader inside UniXNU.efi must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (out / "UniXNU.efi").write_bytes(_fake_unixnu_efi(0xC2000000, 3392, 2400))
+            with self.assertRaisesRegex(ValueError, "Pitfall #75"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+        # 3. boot_a carrying a 3392x2400 UEFI FD must be blocked by BOTH elden-sign-boot.py and verify_release.py
+        sign_mod = _load("elden_sign_boot_p75", "scripts/elden-sign-boot.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shim = b"UEFI SHIM armed\x00" + struct.pack("<QI", 0xC2000000, 0x200000) + b"\x00" * 36
+            bad_kernel = shim + _fake_uefi_fd(3392, 2400)
+            hdr = bytearray(4096)
+            struct.pack_into("<8sIIII16sI", hdr, 0, b"ANDROID!", len(bad_kernel), 0, 0, 1584, b"\x00" * 16, 4)
+            bad_boot_p = root / "bad_boot_a.img"
+            bad_boot_p.write_bytes((bytes(hdr) + bad_kernel).ljust(100_663_296, b"\x00"))
+            sign_issues = sign_mod.check_elden_boot_shim_payload(bad_boot_p.read_bytes())
+            self.assertTrue(any(i["code"] == "erhai_uefi_framebuffer_3392x2400" for i in sign_issues), sign_issues)
+            vr_errs, _ = VERIFY.check_boot_a_avb(bad_boot_p, self.cfg, unlocked_bl=True)
+            self.assertTrue(any("Pitfall #75" in e for e in vr_errs), vr_errs)
+
+            good_kernel = shim + _fake_uefi_fd(1904, 3040)
+            hdr2 = bytearray(4096)
+            struct.pack_into("<8sIIII16sI", hdr2, 0, b"ANDROID!", len(good_kernel), 0, 0, 1584, b"\x00" * 16, 4)
+            good_boot_p = root / "good_boot_a.img"
+            good_boot_p.write_bytes((bytes(hdr2) + good_kernel).ljust(100_663_296, b"\x00"))
+            self.assertEqual(sign_mod.check_elden_boot_shim_payload(good_boot_p.read_bytes()), [])
+            vr_ok, _ = VERIFY.check_boot_a_avb(good_boot_p, self.cfg, unlocked_bl=True)
+            self.assertEqual(vr_ok, [], vr_ok)
 
     def test_multi_version_zap_and_vpu_prebuilt_gate_rejects_stale_and_oneplus(self) -> None:
         # 1. Stale VendorFirmware.o carrying only .096 ZAP (missing .063 alt) must be blocked

@@ -24,6 +24,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -353,6 +354,70 @@ ERHAI_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xAFFF00000)
 ERHAI_RAMOOPS_CONSOLE_U64 = struct.pack("<Q", 0xAFFFA0000)
 ELDEN_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xC2000000)
 ELDEN_CONSOLE_SIZE_U32 = struct.pack("<I", 0x200000)
+LZMA_CUSTOM_DECOMPRESS_GUID = bytes.fromhex("98584eee143959429d6edc7bd79403cf")
+_FB_DIM_CANDIDATES = frozenset({1904, 3040, 7616, 3392, 2400, 13568})
+
+
+def _scan_arm64_movz_imms(blob: bytes, wanted: frozenset[int] = _FB_DIM_CANDIDATES) -> set[int]:
+    """Scan 4-byte aligned ARM64 MOVZ Wd/Xd, #imm16 instructions for known panel geometry immediates."""
+    found: set[int] = set()
+    limit = len(blob) - (len(blob) % 4)
+    for off in range(0, limit, 4):
+        insn = struct.unpack_from("<I", blob, off)[0]
+        if (insn & 0x7FE00000) == 0x52800000:  # MOVZ Wd or Xd, #imm16 (shift 0)
+            imm = (insn >> 5) & 0xFFFF
+            if imm in wanted:
+                found.add(imm)
+    return found
+
+
+def _extract_simplefb_slice(fd_blob: bytes) -> bytes | None:
+    """Decompress UEFI LZMA FV volume(s) inside erhai-esp.fd and return SimpleFbDxe PE window."""
+    pos = 0
+    while True:
+        idx = fd_blob.find(LZMA_CUSTOM_DECOMPRESS_GUID, pos)
+        if idx < 0:
+            break
+        sec_start = idx - 4
+        if sec_start >= 0 and idx + 18 <= len(fd_blob):
+            data_off = struct.unpack_from("<H", fd_blob, idx + 16)[0]
+            stream_start = sec_start + data_off
+            if stream_start < len(fd_blob):
+                try:
+                    dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(fd_blob[stream_start:])
+                except lzma.LZMAError:
+                    dec = b""
+                if dec:
+                    sf_pos = dec.find(b"SimpleFbDxe.dll")
+                    if sf_pos < 0:
+                        sf_pos = dec.find(b"SimpleFbDxe")
+                    if sf_pos >= 0:
+                        mz = dec.rfind(b"MZ", max(0, sf_pos - 0x10000), sf_pos)
+                        return dec[mz : mz + 0x8000] if mz >= 0 else dec[max(0, sf_pos - 0x4000) : sf_pos + 0x4000]
+        pos = idx + 16
+    return None
+
+
+def _verify_elden_esp_fd(data: bytes, violations: list[str]) -> None:
+    """Reject OnePlus erhai 3392x2400 SimpleFbDxe inside erhai-esp.fd; require TB322FC 1904x3040 (Pitfall #75)."""
+    sf_pe = _extract_simplefb_slice(data)
+    if sf_pe is None:
+        violations.append(
+            "erhai-esp.fd (Pitfall #75): could not locate LZMA FV / SimpleFbDxe PE image to verify 1904x3040 geometry; "
+            "rebuild firmware with boards/elden/uefi.patch (PcdFrameBufferWidth=1904, PcdFrameBufferHeight=3040)"
+        )
+        return
+    imms = _scan_arm64_movz_imms(sf_pe)
+    if {3392, 2400}.issubset(imms) or 13568 in imms:
+        violations.append(
+            f"erhai-esp.fd (Pitfall #75): SimpleFbDxe embeds OnePlus erhai 3392x2400/13568 framebuffer (imms={sorted(imms)}); "
+            f"apply boards/elden/uefi.patch (1904x3040, stride 7616) and rebuild firmware to prevent striped UEFI/verbose console"
+        )
+    elif not {1904, 3040}.issubset(imms):
+        violations.append(
+            f"erhai-esp.fd (Pitfall #75): SimpleFbDxe missing TB322FC 1904x3040 framebuffer immediates (found {sorted(imms)}); "
+            f"apply boards/elden/uefi.patch and rebuild firmware"
+        )
 
 
 def _verify_elden_esp_shim(data: bytes, violations: list[str]) -> None:
@@ -370,7 +435,7 @@ def _verify_elden_esp_shim(data: bytes, violations: list[str]) -> None:
 
 
 def _verify_elden_unixnu_efi(data: bytes, violations: list[str]) -> None:
-    """Reject OnePlus erhai UniXNU.efi embedding 0xAFFF00000 instead of TB322FC 0xC2000000 (Pitfall #71)."""
+    """Reject OnePlus erhai UniXNU.efi (0xAFFF00000 ramoops Pitfall #71 or 3392x2400 FB Pitfall #75)."""
     if ERHAI_RAMOOPS_BASE_U64 in data or ERHAI_RAMOOPS_CONSOLE_U64 in data:
         violations.append(
             "UniXNU.efi (Pitfall #71): embeds OnePlus erhai ramoops 0xAFFF00000; "
@@ -380,6 +445,17 @@ def _verify_elden_unixnu_efi(data: bytes, violations: list[str]) -> None:
         violations.append(
             "UniXNU.efi (Pitfall #71): missing TB322FC elden ramoops 0xC2000000; "
             "use ERHAI_BOARD=elden UniXNU.efi"
+        )
+    imms = _scan_arm64_movz_imms(data)
+    if {3392, 2400}.issubset(imms) or 13568 in imms:
+        violations.append(
+            f"UniXNU.efi (Pitfall #75): DarwinLoader embeds OnePlus erhai 3392x2400/13568 framebuffer (imms={sorted(imms)}); "
+            f"apply boards/elden/uefi.patch (1904x3040, stride 7616) and rebuild firmware"
+        )
+    elif not {1904, 3040}.issubset(imms):
+        violations.append(
+            f"UniXNU.efi (Pitfall #75): DarwinLoader missing TB322FC 1904x3040 framebuffer immediates (found {sorted(imms)}); "
+            f"apply boards/elden/uefi.patch and rebuild firmware"
         )
 
 
@@ -729,11 +805,15 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
                         _verify_elden_hw_dtb(ddata, violations)
                         if HOST_PATH_RE.search(ddata):
                             violations.append(f"{filename}:{member.name}: embeds build-host personal path")
+                    elif member.name == "erhai-esp.fd":
+                        saw_fd = True
+                        fd_data = fobj.read()
+                        _verify_elden_esp_fd(fd_data, violations)
+                        if HOST_PATH_RE.search(fd_data):
+                            violations.append(f"{filename}:{member.name}: embeds build-host personal path")
                     else:
                         if member.name == "rotate/install/usr/local/libexec/sm8750-rotated":
                             saw_rotated = True
-                        elif member.name == "erhai-esp.fd":
-                            saw_fd = True
                         elif member.name == "graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal":
                             saw_turnip = True
                         _scan_stream_for_host_paths(filename, member.name, fobj, violations)

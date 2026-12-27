@@ -161,9 +161,9 @@
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 8ba1bacd && git apply <本仓库>/patches/v0.17.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
-     # 512GB 用 --disk-size-mib 458486，256GB 用 214422（12GB 内存可加 --gpu-ws-reserve-mib 1024）
+     # 512GB 用 --disk-size-mib 458472，256GB 用 214415（已预留持久化 store 头与位图；12GB 内存可加 --gpu-ws-reserve-mib 1024）
      sudo python3 <本仓库>/scripts/elden-assemble-macos.py \
-       --prebuilt <预编译包目录> --upstream . --fw-dir <本地固件目录> --work /tmp/elden-work --disk-size-mib 458486
+       --prebuilt <预编译包目录> --upstream . --fw-dir <本地固件目录> --work /tmp/elden-work --disk-size-mib 458472
      ```
    - **路线 B（Linux / Docker 从源码完整构建）**：
      ```bash

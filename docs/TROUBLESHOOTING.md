@@ -109,3 +109,24 @@ scripts/restore_android_boot.sh --slot b --gpt4 <原厂gpt_main4.bin> --boot-img
 # ZUXOS 1.5.10.259 / .358 原厂 OEM 签名备份（需平板当前 vbmeta_a/super 匹配或已解锁 BL）：
 scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-oem [--restore-gpt <原厂gpt_main0.bin>]
 ```
+
+
+---
+
+## 7. 首次装机黑屏拒挂系统盘与条纹花屏滚代码排查 {#stage2b-store-and-uefi-fb}
+
+### 7.1 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is smaller than the store` / `rootvnode is not set`（Pitfall #74）
+- **症状**：`boot_a`、`BOOT.BIN` 与 XNU 内核均正常启动（电脑可识别到 `COM` / `ERHAIDBG` 串口），但屏幕一直黑屏进不了桌面，内核日志报上述错误。
+- **根因**：
+  1. 旧版 `elden_gpt_carve.py` 与文档把 `--disk-size-mib` 写成了分区整 MiB（512GB 为 `458486`、256GB 为 `214422`），未扣除 UniXNU 持久化 store 必需的 **`1` 个 header 块 + `ceil(pages / 32768)` 个 bitmap 块**（256GB 少 1,594 扇区 / ~6.2 MiB，512GB 少 3,500 扇区 / ~13.7 MiB）；
+  2. 旧版 `prepare_stage2b.py` 直接裸写原始 APFS `disk.img`，未按 `PersistOverlay.h` 封装成 `SHNGDATA` + `SHNGEXT1` store（header + bitmap + pages）。
+- **解决**：更新到最新版仓库脚本后：
+  - 使用 `elden_gpt_carve.py` 计算出的正确 `--disk-size-mib`（512GB 纯 macOS 为 **`458472`**，256GB 纯 macOS 为 **`214415`**）重建 `disk.img`（或按原 `disk.img` 大小微调 `userdata` 扩出对应扇区）；
+  - 用新版 `scripts/prepare_stage2b.py` 重新打包 `disk.sparse` + `disk-header.sparse`（会自动封装为 `SHNGDATA` store 并在打包前通过 `verify_release.py --disk-sparse ... --disk-header-sparse ...` 硬门禁，不通过直接拦停）。
+
+### 7.2 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75）
+- **症状**：开机过绿锁后没有正常清晰文字或菜单，而是竖屏出现数条水平白灰噪点带，或全屏密布横向条纹在滚动（类似花屏滚代码）。
+- **根因**：`erhai-esp.fd`（`SimpleFbDxe`）或 `UniXNU.efi`（`DarwinLoader`）仍编译成了一加 Pad 2 Pro（`erhai`）的 **`3392×2400`（stride `13568 B`）**，而 Y700 四代物理面板为 **`1904×3040`（stride `7616 B`）**，行宽错位 `1.78×` 导致 UEFI 提示文字与 XNU `-v` 滚屏日志全部被横向切碎折叠成条纹。常见于旧版 Linux 源码构建 `./tools/build firmware --esp`（缺少 `boards/elden/uefi.patch`）或混用了上游一加预编译 `erhai-esp.fd` / `UniXNU.efi`。
+- **解决**：
+  - 路线 A（推荐）：直接下载本仓库 Releases 的 `elden-prebuilt-boot.tar.zst`（内置已通过 `1904×3040` 门禁校验的 `erhai-esp.fd` 与 `UniXNU.efi`）；
+  - 路线 B（源码构建）：确保已将最新版 `boards/elden/`（包含 **`boards/elden/uefi.patch`**）完整复制到上游 `onepluspad-2pro-macos/boards/elden/`，再重新执行 `ERHAI_BOARD=elden ./tools/build firmware --inputs "$INPUTS" --output "$OUT" --esp`，并用最新版 `elden-sign-boot.py` / `verify_release.py` 验包（已自动拦截 `3392×2400`）。

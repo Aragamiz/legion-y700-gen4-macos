@@ -49,6 +49,23 @@ USERDATA_FIRST_LBA = 5_972_392
 MIN_ESP_START_LBA = 6_000_000  # Matches elden-ota kMinAllowedEspStartLba safety fence
 ALIGN_SECTORS = (2 * 1024 * 1024) // SECTOR_SIZE  # 2 MiB = 512 x 4K sectors
 MIN_MACOS_GIB = 64
+MIB = 1024 * 1024
+
+
+def macos_store_capacity_mib(macos_partition_bytes: int) -> int:
+    """Compute the largest whole-MiB macOS disk.img whose UniXNU persistent store fits in macos_partition_bytes.
+
+    Mirrors upstream `image/system_disk.py::store_pages()` (PersistOverlay.h):
+      total_blocks = 1 (SHNGDATA header) + ceil(pages / (8 * 4096)) (bitmap) + pages
+    """
+    blocks = macos_partition_bytes // SECTOR_SIZE
+    if blocks <= 2:
+        return 0
+    pages = blocks - 1 - -(-blocks // (8 * SECTOR_SIZE + 1))
+    while 1 + -(-pages // (8 * SECTOR_SIZE)) + pages > blocks:
+        pages -= 1
+    pages_per_mib = MIB // SECTOR_SIZE  # 256
+    return pages // pages_per_mib
 
 GUID_EFI_SYSTEM = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 GUID_BASIC_DATA = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
@@ -451,6 +468,12 @@ def carve_lun0_gpt(
     # Self-verify generated primary GPT against board.toml redlines before returning.
     verified_info = inspect_lun0_gpt(primary_blob, board_toml=board_toml)
 
+    macos_partition_bytes = macos_sectors * SECTOR_SIZE
+    macos_disk_size_mib = macos_store_capacity_mib(macos_partition_bytes)
+    macos_disk_pages = (macos_disk_size_mib * MIB) // SECTOR_SIZE
+    macos_bitmap_blocks = (macos_disk_pages + (8 * SECTOR_SIZE) - 1) // (8 * SECTOR_SIZE)
+    macos_store_overhead_sectors = 1 + macos_bitmap_blocks
+
     layout = {
         "sku_guess": verified_info["sku_guess"],
         "disk_guid": verified_info["disk_guid"],
@@ -488,8 +511,11 @@ def carve_lun0_gpt(
             "start_sector": macos_start,
             "end_sector": macos_end,
             "num_sectors": macos_sectors,
-            "size_mib": (macos_sectors * SECTOR_SIZE) // (1024 * 1024),
-            "size_gib": round(macos_sectors * SECTOR_SIZE / (1024**3), 2),
+            "partition_size_mib": macos_partition_bytes // MIB,
+            "size_mib": macos_disk_size_mib,
+            "disk_size_mib": macos_disk_size_mib,
+            "store_overhead_sectors": macos_store_overhead_sectors,
+            "size_gib": round(macos_partition_bytes / (1024**3), 2),
         },
         "boot_a": boot_target or {
             "label": "boot_a",
@@ -658,7 +684,11 @@ def main() -> int:
     print(f"  sda16 userdata    : LBA {lay['userdata']['start_sector']}..{lay['userdata']['end_sector']} ({lay['userdata']['num_sectors']} sectors, {lay['userdata']['size_gib']} GiB)")
     print(f"  sda17 macos_esp   : LBA {lay['macos_esp']['start_sector']}..{lay['macos_esp']['end_sector']} ({lay['macos_esp']['num_sectors']} sectors, {lay['macos_esp']['size_mib']} MiB)")
     print(f"  sda18 macos_nvram : LBA {lay['macos_nvram']['start_sector']}..{lay['macos_nvram']['end_sector']} ({lay['macos_nvram']['num_sectors']} sectors, {lay['macos_nvram']['size_mib']} MiB)")
-    print(f"  sda19 macos       : LBA {lay['macos']['start_sector']}..{lay['macos']['end_sector']} ({lay['macos']['num_sectors']} sectors, {lay['macos']['size_gib']} GiB / --disk-size-mib {lay['macos']['size_mib']})")
+    print(
+        f"  sda19 macos       : LBA {lay['macos']['start_sector']}..{lay['macos']['end_sector']} "
+        f"({lay['macos']['num_sectors']} sectors, {lay['macos']['size_gib']} GiB / "
+        f"--disk-size-mib {lay['macos']['disk_size_mib']}, reserving {lay['macos']['store_overhead_sectors']} store blocks)"
+    )
     print(f"  Outputs written to: {out}")
     return 0
 

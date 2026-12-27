@@ -27,11 +27,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import lzma
 import re
 import struct
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parent.parent
@@ -1397,6 +1399,49 @@ def check_boot_a_avb(
                         "TB322FC SHIM RAMOOPS REDLINE VIOLATION (Pitfall #71): boot_a esp-shim.bin missing TB322FC elden "
                         "ramoops 0xC2000000; rebuild esp-shim.bin with ERHAI_BOARD=elden."
                     )
+                # Pitfall #75: inspect embedded LZMA UEFI FV SimpleFbDxe for OnePlus 3392x2400 vs TB322FC 1904x3040.
+                lzma_guid = bytes.fromhex("98584eee143959429d6edc7bd79403cf")
+                fb_pos = 0
+                while True:
+                    gidx = kernel.find(lzma_guid, fb_pos)
+                    if gidx < 0:
+                        break
+                    sec_start = gidx - 4
+                    if sec_start >= 0 and gidx + 18 <= len(kernel):
+                        d_off = struct.unpack_from("<H", kernel, gidx + 16)[0]
+                        st_off = sec_start + d_off
+                        if st_off < len(kernel):
+                            try:
+                                dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(kernel[st_off:])
+                            except lzma.LZMAError:
+                                dec = b""
+                            sf_pos = dec.find(b"SimpleFbDxe.dll")
+                            if sf_pos < 0:
+                                sf_pos = dec.find(b"SimpleFbDxe")
+                            if sf_pos >= 0:
+                                mz = dec.rfind(b"MZ", max(0, sf_pos - 0x10000), sf_pos)
+                                pe = dec[mz : mz + 0x8000] if mz >= 0 else dec[max(0, sf_pos - 0x4000) : sf_pos + 0x4000]
+                                imms: set[int] = set()
+                                want_imms = {1904, 3040, 7616, 3392, 2400, 13568}
+                                for off in range(0, len(pe) - (len(pe) % 4), 4):
+                                    insn = struct.unpack_from("<I", pe, off)[0]
+                                    if (insn & 0x7FE00000) == 0x52800000:
+                                        imm = (insn >> 5) & 0xFFFF
+                                        if imm in want_imms:
+                                            imms.add(imm)
+                                if {3392, 2400}.issubset(imms) or 13568 in imms:
+                                    errors.append(
+                                        f"TB322FC UEFI FRAMEBUFFER REDLINE VIOLATION (Pitfall #75): boot_a embedded SimpleFbDxe "
+                                        f"uses OnePlus erhai 3392x2400/13568 geometry (imms={sorted(imms)}) instead of TB322FC "
+                                        f"1904x3040/7616; rebuild firmware with boards/elden/uefi.patch or use elden-prebuilt-boot.tar.zst."
+                                    )
+                                elif not {1904, 3040}.issubset(imms):
+                                    errors.append(
+                                        f"TB322FC UEFI FRAMEBUFFER REDLINE VIOLATION (Pitfall #75): boot_a embedded SimpleFbDxe "
+                                        f"missing 1904x3040 geometry (imms={sorted(imms)}); rebuild firmware with boards/elden/uefi.patch."
+                                    )
+                                break
+                    fb_pos = gidx + 16
 
     footer = data[-64:]
     magic = footer[:4]
@@ -1892,6 +1937,148 @@ def check_launchd_inplace_update_safety(roots: list[Path]) -> list[str]:
     return errors
 
 
+def check_store_sparse_pair(
+    body_sparse_path: Path,
+    header_sparse_path: Path,
+    *,
+    expected_partition_sectors: int | None = None,
+) -> tuple[list[str], dict]:
+    """Verify Stage 2B disk.sparse + disk-header.sparse encode a valid UniXNU persistent store (Pitfall #74).
+
+    Enforces:
+      - Valid 4096B Android sparse header on both images with matching partition-spanning total_blocks.
+      - `disk.sparse` starts with a zeroed block 0 (no premature SHNGDATA) + RAW bitmap blocks.
+      - `disk-header.sparse` writes ONLY block 0 = valid SHNGDATA v1 + SHNGEXT1 (SELF_CONTAINED|SYSTEM)
+        with valid CRC32 checksums and matching empty-seed SHA-256, followed by DONT_CARE covering the rest.
+      - Store footprint `1 + ceil(pages / 32768) + pages <= partition_sectors` (prevents
+        'NativeRamBlock: persistent store refused: the macos partition is smaller than the store').
+    """
+    errors: list[str] = []
+    meta: dict = {
+        "disk_sparse": str(body_sparse_path),
+        "disk_header_sparse": str(header_sparse_path),
+    }
+    for label, p in (("disk.sparse", body_sparse_path), ("disk-header.sparse", header_sparse_path)):
+        if not p.is_file():
+            errors.append(f"STORE SPARSE REDLINE (Pitfall #74): missing {label}: {p}")
+    if errors:
+        return errors, meta
+
+    def _read_first_chunk(p: Path) -> tuple[tuple[int, int, int, int, int, int, int, int], tuple[int, int, int], bytes]:
+        with p.open("rb") as fh:
+            hdr_b = fh.read(28)
+            if len(hdr_b) < 28:
+                raise ValueError(f"{p.name}: truncated Android sparse header")
+            shdr = struct.unpack("<I4H4I", hdr_b)
+            magic, maj, _min, fhdr, chdr, bsz, tblks, tchunks, _csum = shdr
+            if (magic, maj, fhdr, chdr, bsz) != (0xED26FF3A, 1, 28, 12, 4096):
+                raise ValueError(f"{p.name}: invalid Android sparse header (magic={magic:#x}, bsz={bsz})")
+            ch_b = fh.read(12)
+            if len(ch_b) < 12:
+                raise ValueError(f"{p.name}: missing first sparse chunk")
+            ctype, _r, cblks, tsz = struct.unpack("<2H2I", ch_b)
+            blk0 = fh.read(4096) if ctype == 0xCAC1 and cblks >= 1 else b""
+            return (magic, maj, fhdr, chdr, bsz, tblks, tchunks, _csum), (ctype, cblks, tsz), blk0
+
+    try:
+        b_hdr, b_ch0, b_blk0 = _read_first_chunk(body_sparse_path)
+        h_hdr, h_ch0, h_blk0 = _read_first_chunk(header_sparse_path)
+    except ValueError as exc:
+        return [f"STORE SPARSE REDLINE (Pitfall #74): {exc}"], meta
+
+    b_tblks, h_tblks = b_hdr[5], h_hdr[5]
+    meta["body_total_blocks"] = b_tblks
+    meta["header_total_blocks"] = h_tblks
+    if b_tblks != h_tblks:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): total_blocks mismatch between disk.sparse ({b_tblks}) "
+            f"and disk-header.sparse ({h_tblks})"
+        )
+    if expected_partition_sectors is not None and b_tblks != expected_partition_sectors:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): sparse total_blocks ({b_tblks}) != target macos partition "
+            f"sectors ({expected_partition_sectors})"
+        )
+
+    # disk.sparse chunk 0 must be RAW starting with zeroed block 0 (never premature SHNGDATA or raw APFS NXSB).
+    if b_ch0[0] != 0xCAC1 or len(b_blk0) != 4096:
+        errors.append("STORE SPARSE REDLINE (Pitfall #74): disk.sparse chunk 0 must be RAW covering block 0 + bitmap")
+    elif b_blk0 != b"\x00" * 4096:
+        errors.append(
+            "STORE SPARSE REDLINE (Pitfall #74): disk.sparse block 0 is non-zero (must clear store header until disk-header.sparse runs last)"
+        )
+
+    # disk-header.sparse must have 2 chunks: 1-block RAW SHNGDATA+SHNGEXT1 header + trailing DONT_CARE.
+    if h_hdr[6] != 2 or h_ch0[0] != 0xCAC1 or h_ch0[1] != 1 or len(h_blk0) != 4096:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): disk-header.sparse must contain exactly 2 chunks (1 RAW header block + DONT_CARE); "
+            f"got chunks={h_hdr[6]}, chunk0_type={h_ch0[0]:#x}, chunk0_blocks={h_ch0[1]} (legacy raw APFS sparse detected!)"
+        )
+        return errors, meta
+
+    magic, ver, hsz, pages, seed_hash, gen, crc1 = struct.unpack_from("<8sIIQ32sII", h_blk0, 0)
+    ext_magic, ext_flags, ext_rsv, present = struct.unpack_from("<8sIIQ", h_blk0, 64)
+    crc2 = struct.unpack_from("<I", h_blk0, 124)[0]
+    meta.update(
+        {
+            "store_magic": magic.decode("ascii", "replace"),
+            "store_pages": pages,
+            "present_pages": present,
+            "store_flags": ext_flags,
+        }
+    )
+    if (magic, ver, hsz, gen) != (b"SHNGDATA", 1, 64, 1) or ext_magic != b"SHNGEXT1":
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): disk-header.sparse block 0 is not a UniXNU SHNGDATA/SHNGEXT1 store "
+            f"(magic={magic!r}, ext={ext_magic!r}); re-pack with scripts/prepare_stage2b.py"
+        )
+        return errors, meta
+
+    want_crc1 = zlib.crc32(h_blk0[:60]) & 0xFFFFFFFF
+    want_crc2 = zlib.crc32(h_blk0[:60] + h_blk0[64:124]) & 0xFFFFFFFF
+    if crc1 != want_crc1 or crc2 != want_crc2:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): SHNGDATA header CRC32 mismatch "
+            f"(got {crc1:#x}/{crc2:#x}, expected {want_crc1:#x}/{want_crc2:#x})"
+        )
+    if (ext_flags & 5) != 5 or ext_rsv != 0:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): SHNGEXT1 flags must include SELF_CONTAINED|SYSTEM (0x5), got {ext_flags:#x}"
+        )
+
+    bmp_blocks = (pages + 32767) // 32768
+    required_blocks = 1 + bmp_blocks + pages
+    meta["bitmap_blocks"] = bmp_blocks
+    meta["required_blocks"] = required_blocks
+    if b_ch0[1] < 1 + bmp_blocks:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse chunk 0 ({b_ch0[1]} blocks) is smaller than "
+            f"1 header + {bmp_blocks} bitmap blocks"
+        )
+    if required_blocks > b_tblks:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): store requires {required_blocks} x 4K blocks "
+            f"(1 header + {bmp_blocks} bitmap + {pages} pages) > partition {b_tblks} blocks "
+            f"(short by {required_blocks - b_tblks} sectors -> NativeRamBlock refuses mount!)"
+        )
+    logical_bytes = pages * 4096
+    if logical_bytes > 2 * 1024**3:
+        want_seed = hashlib.sha256(b"SHNGSEED2" + struct.pack("<Q", logical_bytes)).digest()
+    else:
+        dig = hashlib.sha256()
+        z = bytes(1 << 20)
+        rem = logical_bytes
+        while rem > 0:
+            n = min(1 << 20, rem)
+            dig.update(memoryview(z)[:n])
+            rem -= n
+        want_seed = dig.digest()
+    if seed_hash != want_seed:
+        errors.append("STORE SPARSE REDLINE (Pitfall #74): SHNGDATA seed SHA-256 does not match empty-seed identity")
+
+    return errors, meta
+
+
 def format_error_hints(errors: list[str]) -> list[str]:
     """Return deduplicated, actionable troubleshooting hints for common verify_release.py failures."""
     hints: list[str] = []
@@ -1976,6 +2163,9 @@ def main() -> int:
     ap.add_argument("--match-reference", type=Path, default=None, help="Optional stock boot_a/boot_b backup to automatically inherit expected rollback_index from")
     ap.add_argument("--unlocked-bl", action="store_true", help="Route 2 unlocked bootloader: skip Green-Lock AVB pubkey/rollback checks (still enforces 96 MiB, GKI v4, and 0xC2000000 shim)")
     ap.add_argument("--esp-fat", type=Path, help="Optional esp.fat image to verify ::/EFI/DARWIN/BOOT.BIN matches --boot-bin byte-for-byte")
+    ap.add_argument("--disk-sparse", type=Path, help="Optional Stage 2B disk.sparse to verify UniXNU SHNGDATA persistent store layout")
+    ap.add_argument("--disk-header-sparse", type=Path, help="Optional Stage 2B disk-header.sparse paired with --disk-sparse")
+    ap.add_argument("--macos-partition-sectors", type=int, default=None, help="Optional target macos partition 4K sector count for --disk-sparse verification")
     ap.add_argument("--xml", type=Path, help="Optional qdl XML to verify partition whitelist & protected LBA redline")
     ap.add_argument("--allow-boot-a", "--allow-boot", dest="allow_boot_a", action="store_true", help="Allow XML to target LUN4 boot_a or boot_b (requires explicit opt-in)")
     ap.add_argument("--custom-gpt", action="store_true", help="Allow custom LUN0 start/count >= 6,000,000 and custom LUN4 boot_{a,b} start (for 256 GB / 1 TB / B-slot / custom GPT while still hard-protecting sda1..sda15)")
@@ -1984,8 +2174,8 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary")
     args = ap.parse_args()
 
-    if not any((args.boot_bin, args.project_img, args.boot_a, args.xml)):
-        ap.error("Provide at least one of --boot-bin, --project-img, --boot-a, or --xml")
+    if not any((args.boot_bin, args.project_img, args.boot_a, args.xml, args.disk_sparse, args.disk_header_sparse)):
+        ap.error("Provide at least one of --boot-bin, --project-img, --boot-a, --disk-sparse, or --xml")
 
     with args.config.open("rb") as f:
         cfg = tomllib.load(f)
@@ -2047,6 +2237,21 @@ def main() -> int:
         all_errors.extend(errs)
         report["checks"]["boot_a"] = meta
 
+    if args.disk_sparse or args.disk_header_sparse:
+        if not (args.disk_sparse and args.disk_header_sparse):
+            all_errors.append("--disk-sparse and --disk-header-sparse must be passed together")
+        else:
+            exp_sec = args.macos_partition_sectors
+            if exp_sec is None:
+                exp_sec = int(cfg["partitions"]["allowed_targets"]["macos"]["num_sectors"])
+            s_errs, s_meta = check_store_sparse_pair(
+                args.disk_sparse,
+                args.disk_header_sparse,
+                expected_partition_sectors=exp_sec,
+            )
+            all_errors.extend(s_errs)
+            report["checks"]["store_sparse"] = s_meta
+
     if args.xml:
         errs, progs = check_qdl_xml(
             args.xml,
@@ -2088,6 +2293,13 @@ def main() -> int:
                 print(f"[boot_a] {ba['path']} | unlocked-bl (no AVB footer, hv={ba.get('boot_header_version')})")
             else:
                 print(f"[boot_a] {ba['path']} | rb={ba['rollback_index']} flags={ba['flags']} loc={ba['rollback_location']} pk={ba['pubkey_sha1'][:12]}...")
+        if "store_sparse" in report["checks"] and report["checks"]["store_sparse"]:
+            st = report["checks"]["store_sparse"]
+            print(
+                f"[store sparse] pages={st.get('store_pages')} + 1 hdr + {st.get('bitmap_blocks')} bmp "
+                f"= {st.get('required_blocks')} <= {st.get('body_total_blocks')} sectors "
+                f"(present={st.get('present_pages')})"
+            )
         if "xml" in report["checks"]:
             progs = report["checks"]["xml"]["programs"]
             print(f"[qdl XML] {args.xml} ({len(progs)} <program> entries): " +

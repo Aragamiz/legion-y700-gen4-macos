@@ -24,13 +24,13 @@ Usage:
     --existing-disk /path/to/disk.img \\
     --existing-root-inventory /path/to/root-inventory.json
 
-  # Full first-time macOS assembly including 512 GB (458486 MiB) or 256 GB (214422 MiB) disk.img:
+  # Full first-time macOS assembly including 512 GB (458472 MiB) or 256 GB (214415 MiB) disk.img:
   sudo python3 scripts/elden-assemble-macos.py \\
     --prebuilt /path/to/elden-prebuilt \\
     --upstream /path/to/patched-onepluspad-2pro-macos \\
     --fw-dir /path/to/my-10-tb322fc-fw \\
     --work /tmp/elden-mac-work \\
-    --disk-size-mib 458486
+    --disk-size-mib 458472
 """
 from __future__ import annotations
 
@@ -1215,7 +1215,7 @@ def main() -> int:
     ap.add_argument("--out-release", type=Path, help="Output directory for BOOT.BIN + boot-elden-esp-raw.img (default: <work>/release)")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     ap.add_argument("--profile", default=DEFAULT_PROFILE)
-    ap.add_argument("--disk-size-mib", type=int, default=458486, help="Target macOS disk size in MiB (512GB=458486, 256GB=214422)")
+    ap.add_argument("--disk-size-mib", type=int, default=458472, help="Target macOS disk size in MiB reserving UniXNU store header+bitmap (512GB=458472, 256GB=214415)")
     ap.add_argument("--recipe", type=Path, help="Optional custom account/locale recipe.toml")
     ap.add_argument("--apple-cache", type=Path, help="Cache directory for downloaded Apple IPSW members (default: <work>/apple-cache)")
     ap.add_argument("--existing-disk", type=Path, help="Reuse an existing disk.img (skips full APFS system disk creation)")

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import lzma
 from pathlib import Path
 import struct
 import sys
@@ -41,6 +42,44 @@ ERHAI_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xAFFF00000)
 ERHAI_RAMOOPS_CONSOLE_U64 = struct.pack("<Q", 0xAFFFA0000)
 ELDEN_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xC2000000)
 UEFI_SHIM_MARKER = b"UEFI SHIM armed"
+LZMA_CUSTOM_DECOMPRESS_GUID = bytes.fromhex("98584eee143959429d6edc7bd79403cf")
+_FB_DIM_CANDIDATES = frozenset({1904, 3040, 7616, 3392, 2400, 13568})
+
+
+def _scan_simplefb_movz_imms(kernel: bytes) -> set[int] | None:
+    """If kernel embeds an LZMA UEFI FV with SimpleFbDxe, return its ARM64 MOVZ panel geometry immediates."""
+    pos = 0
+    while True:
+        idx = kernel.find(LZMA_CUSTOM_DECOMPRESS_GUID, pos)
+        if idx < 0:
+            break
+        sec_start = idx - 4
+        if sec_start >= 0 and idx + 18 <= len(kernel):
+            data_off = struct.unpack_from("<H", kernel, idx + 16)[0]
+            stream_start = sec_start + data_off
+            if stream_start < len(kernel):
+                try:
+                    dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(kernel[stream_start:])
+                except lzma.LZMAError:
+                    dec = b""
+                if dec:
+                    sf_pos = dec.find(b"SimpleFbDxe.dll")
+                    if sf_pos < 0:
+                        sf_pos = dec.find(b"SimpleFbDxe")
+                    if sf_pos >= 0:
+                        mz = dec.rfind(b"MZ", max(0, sf_pos - 0x10000), sf_pos)
+                        pe = dec[mz : mz + 0x8000] if mz >= 0 else dec[max(0, sf_pos - 0x4000) : sf_pos + 0x4000]
+                        found: set[int] = set()
+                        limit = len(pe) - (len(pe) % 4)
+                        for off in range(0, limit, 4):
+                            insn = struct.unpack_from("<I", pe, off)[0]
+                            if (insn & 0x7FE00000) == 0x52800000:
+                                imm = (insn >> 5) & 0xFFFF
+                                if imm in _FB_DIM_CANDIDATES:
+                                    found.add(imm)
+                        return found
+        pos = idx + 16
+    return None
 
 
 def round_up(val: int, align: int) -> int:
@@ -63,8 +102,9 @@ def check_elden_boot_shim_payload(payload: bytes) -> list[dict]:
     if UEFI_SHIM_MARKER not in kernel and fvh_pos < 0:
         return []
     shim = kernel[: max(0, fvh_pos - 40)] if fvh_pos >= 40 else kernel[: min(len(kernel), 32768)]
+    issues: list[dict] = []
     if ERHAI_RAMOOPS_CONSOLE_U64 in shim or ERHAI_RAMOOPS_BASE_U64 in shim:
-        return [
+        issues.append(
             _issue(
                 "erhai_shim_ramoops_contamination",
                 "UEFI esp-shim.bin embeds OnePlus erhai ramoops 0xAFFFA0000/0xAFFF00000 instead of TB322FC elden 0xC2000000 "
@@ -72,16 +112,36 @@ def check_elden_boot_shim_payload(payload: bytes) -> list[dict]:
                 "Re-download the fixed elden-prebuilt-boot.tar.zst (or rebuild compile_esp_parts with ERHAI_BOARD=elden) "
                 "so esp-shim.bin uses CONSOLE_BASE=0xC2000000 / CONSOLE_SIZE=0x200000, then re-pack and re-sign boot_a.",
             )
-        ]
-    if ELDEN_RAMOOPS_BASE_U64 not in shim:
-        return [
+        )
+    elif ELDEN_RAMOOPS_BASE_U64 not in shim:
+        issues.append(
             _issue(
                 "elden_shim_ramoops_missing",
                 "UEFI esp-shim.bin is missing TB322FC elden ramoops 0xC2000000 (Pitfall #71)",
                 "Rebuild esp-shim.bin with ERHAI_BOARD=elden (CONSOLE_BASE=0xC2000000) or use the updated elden-prebuilt-boot.tar.zst.",
             )
-        ]
-    return []
+        )
+    fb_imms = _scan_simplefb_movz_imms(kernel)
+    if fb_imms is not None:
+        if {3392, 2400}.issubset(fb_imms) or 13568 in fb_imms:
+            issues.append(
+                _issue(
+                    "erhai_uefi_framebuffer_3392x2400",
+                    f"Embedded UEFI SimpleFbDxe uses OnePlus erhai 3392x2400/13568 framebuffer instead of TB322FC 1904x3040/7616 "
+                    f"(causes horizontal striped UEFI/verbose boot console and wrong PE_state.video; Pitfall #75, imms={sorted(fb_imms)})",
+                    "Copy boards/elden/uefi.patch into the patched upstream tree and rebuild `./tools/build firmware --esp` "
+                    "(or use elden-prebuilt-boot.tar.zst from GitHub Releases).",
+                )
+            )
+        elif not {1904, 3040}.issubset(fb_imms):
+            issues.append(
+                _issue(
+                    "elden_uefi_framebuffer_missing_1904x3040",
+                    f"Embedded UEFI SimpleFbDxe is missing TB322FC 1904x3040 framebuffer immediates (found {sorted(fb_imms)}; Pitfall #75)",
+                    "Rebuild UEFI firmware with boards/elden/uefi.patch (PcdFrameBufferWidth=1904, PcdFrameBufferHeight=3040).",
+                )
+            )
+    return issues
 
 
 def repack_v2_to_gki_v4(payload: bytes) -> tuple[bytes, bool]:

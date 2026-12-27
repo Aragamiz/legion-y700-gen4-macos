@@ -246,12 +246,14 @@ SHIM_BIN="$OUT/elden-release/esp-shim.bin"
 [[ -f "$SHIM_BIN" ]] || SHIM_BIN="$OUT/boot-inputs/esp-shim.bin"
 BOARD_DTB="$OUT/elden-release/erhai-hw.dtb"
 [[ -f "$BOARD_DTB" ]] || BOARD_DTB="$OUT/boot-inputs/erhai-hw.dtb"
-# Pitfall #71 guard: block OnePlus erhai esp-shim.bin (0xAFFFA0000 -> SEC boot loop) or erhai-hw.dtb before packing
-python3 - "$SHIM_BIN" "$BOARD_DTB" <<'PY'
-import struct, sys
+# Pitfall #71 & #75 guard: block OnePlus erhai esp-shim.bin (0xAFFFA0000 -> SEC boot loop), erhai-hw.dtb,
+# or 3392x2400 SimpleFbDxe inside erhai-esp.fd before packing
+python3 - "$SHIM_BIN" "$BOARD_DTB" "$FD_IMG" <<'PY'
+import lzma, struct, sys
 from pathlib import Path
 shim = Path(sys.argv[1]).read_bytes()
 dtb = Path(sys.argv[2]).read_bytes()
+fd = Path(sys.argv[3]).read_bytes()
 if struct.pack("<Q", 0xAFFFA0000) in shim or struct.pack("<Q", 0xAFFF00000) in shim or struct.pack("<Q", 0xC2000000) not in shim:
     sys.exit(
         f"ABORT (Pitfall #71): {sys.argv[1]} is contaminated with OnePlus erhai ramoops 0xAFFFA0000 (or missing 0xC2000000); "
@@ -262,6 +264,45 @@ if b"oneplus,erhai" in dtb or b"lenovo,elden" not in dtb:
         f"ABORT (Pitfall #71): {sys.argv[2]} is OnePlus erhai DTB (missing 'lenovo,elden'); "
         f"rebuild compile_esp_parts with ERHAI_BOARD=elden!"
     )
+lzma_guid = bytes.fromhex("98584eee143959429d6edc7bd79403cf")
+pos = 0
+checked_fb = False
+while True:
+    idx = fd.find(lzma_guid, pos)
+    if idx < 0:
+        break
+    sec = idx - 4
+    if sec >= 0 and idx + 18 <= len(fd):
+        st = sec + struct.unpack_from("<H", fd, idx + 16)[0]
+        try:
+            dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(fd[st:])
+        except lzma.LZMAError:
+            dec = b""
+        sf = dec.find(b"SimpleFbDxe.dll")
+        if sf < 0:
+            sf = dec.find(b"SimpleFbDxe")
+        if sf >= 0:
+            mz = dec.rfind(b"MZ", max(0, sf - 0x10000), sf)
+            pe = dec[mz : mz + 0x8000] if mz >= 0 else dec[max(0, sf - 0x4000) : sf + 0x4000]
+            imms = {
+                (struct.unpack_from("<I", pe, o)[0] >> 5) & 0xFFFF
+                for o in range(0, len(pe) - (len(pe) % 4), 4)
+                if (struct.unpack_from("<I", pe, o)[0] & 0x7FE00000) == 0x52800000
+            }
+            if {3392, 2400}.issubset(imms) or 13568 in imms:
+                sys.exit(
+                    f"ABORT (Pitfall #75): {sys.argv[3]} SimpleFbDxe uses OnePlus 3392x2400/13568 framebuffer; "
+                    f"rebuild firmware with boards/elden/uefi.patch (1904x3040, stride 7616)!"
+                )
+            if not {1904, 3040}.issubset(imms):
+                sys.exit(
+                    f"ABORT (Pitfall #75): {sys.argv[3]} SimpleFbDxe missing TB322FC 1904x3040 framebuffer immediates!"
+                )
+            checked_fb = True
+            break
+    pos = idx + 16
+if not checked_fb:
+    sys.exit(f"ABORT (Pitfall #75): could not verify SimpleFbDxe 1904x3040 geometry inside {sys.argv[3]}")
 PY
 DTB_ARGS=()
 if python3 -c 'import tomllib; from pathlib import Path; b=tomllib.loads(Path("boards/elden/board.toml").read_text()); raise SystemExit(0 if b.get("boot", {}).get("device_tree") else 1)'; then

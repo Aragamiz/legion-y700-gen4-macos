@@ -958,3 +958,34 @@ guards = [
   "tablet_selfcheck.py::chunk:TOUCH_DMA",
   "test_verify_release.py::test_pitfall73_v017_canonical_board_service_names_guard",
 ]
+
+[[pitfalls]]
+id = 74
+workspace_ids = [76]
+severity = "P0"
+subsystem = "stage2b_persistent_store_and_partition_overhead"
+summary = "UniXNU NativeRamBlock (PersistOverlay.h) requires sda19 macos to hold a self-contained SHNGDATA+SHNGEXT1 persistent store (1 header block + ceil(pages/32768) bitmap blocks + disk pages), not a raw APFS disk.img. Previously prepare_stage2b.py sparse-encoded raw disk.img directly and elden_gpt_carve.py/docs computed --disk-size-mib as floor(partition_bytes/1 MiB) (458486 for 512GB, 214422 for 256GB) without reserving store header+bitmap blocks (short by 3,500 sectors / ~13.7 MiB on 512GB and 1,594 sectors / ~6.2 MiB on 256GB), causing XNU to log 'NativeRamBlock: persistent store refused: the macos partition is smaller than the store' -> 'rootvnode is not set' black screen. Fix: compute exact store_pages capacity via macos_store_capacity_mib() in elden_gpt_carve.py (458472 for 512GB, 214415 for 256GB), encode SHNGDATA+SHNGEXT1 persistent stores in prepare_stage2b.py::write_android_sparse_pair() (mirroring image/system_disk.py::store_image/store_header_image with SEEK_DATA/SEEK_HOLE and hard overflow abort), and verify disk.sparse + disk-header.sparse in verify_release.py::check_store_sparse_pair()."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden_gpt_carve.py::macos_store_capacity_mib",
+  "scripts/prepare_stage2b.py::build_store_header",
+  "scripts/prepare_stage2b.py::write_android_sparse_pair",
+  "verify_release.py::check_store_sparse_pair",
+  "test_first_install_tools.py::test_sparse_encoder_roundtrip_and_deferred_apfs_header",
+]
+
+[[pitfalls]]
+id = 75
+workspace_ids = [77]
+severity = "P0"
+subsystem = "uefi_simplefb_and_darwinloader_1904x3040_geometry"
+summary = "Upstream firmware/erhai/uefi-erhai.patch hardcodes OnePlus Pad 2 Pro SimpleFbDxe/DarwinLoader PcdFrameBufferWidth=3392 and PcdFrameBufferHeight=2400 (stride 13568 B). Because boards/elden/uefi.patch was absent, source-built `./tools/build firmware --esp` produced 3392x2400 erhai-esp.fd + UniXNU.efi; on TB322FC's physical 1904x3040 (stride 7616 B) panel, UEFI diagnostic messages sheared into horizontal white-noise bands, verbose -v kernel boot logs scrolled as unreadable horizontal stripes, and NativeGopDisplay preferred PE_state.video (3392x2400) over ADT gop.toml. Fix: ship boards/elden/uefi.patch (automatically applied by v0.17.0 tools/fw-prepare-diagnostic.py via board.py UEFI_PATCHES) overriding SMBIOS + PcdFrameBufferWidth=1904 / PcdFrameBufferHeight=3040, verify boards/elden/uefi.patch in check_docs_and_pitfalls.py, and hard-reject 3392x2400/13568 ARM64 MOVZ immediates across erhai-esp.fd, UniXNU.efi, and boot_a.img in elden-pack-prebuilt.py, elden-sign-boot.py, elden-pack-boot.sh, and verify_release.py."
+enforcement = "automated_guard"
+guards = [
+  "check_docs_and_pitfalls.py::run_checks",
+  "scripts/builder/elden-pack-prebuilt.py::_verify_elden_esp_fd",
+  "scripts/builder/elden-pack-prebuilt.py::_verify_elden_unixnu_efi",
+  "scripts/elden-sign-boot.py::_scan_simplefb_movz_imms",
+  "verify_release.py::check_boot_a_avb",
+  "test_prebuilt_and_macos_assembly.py::test_pitfall75_rejects_oneplus_3392x2400_uefi_fd_and_unixnu",
+]
