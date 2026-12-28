@@ -1107,3 +1107,23 @@ def check_elden_pen_f1_and_sc8541_ibus_patch(patch_text: str) -> list[str]:
             errors.append("SC8541 IBUS GUARD: PowerSourceMap.h missing PbmLenovoIbusTotal input wattage promotion (Pitfall #81)")
     return errors
 
+
+def check_hidpi_ubwc_override_patch(patch_text: str) -> list[str]:
+    """Ensure DisplayProductID-8750 HiDPI backing sizes keep SM8750 UBWC 5.0 within macOS AGX '&BGA'
+    allocation limits (Pitfall #87: 250% 1524x2432 falls 12 KiB short of UBWC; must nudge to 1524x2434)
+    and dpu_flip_host.cpp covers 2-LM QSEED4 + UBWC 5.0 on 1524x2434."""
+    errors: list[str] = []
+    dp = _extract_patch_section(patch_text, "tools/build-support/desktop.py")
+    if not dp:
+        errors.append("UBWC HIDPI GUARD: missing tools/build-support/desktop.py in patch series (Pitfall #87)")
+    else:
+        dp_added = _active_diff_code(dp, added_only=True)
+        for tok in ("_ubwc_safe_hidpi_backing", "align_up(height, 64) + 2"):
+            if tok not in dp_added:
+                errors.append(f"UBWC HIDPI GUARD: desktop.py missing '{tok}' (Pitfall #87)")
+
+    dfh = _extract_patch_section(patch_text, "drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp")
+    if not dfh or "testScaledUbwc250" not in _active_diff_code(dfh, added_only=True):
+        errors.append("UBWC HIDPI GUARD: dpu_flip_host.cpp missing testScaledUbwc250() regression test (Pitfall #87)")
+    return errors
+

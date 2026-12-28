@@ -93,3 +93,10 @@ swiftc -O -target arm64-apple-macos15.0 \
   "$DIR/elden-refreshd.swift" -o "$DAEMON"
 codesign --force --sign - "$DAEMON"
 echo "[OK] Built $DAEMON ($(ls -lh "$DAEMON" | awk '{print $5}'))"
+
+WARMUP="$OUT_DIR/elden-shader-warmup"
+swiftc -O -parse-as-library -target arm64-apple-macos15.0 \
+  -framework AppKit -framework CoreImage -framework Foundation -framework Metal \
+  "$DIR/EldenShaderWarmup.swift" -o "$WARMUP"
+codesign --force --sign - "$WARMUP"
+echo "[OK] Built $WARMUP ($(ls -lh "$WARMUP" | awk '{print $5}'))"

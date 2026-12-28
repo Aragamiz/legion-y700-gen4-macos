@@ -294,7 +294,7 @@ index daaf6b68..968c4d28 100644
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
  MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
 diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
-index 4b316173..6238db5f 100644
+index 4b31617..538ca1f 100644
 --- a/tools/build-support/desktop.py
 +++ b/tools/build-support/desktop.py
 @@ -25,9 +25,10 @@ BUNDLE = 'TurnipMetal.bundle'
@@ -341,7 +341,7 @@ index 4b316173..6238db5f 100644
              raise ValueError(f'GPU firmware differs from the board pin: {src}')
          yield src, 'Library/Firmware/Adreno830/' + name
  
-@@ -137,17 +152,47 @@ def driver_firmware():
+@@ -137,19 +152,64 @@ def driver_firmware():
          pin, = [f for f in pins['file'] if f['path'] == member]
          src = board['FIRMWARE'] / member
          data = src.read_bytes()
@@ -381,6 +381,20 @@ index 4b316173..6238db5f 100644
 +    return src, 'Library/Firmware/EldenAudio/' + pin['name']
 +
 +
++def _ubwc_safe_hidpi_backing(width, height):
++    """Keep 2x HiDPI backing sizes UBWC 5.0-compatible inside macOS AGX '&BGA' IOSurfaces (Pitfall #87)."""
++    def align_up(value, alignment):
++        return (value + alignment - 1) // alignment * alignment
++    flags_row = align_up(align_up(width, 16) // 16, 64)
++    flags = align_up(flags_row * align_up(align_up(height, 4) // 4, 16), 4096)
++    row = align_up(width * 4, 256)
++    tiles = align_up(row * align_up(height, 16), 4096)
++    agx_min = row * align_up(height, 64) + 65536
++    if width >= 64 and flags + tiles > agx_min:
++        height = align_up(height, 64) + 2
++    return width, height
++
++
  def display_override(work):
      """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
      driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
@@ -389,9 +403,13 @@ index 4b316173..6238db5f 100644
      hidpi = display['hidpi']
 +    width, height = display['panel']['active'] if os.environ.get('ELDEN_HIDPI_PORTRAIT') == '1' else (hidpi.get('native_active') or display['panel']['active'])
      vendor, product = hidpi['vendor_id'], hidpi['product_id']
-     modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
+-    modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
++    modes = [struct.pack('>II', *_ubwc_safe_hidpi_backing(2 * ((width * 100 + pct // 2) // pct),
++                                                          2 * ((height * 100 + pct // 2) // pct)))
               for pct in hidpi['scales_percent']]
-@@ -186,12 +231,21 @@ def desktop_recipe(output, recipe, work, development=False):
+     source = work / 'display-override.plist'
+     source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
+@@ -186,12 +246,21 @@ def desktop_recipe(output, recipe, work, development=False):
          for file, mode in runpy.run_path(str(SUPPORT / 'rotate.py'))['install_entries'](rot):
              add(file, str(file.relative_to(rot)), mode=mode)
      utilities = output / 'utilities/install'
@@ -413,7 +431,7 @@ index 4b316173..6238db5f 100644
      for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
          target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
          add(src, str(target), mode=src.stat().st_mode & 0o777)
-@@ -205,9 +259,10 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -205,9 +274,10 @@ def desktop_recipe(output, recipe, work, development=False):
      add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
      add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
      add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
