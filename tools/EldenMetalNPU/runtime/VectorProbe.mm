@@ -48,9 +48,13 @@ int main() {
             if (!pipe) return 3;
             for (unsigned format:{0u,1u,2u}) {
                 if (bias && format!=2) continue;
-                for (unsigned width:{736u,1184u,352u}) {
+                for (unsigned width:{736u,1184u,352u,2080u}) {
                     unsigned k=width+(format && width!=736 ? 5 : 0);
-                    const unsigned n=1337+k/4;
+                    const unsigned n=k>2000 ? 417 : 1337+k/4;
+                    // Exercise the same pipeline on different layouts and strides.
+                    // Include both endpoints of signed int8 and varying block scales.
+                    auto weight=[](unsigned i){return int((i*17+i/23+7)%256)-128;};
+                    auto scale=[](unsigned b){return (int((b*5+b/17)%7)-3)/64.f;};
                     unsigned stride=format ? k*2*format : k/32*34;
                     unsigned shape[]={k,n,stride,0x31564d45};
                     auto buffer=[&](unsigned bytes){return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];};
@@ -58,10 +62,10 @@ int main() {
                     if (!w || !x || !y) return 4;
                     auto bytes=static_cast<int8_t *>(w.contents);
                     for (unsigned i=0;i<n*k;i++) {
-                        int v=int((i*17+7)%29)-14;
+                        int v=weight(i);
                         if (!format) {
                             auto off=i/32*34;
-                            if (!(i%32)) *reinterpret_cast<_Float16 *>(bytes+off)=0.125;
+                            if (!(i%32)) *reinterpret_cast<_Float16 *>(bytes+off)=scale(i/32);
                             bytes[off+2+i%32]=v;
                         } else if (format==1) reinterpret_cast<_Float16 *>(bytes)[i]=v/8.f;
                         else reinterpret_cast<float *>(bytes)[i]=v/8.f;
@@ -79,7 +83,8 @@ int main() {
                     if (cb.status!=MTLCommandBufferStatusCompleted) return 5;
                     for (unsigned i=0;i<n;i++) {
                         double ref=bias ? 3 : 0;
-                        for (unsigned j=0;j<k;j++) ref+=(int(((i*k+j)*17+7)%29)-14)*(int(j%7)-3)/32.;
+                        for (unsigned j=0;j<k;j++) ref+=weight(i*k+j)*(int(j%7)-3)*
+                            (format ? 0.125 : scale((i*k+j)/32))/4.;
                         if (ref!=static_cast<float *>(y.contents)[i]) return 6;
                     }
                     printf("PASS format=%u bias=%d n=%u depth=%u\n",format,bias,n,k);

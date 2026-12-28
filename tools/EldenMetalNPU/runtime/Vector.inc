@@ -100,6 +100,14 @@ static bool vectorProduct(Recording &rec,AdrenoComputePipeline *pipeline,const S
         dot=pipeline->_dots[fmt];
     }
     if (!dot || dot.threadExecutionWidth<32 || dot.maxTotalThreadsPerThreadgroup<32) return false;
+#ifdef ELDEN_NPU_RELEASE
+    auto &decision=pipeline->_vectorDecision;
+    const bool selected=status==1 && fmt==0 && decision.choice(unsigned(depth),unsigned(rows)) &&
+                        mode()==Mode::Parallel;
+    // Split only for a measured winner. Preserve an independently
+    // executable full GPU command for disconnects and validation failures.
+    if (selected) rec.nextSegment();
+#endif
     auto cmd=rec.commands();
     rec.upkeep.retain(dot);
     StageArguments candidate=args;
@@ -129,8 +137,15 @@ static bool vectorProduct(Recording &rec,AdrenoComputePipeline *pipeline,const S
     d.threadsPerThreadgroup[1]=d.threadsPerThreadgroup[2]=1;
     d.threadgroupBytes=(dot->_threadgroupBytes+15)&~15u;
     adreno::dispatch(cmd,d);
+    if (clocks.contents) adreno::writeTimestamp(cmd,clocks.address+16,true);
+#ifdef ELDEN_NPU_RELEASE
+    if ((clocks.contents || selected) && fmt==0 && mode()==Mode::Parallel) {
+        rec.upkeep.retain(pipeline);
+        encodeVector(rec,rec.currentSegment(),args,d,dot,table,decision,unsigned(depth),unsigned(rows),!!clocks.contents);
+    }
+    if (selected) {rec.nextSegment();rec.commands();}
+#endif
     if (clocks.contents) {
-        adreno::writeTimestamp(cmd,clocks.address+16,true);
 #ifdef ELDEN_SIMDGROUP_TRIAL
         // Explicit one-off timing audit. Keep the original GPU result.
         if (fmt<=1 && depth%32==0 && depth<=tile && rows<=4*tile &&

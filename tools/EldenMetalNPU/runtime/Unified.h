@@ -409,6 +409,26 @@ struct Scratch : Packet {
 };
 
 #if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
+// Per-pipeline, measured decision. Different strides and extents cannot
+// inherit an earlier calibration. Slow or busy queues have no claim on work.
+struct VectorDecision {
+    std::atomic<uint64_t> selection{0};
+    unsigned gpuUs=0,wallUs[2]={};
+    static uint64_t key(unsigned depth,unsigned rows) {return (uint64_t(depth)<<32)|(uint64_t(rows)<<2);}
+    unsigned choice(unsigned depth,unsigned rows) const {
+        auto v=selection.load(std::memory_order_acquire);
+        return (v&~3ull)==key(depth,rows) ? unsigned(v&3u) : 0;
+    }
+    void publish(unsigned depth,unsigned rows) {
+        unsigned best=0;
+        uint64_t budget=uint64_t(gpuUs)*9;
+        for (unsigned h=0;h<2;h++) if (wallUs[h] && uint64_t(wallUs[h])*10<budget) {
+            budget=uint64_t(wallUs[h])*10;
+            best=h+1;
+        }
+        selection.store(key(depth,rows)|best,std::memory_order_release);
+    }
+};
 // Benchmark the original grid and a candidate on the same real inputs.
 // Keep the original destination for qualification and never publish a
 // losing or non-finite candidate. No function names or compiled hashes.

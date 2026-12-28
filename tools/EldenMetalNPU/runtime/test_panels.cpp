@@ -207,6 +207,17 @@ static void checkVector() {
     float original[]={-1,0,2,3},candidate[]={-1,0,2,3};
     uint64_t stamps[]={10,40,50};
     std::atomic<int> state{2};
+    VectorDecision policy{};
+    policy.gpuUs=100;
+    policy.wallUs[0]=45;policy.wallUs[1]=112;
+    policy.publish(960,399);
+    assert(policy.choice(960,399)==1 && !policy.choice(992,399) && !policy.choice(960,400));
+    policy.wallUs[0]=175;policy.wallUs[1]=80;
+    policy.publish(960,399);
+    assert(policy.choice(960,399)==2);
+    policy.wallUs[1]=90;
+    policy.publish(960,399);
+    assert(!policy.choice(960,399));
     Comparison check{&state,reinterpret_cast<uint8_t *>(original),reinterpret_cast<uint8_t *>(candidate),stamps,4,32,2};
     check.finish();
     assert(state==1);

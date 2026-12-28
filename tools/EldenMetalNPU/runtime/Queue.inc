@@ -6,6 +6,9 @@ static std::atomic_flag busy=ATOMIC_FLAG_INIT;
 static bool disabled=false;
 static uint64_t generation=0;
 struct Guard { ~Guard(){busy.clear(std::memory_order_release);} };
+#ifdef ELDEN_NPU_RELEASE
+#include "VectorQueue.inc"
+#endif
 struct ReuseScope {
     const Segment *previous=nullptr;
     size_t next=0;

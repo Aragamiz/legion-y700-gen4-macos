@@ -9,13 +9,14 @@
  #include <vector>
 
  NS_ASSUME_NONNULL_BEGIN
-@@ -86,6 +87,13 @@
+@@ -86,6 +87,14 @@
      uint64_t _origin;
      VkPipeline _pipeline;
      StageInterface _kernel;
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    AdrenoComputePipeline *_Nullable _dots[4];
 +    std::atomic<int> _dotState[4];
++    elden::compute::VectorDecision _vectorDecision;
 +#endif
 +    elden::compute::PlaneCosts _planeCosts[4];
 +    elden::compute::Balance _balance;
@@ -123,7 +124,7 @@
  #include <initializer_list>
  #include <memory>
  #include <os/lock.h>
-@@ -22,12 +23,36 @@
+@@ -22,12 +23,45 @@
      QueueCall _Nullable call;                          // before all of it
      VkCommandBuffer _Nullable commands;
      std::vector<adreno::EventPoint> waits, signals;
@@ -134,6 +135,15 @@
 +    bool adjacent = false;
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    elden::compute::Comparison comparison{};
++#ifdef ELDEN_NPU_RELEASE
++    struct Vector {
++        elden::compute::VectorDecision *_Nullable decision=nullptr;
++        const float *_Nullable output=nullptr;
++        unsigned depth=0,rows=0,first=0,count=0,plan=0;
++        Slice checked{};
++        VkCommandBuffer _Nullable prepare[2]={},join[2]={},prefix=nullptr;
++    } vector{};
++#endif
 +#endif
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    unsigned packets=0, geometry[4]={};
@@ -392,7 +402,7 @@
          for (size_t p = 0; p < parts.size(); p++) {
              const auto &[recording, segment] = parts[p];
              // What came before a wait does not wait, not even to be called done.
-@@ -192,6 +198,90 @@
+@@ -192,6 +198,108 @@
              if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
              if (named != recording) nameSurfaces(*recording, batch.surfaces);
              named = recording;
@@ -458,6 +468,21 @@
 +                }
 +            }
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
++#ifdef ELDEN_NPU_RELEASE
++            auto runVector=[&](bool probe) {
++                if (!segment->vector.decision || segment->call || failure || p+1>=parts.size() ||
++                    !segment->signals.empty() || !segment->waits.empty() || !batch.surfaces.empty() ||
++                    elden::compute::mode()!=elden::compute::Mode::Parallel) return false;
++                reuse={};
++                return elden::compute::runVector(*segment,probe,_state->device->_gpu,_state->queue,
++                        [&](VkCommandBuffer cb) -> uint64_t {
++                            batch.commands.push_back(cb);
++                            submitPart();
++                            return failure ? 0 : _state->submitted;
++                        });
++            };
++            if (!segment->comparison.state && runVector(false)) continue;
++#endif
 +            if (segment->comparison.state && !segment->call && !failure && p+1<parts.size()) {
 +                batch.commands.push_back(segment->commands);
 +                batch.signals.insert(batch.signals.end(), segment->signals.begin(), segment->signals.end());
@@ -467,6 +492,9 @@
 +                if (!failure && adreno::wait(gpu,_state->queue,_state->submitted,UINT64_MAX) &&
 +                    !adreno::lost(gpu) && !adreno::newestFault(_state->queue)) {
 +                    segment->comparison.finish();
++#ifdef ELDEN_NPU_RELEASE
++                    if (segment->comparison.state->load()==1) runVector(true);
++#endif
 +#ifdef ELDEN_SIMDGROUP_TRIAL
 +                    if (segment->packets && segment->signals.empty() && segment->waits.empty() && batch.surfaces.empty())
 +                        elden::compute::vectorTrial(*segment,gpu,_state->queue,[&](VkCommandBuffer cb) -> uint64_t {

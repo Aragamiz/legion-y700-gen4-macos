@@ -35,6 +35,10 @@ fi
 "$llvm/llvm-readelf" -h --dyn-syms build/libelden_mix_skel.so
 "$llvm/llvm-objdump" -d --mcpu=hexagonv79 --mattr=+hvxv79,+hvx-length128b \
   build/libelden_mix_skel.so > build/mix.dis
+if [[ ${1:-} == --queue ]]; then
+  grep -q '<vectorLocked>:' build/mix.dis
+  grep -Eq 'vrmpy\(v[0-9]+\.b,v[0-9]+\.b' build/mix.dis
+fi
 grep -Eq 'vadd\(v[0-9]+\.h,' build/mix.dis
 grep -Eq 'vsub\(v[0-9]+\.h,' build/mix.dis
 grep -Eq 'vavg\(v[0-9]+\.uh,' build/mix.dis

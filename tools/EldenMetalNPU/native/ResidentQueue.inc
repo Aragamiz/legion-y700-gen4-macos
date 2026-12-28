@@ -8,6 +8,7 @@ struct ResidentRing {
     unsigned posted=0,retired=0,busy=0,slot[ELDEN_QSLOTS]={};
     uint64_t since[ELDEN_QSLOTS]={},last[ELDEN_QFIELDS]={},latest=0;
     bool active=false;
+    unsigned operation[ELDEN_QSLOTS]={},vectors=0;
     void profile(uint64_t start,uint32_t dsp) {
         auto &t=residentTransport;
         const auto end=t.us();
@@ -63,11 +64,13 @@ struct ResidentRing {
         return ok;
     }
     bool submit(unsigned id,uint64_t *out,unsigned plan=ELDEN_QFULL) {
-        if (plan>65535 || ((plan&ELDEN_QSAME_W) && id)) return false;
+        if (plan>65535 && (!eldenVectorValid(plan) || id || busy)) return false;
+        if ((plan&ELDEN_QSAME_W) && id) return false;
         if (id>=ELDEN_QSLOTS || busy&(1u<<id) || posted-retired>=ELDEN_QSLOTS || posted>=0x7ffffffdu) return false;
         if (!busy && active && residentTransport.us()-latest>140000 && !close()) return false;
         if (!active && !open()) return false;
         unsigned j=posted%ELDEN_QSLOTS;
+        operation[j]=plan;
         busy|=1u<<id;
         slot[j]=id;
         since[j]=latest=residentTransport.us();
@@ -100,6 +103,9 @@ struct ResidentRing {
         out[0]=resident.completed;out[1]=elapsed;out[2]=finish-start;
         out[3]=residentTransport.sleepUs;out[4]=p[2];out[5]=p[3];out[6]=p[4];out[7]=p[5];
         out[8]=p[6];out[9]=p[7];
+        if (eldenVectorValid(operation[j]) && (++vectors<=8 || !(vectors%64)))
+            say("HVX vector seq=%u rows=%u depth=%u elapsed_us=%llu dsp_us=%u",
+                resident.completed,eldenGroups(operation[j])*32,eldenBlocks(operation[j])*32,(unsigned long long)elapsed,p[2]);
         if (retired<2 || !(resident.completed%64))
             say("queue seq=%u slot=%u batch=%u elapsed_us=%llu wait_us=%llu polls=%u dsp_us=%u",
                 resident.completed,id,posted-retired,(unsigned long long)elapsed,(unsigned long long)(finish-start),polls,p[2]);

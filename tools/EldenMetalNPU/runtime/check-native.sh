@@ -14,6 +14,13 @@ window_counts() {
     [[ "$report" =~ ^wired=([0-9]+)\ staged=([0-9]+)\ switches=([0-9]+)\ refused=([0-9]+)\ active=[01]$ ]]
     echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[4]}"
 }
+vector_counts() {
+    local report
+    report=$(printf V | /usr/bin/nc -U -w 2 /var/run/elden-npu-control-v1.sock)
+    report=${report%%$'\n'*}
+    [[ "$report" =~ ^hvx\ calls=([0-9]+).*\ reports=([0-9]+)\ invalid=([0-9]+) ]]
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
+}
 counts=$(window_counts)
 read -r wired staged refused <<< "$counts"
 check_steps() {
@@ -43,7 +50,18 @@ for mode in off on off; do
     check_steps 0 ./standardprobe mps 1024 3 --changing
     check_steps 0 ./mpslayouts "$expected"
     check_steps 0 ./ordinary metal
-    check_steps 0 ./vectorprobe
+    # Vector calibration may execute both accelerators while retaining
+    # the faster GPU reference. A completed probe is not an adoption.
+    before_v=$(vector_counts)
+    check_steps "$expected" ./vectorprobe
+    after_v=$(vector_counts)
+    if (( expected )); then
+        read -r calls reports invalid <<< "$before_v"
+        read -r now checked bad <<< "$after_v"
+        (( now > calls && now - calls == checked - reports && bad == invalid ))
+    else
+        [[ "$after_v" == "$before_v" ]]
+    fi
 done
 [[ $(sysctl -n kern.boottime) == "$boot" ]]
 echo "PASS native Metal, SIMD, reductions, batch, replay and GPU controls"

@@ -111,7 +111,43 @@ void reject() {
     assert(!dma.pending && !completed);
     close(pair[1]);
 }
+// Model the three balanced base-256 digits in stripe_q8. Crossing
+// signed byte boundaries must carry into the next plane, including
+// for negative inputs and at the maximum shared exponent.
+static void signedDigits() {
+    for (int q=-(1<<22);q<=(1<<22);++q) {
+        int mid=(q+128)>>8,hi=(mid+128)>>8;
+        assert(hi>=-128 && hi<128);
+        int rebuilt=(hi*256+int8_t(mid))*256+int8_t(q);
+        assert(rebuilt==q);
+    }
+}
+void vectorWave() {
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    Tile v{eldenVectorPlan(32,23)};
+    Fake dma;
+    unsigned completed=0;
+    WaveMeter meter;
+    Retained prior{pair[1],2048,2048};
+    auto send=[&] {assert(transfer(pair[0],&v,sizeof v,true));};
+    send();
+    assert(!receiveWave(pair[1],1,dma,prior,completed,false,&meter));
+    send();
+    assert(!receiveWave(pair[1],2,dma,prior,completed,true,&meter));
+    assert(!completed && !dma.pending && !meter.calls[0] && !meter.calls[1]);
+    prior={pair[1],2048,2048};
+    send();
+    assert(receiveWave(pair[1],1,dma,prior,completed,true,&meter));
+    WaveResult r{};
+    assert(transfer(pair[0],&r,sizeof r,false) && r.magic==waveMagic && !r.slot);
+    assert(completed==1 && !dma.pending && meter.calls[0]==1 && !meter.calls[1]);
+    assert(prior.peer<0 && !prior.permits(pair[1],Tile{ELDEN_QREUSE}));
+    close(pair[0]);close(pair[1]);
+}
 int main() {
+    signedDigits();
+    vectorWave();
     reject();
     pairs(false);
     pairs(true);
@@ -121,7 +157,8 @@ int main() {
                p.y()<=ELDEN_DMA_BYTES-ELDEN_DMA_INPUT);
     }
     Tile a{eldenTilePlan(2,3,4)};
-    assert(!Tile{65536}.valid(0,a));
+    assert(Tile{ELDEN_VECTOR}.valid(0,a));
+    assert(!Tile{0x14000u}.valid(0,a) && !Tile{0x20000u}.valid(0,a));
     assert(!Tile{a.bits|ELDEN_QSAME_W}.valid(1,a));
     assert(!Tile{a.bits|ELDEN_QREUSE|ELDEN_QSAME_W}.valid(0,a));
     assert(!Tile{ELDEN_QREUSE}.valid(1,a));
@@ -138,6 +175,18 @@ int main() {
     close(pair[0]);close(pair[1]);
     using namespace elden::compute;
     NativeGrid grid{};
+    for (unsigned g=1;g<=32;g++) for (unsigned k=1;k<=512;k++) {
+        unsigned plan=eldenVectorPlan(g,k);
+        bool fits=g*k*1152<=ELDEN_DMA_INPUT-weightOffset;
+        assert(bool(eldenVectorValid(plan))==fits);
+        if (!fits) continue;
+        assert(eldenGroups(plan)==g && eldenBlocks(plan)==k);
+        assert(eldenVectorOutput(plan)==g*k*384 && eldenVectorOutput(plan)<=ELDEN_DMA_BYTES-ELDEN_DMA_INPUT);
+        assert(eldenVectorWeights(plan)==g*k*1152 && !eldenVectorValid(plan|0x4000));
+        assert((Tile{plan}.valid(0,Tile{}) && !Tile{plan}.valid(1,Tile{plan})));
+    }
+    assert(!eldenVectorValid(eldenVectorPlan(0,1)) && !eldenVectorValid(eldenVectorPlan(33,1)));
+    assert(!eldenVectorValid(eldenVectorPlan(1,513)) && !eldenVectorValid(0xffff));
     Layout l{};
     auto s=[](uint64_t n){return Span{nullptr,n};};
     assert(denseLayout({256,992,512},s(992*1024),s(256*1024),s(256*992*4),l));
