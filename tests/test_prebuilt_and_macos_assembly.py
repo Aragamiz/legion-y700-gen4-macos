@@ -490,6 +490,9 @@ class TestMacOSAssemblerAndRuntimeAcfGuards(unittest.TestCase):
         self.assertNotIn("ErhaiPump", mods)
         self.assertIn("elden-audio=2", boot_args)
         self.assertIn("native-ufs-root=1", boot_args)
+        for option in ("sm8750-bt=1", "bt_pcie_srs=2", "bt-transport-override=3"):
+            key = option.split("=")[0]
+            self.assertEqual([arg for arg in boot_args.split() if arg.startswith(key + "=")], [option])
 
     def test_locate_firmware_rejects_banned_oneplus_and_missing(self) -> None:
         with tempfile.TemporaryDirectory() as td:

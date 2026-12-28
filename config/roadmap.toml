@@ -46,7 +46,7 @@ status = "in_progress"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "Apple ID / iCloud / App Store & Native AirDrop (awdl0) Verification"
-summary = "Per-device DRID v2 IDENTITY.BIN persistence, 8/8 Apple service daemons UP, native AirDrop (awdl0 + PINPairingAirDrop=false), and Wave 10B KeyStore/SecureToken fixes (e0115d5c..ff9e80ec + UID 501 ;DisabledTags;SecureToken cleared) are DONE; optional secondary Apple ID / App Store interactive sign-in left to user discretion."
+summary = "Per-device DRID v2 IDENTITY.BIN persistence, 8/8 Apple service daemons UP, and Wave 10B KeyStore/SecureToken fixes (e0115d5c..ff9e80ec + UID 501 ;DisabledTags;SecureToken cleared) are complete. The v1.0.0-elden test build restored AirDrop discovery and verified file transfer both ways with a Mac in Everyone mode (#137–140). Secondary Apple ID sign-in remains optional."
 references = [
   "upstream:tools/project_identity.py",
   "ref:OPPO-Pad-Mini-macOS-Release/CHANGELOG.md (v0.3.0 per-device identity & AirDrop)",

@@ -1189,3 +1189,17 @@ guards = [
   "patches/v1.0.0-elden/05-power-charge-thermal.patch::token:quickWake();",
   "tests/powerkey_wake_smoke.py::test_powerkey_wake",
 ]
+
+[[pitfalls]]
+id = 90
+workspace_ids = []
+severity = "P1"
+subsystem = "airdrop_discovery"
+summary = "The tablet can answer a Mac's AirDrop discovery while its own BLE advertising is down. Keep both Bluetooth transport options visible to bluetoothd and verify advertising and discovery in both directions."
+enforcement = "script_and_live"
+guards = [
+  "tests/test_prebuilt_and_macos_assembly.py::test_compute_boot_args_active_profile",
+  "tests/airdrop_discovery_smoke.py::test_tablet_advertising",
+  "tests/airdrop_discovery_smoke.py::test_mac_discovers_tablet",
+  "tests/airdrop_discovery_smoke.py::test_tablet_discovers_mac",
+]
