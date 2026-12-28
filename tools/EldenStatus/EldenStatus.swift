@@ -1629,7 +1629,8 @@ struct EldenLockWakeState: Equatable {
 
     private mutating func beginSleep(onConsole: Bool) {
         if !isSleeping { nativeRescueRetries = 0 }
-        if onConsole && waitingForUnlock { phase = .idle }
+        // A new sleep can renew the verification budget, never the right to submit.
+        if onConsole && waitingForUnlock { phase = .switching }
         if onConsole && !switchedForCurrentLock && !prelockInFlight {
             pendingLockAfterSleep = true
         }
@@ -1699,21 +1700,22 @@ struct EldenLockWakeState: Equatable {
     }
 
     mutating func beginSwitchAttempt(onConsole: Bool) -> Bool {
-        guard onConsole, !switchedForCurrentLock else { return false }
+        guard onConsole, !isSleeping, !switchedForCurrentLock else { return false }
         phase = .switching
         pendingLockAfterSleep = false
         return true
     }
 
     mutating func onSwitchVerifyTimeout(onConsole: Bool, screenLocked: Bool, soleDesktop: Bool) -> Bool {
-        guard switchInFlight else { return false }
-        phase = onConsole ? .idle : .offConsole
-        guard onConsole, !isSleeping, !prelockInFlight, screenLocked else { return false }
-        guard soleDesktop, nativeRescueRetries < Self.maxNativeRescueRetries else {
+        guard switchInFlight, !isSleeping, !prelockInFlight else { return false }
+        guard onConsole else { phase = .offConsole; return false }
+        if soleDesktop && !screenLocked { phase = .idle; return false }
+        guard soleDesktop, screenLocked, nativeRescueRetries < Self.maxNativeRescueRetries else {
             // A late didWake/screenIsLocked must not bypass a rejected retry.
             phase = .waitingForUnlock
             return false
         }
+        // Retry in place. Going idle would release the shared gate between requests.
         nativeRescueRetries += 1
         return true
     }
@@ -1764,7 +1766,10 @@ final class EldenLockManager: NSObject {
         didSet {
             // Both paths must agree on when a new request is safe. In particular,
             // a timeout with another session present is not permission for ctl to retry.
-            if !state.switchInFlight && !state.waitingForUnlock { switchGate = nil }
+            if !state.switchInFlight && !state.waitingForUnlock, let gate = switchGate {
+                eldenFinishSwitch(gate.fileDescriptor)
+                switchGate = nil
+            }
         }
     }
     private var switchedForCurrentLock: Bool { state.switchedForCurrentLock }
@@ -1883,6 +1888,15 @@ final class EldenLockManager: NSObject {
                         self.activePrelockSeq = 0
                     }
                     self.cancelPendingSwitchTimers()
+                    // A ctl that stopped polling before this notification left
+                    // its submission pending. Retire it only after losing console.
+                    if self.switchGate == nil, Self.sessionOnConsole() == false {
+                        let fd = eldenTryLockSwitch()
+                        if fd >= 0 {
+                            eldenFinishSwitch(fd)
+                            close(fd)
+                        }
+                    }
                     self.state.onSessionResignedConsole()
                     self.prepareReturnCover()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -1986,12 +2000,12 @@ final class EldenLockManager: NSObject {
         _ = switchToLockScreen(allowNativeFallback: true)
     }
 
+    private static func sessionOnConsole() -> Bool? {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?[kCGSessionOnConsoleKey as String] as? Bool
+    }
+
     private static func isSessionOnConsole() -> Bool {
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
-              let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool else {
-            return false
-        }
-        return onConsole
+        sessionOnConsole() == true
     }
 
     // A slow loginwindow can exist while the old desktop still reports locked and
@@ -2098,13 +2112,19 @@ final class EldenLockManager: NSObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.switchVerifyWork = nil
-            let onConsole = Self.isSessionOnConsole()
+            // Defer to the wake/cancel handlers if the timer expired in a sleep fade.
+            guard !self.state.isSleeping, !self.prelockInFlight, !Self.isMainDisplayAsleep() else { return }
+            guard let onConsole = Self.sessionOnConsole() else {
+                self.armSwitchVerifyTimeout()
+                return
+            }
             let locked = Self.isSessionScreenLocked()
             let shouldRetry = self.state.onSwitchVerifyTimeout(onConsole: onConsole, screenLocked: locked,
-                soleDesktop: onConsole && locked && Self.isSoleDesktop())
-            if shouldRetry && !Self.isMainDisplayAsleep() {
-                _ = self.switchToLockScreen(allowNativeFallback: false)
-            } else if onConsole && !locked && !self.state.isSleeping && !self.prelockInFlight {
+                soleDesktop: onConsole && Self.isSoleDesktop())
+            if shouldRetry, self.switchGate != nil {
+                Self.sacSwitchToLoginWindowFn?()
+                self.armSwitchVerifyTimeout()
+            } else if onConsole && !locked && !self.switchedForCurrentLock {
                 DesktopController.shared.resume()
             }
         }
@@ -2112,10 +2132,15 @@ final class EldenLockManager: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
+    private func resumeSwitchVerification() {
+        guard state.switchInFlight, switchVerifyWork == nil, !state.isSleeping, !prelockInFlight else { return }
+        armSwitchVerifyTimeout()
+    }
+
     @discardableResult
     private func switchToLockScreen(allowNativeFallback: Bool) -> Bool {
-        guard Self.isSessionOnConsole() else { return false }
-        if state.waitingForUnlock && !Self.isSessionScreenLocked() {
+        guard !state.isSleeping, !Self.isMainDisplayAsleep(), Self.isSessionOnConsole() else { return false }
+        if state.waitingForUnlock && !Self.isSessionScreenLocked() && Self.isSoleDesktop() {
             state.onNativeUnlock()
         }
         guard !switchedForCurrentLock else { return false }
@@ -2123,13 +2148,16 @@ final class EldenLockManager: NSObject {
             let fd = eldenTryLockSwitch()
             if fd >= 0 {
                 let gate = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                guard state.beginSwitchAttempt(onConsole: Self.isSessionOnConsole()) else { return false }
-                switchGate = gate
-                cancelWakeChecks()
-                DesktopController.shared.restore()
-                request()
-                armSwitchVerifyTimeout()
-                return true
+                let recovery = eldenSwitchPending(fd) && Self.isSessionScreenLocked() && Self.isSoleDesktop()
+                guard Self.isSessionOnConsole(), !Self.isMainDisplayAsleep() else { return false }
+                if eldenBeginSwitch(fd, recovery), state.beginSwitchAttempt(onConsole: true) {
+                    switchGate = gate
+                    cancelWakeChecks()
+                    DesktopController.shared.restore()
+                    request()
+                    armSwitchVerifyTimeout()
+                    return true
+                }
             }
             NSLog("[EldenStatus] login switch gate unavailable (errno=%d)", errno)
         }
@@ -2330,20 +2358,25 @@ final class EldenLockManager: NSObject {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
         let seq = UInt64(seqStr) ?? 0
 
-        guard Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
-        guard resolveAuthDBEnabled() else { return }
+        guard Self.isSessionOnConsole(), !state.isSleeping, !Self.isMainDisplayAsleep(),
+              resolveAuthDBEnabled() else { return }
 
-        // Acknowledge immediately so elden-powerkey-sleep does NOT spawn a duplicate elden-unlock-ctl.
+        // PRELOCK promises that this process submitted the handoff and owns verification.
+        // On contention leave the sequence unacknowledged for the bridge fallback.
+        if !state.switchInFlight {
+            showLockingHud()
+            guard switchToLockScreen(allowNativeFallback: false) else {
+                dismissLockingHud(animated: false)
+                return
+            }
+        }
+        guard state.switchInFlight, switchGate != nil else { return }
+        state.onPowerKeyPrelockStarted()
         if seq != 0 {
             activePrelockSeq = seq
             let option = StatusPreferences.quickWake ? " QUICK" : ""
             Self.writeSharedState(Self.ackPath, "PRELOCK \(seq)\(option)\n")
         }
-
-        cancelWakeChecks()
-        state.onPowerKeyPrelockStarted()
-        showLockingHud()
-        _ = switchToLockScreen(allowNativeFallback: false)
     }
 
     private func handlePowerKeyCancel() {
@@ -2351,12 +2384,14 @@ final class EldenLockManager: NSObject {
         cancelWakeChecks()
         state.onPowerKeyCancelOrTimeout()
         activePrelockSeq = 0
+        resumeSwitchVerification()
         resumeDesktopIfUnlocked()
     }
 
     private func resumeDesktopIfUnlocked() {
         if !state.isSleeping && !state.switchInFlight && !prelockInFlight &&
            Self.isSessionOnConsole() && !Self.isSessionScreenLocked() {
+            if state.waitingForUnlock && !Self.isSoleDesktop() { return }
             state.onNativeUnlock()
             DesktopController.shared.resume()
         }
@@ -2404,6 +2439,7 @@ final class EldenLockManager: NSObject {
         dismissLockingHud(animated: false)
         let shouldSwitch = state.onDisplayWakeCompleted(onConsole: Self.isSessionOnConsole(),
                                                         screenLocked: Self.isSessionScreenLocked())
+        resumeSwitchVerification()
         guard shouldSwitch else { return }
         schedulePostWakeLockChecks()
     }
@@ -2417,6 +2453,7 @@ final class EldenLockManager: NSObject {
             cancelWakeChecks()
         } else {
             dismissLockingHud(animated: false)
+            resumeSwitchVerification()
         }
         guard shouldSwitch else { return }
         schedulePostWakeLockChecks()

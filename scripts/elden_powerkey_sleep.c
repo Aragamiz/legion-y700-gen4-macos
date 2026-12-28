@@ -12,9 +12,8 @@
 //          * On a locked console, reuse the last confirmed quick-wake preference.
 //          * Otherwise (desktop UID >= 500 + AuthDB ON):
 //            writes seq to /Users/Shared/elden-powerkey-req and posts "org.elden.powerkey.prelock" so
-//            EldenStatus raises its instant black curtain (<20 ms), writes "PRELOCK <seq>", and invokes
-//            SACSwitchToLoginWindow() in the Aqua session (falling back to elden-unlock-ctl lock once
-//            only if EldenStatus does not ack within 300 ms).
+//            EldenStatus raises its curtain and writes "PRELOCK <seq>" after submitting the
+//            switch. The bridge starts its fallback after 300 ms without an owner.
 //            Waits specifically for EldenStatus's "OFFCONSOLE <seq>" (written inside
 //            NSWorkspace.sessionDidResignActiveNotification at the exact millisecond FUSServer
 //            sessionWentOffConsole completes AFTER EldenUnlockPlugin UI SHOWN — NOT the premature
@@ -47,6 +46,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sysexits.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -223,9 +223,9 @@ static bool is_elden_unlock_authdb_enabled(void) {
   return strstr(buf, "\"authdbEnabled\":true") != NULL;
 }
 
-static void spawn_unlock_ctl_in_session(uid_t desktopUid, const char *subcmd) {
-  if (desktopUid < 500 || !subcmd) return;
-  if (access("/usr/local/bin/elden-unlock-ctl", X_OK) != 0) return;
+static int spawn_unlock_ctl_in_session(uid_t desktopUid, const char *subcmd) {
+  if (desktopUid < 500 || !subcmd) return EXIT_FAILURE;
+  if (access("/usr/local/bin/elden-unlock-ctl", X_OK) != 0) return EXIT_FAILURE;
   char uidBuf[32];
   char userSpec[32];
   snprintf(uidBuf, sizeof(uidBuf), "%u", (unsigned)desktopUid);
@@ -233,18 +233,34 @@ static void spawn_unlock_ctl_in_session(uid_t desktopUid, const char *subcmd) {
   char *const argv[] = {"/bin/launchctl", "asuser", uidBuf, "/usr/bin/sudo", "-u", userSpec,
                         "/usr/local/bin/elden-unlock-ctl", (char *)subcmd, NULL};
   pid_t pid = 0;
-  if (posix_spawn(&pid, "/bin/launchctl", NULL, NULL, argv, environ) == 0 && pid > 0) {
-    int status = 0;
-    (void)waitpid(pid, &status, 0);
-  }
-}
-
-static void spawn_fallback_unlock_ctl_lock(uid_t desktopUid) {
-  spawn_unlock_ctl_in_session(desktopUid, "lock");
+  if (posix_spawn(&pid, "/bin/launchctl", NULL, NULL, argv, environ) != 0 || pid <= 0) return EXIT_FAILURE;
+  int status = 0;
+  pid_t done;
+  do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+  return done == pid && WIFEXITED(status) ? WEXITSTATUS(status) : EXIT_FAILURE;
 }
 
 static void cancel_pending_wake_rescue(void) {
   __atomic_add_fetch(&gWakeRescueGen, 1ULL, __ATOMIC_ACQ_REL);
+}
+
+static bool current_display_request(uint64_t gen) {
+  return !gStopping && __atomic_load_n(&gWakeRescueGen, __ATOMIC_ACQUIRE) == gen;
+}
+
+// A busy descriptor alone does not imply that its owner submitted a switch.
+// Cover one ctl verification window without following the user into another session.
+static bool request_display_lock(uint64_t gen, const char *command) {
+  const uint64_t start = now_ms();
+  uid_t uid = 0;
+  if (is_console_at_loginwindow(&uid) || !is_elden_unlock_authdb_enabled()) return false;
+  while (current_display_request(gen) && now_ms() - start < 4000ULL) {
+    uid_t current = 0;
+    if (is_console_at_loginwindow(&current) || current != uid) return false;
+    if (spawn_unlock_ctl_in_session(uid, command) != EX_TEMPFAIL) return true;
+    usleep(200000);
+  }
+  return false;
 }
 
 static void *wake_rescue_worker(void *arg) {
@@ -252,28 +268,21 @@ static void *wake_rescue_worker(void *arg) {
   // Give EldenStatus first turn (150 ms + 850 ms) and let WindowServer settle after wake.
   const uint64_t t0 = now_ms();
   while (now_ms() - t0 < 1500ULL) {
-    if (gStopping || __atomic_load_n(&gWakeRescueGen, __ATOMIC_ACQUIRE) != myGen) return NULL;
+    if (!current_display_request(myGen)) return NULL;
     usleep(100000);
   }
-  if (gStopping || __atomic_load_n(&gWakeRescueGen, __ATOMIC_ACQUIRE) != myGen) return NULL;
-
-  uid_t desktopUid = 0;
-  if (is_console_at_loginwindow(&desktopUid)) return NULL;
-  if (!is_elden_unlock_authdb_enabled()) return NULL;
-  if (gStopping || __atomic_load_n(&gWakeRescueGen, __ATOMIC_ACQUIRE) != myGen) return NULL;
-
-  spawn_unlock_ctl_in_session(desktopUid, "rescue-native-lock");
+  (void)request_display_lock(myGen, "rescue-native-lock");
   return NULL;
 }
 
-static void schedule_wake_native_lock_rescue(void) {
+static void schedule_display_worker(void *(*worker)(void *)) {
   if (gStopping) return;
   const uint64_t myGen = __atomic_add_fetch(&gWakeRescueGen, 1ULL, __ATOMIC_ACQ_REL);
   pthread_t th;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  (void)pthread_create(&th, &attr, wake_rescue_worker, (void *)(uintptr_t)myGen);
+  (void)pthread_create(&th, &attr, worker, (void *)(uintptr_t)myGen);
   pthread_attr_destroy(&attr);
 }
 
@@ -369,7 +378,8 @@ static void *power_sleep_worker(void *arg) {
   (void)notify_post(kNotifyPrelock);
 
   bool eldenStatusAcked = false;
-  while (now_ms() - t0 < 300ULL) {
+  uint64_t nextFallback = 300;
+  while (now_ms() - t0 < 3600ULL) {
     if (!is_seq_still_pending(svc, mySeq)) {
       notify_cancel_if_latest(mySeq);
       IOObjectRelease(svc);
@@ -381,23 +391,17 @@ static void *power_sleep_worker(void *arg) {
       eldenStatusAcked = true;
       break;
     }
+    // Check late ownership acknowledgments between retries. Leave room for
+    // ctl's three-second verification before the five-second watchdog.
+    uint64_t elapsed = now_ms() - t0;
+    if (elapsed >= nextFallback && elapsed < 1500 && is_seq_still_pending(svc, mySeq)) {
+      int result = spawn_unlock_ctl_in_session(desktopUid, "lock");
+      nextFallback = result == EX_TEMPFAIL ? now_ms() - t0 + 200 : UINT64_MAX;
+    }
     usleep(20000);
   }
 
-  // Fallback ONLY if EldenStatus is not running: invoke SACSwitchToLoginWindow() once via elden-unlock-ctl,
-  // then allow ~3.4 s for SecurityAgentHelper + FUSServer sessionWentOffConsole to finish before sleeping.
   if (!eldenStatusAcked) {
-    if (is_seq_still_pending(svc, mySeq)) {
-      spawn_fallback_unlock_ctl_lock(desktopUid);
-    }
-    while (now_ms() - t0 < 3600ULL) {
-      if (!is_seq_still_pending(svc, mySeq)) {
-        notify_cancel_if_latest(mySeq);
-        IOObjectRelease(svc);
-        return NULL;
-      }
-      usleep(40000);
-    }
     if (is_seq_still_pending(svc, mySeq)) {
       ack_kernel_sleep(mySeq);
     }
@@ -439,13 +443,11 @@ static void *power_sleep_worker(void *arg) {
   return NULL;
 }
 
-static void sleep_display_now_legacy(void) {
-  uid_t desktopUid = 0;
-  if (!is_console_at_loginwindow(&desktopUid) && is_elden_unlock_authdb_enabled()) {
-    spawn_fallback_unlock_ctl_lock(desktopUid);
-    usleep(120000);
-  }
-  (void)display_sleep_now();
+static void *sleep_display_now_legacy(void *arg) {
+  const uint64_t gen = (uint64_t)(uintptr_t)arg;
+  if (request_display_lock(gen, "lock")) usleep(120000);
+  if (current_display_request(gen)) (void)display_sleep_now();
+  return NULL;
 }
 
 static void check_and_fire(BridgeState *st) {
@@ -498,7 +500,8 @@ static void check_and_fire(BridgeState *st) {
       st->haveDisplaySeq = true;
     } else if (dseq > st->lastDisplaySeq) {
       st->lastDisplaySeq = dseq;
-      sleep_display_now_legacy();
+      // The event loop must remain available to invalidate a slow ctl on wake.
+      schedule_display_worker(sleep_display_now_legacy);
     }
   }
 }
@@ -535,7 +538,7 @@ static void on_display_interest(void *refcon, io_service_t service, uint32_t mes
   if (messageType == kIOMessageDeviceWillPowerOff) {
     cancel_pending_wake_rescue();
   } else if (messageType == kIOMessageDeviceHasPoweredOn) {
-    schedule_wake_native_lock_rescue();
+    schedule_display_worker(wake_rescue_worker);
   } else if (messageType == kIOMessageServiceIsTerminated) {
     if (st->displayInterest != IO_OBJECT_NULL) {
       IOObjectRelease(st->displayInterest);
@@ -566,7 +569,7 @@ static void on_root_power_callback(void *refcon, io_service_t service, natural_t
       }
       break;
     case kIOMessageSystemHasPoweredOn:
-      schedule_wake_native_lock_rescue();
+      schedule_display_worker(wake_rescue_worker);
       break;
     default:
       break;

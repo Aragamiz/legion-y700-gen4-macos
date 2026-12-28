@@ -3,7 +3,7 @@
 # Host unit tests for EldenLockWakeState in EldenStatus.swift (no GUI/WindowServer needed).
 set -euo pipefail
 cd "$(dirname "$0")"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)/elden-switch.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 grep -q '^// MARK: - EldenLockWakeState$' EldenStatus.swift
@@ -96,20 +96,20 @@ do {
 do {
     var st = EldenLockWakeState()
     assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
-    for _ in 0..<EldenLockWakeState.maxNativeRescueRetries {
-        assert(st.beginSwitchAttempt(onConsole: true))
-        assert(st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
-        assert(!st.switchedForCurrentLock)
-    }
     assert(st.beginSwitchAttempt(onConsole: true))
+    for _ in 0..<EldenLockWakeState.maxNativeRescueRetries {
+        assert(st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
+        assert(st.switchInFlight && !st.beginSwitchAttempt(onConsole: true))
+    }
     assert(!st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: true))
     assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
     assert(st.nativeRescueRetries == EldenLockWakeState.maxNativeRescueRetries)
     assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
     assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true))
     st.onDisplaySleepBegan(onConsole: true)
-    assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
     assert(st.nativeRescueRetries == 0)
+    assert(st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
 }
 
 // 7. A second wake or queued rescue while the first loginwindow is starting used to
@@ -150,7 +150,30 @@ do {
     assert(st.beginSwitchAttempt(onConsole: true))
     st.onDisplaySleepBegan(onConsole: true)
     assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
-    assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(st.switchInFlight && !st.beginSwitchAttempt(onConsole: true))
+    assert(!st.onSystemWakeCompleted(displayAsleep: true, onConsole: true, screenLocked: true))
+    assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(!st.consumeWakeLockRequest(screenLocked: true))
+    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: false))
+    assert(st.waitingForUnlock && st.nativeRescueRetries == 0)
+}
+
+for sleep in [false, true] {
+    var st = EldenLockWakeState()
+    assert(st.beginSwitchAttempt(onConsole: true))
+    st.onPowerKeyPrelockStarted()
+    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: false, soleDesktop: true))
+    assert(st.switchInFlight && st.nativeRescueRetries == 0)
+    if sleep {
+        st.onSystemSleepBegan(onConsole: true)
+        assert(!st.onSwitchVerifyTimeout(onConsole: false, screenLocked: false, soleDesktop: false))
+        assert(!st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: true))
+    } else {
+        st.onPowerKeyCancelOrTimeout()
+    }
+    assert(st.switchInFlight && !st.prelockInFlight)
+    assert(st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
+    assert(st.nativeRescueRetries == 1)
 }
 
 do {
@@ -165,9 +188,10 @@ do {
 
 // 8. A different TMPDIR must not let the CLI overtake the Aqua process.
 func testCrossProcessSwitchGate() throws {
-    func probe() throws -> Int32 {
+    func probe(_ submit: Bool = false) throws -> Int32 {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        child.arguments = submit ? ["submit"] : []
         child.environment = ["TMPDIR": "/tmp"]
         try child.run()
         child.waitUntilExit()
@@ -181,8 +205,17 @@ func testCrossProcessSwitchGate() throws {
     try handle.close()
     let free = try probe()
     assert(free == 0)
+    // Model ctl exiting without observing off-console. Neither a second ctl nor
+    // EldenStatus can treat the free descriptor as an unsubmitted request.
+    let submitted = try probe(true)
+    let refused = try probe(true)
+    assert(submitted == 0 && refused == 3)
     let reopened = eldenTryLockSwitch()
-    assert(reopened >= 0)
+    assert(reopened >= 0 && eldenSwitchPending(reopened))
+    assert(!eldenBeginSwitch(reopened, false))
+    assert(eldenBeginSwitch(reopened, true))
+    eldenFinishSwitch(reopened)
+    assert(!eldenSwitchPending(reopened))
     close(reopened)
 }
 try testCrossProcessSwitchGate()
@@ -190,13 +223,16 @@ try testCrossProcessSwitchGate()
 print("PASS: lock wake, slow handoff, bounded recovery and cross-process exclusion")
 TESTS
 
-clang++ -std=c++17 -Wall -Wextra -Werror -I.. -x c++ - -o "$tmp/probe" <<'CPP'
+# Keep synthetic pending records out of the running desktop's gate.
+sed "s|/org.elden.login-switch.lock|/${tmp##*/}/test.lock|" ../EldenLockSwitch.h > "$tmp/EldenLockSwitch.h"
+clang++ -std=c++17 -Wall -Wextra -Werror -I"$tmp" -x c++ - -o "$tmp/probe" <<'CPP'
 #include "EldenLockSwitch.h"
-int main() {
+int main(int argc, char **) {
     int fd = eldenTryLockSwitch();
     if (fd < 0) return errno == EWOULDBLOCK ? 1 : 2;
+    if (argc > 1 && !eldenBeginSwitch(fd, false)) return 3;
     return 0; // Process exit must release the lock.
 }
 CPP
-swiftc -import-objc-header ../EldenLockSwitch.h "$tmp/main.swift" -o "$tmp/test_lock_manager"
+swiftc -import-objc-header "$tmp/EldenLockSwitch.h" "$tmp/main.swift" -o "$tmp/test_lock_manager"
 "$tmp/test_lock_manager" "$tmp/probe"

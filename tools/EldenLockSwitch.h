@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -35,4 +36,23 @@ static inline int eldenTryLockSwitch(void) {
         return -1;
     }
     return fd;
+}
+
+// While holding flock, use the length of the same inode as a pending bit.
+// Closing a timed-out ctl (or losing a process) must not erase a submission.
+static inline bool eldenSwitchPending(int fd) {
+    struct stat st;
+    return fstat(fd, &st) != 0 || st.st_size != 0;
+}
+
+static inline bool eldenBeginSwitch(int fd, bool soleLockedDesktop) {
+    if (eldenSwitchPending(fd) && !soleLockedDesktop) {
+        errno = EWOULDBLOCK;
+        return false;
+    }
+    return ftruncate(fd, 1) == 0;
+}
+
+static inline void eldenFinishSwitch(int fd) {
+    (void)ftruncate(fd, 0);
 }
