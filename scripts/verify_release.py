@@ -544,6 +544,26 @@ def inspect_boot_bin(path: Path) -> dict:
     }
 
 
+def check_cdsp_shell_pin(data: bytes, fw: dict) -> list[str]:
+    """Match the optional tensor loader to the same pin as native/stage.py."""
+    if b"libelden_mix_skel.so" not in data and b"verified local V79 factory shell" not in data:
+        return []
+    try:
+        with DEFAULT_CONFIG.open("rb") as f:
+            expected = tomllib.load(f)["firmware"]["cdsp_user_shell_sha256"]
+    except (OSError, KeyError, tomllib.TOMLDecodeError):
+        return ["CDSP tensor diagnostic requires the repository factory shell pin"]
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        return ["Invalid CDSP factory shell SHA-256"]
+    # Private boot profiles may predate this diagnostic. They must never
+    # replace the build-time digest with a different device's firmware.
+    if fw.get("cdsp_user_shell_sha256", expected) != expected:
+        return ["CDSP factory shell pin conflicts with the repository pin"]
+    if bytes.fromhex(expected) not in data:
+        return ["CDSP tensor diagnostic missing the pinned factory shell SHA-256"]
+    return []
+
+
 def check_boot_bin(
     path: Path,
     cfg: dict,
@@ -982,6 +1002,7 @@ def check_boot_bin(
 
     # 5. Firmware digest checks
     fw = cfg["firmware"]
+    errors.extend(check_cdsp_shell_pin(data, fw))
 
     def _allowed_fw_hex(primary_key: str, alt_key: str) -> list[str]:
         out: list[str] = []
@@ -1315,8 +1336,10 @@ def check_boot_bin(
                 if b"EldenTorch:" not in data:
                     errors.append(f"TORCH REDLINE: sm8750-torch={torch_vals[0]} requires 'EldenTorch:' marker in {path.name}")
 
-        sdhc_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-sdhc=")]
-        if sdhc_vals:
+        sdhc_vals = token_map.get("elden-sdhc", [])
+        if len(sdhc_vals) > 1:
+            errors.append("SDHC REDLINE: duplicate elden-sdhc arguments")
+        elif sdhc_vals:
             if sdhc_vals[0] not in ("0", "1", "2"):
                 errors.append(f"SDHC REDLINE: unsupported elden-sdhc={sdhc_vals[0]} (must be 0, 1=RO, or 2=RW)")
             elif sdhc_vals[0] in ("1", "2") and b"EldenSdhc:" not in data:

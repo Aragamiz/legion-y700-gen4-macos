@@ -25,6 +25,8 @@ ROTATION_ARG=""
 AUTOSTART_MODE="default"   # default | on | off
 DRY_RUN=0
 ASSUME_YES=0
+STATUS_INSTALLED_IN_RUN=0
+UNLOCK_INSTALLED_IN_RUN=0
 
 ALL_TOOLS=(status keyboard powerkey ota haptics unlock)
 
@@ -50,7 +52,7 @@ usage() {
   -h, --help       显示本帮助
 
 可选工具代号与默认层级 / 自启策略:
-  status    [应用级 + 系统级] EldenStatus.app (/Applications) + elden-refreshd (/usr/local/bin + LaunchDaemon)
+  status    [应用级 + 系统级] EldenStatus.app (/Applications) + elden-refreshd / elden-npud（NPU 默认关闭）
             · EldenStatus.app 默认不自启（加 --autostart 写入 ~/Library/LaunchAgents/org.elden.EldenStatus.plist）
             · elden-refreshd 默认开机自启（系统级 /Library/LaunchDaemons/org.elden.refreshd.plist）
   keyboard  [应用级] EldenKeyboard.app (/Applications)
@@ -63,6 +65,7 @@ usage() {
             · 无后台进程，永不自启
   unlock    [强系统级] EldenUnlock.app + EldenUnlockPlugin.bundle (/Library/Security/SecurityAgentPlugins) + elden-unlockd (LaunchDaemon)
             · 部署设置应用、插件与守护进程，不自动修改 AuthorizationDB；卸载时自动先调用 restore_authdb.sh 还原原生锁屏
+            · 若系统已安装 EldenStatus.app 且未指定 --no-autostart，将联动开启 EldenStatus 登录自启，避免自动息屏后落入原生锁屏
 EOF
 }
 
@@ -198,7 +201,7 @@ install_system_daemon_btm_safe() {
   local plist_src="$2"
   local plist_dst="/Library/LaunchDaemons/${label}.plist"
   if [ "$AUTOSTART_MODE" = "off" ]; then
-    echo "    [自启已跳过] 未注册系统守护进程 $label（如需后续启用请运行 --autostart-on）"
+    echo "    [自启已跳过] 未注册系统守护进程 ${label}（如需后续启用请运行 --autostart-on）"
     return 0
   fi
   if [ ! -f "$plist_dst" ]; then
@@ -224,13 +227,17 @@ install_tool() {
   case "$item" in
     status)
       echo "==> [status] 安装 EldenStatus.app（应用级）+ elden-refreshd（系统级）..."
-      local app_src daemon_src plist_src
+      local app_src daemon_src plist_src npu_src
       app_src="$(find_artifact "EldenStatus/EldenStatus.app" "EldenStatus/build/EldenStatus.app")" || {
         echo "ERROR: 找不到预编译的 EldenStatus.app，请先下载 Releases toolkit 包或运行 tools/EldenStatus/build_elden_status.sh" >&2
         return 1
       }
       daemon_src="$(find_artifact "EldenStatus/elden-refreshd" "EldenStatus/build/elden-refreshd")" || {
         echo "ERROR: 找不到预编译的 elden-refreshd" >&2
+        return 1
+      }
+      npu_src="$(find_artifact "EldenStatus/elden-npud" "EldenStatus/build/elden-npud")" || {
+        echo "ERROR: 找不到预编译的 elden-npud" >&2
         return 1
       }
       plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
@@ -245,14 +252,9 @@ install_tool() {
         run_root install -o root -g wheel -m 755 "$warmup_src" /usr/local/bin/elden-shader-warmup
       fi
       install_system_daemon_btm_safe "org.elden.refreshd" "$plist_src"
-
-      if [ "$AUTOSTART_MODE" = "on" ]; then
-        write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
-      elif [ "$AUTOSTART_MODE" = "off" ]; then
-        echo "    [提示] EldenStatus.app 已装到 /Applications/EldenStatus.app（未设置登录自启）"
-      else
-        echo "    [提示] EldenStatus.app 已装到 /Applications/EldenStatus.app（默认不自启；如需开机自动显示菜单栏，请运行 --autostart-on status）"
-      fi
+      run_root install -o root -g wheel -m 755 "$npu_src" /usr/local/bin/elden-npud
+      install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
+      STATUS_INSTALLED_IN_RUN=1
       ;;
 
     keyboard)
@@ -357,6 +359,7 @@ install_tool() {
       run_root install -o root -g wheel -m 0700 "$restore_src" "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh"
       run_root install -o root -g wheel -m 0700 "$d_src" "/Library/Application Support/org.elden.EldenUnlock/elden-unlockd"
       install_system_daemon_btm_safe "org.elden.unlockd" "$plist_src"
+      UNLOCK_INSTALLED_IN_RUN=1
       echo "    [安全提示] 已部署但未替换系统锁屏；需先通过 'sudo /usr/local/bin/elden-unlock-ctl backup-authdb' 备份后再按需启用。"
       ;;
 
@@ -374,6 +377,8 @@ uninstall_tool() {
       echo "==> [status] 卸载 EldenStatus.app 与 elden-refreshd（BTM 安全禁用自启）..."
       disable_user_app_agent "org.elden.EldenStatus"
       disable_system_daemon "org.elden.refreshd"
+      disable_system_daemon "org.elden.npud"
+      run_root rm -f /usr/local/bin/elden-npud
       # Restore default CPU frequency ceilings in case daemon termination bypassed its exit handler.
       run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
       run_cmd rm -rf /Applications/EldenStatus.app
@@ -427,24 +432,30 @@ uninstall_tool() {
         return 1
       fi
       # Check /etc/pam.d/sudo_local as root and distinguish read errors from clean absence.
-      if ! run_root /bin/sh -c '
-        cd /etc/pam.d || exit 1
+      local sudo_rc=0
+      run_root /bin/sh -c '
+        cd /etc/pam.d || exit 11
         if [ ! -e sudo_local ] && [ ! -L sudo_local ]; then
           # Confirm absence even if the metadata lookup failed.
-          files=$(/bin/ls -A1) || exit 1
+          files=$(/bin/ls -A1) || exit 11
           printf "%s\n" "$files" | /usr/bin/grep -Fx sudo_local >/dev/null
-          [ "$?" -eq 1 ]
-          exit
+          [ "$?" -eq 1 ] && exit 0
+          exit 11
         fi
-        [ -f sudo_local ] || exit 1
+        [ -f sudo_local ] || exit 11
         /usr/bin/grep -F pam_elden sudo_local >/dev/null
         case $? in
           1) exit 0 ;;
-          0) echo "请先在 EldenUnlock 中关闭终端 sudo。" >&2 ;;
-          *) echo "无法读取 sudo_local。" >&2 ;;
-        esac
-        exit 1'; then
+          0) exit 10 ;;
+          *) exit 11 ;;
+        esac' || sudo_rc=$?
+      if [ "$sudo_rc" -ne 0 ]; then
         restore_unlockd_if_needed
+        if [ "$sudo_rc" -eq 10 ]; then
+          echo "请先在 EldenUnlock 中关闭终端 sudo。" >&2
+        else
+          echo "无法读取 sudo_local。" >&2
+        fi
         echo "已停止卸载，保留现有 PAM 模块。" >&2
         return 1
       fi
@@ -478,9 +489,13 @@ set_autostart() {
         write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
         AUTOSTART_MODE="on"
         install_system_daemon_btm_safe "org.elden.refreshd" "$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
+        if [ -x /usr/local/bin/elden-npud ]; then
+          install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
+        fi
       else
         disable_user_app_agent "org.elden.EldenStatus"
         disable_system_daemon "org.elden.refreshd"
+        disable_system_daemon "org.elden.npud"
         run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
       fi
       ;;
@@ -536,7 +551,7 @@ show_status() {
   [ -d /Applications/EldenStatus.app ] && st_app="是"
   [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] && st_auto="App:开"
   [ -f /Library/LaunchDaemons/org.elden.refreshd.plist ] && st_auto="${st_auto}/Daemon:开" || st_auto="${st_auto}/Daemon:关"
-  printf "%-10s %-14s %-12s %-18s %s\n" "status" "应用+系统级" "$st_app" "$st_auto" "/Applications/EldenStatus.app + /usr/local/bin/elden-refreshd"
+  printf "%-10s %-14s %-12s %-18s %s\n" "status" "应用+系统级" "$st_app" "$st_auto" "/Applications/EldenStatus.app + elden-refreshd + elden-npud"
 
   local kb_app="否" kb_auto="关"
   [ -d /Applications/EldenKeyboard.app ] && kb_app="是"
@@ -581,7 +596,7 @@ apply_init_rotation() {
   esac
   local bin="/opt/erhai/libexec/sm8750-rotated"
   if [ "$DRY_RUN" -eq 0 ] && [ ! -x "$bin" ]; then
-    echo "ERROR: 未找到 $bin（请在 Y700 四代 macOS 实机上运行）" >&2
+    echo "ERROR: 未找到 ${bin}（请在 Y700 四代 macOS 实机上运行）" >&2
     exit 1
   fi
   echo "==> 初始化内置屏幕方向为 ${deg}°（不锁定自动旋转，BackBoard 原生触控坐标自动跟随）..."
@@ -704,5 +719,20 @@ for item in "${ITEMS[@]}"; do
     autostart-off) set_autostart "off" "$item" ;;
   esac
 done
+
+# Resolve the shared login agent once, after both tools are in place, including dry runs.
+if [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; then
+  if [ "$AUTOSTART_MODE" = "off" ]; then
+    echo "    [提示] 已跳过 EldenStatus 登录自启设置。"
+  elif [ "$STATUS_INSTALLED_IN_RUN" -eq 0 ] && [ ! -d /Applications/EldenStatus.app ]; then
+    echo "    [提示] 安装 EldenStatus 后可在自动息屏唤醒时切回触控锁屏。"
+  elif [ "$AUTOSTART_MODE" = "on" ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ] ||
+       [ -d /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle ]; then
+    write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
+    echo "    [提示] 已为 EldenStatus 开启登录自启。"
+  else
+    echo "    [提示] 如需登录时显示菜单栏，请运行 --autostart-on status。"
+  fi
+fi
 
 echo "DONE ✅ 操作完成 ($ACTION: ${ITEMS[*]})"

@@ -15,6 +15,7 @@ Archives emitted:
 
 Usage:
   python3 scripts/builder/elden-pack-prebuilt.py pack --repo <src> --out <out> --dist <dist> [--profile <p>]
+  python3 scripts/builder/elden-pack-prebuilt.py pack-npu --help
   python3 scripts/builder/elden-pack-prebuilt.py verify --dist <dist> [--config <toml>]
   python3 scripts/builder/elden-pack-prebuilt.py hydrate --dist <dist> --out <target-out> [--config <toml>]
 """
@@ -130,6 +131,12 @@ FORBIDDEN_ELDEN_AUDIO_MARKERS = (
 )
 
 ELDEN_SKIP_UTILITIES = (
+    "Applications/ErhaiPen.app",
+    "usr/local/bin/erhai-pen",
+    "usr/local/libexec/erhai-cover",
+    "Library/LaunchAgents/org.erhai.pen.plist",
+    "Library/LaunchAgents/org.erhai.cover.plist",
+    "Library/LaunchAgents/org.erhai.panel-rate.plist",
     "Library/LaunchAgents/org.erhai.osk.plist",
     "Library/LaunchAgents/org.erhai.status.plist",
     "Applications/ErhaiStatus.app",
@@ -563,6 +570,55 @@ def _verify_elden_hw_dtb(data: bytes, violations: list[str]) -> None:
         )
 
 
+NPU_MARKER = "graphics/TurnipMetal.bundle/Contents/Resources/elden-npu-queue-v1"
+NPU_OBJECT = "native-kexts/ErhaiAdsp/CdspProbe.o"
+NPU_SOCKET = b"/var/run/elden-npu-v1.sock"
+
+
+def pack_npu(args, cfg):
+    """Rebuild only the paired kernel/Metal components of a verified v1 release."""
+    sys.path.insert(0, str(REPO_ROOT / "tools/EldenMetalNPU"))
+    from native import stage, relink
+    from runtime import air, driver
+
+    dest = args.dist.resolve()
+    if dest.exists():
+        raise ValueError("pack-npu needs a new output directory")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        work = Path(temp)
+        out, tree = work / "out", work / "tree"
+        base = hydrate_prebuilt(args.base, out, cfg)
+        if (base["upstream_commit"] != stage.BASE or base["upstream_version"] != "1.0.0"
+                or base["profile"] != DEFAULT_PROFILE or base.get("npu") or (out / NPU_OBJECT).exists()):
+            raise ValueError("need a clean matching v1.0.0 Elden prebuilt")
+        stage.stage(args.repo, None, tree, False, release=True)
+        objects = work / "objects"
+        objects.mkdir()
+        relink.compile_objects(tree, args.hid.resolve(), objects)
+        relink.install_objects(out, objects)
+        build = work / "driver"
+        driver.build(args.turnip.resolve(), build, args.vulkan.resolve(), args.backend.resolve(),
+                     isolated=False, release_npu=True)
+        bundle = out / "graphics/TurnipMetal.bundle"
+        binary = bundle / "Contents/MacOS/TurnipMetal"
+        subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)
+        shutil.copyfile(build / "TurnipMetal", binary)
+        air.install(args.turnip.resolve(), work / "air", args.compiler_backend.resolve(),
+                    args.llvm.resolve(), bundle / "Contents/Resources")
+        (out / NPU_MARKER).write_text("1\n")
+        subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
+        subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)
+        if NPU_SOCKET not in binary.read_bytes():
+            raise ValueError("missing system Metal routing gate")
+        if subprocess.check_output(["nm", "-gU", binary], text=True).split()[-1] != "_OBJC_CLASS_$_TurnipMetalDevice":
+            raise ValueError("unexpected Metal principal")
+        result = pack_prebuilt(repo=args.repo, out=out, dist=work / "dist",
+                               cfg=cfg, profile_name=base["profile"])
+        (work / "dist").rename(dest)
+        return result
+
+
 def pack_prebuilt(
     *,
     repo: Path,
@@ -707,8 +763,8 @@ def pack_prebuilt(
             "members": len(items),
         }
 
-    upstream_commit = ""
-    if (repo / ".git").exists():
+    upstream_commit = os.environ.get("PROJECT_REVISION", "")
+    if not upstream_commit and (repo / ".git").exists():
         res = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True)
         if res.returncode == 0:
             upstream_commit = res.stdout.strip()
@@ -730,6 +786,8 @@ def pack_prebuilt(
         "firmware_pins": firmware_pins,
         "archives": archives_meta,
     }
+    if (out / NPU_MARKER).exists():
+        manifest["npu"] = {"abi": 1, "default_enabled": False}
     manifest_path = dist / MANIFEST_NAME
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
@@ -816,6 +874,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
     saw_shim = False
     saw_unixnu = False
     saw_turnip = False
+    npu_parts = set()
     boot_shim_data: bytes | None = None
     boot_fd_size: int | None = None
 
@@ -912,12 +971,37 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
                         if HOST_PATH_RE.search(fd_data):
                             violations.append(f"{filename}:{member.name}: embeds build-host personal path")
                     else:
+                        if member.name in (NPU_OBJECT, NPU_MARKER, "native-kexts/Sm8750Sensors/Sm8750Sensors.o",
+                                          "native-kexts/ErhaiAdsp/objects.json",
+                                          "graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal"):
+                            data = fobj.read()
+                            if HOST_PATH_RE.search(data):
+                                violations.append(f"{filename}:{member.name}: embeds build-host personal path")
+                            if member.name == NPU_OBJECT:
+                                npu_parts.add("queue")
+                                if b"libelden_mix_skel.so" not in data:
+                                    violations.append("CDSP module missing")
+                            elif member.name == NPU_MARKER:
+                                npu_parts.add("marker")
+                                if data != b"1\n":
+                                    violations.append("bad NPU ABI marker")
+                            elif member.name.endswith("Sm8750Sensors.o") and b"elden-npu-queue-v1" in data:
+                                npu_parts.add("sensor")
+                            elif member.name.endswith("objects.json") and b"/CdspProbe.o" in data:
+                                npu_parts.add("link")
+                            elif member.name.endswith("/TurnipMetal"):
+                                saw_turnip = True
+                                if NPU_SOCKET in data:
+                                    npu_parts.add("driver")
+                            continue
                         if member.name == "rotate/install/usr/local/libexec/sm8750-rotated":
                             saw_rotated = True
-                        elif member.name == "graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal":
-                            saw_turnip = True
                         _scan_stream_for_host_paths(filename, member.name, fobj, violations)
 
+    if "npu" in manifest or npu_parts:
+        if manifest.get("npu") != {"abi": 1, "default_enabled": False} or npu_parts != {
+                "marker", "queue", "sensor", "link", "driver"}:
+            violations.append("incomplete or inconsistent NPU kernel, Metal driver and default-off policy")
     if boot_shim_data is not None:
         _verify_elden_esp_shim(boot_shim_data, violations, fd_bytes=boot_fd_size)
     if not saw_fd:
@@ -1016,6 +1100,18 @@ def main() -> int:
     p_pack.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p_pack.add_argument("--profile", default=DEFAULT_PROFILE)
 
+    p_npu = sub.add_parser("pack-npu", help="Build a paired default-off NPU release on macOS")
+    for name, help_text in (
+        ("base", "clean verified v1 prebuilt directory"), ("repo", "pinned upstream checkout"),
+        ("turnip", "pinned TurnipMetal checkout"), ("hid", "IOHIDFamily checkout"),
+        ("vulkan", "matching Mesa include directory"), ("backend", "matching arm64e libadreno.a"),
+        ("compiler-backend", "Turnip compiler directory containing flags and arm64e libturnip.a"),
+        ("llvm", "pinned LLVM 21.1.8 directory containing llvm/include and arm64e build/"),
+        ("dist", "new destination for the signed and verified prebuilt set"),
+    ):
+        p_npu.add_argument("--" + name, type=Path, required=True, help=help_text)
+    p_npu.set_defaults(config=DEFAULT_CONFIG)
+
     p_ver = sub.add_parser("verify", help="Run full compliance + SHA-256 verification on a prebuilt dist directory")
     p_ver.add_argument("--dist", type=Path, required=True)
     p_ver.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -1029,6 +1125,10 @@ def main() -> int:
     cfg = tomllib.loads(args.config.read_text())
 
     try:
+        if args.cmd == "pack-npu":
+            pack_npu(args, cfg)
+            print(f"PASS paired default-off NPU release -> {args.dist}")
+            return 0
         if args.cmd == "pack":
             man = pack_prebuilt(
                 repo=args.repo,

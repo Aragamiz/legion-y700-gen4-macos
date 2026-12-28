@@ -453,6 +453,34 @@ class DeviceOps:
     def __init__(self, cfg: EngineConfig):
         self.cfg = cfg
 
+    def check_assembly(self) -> None:
+        """Resolve the packaged assembly dependencies before any partition changes."""
+        upstream = self.cfg.upstream_repo
+        release = json.loads((upstream.parent / "release.json").read_text())
+        os.environ["ERHAI_BOARD"] = "elden"
+        os.environ["BOARD_DIR"] = str(upstream / "boards/elden")
+        os.environ["PROJECT_REVISION"] = release["revision"]
+        for folder in (upstream / "image", upstream / "tools/build-support"):
+            if str(folder) not in sys.path:
+                sys.path.insert(0, str(folder))
+
+        import tablet
+
+        identity = runpy.run_path(str(upstream / "tools/project_identity.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            identity["stage"](Path(tmp) / "identity")
+        self.version = identity["version"]()
+        record = self.version_record([], 0, b"")
+        if record["macos"] != release["macos"]:
+            raise ValueError(f"Installer expects {release['macos']}, got {record['macos']}")
+        pins = tomllib.loads((upstream / "pins/kernel-build.lock.toml").read_text())
+        tablet.apple_members(pins["desktop_collection"]["build"])
+
+    def version_record(self, roots: list, disk_bytes: int, project: bytes) -> dict:
+        import macos_release
+
+        return macos_release.version_record(self.version, roots, disk_bytes, project)
+
     def set_lun0_ro(self, readonly: bool) -> None:
         if not self.cfg.lun0_dev.is_block_device():
             return
@@ -529,10 +557,7 @@ class DeviceOps:
         asm_mod = _load_mod("elden_assemble_macos", elden_repo / "scripts/elden-assemble-macos.py")
         boot_args, mods, allow_aw, hidpi_portrait = asm_mod.compute_boot_args(cfg_toml, self.cfg.profile, False)
 
-        # Import upstream Linux APFS / trust / tablet helpers
-        for p in (str(upstream / "image"), str(upstream / "tools/build-support")):
-            if p not in sys.path:
-                sys.path.insert(0, p)
+        # check_assembly initialized this installer process with the embedded board and revision.
         import apfs_vm  # type: ignore
         import build_volumes  # type: ignore
         import packed_ramdisk  # type: ignore
@@ -695,8 +720,6 @@ class DeviceOps:
                 inventory = trust_gate.scan(
                     disk_loop, seed, work_dir, scanner, project_image=scratch_proj, tools=ufs_tools, layout=layout_record
                 )
-                up_tablet.bind(work_dir / "root-inventory.json", anchor)
-                inventory = up_tablet.bind(work_dir / "inventory.json", anchor)
                 # Tear down UFS ext4 scratch BEFORE growing APFS container across full partition
                 (scratch_mnt / up_tablet.MARKER).unlink(missing_ok=True)
                 subprocess.run(["umount", str(scratch_mnt)], check=True)
@@ -707,6 +730,9 @@ class DeviceOps:
                 written = system_disk.finish(disk_loop, tools.mkapfs())
                 final_layout = system_disk.volumes(disk_loop, tools.mkapfs())
                 anchor.write_text(json.dumps(final_layout, indent=2) + "\n", encoding="utf-8")
+                # The final layout replaces disk.json. Bind both inventories to that exact file.
+                up_tablet.bind(work_dir / "root-inventory.json", anchor)
+                inventory = up_tablet.bind(work_dir / "inventory.json", anchor)
                 build_volumes.check(tools, disk_loop, final_layout, work_dir / "apfsck-work")
                 up_tablet.detach(disk_loop)
                 disk_loop = None
@@ -815,7 +841,7 @@ class DeviceOps:
         )
 
         roots = json.loads((work_dir / "root-inventory.json").read_text(encoding="utf-8"))["records"]
-        version_rec = up_tablet.version_record(roots, disk_bytes, scratch_proj)
+        version_rec = self.version_record(roots, disk_bytes, scratch_proj.read_bytes())
         version_file = out_dir / "VERSION"
         version_file.write_text(json.dumps(version_rec, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -933,6 +959,8 @@ def run_on_device_install(
             raise RuntimeError(
                 f"Missing public AOSP testkey at {cfg.aosp_testkey}; cannot sign Route 1 locked-BL boot_{active_slot}."
             )
+
+        ops.check_assembly()
 
         # Verify LUN0 GPT sda1..sda15 redlines and back up verified 96 MiB reference boot_{slot} into RAM first
         plan_check = ti.plan_lun0_carve_from_device(cfg.lun0_dev, board_toml=board_toml, android_userdata_gib=1)

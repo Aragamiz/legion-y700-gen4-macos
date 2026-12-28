@@ -126,6 +126,17 @@ class TestEldenSafetyGates(unittest.TestCase):
                         self.assertEqual(len(val), 64, f"{section}.{key} length {len(val)} != 64")
                         bytes.fromhex(val)
 
+    def test_cdsp_tensor_shell_pin(self) -> None:
+        fw = self.cfg["firmware"]
+        pin = bytes.fromhex(fw["cdsp_user_shell_sha256"])
+        self.assertEqual(vr.check_cdsp_shell_pin(b"ordinary build", {}), [])
+        for marker in (b"libelden_mix_skel.so", b"verified local V79 factory shell"):
+            self.assertEqual(vr.check_cdsp_shell_pin(marker+pin, fw), [])
+            self.assertEqual(vr.check_cdsp_shell_pin(marker+pin, {}), [])
+            self.assertTrue(vr.check_cdsp_shell_pin(marker+pin[:-1], fw))
+            wrong = dict(fw, cdsp_user_shell_sha256="00"*32)
+            self.assertTrue(vr.check_cdsp_shell_pin(marker+pin, wrong))
+
     def test_qdl_xml_templates_pass(self) -> None:
         errs, progs = vr.check_qdl_xml(REPO_ROOT / "templates/qdl/flash_esp.xml", self.cfg, allow_boot_a=False)
         self.assertEqual(errs, [])
@@ -159,6 +170,31 @@ class TestEldenSafetyGates(unittest.TestCase):
             self.assertEqual(errs, [], f"Unexpected errors: {errs}")
             self.assertEqual(warns, [], f"Unexpected warnings: {warns}")
             self.assertGreater(len(info["drivers"]), 5)
+
+    def test_dpuflip_sdhc_rw_default(self) -> None:
+        for profile in ("gpu_touch_wifi_usb_s4b6b_dpuflip", "gpu_touch_wifi_usb_v017_dpuflip"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as td:
+                blob = build_synthetic_boot_bin(
+                    self.cfg, profile, extra_blobs=[b"EldenDpFsa4480:\x00sm8750-backlight\x00sm8750-touch\x00"]
+                )
+                p = Path(td) / "BOOT.BIN"
+                p.write_bytes(blob)
+                errs, _, info = vr.check_boot_bin(p, self.cfg, profile)
+                self.assertEqual(errs, [])
+                modes = [arg for arg in info["boot_args_tokens"] if arg.startswith("elden-sdhc=")]
+                self.assertEqual(modes, ["elden-sdhc=2"])
+
+                for mode in (b"elden-sdhc=1", b"elden-sdhc=0"):
+                    p.write_bytes(blob.replace(b"elden-sdhc=2", mode))
+                    self.assertEqual(vr.check_boot_bin(p, self.cfg, profile)[0], [])
+                for invalid, reason in (
+                    (blob.replace(b"elden-sdhc=2", b"elden-sdhc=2 elden-sdhc=1"), "duplicate elden-sdhc"),
+                    (blob.replace(b"elden-sdhc=2", b"elden-sdhc=3"), "unsupported elden-sdhc=3"),
+                    (blob.replace(b"EldenSdhc:", b"NoSdhc:"), "elden-sdhc=2 requires 'EldenSdhc:'"),
+                ):
+                    p.write_bytes(invalid)
+                    errs, _, _ = vr.check_boot_bin(p, self.cfg, profile)
+                    self.assertTrue(any(reason in e for e in errs), errs)
 
     def test_blocks_banned_hardware_hazard_module(self) -> None:
         blob = build_synthetic_boot_bin(
@@ -1063,6 +1099,86 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertNotIn("pendingLockAfterSleep = false", unlock_body)
         self.assertNotIn("resetAllStateOnSessionReturn", unlock_body)
 
+    def test_native_screenlock_wake_rescue_hardening(self) -> None:
+        """Pitfall #32 hardening: dark-wake separation, CGSSessionScreenIsLocked rescue, root wake fallback & installer linkage."""
+        import subprocess
+        es = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text(encoding="utf-8")
+        for marker in (
+            "struct EldenLockWakeState",
+            "onSystemWakeCompleted(displayAsleep:",
+            "shouldRescueAwakeNativeLock(",
+            "onSwitchVerifyTimeout(",
+            "onPowerKeyCancelOrTimeout(",
+            'dict["CGSSessionScreenIsLocked"]',
+            "CGDisplayIsAsleep(CGMainDisplayID())",
+            "primeCacheAsync(rescueIfNativeLocked: true)",
+        ):
+            self.assertIn(marker, es, f"EldenStatus.swift missing lock-wake hardening marker: {marker}")
+
+        ctl = (REPO_ROOT / "tools/EldenUnlock/elden-unlock-ctl.mm").read_text(encoding="utf-8")
+        for marker in (
+            '"rescue-native-lock"',
+            'sess[@"CGSSessionScreenIsLocked"]',
+            "CGDisplayIsAsleep(CGMainDisplayID())",
+        ):
+            self.assertIn(marker, ctl, f"elden-unlock-ctl.mm missing rescue-native-lock guard: {marker}")
+
+        pk = (REPO_ROOT / "scripts/elden_powerkey_sleep.c").read_text(encoding="utf-8")
+        for marker in (
+            "IORegisterForSystemPower",
+            "IOAllowPowerChange",
+            "kIOMessageCanSystemSleep",
+            "kIOMessageSystemWillSleep",
+            "kIOMessageSystemHasPoweredOn",
+            "kIOMessageDeviceHasPoweredOn",
+            '"rescue-native-lock"',
+            "cancel_pending_wake_rescue",
+        ):
+            self.assertIn(marker, pk, f"elden_powerkey_sleep.c missing system-level wake rescue guard: {marker}")
+
+        # Verify install_elden_toolkit.sh links EldenStatus autostart when installing status+unlock,
+        # while honoring --no-autostart.
+        inst_sh = REPO_ROOT / "tools/install_elden_toolkit.sh"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # Create dummy prebuilt paths inside a temporary copy of tools/ so find_artifact succeeds in --dry-run.
+            tools_copy = td_p / "tools"
+            (tools_copy / "EldenStatus/EldenStatus.app").mkdir(parents=True)
+            (tools_copy / "EldenStatus/elden-npud").write_text("", encoding="utf-8")
+            (tools_copy / "EldenStatus/org.elden.npud.plist").write_text("", encoding="utf-8")
+            (tools_copy / "EldenStatus/elden-refreshd").write_text("", encoding="utf-8")
+            (tools_copy / "EldenStatus/org.elden.refreshd.plist").write_text("", encoding="utf-8")
+            for name in (
+                "EldenUnlockPlugin.bundle",
+                "EldenAdmin.bundle",
+                "EldenUnlock.app",
+            ):
+                (tools_copy / "EldenUnlock" / name).mkdir(parents=True)
+            for name in (
+                "pam_elden.so",
+                "elden-unlockd",
+                "elden-unlock-ctl",
+                "org.elden.unlockd.plist",
+                "restore_authdb.sh",
+            ):
+                (tools_copy / "EldenUnlock" / name).write_text("", encoding="utf-8")
+            script_copy = tools_copy / "install_elden_toolkit.sh"
+            script_copy.write_text(inst_sh.read_text(encoding="utf-8"), encoding="utf-8")
+
+            for order in ("status,unlock", "unlock,status"):
+                for flags, expected in (([], 1), (["--autostart"], 1), (["--no-autostart"], 0)):
+                    with self.subTest(order=order, flags=flags):
+                        result = subprocess.run(
+                            ["bash", str(script_copy), "--dry-run", "--yes", *flags, "--install", order],
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(result.returncode, 0, msg=result.stderr + result.stdout)
+                        self.assertEqual(result.stdout.count("org.elden.EldenStatus.plist"), expected)
+                        self.assertIn("/usr/local/bin/elden-npud", result.stdout)
+                        self.assertEqual("launchctl enable system/org.elden.npud" in result.stdout, bool(expected))
+                        self.assertNotIn("--npu-on", result.stdout)
+
     def test_elden_charge_limit_gate(self) -> None:
         """Track pd_pps_battery_limit: verify elden-charge-ctrl=1 binary gate & safety invariants."""
         # 1. Valid profile with EldenChargeLimit marker passes
@@ -1541,7 +1657,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertTrue(any("EldenHaptics:" in e for e in errs), f"Missing EldenHaptics marker not blocked: {errs}")
 
     def test_elden_torch_and_sdhc_invariants(self) -> None:
-        """Verify TB322FC 2-ch 0x09 500mA rear torch & RO-first SDCC2 microSD via board contract, C++ behavioral suites, and BOOT.BIN binary gates."""
+        """Verify TB322FC 2-ch 0x09 500mA rear torch & SDCC2 microSD via board contract, C++ behavioral suites, and BOOT.BIN binary gates."""
         bt = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
         torch_cfg = bt["adt"]["chosen"]["erhai-torch"]["u64"]
         self.assertEqual(torch_cfg["channel-mask"], 0x09, "TB322FC rear_flash must use led-sources <1 4> mask 0x09")
@@ -1799,6 +1915,19 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertIn(tok, wf_sec, f"v0.15.0 WifiDp.h missing WCN7851 invariant: {tok}")
         ufs_sec = vr._extract_patch_section(patch_text, "drivers/soc/ufs/NativeUfs.cpp") or ""
         self.assertIn("native_ufs_esp_rw_active", ufs_sec, "v0.15.0 NativeUfs.cpp missing OTA lease export")
+
+    def test_display_input_routing(self) -> None:
+        self._assert_host_suites_wired("usb_host_mux", "touch_display_sync")
+        patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
+        usb = vr._extract_patch_section(patch, "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
+        self.assertIn("decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0)", usb)
+        self.assertIn("snap1.usbEnumerated = usbDevices(&vidPid) != 0", usb)
+        self.assertIn("muxDec.deadline(session, session2)", usb)
+        self.assertIn("testDisplayPortAndMouse();", patch)
+        self.assertIn("testExternalDisplayPublishesFirst();", patch)
+        check = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
+        self.assertIn("ioreg -rk sm8750-display-power-messages", check)
+        self.assertNotIn("grep IOMFBUUID | head", check)
 
     def test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants(self) -> None:
         """Pitfall #49 & #50 guards: DP Alt-Mode external display, FSA4480 guard, AltMode notify, and Sm8750Policy docked kIOPMSleepNow guard."""
@@ -2313,7 +2442,9 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertTrue(runner.is_file(), "Missing scripts/run_upstream_host_tests.sh")
         rtxt = runner.read_text()
         self.assertIn("SPDX-License-Identifier: BSD-2-Clause-Patent", rtxt)
-        self.assertIn("8ba1bacd308cd8c9f370867ffa0f331450a854c4", rtxt)
+        self.assertIn("4c19514fc7847b5dd0d81e6828c0347e28923fb3", rtxt)
+        self.assertIn("patches/v1.0.0-elden", rtxt)
+        self.assertIn("pins/turnipmetal.lock.toml", rtxt)
         for req_test in (
             "write_booster.cpp",
             "deliver_pool.cpp",
@@ -2362,6 +2493,12 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             )[0],
             "ok",
         )
+        self.assertEqual(
+            sc.evaluate_unlock_hygiene(
+                '  "authdbEnabled": true,\n  "autoLoginEnabled": true,\n  "vaultPresent": true,\nlock=1'
+            ),
+            ("warn", "EldenUnlock active with autoLoginEnabled=true"),
+        )
         # Left paused after unattended testing -> MUST WARN
         self.assertEqual(
             sc.evaluate_unlock_hygiene(
@@ -2369,6 +2506,16 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             )[0],
             "warn",
         )
+
+    def test_tablet_ping_requires_zero_packet_loss(self) -> None:
+        spec = importlib.util.spec_from_file_location("pub_sc_ping", REPO_ROOT / "scripts/tablet_selfcheck.py")
+        assert spec and spec.loader
+        sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sc)
+        for loss in ("0", "0.0", "0.00", "10.0", "50.0", "100.0", "0.01"):
+            with self.subTest(loss=loss):
+                self.assertEqual(sc.ping_no_loss(f"ping statistics, {loss}% packet loss\n"), float(loss) == 0)
+        self.assertFalse(sc.ping_no_loss("No route to host"))
 
     def test_dual_usbc_hs_mux_short_port_host_invariants(self) -> None:
         """Issue #2 (Wave 17): enforce dual-port UCSI observation, TLMM GPIO 29 HS mux, and safe DWC3 reclaim invariants."""
@@ -2760,7 +2907,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 .replace(b"elden-audio-atten=110", b"elden-audio-atten=115")
                 .replace(b"sm8750-gpu-mem-ws-reserve-mib=1536", b"sm8750-gpu-mem-ws-reserve-mib=1024")
                 .replace(b"sm8750-dp=1", b"sm8750-dp=2")
-                .replace(b"elden-sdhc=1", b"elden-sdhc=2")
+                .replace(b"elden-sdhc=2", b"elden-sdhc=1")
                 .replace(b"sm8750-dpu-mode=1", b"sm8750-dpu-mode=0")
                 .replace(b"sm8750-dpu-still=0", b"sm8750-dpu-still=1")
             )
