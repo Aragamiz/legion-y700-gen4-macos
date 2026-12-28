@@ -2071,6 +2071,7 @@ if _PATCH_INVARIANTS_MOD is not None:
         "check_touch_dynamic_fw_header_patch",
         "check_aw86937_haptics_bitfields_patch",
         "check_elden_pen_f1_and_sc8541_ibus_patch",
+        "check_hidpi_ubwc_override_patch",
     ):
         if hasattr(_PATCH_INVARIANTS_MOD, _sym):
             globals()[_sym] = getattr(_PATCH_INVARIANTS_MOD, _sym)

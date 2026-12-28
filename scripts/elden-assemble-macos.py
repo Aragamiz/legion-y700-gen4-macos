@@ -90,6 +90,48 @@ TEN_FIRMWARE_SPECS = (
 EXTRA_GPU_FW_NAMES = ("gen80000_sqe.fw", "gen80000_aqe.fw", "gen80000_gmu.bin")
 
 
+def _align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def ubwc_required_bytes(width: int, height: int) -> int:
+    """Exact SM8750 UBWC 5.0 plane-0 size from drivers/common/include/SurfacePixels.h (4 Bpp '&BGA')."""
+    flags_row = _align_up(_align_up(width, 16) // 16, 64)
+    flags = _align_up(flags_row * _align_up(_align_up(height, 4) // 4, 16), 4096)
+    row = _align_up(width * 4, 256)
+    tiles = _align_up(row * _align_up(height, 16), 4096)
+    return flags + tiles
+
+
+def agx_min_alloc_bytes(width: int, height: int) -> int:
+    """Conservative lower bound of macOS Apple AGX '&BGA' (compressionType=2) IOSurface allocation."""
+    return _align_up(width * 4, 256) * _align_up(height, 64) + 65536
+
+
+def ubwc_safe_hidpi_backing(width: int, height: int) -> tuple[int, int]:
+    """Keep 2x HiDPI backing sizes UBWC 5.0-compatible inside macOS AGX '&BGA' IOSurfaces (Pitfall #87).
+
+    When height lands at the top of a 64-row AGX tile band (e.g. 250% 1524x2432 where 2432 % 64 == 0),
+    Apple's AGX allocator emits 0 padding rows and 64 KiB metadata (15,007,744 B), falling 12 KiB short
+    of UBWC 5.0's 64 B-aligned flags + tiles (15,020,032 B) and silently falling back to plain rows.
+    Stepping height to align(height, 64) + 2 (e.g. 1524x2434 -> 1217x762 HiDPI) restores +272 KiB margin.
+    """
+    if width >= 64 and ubwc_required_bytes(width, height) > agx_min_alloc_bytes(width, height):
+        height = _align_up(height, 64) + 2
+    return width, height
+
+
+def build_hidpi_scale_resolutions(width: int, height: int, scales_percent: list[int] | tuple[int, ...]) -> list[bytes]:
+    modes: list[bytes] = []
+    for pct in scales_percent:
+        bw, bh = ubwc_safe_hidpi_backing(
+            2 * ((width * 100 + pct // 2) // pct),
+            2 * ((height * 100 + pct // 2) // pct),
+        )
+        modes.append(struct.pack(">II", bw, bh))
+    return modes
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with Path(path).open("rb") as f:
@@ -833,16 +875,13 @@ def build_elden_recipe_files(
     add(upstream / "image/desktop-rc.sh", "private/etc/rc.server", volume="Data", mode=0o755)
     add(upstream / "image/bringup/erhai-state.sh", "opt/erhai/libexec/erhai-state.sh", mode=0o755)
 
-    # 5. Board HiDPI display override (boards/elden/board.toml)
+    # 5. Board HiDPI display override (boards/elden/board.toml, UBWC 5.0-safe per Pitfall #87)
     board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
     display = board_cfg["display"]
     hidpi = display["hidpi"]
     width, height = display["panel"]["active"] if hidpi_portrait else (hidpi.get("native_active") or display["panel"]["active"])
     vendor, product = hidpi["vendor_id"], hidpi["product_id"]
-    modes = [
-        struct.pack(">II", 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
-        for pct in hidpi["scales_percent"]
-    ]
+    modes = build_hidpi_scale_resolutions(width, height, hidpi["scales_percent"])
     override_p = work / "display-override.plist"
     override_p.write_bytes(
         plistlib.dumps({"DisplayVendorID": vendor, "DisplayProductID": product, "IOGFlags": 4, "scale-resolutions": modes})
@@ -1006,7 +1045,8 @@ def collect_seed_originals(tmpl_root: Path, seed_mod) -> dict[str, bytes]:
     LOGIN, DISABLED, GLOBAL), and collects localized User Template .GlobalPreferences.
     """
     originals: dict[str, bytes] = {}
-    for attr in ("USERS", "STAFF", "ADMIN", "LOGIN", "DISABLED", "GLOBAL"):
+    # Older seed modules also expose a SETUP template.
+    for attr in ("USERS", "STAFF", "ADMIN", "LOGIN", "DISABLED", "GLOBAL", "SETUP"):
         rel = getattr(seed_mod, attr, None)
         if not rel:
             continue

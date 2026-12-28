@@ -246,6 +246,11 @@ install_tool() {
       run_cmd rsync -a --delete "$app_src/" /Applications/EldenStatus.app/
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
+      local warmup_src
+      warmup_src="$(find_artifact "EldenStatus/elden-shader-warmup" "EldenStatus/build/elden-shader-warmup")" || true
+      if [ -n "${warmup_src:-}" ] && [ -e "$warmup_src" ]; then
+        run_root install -o root -g wheel -m 755 "$warmup_src" /usr/local/bin/elden-shader-warmup
+      fi
       install_system_daemon_btm_safe "org.elden.refreshd" "$plist_src"
       run_root install -o root -g wheel -m 755 "$npu_src" /usr/local/bin/elden-npud
       install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
@@ -377,7 +382,7 @@ uninstall_tool() {
       # Restore default CPU frequency ceilings in case daemon termination bypassed its exit handler.
       run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
       run_cmd rm -rf /Applications/EldenStatus.app
-      run_root rm -f /usr/local/bin/elden-refreshd
+      run_root rm -f /usr/local/bin/elden-refreshd /usr/local/bin/elden-shader-warmup
       ;;
     keyboard)
       echo "==> [keyboard] 卸载 EldenKeyboard.app..."
@@ -429,22 +434,29 @@ uninstall_tool() {
       # Check /etc/pam.d/sudo_local as root and distinguish read errors from clean absence.
       local sudo_rc=0
       run_root /bin/sh -c '
-        cfg="/etc/pam.d/sudo_local"
-        if [ ! -e "$cfg" ]; then exit 0; fi
-        if [ ! -r "$cfg" ]; then exit 11; fi
-        grep -q "pam_elden" "$cfg"
-        rc=$?
-        if [ "$rc" -eq 0 ]; then exit 10; fi
-        if [ "$rc" -eq 1 ]; then exit 0; fi
-        exit 11
-      ' || sudo_rc=$?
+        cd /etc/pam.d || exit 11
+        if [ ! -e sudo_local ] && [ ! -L sudo_local ]; then
+          # Confirm absence even if the metadata lookup failed.
+          files=$(/bin/ls -A1) || exit 11
+          printf "%s\n" "$files" | /usr/bin/grep -Fx sudo_local >/dev/null
+          [ "$?" -eq 1 ] && exit 0
+          exit 11
+        fi
+        [ -f sudo_local ] || exit 11
+        /usr/bin/grep -F pam_elden sudo_local >/dev/null
+        case $? in
+          1) exit 0 ;;
+          0) exit 10 ;;
+          *) exit 11 ;;
+        esac' || sudo_rc=$?
       if [ "$sudo_rc" -ne 0 ]; then
         restore_unlockd_if_needed
         if [ "$sudo_rc" -eq 10 ]; then
-          echo "请先在 EldenUnlock 中关闭终端 sudo，保留现有 PAM 模块。" >&2
+          echo "请先在 EldenUnlock 中关闭终端 sudo。" >&2
         else
-          echo "ERROR: 无法读取 /etc/pam.d/sudo_local，已中止卸载以避免留下失效 PAM 模块引用。" >&2
+          echo "无法读取 sudo_local。" >&2
         fi
+        echo "已停止卸载，保留现有 PAM 模块。" >&2
         return 1
       fi
       echo "==> [unlock] 还原 AuthorizationDB 并卸载 EldenUnlock..."

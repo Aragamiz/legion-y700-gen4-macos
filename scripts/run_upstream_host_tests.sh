@@ -539,7 +539,7 @@ run_cxx display_scale_policy -Idrivers/soc/gpu -Idrivers/soc/display/NativeGopDi
 run_cxx display_flip_boot_back -Idrivers/soc/gpu -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/tests/flip-boot-back.cpp
 run_cxx display_swap_timeline -pthread -Idrivers/soc/gpu -Idrivers/soc/display drivers/soc/display/tests/swap-timeline.cpp
 run_cxx dpu_clean_host -Idrivers/soc/gpu -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_clean_host.cpp
-run_cxx_noleak dpu_flip_host -O2 -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
+run_cxx_noleak dpu_flip_host -O2 -I"$TURNIPMETAL_SOURCE" -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
 run_cxx dpu_refresh_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp
 run_cxx dpu_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_host.cpp
 run_cxx dpu_panel_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_panel_host.cpp

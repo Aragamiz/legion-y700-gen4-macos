@@ -3252,6 +3252,160 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 errs_bad, _ = vr.check_qdl_xml(p_bad, self.cfg, custom_gpt=True)
                 self.assertTrue(any("overlaps earlier" in e for e in errs_bad), f"{name} should fail overlap: {errs_bad}")
 
+    def test_pitfall87_ubwc_hidpi_refresh_sync_and_warmup_guard(self) -> None:
+        """Pitfall #87: every TB322FC HiDPI scale must fit SM8750 UBWC 5.0 inside macOS AGX '&BGA',
+        desktop.py/dpu_flip_host.cpp must guard it, and EldenStatus must sync internal Hz."""
+        import struct
+        import tomllib
+
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")
+        self.assertEqual(vr.check_hidpi_ubwc_override_patch(patch_text), [])
+
+        bad_dp = patch_text.replace("_ubwc_safe_hidpi_backing", "_plain_hidpi_backing")
+        errs = vr.check_hidpi_ubwc_override_patch(bad_dp)
+        self.assertTrue(any("_ubwc_safe_hidpi_backing" in e for e in errs), errs)
+
+        asm_spec = importlib.util.spec_from_file_location(
+            "elden_assemble_macos_p87", REPO_ROOT / "scripts/elden-assemble-macos.py"
+        )
+        assert asm_spec and asm_spec.loader
+        asm = importlib.util.module_from_spec(asm_spec)
+        asm_spec.loader.exec_module(asm)
+
+        # Extract and execute desktop.py's _ubwc_safe_hidpi_backing from patch 08 to verify exact
+        # behavioral parity with elden-assemble-macos.py::ubwc_safe_hidpi_backing.
+        patch08 = (REPO_ROOT / "patches/v0.17.0-elden/08-build-tools-and-signing.patch").read_text(encoding="utf-8")
+        fn_lines: list[str] = []
+        in_fn = False
+        for line in patch08.splitlines():
+            if not in_fn:
+                if line == "+def _ubwc_safe_hidpi_backing(width, height):":
+                    in_fn = True
+                    fn_lines.append(line[1:])
+            else:
+                if line == "+" or (line.startswith("+") and not line.startswith("+    ")):
+                    break
+                if line.startswith("+"):
+                    fn_lines.append(line[1:])
+        self.assertTrue(fn_lines, "Failed to extract _ubwc_safe_hidpi_backing from 08-build-tools-and-signing.patch")
+        desktop_ns: dict[str, object] = {}
+        exec("\n".join(fn_lines), desktop_ns)
+        desktop_ubwc_safe = desktop_ns["_ubwc_safe_hidpi_backing"]
+
+        # Overflowing TB322FC scales must adjust identically in both implementations.
+        self.assertEqual(asm.ubwc_required_bytes(1524, 2432) - asm.agx_min_alloc_bytes(1524, 2432), 12288)
+        for raw_dim, expected_dim in (
+            ((1524, 2432), (1524, 2434)),
+            ((3474, 2176), (3474, 2178)),
+            ((2432, 1524), (2432, 1538)),
+        ):
+            self.assertEqual(asm.ubwc_safe_hidpi_backing(*raw_dim), expected_dim)
+            self.assertEqual(desktop_ubwc_safe(*raw_dim), expected_dim)
+
+        # Already-safe TB322FC dimensions must remain completely unchanged in both implementations.
+        for safe_dim in (
+            (1524, 2434),
+            (1692, 2702),
+            (1904, 3040),
+            (2176, 3474),
+            (2538, 4054),
+            (2702, 1692),
+            (3040, 1904),
+            (4054, 2538),
+        ):
+            self.assertEqual(asm.ubwc_safe_hidpi_backing(*safe_dim), safe_dim)
+            self.assertEqual(desktop_ubwc_safe(*safe_dim), safe_dim)
+
+        board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+        display = board_cfg["display"]
+        scales = display["hidpi"]["scales_percent"]
+        for orientation_name, (w, h) in (
+            ("portrait", display["panel"]["active"]),
+            ("landscape", display["hidpi"]["native_active"]),
+        ):
+            packed = asm.build_hidpi_scale_resolutions(w, h, scales)
+            self.assertEqual(len(packed), len(scales))
+            for pct, blob in zip(scales, packed):
+                bw, bh = struct.unpack(">II", blob)
+                raw_w = 2 * ((w * 100 + pct // 2) // pct)
+                raw_h = 2 * ((h * 100 + pct // 2) // pct)
+                self.assertEqual(
+                    desktop_ubwc_safe(raw_w, raw_h),
+                    asm.ubwc_safe_hidpi_backing(raw_w, raw_h),
+                    f"{orientation_name} {pct}% desktop.py vs elden-assemble-macos.py mismatch",
+                )
+                self.assertEqual((bw, bh), desktop_ubwc_safe(raw_w, raw_h))
+                self.assertEqual(bw % 2, 0, f"{orientation_name} {pct}% width {bw} must be even")
+                self.assertEqual(bh % 2, 0, f"{orientation_name} {pct}% height {bh} must be even")
+                self.assertLessEqual(
+                    asm.ubwc_required_bytes(bw, bh),
+                    asm.agx_min_alloc_bytes(bw, bh),
+                    f"{orientation_name} {pct}% ({bw}x{bh}) overflows macOS AGX '&BGA' UBWC 5.0 budget",
+                )
+
+        # Verify tablet_selfcheck.py evaluate_refreshd_state handles dynamic 90/120/60 Hz and multi-display order.
+        sc_spec = importlib.util.spec_from_file_location("tablet_selfcheck_p87", REPO_ROOT / "scripts/tablet_selfcheck.py")
+        assert sc_spec and sc_spec.loader
+        sc_mod = importlib.util.module_from_spec(sc_spec)
+        sc_spec.loader.exec_module(sc_mod)
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 120', '{"mode":"auto"}')[0], "ok")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 90', '{"mode":"auto","daily_hz":90}')[0], "ok")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 120', '{"mode":"120"}')[0], "ok")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 165', '{"mode":"auto"}')[0], "ok")
+        # Fixed mode strictly enforces the selected Hz (165 Hz must FAIL when fixed 120 Hz is configured).
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 165', '{"mode":"120"}')[0], "fail")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 90', '{"mode":"120"}')[0], "fail")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 60', '{"mode":"120"}')[0], "fail")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 165', '{"mode":"165"}')[0], "ok")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 60', '{"mode":"60"}')[0], "ok")
+        # External-only DisplaySets (missing internal panel UUID) must WARN rather than false-passing.
+        ext_only = (
+            'REFRESHD_UP\n'
+            '  "CurrentInfo" => {\n    "Hz" => 60\n'
+            '  "UnmirrorInfo" => {\n    "Hz" => 60\n'
+            '  "UUID" => "A1B2C3D4-0000-0000-0000-000000001234"\n'
+        )
+        self.assertEqual(sc_mod.evaluate_refreshd_state(ext_only, '{"mode":"120"}')[0], "warn")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n', '{"mode":"auto"}')[0], "warn")
+        # Multi-display topology in real macOS plutil -p case-insensitive key order ("CurrentInfo" -> "UnmirrorInfo" -> "UUID")
+        dual_plutil_ok = (
+            'REFRESHD_UP\n'
+            '  "CurrentInfo" => {\n    "Hz" => 120\n'
+            '  "UnmirrorInfo" => {\n    "Hz" => 120\n'
+            '  "UUID" => "4E474F50-4449-5350-0000-000000008750"\n'
+            '  "CurrentInfo" => {\n    "Hz" => 60\n'
+            '  "UnmirrorInfo" => {\n    "Hz" => 60\n'
+            '  "UUID" => "A1B2C3D4-0000-0000-0000-000000001234"\n'
+        )
+        self.assertEqual(sc_mod.evaluate_refreshd_state(dual_plutil_ok, '{"mode":"auto","daily_hz":120}')[0], "ok")
+        # Also verify ASCII-sorted order ("CurrentInfo" -> "UUID" -> "UnmirrorInfo")
+        dual_ok = (
+            'REFRESHD_UP\n'
+            '  "CurrentInfo" => {\n    "Hz" => 120\n'
+            '  "UUID" => "4E474F50-4449-5350-0000-000000008750"\n'
+            '  "UnmirrorInfo" => {\n    "Hz" => 120\n'
+            '  "CurrentInfo" => {\n    "Hz" => 60\n'
+            '  "UUID" => "A1B2C3D4-0000-0000-0000-000000001234"\n'
+            '  "UnmirrorInfo" => {\n    "Hz" => 60\n'
+        )
+        self.assertEqual(sc_mod.evaluate_refreshd_state(dual_ok, '{"mode":"auto","daily_hz":120}')[0], "ok")
+        # Stale internal UnmirrorInfo (60 Hz) must STILL fail in both key orders
+        for sample in (dual_plutil_ok, dual_ok):
+            stale_internal = sample.replace('  "UnmirrorInfo" => {\n    "Hz" => 120', '  "UnmirrorInfo" => {\n    "Hz" => 60', 1)
+            self.assertEqual(sc_mod.evaluate_refreshd_state(stale_internal, '{"mode":"auto","daily_hz":120}')[0], "fail")
+
+        # Verify DisplayRefreshSync, EldenPad QoS, and EldenShaderWarmup presence.
+        status_src = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text()
+        self.assertIn("enum DisplayRefreshSync", status_src)
+        self.assertIn("daemonTargetWsHz", status_src)
+        self.assertNotIn("active.count == 1 ? active.first : nil", status_src)
+        self.assertIn("sm8750-dpu-compressed-flips", status_src)
+        pad_src = (REPO_ROOT / "tools/EldenStatus/EldenPad.swift").read_text()
+        self.assertIn("QOS_CLASS_USER_INTERACTIVE", pad_src)
+        warmup_src = (REPO_ROOT / "tools/EldenStatus/EldenShaderWarmup.swift").read_text()
+        for tok in ("compiler.identity", "attempted_key", "recoverCrashMarker", "QOS_CLASS_BACKGROUND", "setpriority(PRIO_PROCESS, 0, 10)"):
+            self.assertIn(tok, warmup_src)
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Y700 Gen 4 的 TurnipMetal 统一计算实验
 
-本目录适配 `migration/v1.0.0-elden` 的独立 TurnipMetal 源码。Elden 上游 `4c19514fc7847b5dd0d81e6828c0347e28923fb3` 在 `pins/turnipmetal.lock.toml` 固定 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal/tree/ccfdb6065efaf92800ea349ca9f4d16937202f92) 的 `ccfdb6065efaf92800ea349ca9f4d16937202f92`，Mesa 为 `410402205e4a54f6b596f30afbfa48903b2a574b`。常规诊断构建只在单个进程中加载。发布版通过独立出包命令同时更新内核与系统驱动，保留默认板级补丁和应用二进制。
+本目录适配 `main` 分支中 v1.0.0-elden 使用的独立 TurnipMetal 源码。Elden 上游 `4c19514fc7847b5dd0d81e6828c0347e28923fb3` 在 `pins/turnipmetal.lock.toml` 固定 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal/tree/ccfdb6065efaf92800ea349ca9f4d16937202f92) 的 `ccfdb6065efaf92800ea349ca9f4d16937202f92`，Mesa 为 `410402205e4a54f6b596f30afbfa48903b2a574b`。常规诊断构建只在单个进程中加载。发布版通过独立出包命令同时更新内核与系统驱动，保留默认板级补丁和应用二进制。
 
 ## 随 v1 发布的实验开关
 

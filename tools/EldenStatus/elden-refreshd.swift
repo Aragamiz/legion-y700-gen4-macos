@@ -64,6 +64,7 @@ struct RefreshState: Codable {
     var mode_index: Int
     var config_mode: String
     var reason: String
+    var idle_dropped: Bool
     var idle_sec: Double
     var low_power: Bool
     var power_profile: String
@@ -77,6 +78,7 @@ struct RefreshStateKey: Equatable {
     var mode_index: Int
     var config_mode: String
     var reason: String
+    var idle_dropped: Bool
     var low_power: Bool
     var power_profile: String
     var power_note: String
@@ -1027,6 +1029,7 @@ while gTerminateRequested == 0 {
             mode_index: Int(lastAppliedMode),
             config_mode: cfg.mode,
             reason: decision.reason,
+            idle_dropped: decision.idleDropped,
             low_power: lowPwrFlag,
             power_profile: cfg.power_profile,
             power_note: powerNote,
@@ -1039,6 +1042,7 @@ while gTerminateRequested == 0 {
                 mode_index: key.mode_index,
                 config_mode: key.config_mode,
                 reason: key.reason,
+                idle_dropped: key.idle_dropped,
                 idle_sec: idle,
                 low_power: key.low_power,
                 power_profile: key.power_profile,
@@ -1063,6 +1067,7 @@ while gTerminateRequested == 0 {
             mode_index: Int(lastAppliedMode),
             config_mode: cfg.mode,
             reason: "息屏休眠",
+            idle_dropped: false,
             low_power: lowPwrFlag,
             power_profile: cfg.power_profile,
             power_note: powerNote,
@@ -1074,6 +1079,7 @@ while gTerminateRequested == 0 {
                 mode_index: key.mode_index,
                 config_mode: key.config_mode,
                 reason: key.reason,
+                idle_dropped: false,
                 idle_sec: 0,
                 low_power: key.low_power,
                 power_profile: key.power_profile,
