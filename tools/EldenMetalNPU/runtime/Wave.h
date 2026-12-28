@@ -9,6 +9,16 @@ namespace elden {
 // Slot numbers, lengths and offsets are never chosen independently.
 constexpr uint32_t arenaMagic=0x454d5803;
 constexpr uint32_t waveMagic=0x454d5802;
+constexpr uint32_t reportMagic=0x454d5804;
+// Optional client timing observations. Never used to authorize requests
+// or decide work for another process.
+struct VectorReport {
+    Request request{reportMagic,0};
+    uint32_t gpu,prepare,service,store,total,ppm,valid,adopted;
+};
+struct WaveMeter {
+    uint64_t calls[2]{},compute[2]{},cache[2]{};
+};
 constexpr unsigned weightOffset=1u<<20, tileBytes=32*32*2;
 struct Tile {
     uint32_t bits;
@@ -16,7 +26,8 @@ struct Tile {
     unsigned w() const { return eldenTileCols(bits)*eldenTileDepth(bits)*tileBytes; }
     unsigned y() const { return eldenTileRows(bits)*eldenTileCols(bits)*tileBytes; }
     bool valid(unsigned slot,Tile first) const {
-        if (bits>65535 || slot>=ELDEN_QSLOTS) return false;
+        if (eldenVectorValid(bits)) return slot==0;
+        if (bits>65535 || slot>=ELDEN_QSLOTS || (slot && eldenVectorValid(first.bits))) return false;
         if (bits&ELDEN_QSAME_W) return !slot && !(bits&ELDEN_QREUSE);
         return !slot || !(bits&ELDEN_QREUSE) ||
             (eldenTileRows(first.bits)==eldenTileRows(bits) && eldenTileDepth(first.bits)==eldenTileDepth(bits));
@@ -43,7 +54,7 @@ struct Retained {
     }
 };
 template<class Queue>
-bool receiveWave(int fd,unsigned count,Queue &dma,Retained &history,unsigned &completed,bool wired=false) {
+bool receiveWave(int fd,unsigned count,Queue &dma,Retained &history,unsigned &completed,bool wired=false,WaveMeter *meter=nullptr) {
     auto prior=history;
     history={};
     if (!count || count>ELDEN_QSLOTS || dma.pending) return false;
@@ -55,6 +66,7 @@ bool receiveWave(int fd,unsigned count,Queue &dma,Retained &history,unsigned &co
     for (unsigned i=0;i<count;++i) {
         auto &t=tiles[i];
         if (!read(&t,sizeof t) || !t.valid(i,tiles[0]) || (!i && !prior.permits(fd,t))) return false;
+        if (eldenVectorValid(t.bits) && (!wired || count!=1)) return false;
         // In wired mode Metal has already written the exact pages seen by
         // the DSP. Never touch the private IOBuffer, even for a short tile.
         if ((!wired && !t.inputs(dma.payload(i),read)) || !dma.post(i,t.bits)) return false;
@@ -63,10 +75,16 @@ bool receiveWave(int fd,unsigned count,Queue &dma,Retained &history,unsigned &co
         WaveResult reply{waveMagic,i,{}};
         if (!dma.pop(reply.stats)) return false;
         ++completed;
+        if (meter) {
+            unsigned h=eldenVectorValid(tiles[i].bits) ? 0 : 1;
+            ++meter->calls[h];
+            meter->compute[h]+=reply.stats[4];
+            meter->cache[h]+=reply.stats[5]+reply.stats[7];
+        }
         if (!transfer(fd,&reply,sizeof reply,true) ||
             (!wired && !transfer(fd,dma.payload(i)+ELDEN_DMA_INPUT,tiles[i].y(),true))) return false;
     }
-    history={fd,tiles[0].x(),count==1 ? tiles[0].w() : 0};
+    if (!eldenVectorValid(tiles[0].bits)) history={fd,tiles[0].x(),count==1 ? tiles[0].w() : 0};
     return true;
 }
 
@@ -109,7 +127,7 @@ struct Relay {
         return true;
     }
     bool post(unsigned j,unsigned bits) {
-        if (j!=sent || j>=count) return false;
+        if ((eldenVectorValid(bits) && (!shared || count!=1)) || j!=sent || j>=count) return false;
         Request r{waveMagic,count};
         Tile t{bits};
         auto write=[&](void *p,size_t n){return transfer(channel.stream(),p,n,true);};

@@ -367,6 +367,8 @@ extern "C" int elden_queue(unsigned method,uint64_t *stats,uint64_t arg) {
     if (method==ELDEN_QDRAIN) { *stats=resident.completed; return ring.close() ? 0 : -1; }
 #ifdef ELDEN_NPU_RELEASE
     if (!boundArena || bindingLost) return -1;
+    if (method==ELDEN_QVECTOR)
+        return arg<=0x13fffu && eldenVectorValid(unsigned(arg)) && ring.submit(0,stats,unsigned(arg)) ? 0 : -1;
 #endif
     if (method==ELDEN_QWAIT) return ring.take(stats) ? 0 : -1;
     if (method==ELDEN_QTILES)

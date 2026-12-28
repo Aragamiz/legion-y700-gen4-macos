@@ -78,6 +78,24 @@ static inline unsigned eldenInputBytes(unsigned s) {
 #define ELDEN_QREUSE 0x4000u
 #define ELDEN_QSAME_W 0x8000u
 #define ELDEN_QFULL 0x3fffu
+// Separate selector and opcode. Never reinterpret an old reuse flag as
+// a vector command. Each group holds 32 rows of 32 signed bytes per
+// block, and one FP32 scale per row. The input uses three signed byte planes per block.
+#define ELDEN_QVECTOR (ELDEN_QBIND+1u)
+#define ELDEN_VECTOR 0x10000u
+static inline unsigned eldenGroups(unsigned p) {return (p&31)+1;}
+static inline unsigned eldenBlocks(unsigned p) {return ((p>>5)&511)+1;}
+static inline unsigned eldenVectorWeights(unsigned p) {return eldenGroups(p)*eldenBlocks(p)*1152u;}
+static inline unsigned eldenVectorOutput(unsigned p) {return eldenGroups(p)*eldenBlocks(p)*384u;}
+static inline int eldenVectorValid(unsigned p) {
+    return (p&~0x3fffu)==ELDEN_VECTOR && eldenVectorWeights(p)<=2u*1024*1024 &&
+           eldenVectorOutput(p)<=ELDEN_DMA_BYTES-ELDEN_DMA_INPUT;
+}
+static inline unsigned eldenVectorPlan(unsigned groups,unsigned blocks) {
+    if (!groups || groups>32 || !blocks || blocks>512) return ~0u;
+    unsigned p=ELDEN_VECTOR|(groups-1)|((blocks-1)<<5);
+    return eldenVectorValid(p) ? p : ~0u;
+}
 static inline unsigned eldenTilePlan(unsigned m,unsigned n,unsigned k) {
     if (!m || m>16 || !n || n>32 || !k || k>32) return 0xffffffffu;
     return (m-1) | ((n-1)<<4) | ((k-1)<<9);

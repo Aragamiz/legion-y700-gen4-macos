@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Y700 Gen 4 的 TurnipMetal 统一计算实验
 
-本目录适配 `migration/v1.0.0-elden` 的独立 TurnipMetal 源码。Elden 上游 `4c19514fc7847b5dd0d81e6828c0347e28923fb3` 在 `pins/turnipmetal.lock.toml` 固定 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal/tree/ccfdb6065efaf92800ea349ca9f4d16937202f92) 的 `ccfdb6065efaf92800ea349ca9f4d16937202f92`，Mesa 为 `410402205e4a54f6b596f30afbfa48903b2a574b`。常规诊断构建只在单个进程中加载。发布版通过独立出包命令同时更新内核与系统驱动，保留默认板级补丁和应用二进制。
+本目录适配 `main` 分支中 v1.0.0-elden 使用的独立 TurnipMetal 源码。Elden 上游 `4c19514fc7847b5dd0d81e6828c0347e28923fb3` 在 `pins/turnipmetal.lock.toml` 固定 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal/tree/ccfdb6065efaf92800ea349ca9f4d16937202f92) 的 `ccfdb6065efaf92800ea349ca9f4d16937202f92`，Mesa 为 `410402205e4a54f6b596f30afbfa48903b2a574b`。常规诊断构建只在单个进程中加载。发布版通过独立出包命令同时更新内核与系统驱动，保留默认板级补丁和应用二进制。
 
 ## 随 v1 发布的实验开关
 
@@ -61,6 +61,14 @@ tools/EldenMetalNPU/build/planeprobe
 * 单个默认逻辑设备。以可验证的缓冲区布局、步长、绑定权限和网格范围筛选候选。支持 FP16 或分块 Q8 的矩阵乘、FP16 权重批量乘与广播、向量点积与归约、能写作矩阵乘的展开卷积。任意着色器的计算语义不能由参数布局证明。首次比对全部候选输出，随后比对重叠区域和检查有限值，失败时恢复完整 GPU 计算。重叠校验不能发现所有非重叠区域的语义变化。
 * [队列](runtime/Queue.inc) 以四个 4 MiB 槽提交有效的 32×32 数据块，分别测量 GPU、DSP、转换、排队与等待。相邻网格须同编码器、输入相同、无写入冲突且持有连续的队列使用权才复用转换结果。后续写回依赖 GPU 队列顺序。批量乘按独立输出平面分工，每波最多四个平面。系统分工共享物理页后仍有格式转换、片上存储搬运、缓存维护和同步成本。
 * [向量路径](runtime/Vector.inc) 在第一次运行时保留原网格结果，校验替代归约的全部输出和时间戳。只有结果有限、有变化、误差合格且实测节省超过 10% 才在该流水线使用。隔离诊断构建仅在 `ELDEN_VECTOR_AUDIT=1` 时额外测 HMX，保留 GPU 原结果。该开关只能用于诊断。没有按应用名、模型名、函数名或固定矩阵清单选择路径。
+
+### 分块量化矩阵向量乘
+
+系统驱动在开关开启时，先校验原始网格与 GPU 归约。如果 GPU 归约通过，首次校准还能试算满足共享区容量和对齐条件的 Q8 投影。调度只读取布局、访问范围、精度和耗时，不读取应用或模型名称。
+
+* [GPU 准备](runtime/VectorGPU.inc) 将每 32 行的量化字节和块缩放因子转置到共享页，保留每个权重 8 位。[HVX](native/VectorDSP.inc) 直接对有符号字节执行整数点积。每 32 个输入用共同的二进制缩放因子表示，分成三个有符号字节平面。GPU 在写回时合成三组整数部分和并应用输入和权重的缩放因子，用 FP32 累加，不生成整块 FP16 权重。分块量化输入可能引入舍入误差。深度不超过一个 HMX 面板时，也计时原有 FP16 分块路径。两者均要支付准备及写回成本。
+* [调度](runtime/VectorQueue.inc) 先保留完整 GPU 结果，校验候选区域的全部元素。准备完成后，GPU 计算前段并与 DSP 尾段重叠 32 行。只对已测过的深度和输出行数启用耗时低于 GPU 基准 90% 的候选。后续按实际耗时更新，检查重叠行及尾段有限性。精度失败、队列忙或连接中断时保留完整 GPU 网格。未命中的形状继续使用 GPU。校准采用 GPU 时间戳对比分工的主机墙钟时间，后者包括提交与等待。
+* 在安静的平板上执行 `printf V | nc -U -w 2 /var/run/elden-npu-control-v1.sock`，在服务持续运行时比较测试前后的计数差。两行的 `calls`、`dsp_us`、`cache_us` 来自队列完成记录，HMX 包含普通矩阵任务。其余数据由客户端上报，只统计向量候选。`reports` 包括校准，`invalid` 是误差超限或数值无效，`adopted` 仅统计实际使用结果的网格。`gpu`、`prepare`、`service`、`store` 和 `total` 为累计微秒数。服务阶段与 GPU 前段重叠，含等待，不应与 DSP 时间相加。`peak_ppm` 为进程启动以来的最大相对均方根误差，单位为百万分之一。用 `printf D` 查询同一套接字可区分共享页和暂存传输。
 
 ## 信号处理器与内核
 

@@ -81,6 +81,17 @@ int acceptPeer(int listener) {
 struct Service {
     Dma dma;
     Retained retained{};
+    WaveMeter meter{};
+    struct Timings {
+        uint64_t checked=0,invalid=0,adopted=0,gpu=0,prepare=0,service=0,store=0,total=0,peak=0;
+        void add(const VectorReport &v) {
+            ++checked;
+            invalid+=!v.valid;
+            adopted+=v.adopted!=0;
+            gpu+=v.gpu;prepare+=v.prepare;service+=v.service;store+=v.store;total+=v.total;
+            peak=std::max(peak,uint64_t(v.ppm));
+        }
+    } timings[2];
     // -1 means no mappings. The legacy socket-only protocol lazily owns
     // a separate scratch window and never shares data with Metal clients.
     static constexpr int legacy=-2;
@@ -186,7 +197,17 @@ struct Service {
         if (fd<0) return;
         char op=0;
         if (recv(fd,&op,1,0)!=1) {close(fd);return;}
-        if (op=='D') {
+        if (op=='V') {
+            for (unsigned h=0;h<2;h++) {
+                char line[512];
+                const auto &v=timings[h];
+                int n=snprintf(line,sizeof line,
+                    "%s calls=%llu dsp_us=%llu cache_us=%llu reports=%llu invalid=%llu adopted=%llu gpu=%llu prepare=%llu service=%llu store=%llu total=%llu peak_ppm=%llu\n",
+                    h?"hmx":"hvx",meter.calls[h],meter.compute[h],meter.cache[h],v.checked,v.invalid,v.adopted,v.gpu,
+                    v.prepare,v.service,v.store,v.total,v.peak);
+                if (n>0 && size_t(n)<sizeof line) (void)send(fd,line,n,0);
+            }
+        } else if (op=='D') {
             char data[144];
             int n=snprintf(data,sizeof data,"wired=%u staged=%u switches=%u refused=%u active=%u\n",
                            direct,staged,switches,refused,unsigned(bound>=0));
@@ -211,9 +232,15 @@ struct Service {
     bool calculate(int fd) {
         Request req{};
         if (!authorized(fd) || !transfer(fd,&req,sizeof req,false) ||
-            (req.magic!=arenaMagic && req.magic!=waveMagic && (req.magic!=signature || req.method!=method))) return false;
+            (req.magic!=reportMagic && req.magic!=arenaMagic && req.magic!=waveMagic && (req.magic!=signature || req.method!=method))) return false;
         uint8_t *shared=nullptr;
         for (auto &m:mappings) if (m.peer==fd) shared=m.arena.bytes;
+        if (req.magic==reportMagic) {
+            VectorReport report{};
+            if (!shared || req.method>1 || !transfer(fd,&report.gpu,sizeof report-sizeof req,false)) return false;
+            timings[req.method].add(report);
+            return true;
+        }
         if (req.magic==arenaMagic) {
             uid_t uid;
             gid_t gid;
@@ -233,7 +260,7 @@ struct Service {
             // send geometry, never a task, an address or an IOVA.
             if (!selectWindow(fd,shared)) return false;
             const unsigned before=completed;
-            bool ok=receiveWave(fd,req.method,dma,retained,completed,bound==fd);
+            bool ok=receiveWave(fd,req.method,dma,retained,completed,bound==fd,&meter);
             (bound==fd ? direct : staged)+=completed-before;
             // A disconnect after the first tile must not strand the other
             // slots, even if it happens during an OFF transition.

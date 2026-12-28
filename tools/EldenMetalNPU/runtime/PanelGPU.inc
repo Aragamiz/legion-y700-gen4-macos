@@ -93,7 +93,61 @@ kernel void store_panel(constant Limits &s [[buffer(0)]],device const half *pane
 }
 )msl";
 
+#ifdef ELDEN_NPU_RELEASE
+static NSString *vectorSource=@R"msl(
+#include <metal_stdlib>
+using namespace metal;
+struct V { uint rows,depth,first,count,hmx,check; };
+struct Q { half scale; packed_char4 v[8]; };
+kernel void stripe_q8(constant V &s [[buffer(0)]],device const Q *weights [[buffer(1)]],
+                      device const float *input [[buffer(2)]],device uint *data [[buffer(3)]],
+                      uint i [[thread_position_in_grid]]) {
+    // All 32 lanes of an activation block share one power-of-two
+    // scale. The three balanced base-256 digits fit signed bytes.
+    if (i<s.depth) {
+        float v=input[i];
+        uint e=simd_max((as_type<uint>(v)>>23)&255u);
+        float step=as_type<float>((max(e,22u)-21u)<<23);
+        int q=e==255 ? 0 : int(rint(v/step));
+        int mid=(q+128)>>8,hi=(mid+128)>>8;
+        uint b=(i/32)*32;
+        device uchar *digits=(device uchar *)(data+b);
+        digits[i%32]=uchar(q&255);
+        digits[i%32+32]=uchar(mid&255);
+        digits[i%32+64]=uchar(hi&255);
+        if (!(i%32)) data[b+24]=e==255 ? 0x7fc00000u : as_type<uint>(step);
+    }
+    if (i>=s.count*(s.depth/32)) return;
+    uint lane=i%32,block=(i/32)%(s.depth/32),r=i/s.depth*32+lane+s.first;
+    device const Q &q=weights[r*(s.depth/32)+block];
+    uint dst=262144+(i/32)*288+lane;
+    for (uint j=0;j<8;j++) data[dst+j*32]=as_type<uint>(char4(q.v[j]));
+    data[dst+256]=as_type<uint>(float(q.scale));
+}
+kernel void join_q8(constant V &s [[buffer(0)]],device const uint *data [[buffer(1)]],
+                    device float *out [[buffer(2)]],device float *checked [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i>=s.count) return;
+    float value=0;
+    if (s.hmx) value=float(((device const half *)data)[(i/32)*1024+(i%32)*2]);
+    else for (uint b=0;b<s.depth/32;b++) {
+        uint block=(i/32)*(s.depth/32)+b;
+        uint j=786432+block*96+i%32;
+        float dot=(float(as_type<int>(data[j+64]))*256.f+float(as_type<int>(data[j+32])))*256.f+
+                  float(as_type<int>(data[j]));
+        float scale=as_type<float>(data[b*32+24])*as_type<float>(data[262144+block*288+256+i%32]);
+        value+=dot*scale;
+    }
+    if (s.check || i<32) checked[i]=value;
+    else out[s.first+i]=value;
+}
+)msl";
+
+#endif
 struct Conversion {
+#ifdef ELDEN_NPU_RELEASE
+    AdrenoComputePipeline *stripe=nil,*join=nil;
+#endif
     AdrenoDevice *device=nil;
     id<MTLBuffer> packet=nil;
     AdrenoComputePipeline *pack=nil,*store=nil;
@@ -129,6 +183,13 @@ struct Conversion {
         };
         pack=build(@"prepare_panel");
         store=build(@"store_panel");
+#ifdef ELDEN_NPU_RELEASE
+        lib=[d newLibraryWithSource:vectorSource options:nil error:&error];
+        if (lib) {
+            stripe=build(@"stripe_q8");
+            join=build(@"join_q8");
+        }
+#endif
         if constexpr (traceQueue) fprintf(stderr,"DMA Metal ready=%u pack=%u store=%u %.200s\n",!!packet,!!pack,!!store,error.localizedDescription.UTF8String?:"");
     }
 };
@@ -217,3 +278,6 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
 }
 } // namespace elden::compute
 #include "BatchGPU.inc"
+#ifdef ELDEN_NPU_RELEASE
+#include "VectorGPU.inc"
+#endif

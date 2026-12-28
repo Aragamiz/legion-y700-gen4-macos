@@ -87,6 +87,10 @@ class EldenCapsClient final : public IOUserClient {
                 } else rc=kIOReturnBusy;
 #ifdef ELDEN_RESIDENT_QUEUE
 #ifdef ELDEN_NPU_RELEASE
+            } else if (lease && dmaLive && selector==ELDEN_QVECTOR) {
+                rc=elden_queue(selector,a->scalarOutput,a->scalarInput[0]) ? kIOReturnIOError : kIOReturnSuccess;
+                IOLockUnlock(lock);
+                return rc;
             } else if (lease && dmaLive && selector==ELDEN_QBIND) {
                 rc=elden_bind_arena(a->scalarInput[0]) ? kIOReturnSuccess : kIOReturnIOError;
 #endif
@@ -174,7 +178,10 @@ public:
         if (isInactive() || !a || a->asyncWakePort) return kIOReturnBadArgument;
 #ifdef ELDEN_RESIDENT_QUEUE
 #ifdef ELDEN_NPU_RELEASE
-        if (selector==ELDEN_QBIND) {
+        if (selector==ELDEN_QVECTOR) {
+            if (a->scalarInputCount!=1 || !a->scalarInput || a->scalarInput[0]>0x13fffu ||
+                !eldenVectorValid(unsigned(a->scalarInput[0]))) return kIOReturnBadArgument;
+        } else if (selector==ELDEN_QBIND) {
             if (a->scalarInputCount!=1 || !a->scalarInput || (a->scalarInput[0]&16383)) return kIOReturnBadArgument;
         } else
 #endif
@@ -192,7 +199,7 @@ public:
 #ifdef ELDEN_RESIDENT_QUEUE
         if (selector>=ELDEN_QPUSH && selector<=ELDEN_QTILES) return shared(selector,a);
 #ifdef ELDEN_NPU_RELEASE
-        if (selector==ELDEN_QBIND || selector==ELDEN_DMA_BEGIN || selector==ELDEN_DMA_STOP) return shared(selector,a);
+        if (selector==ELDEN_QVECTOR || selector==ELDEN_QBIND || selector==ELDEN_DMA_BEGIN || selector==ELDEN_DMA_STOP) return shared(selector,a);
         // Do not let diagnostic selectors claim the one-shot PD or arm sensors.
         return kIOReturnUnsupported;
 #endif

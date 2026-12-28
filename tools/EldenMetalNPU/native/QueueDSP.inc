@@ -3,6 +3,7 @@
 // throughout a burst. Only the two kernel-owned control pages carry work.
 #include <stdbool.h>
 #include "ProbeABI.h"
+#include "VectorDSP.inc"
 extern int qurt_mem_cache_clean(uintptr_t,unsigned,int,int);
 enum { flushData=0, invalidateData=1, dCache=1, lineBytes=128 };
 static int cache(const void *p,unsigned bytes,int op) {
@@ -67,7 +68,9 @@ static int process_queue(EldenArg *args) {
         if (slot==ELDEN_QSLOTS) return 0;
         if (slot>=ELDEN_QSLOTS) return -25;
         unsigned plan=request[2];
-        if (plan>65535 || ((plan&ELDEN_QSAME_W) && slot)) return -25;
+        const bool vector=eldenVectorValid(plan);
+        if (plan>65535 && (!vector || slot)) return -25;
+        if ((plan&ELDEN_QSAME_W) && slot) return -25;
         unsigned m=eldenTileRows(plan),n=eldenTileCols(plan),k=eldenTileDepth(plan);
         bool shared=(plan&ELDEN_QREUSE)!=0;
         const void *x=args[shared ? 0 : slot].buf.pv;
@@ -77,15 +80,18 @@ static int process_queue(EldenArg *args) {
         bool keepW=(plan&ELDEN_QSAME_W) && savedB==n*64+k;
         uint64_t work=0;
         const uint64_t t=HAP_perf_get_time_us();
-        if ((!keepX && cache(x,m*k*tileBytes,invalidateData)) ||
-            (!keepW && cache(w,n*k*tileBytes,invalidateData))) return -26;
+        const unsigned xb=vector ? eldenBlocks(plan)*128 : m*k*tileBytes;
+        const unsigned wb=vector ? eldenVectorWeights(plan) : n*k*tileBytes;
+        const unsigned yb=vector ? eldenVectorOutput(plan) : m*n*tileBytes;
+        if ((!keepX && cache(x,xb,invalidateData)) ||
+            (!keepW && cache(w,wb,invalidateData))) return -26;
         const uint64_t a=HAP_perf_get_time_us();
-        int rc=queueTiles(x,w,y,plan,keepX,keepW,&work);
-        savedA=(!slot || shared) ? m*64+k : 0;
-        savedB=slot ? 0 : n*64+k;
+        int rc=vector ? queueVector(x,w,y,plan,&work) : queueTiles(x,w,y,plan,keepX,keepW,&work);
+        savedA=!vector && (!slot || shared) ? m*64+k : 0;
+        savedB=vector || slot ? 0 : n*64+k;
         const uint64_t z=HAP_perf_get_time_us();
         if (rc) { stop();return rc; }
-        if (cache(y,m*n*tileBytes,flushData)) return -27;
+        if (cache(y,yb,flushData)) return -27;
         const uint64_t done=HAP_perf_get_time_us();
         reply[1]=slot;reply[2]=(uint32_t)work;
         reply[3]=(uint32_t)(a-t);reply[4]=(uint32_t)(z-a);reply[5]=(uint32_t)(done-z);

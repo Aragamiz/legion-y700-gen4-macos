@@ -84,10 +84,10 @@ struct Dma {
     }
     bool post(unsigned slot,unsigned plan) {
         if (!queued || !address || pid!=getpid() || slot>=ELDEN_QSLOTS ||
-            pending>=ELDEN_QSLOTS || plan>65535) return false;
+            pending>=ELDEN_QSLOTS || (plan>65535 && (slot || pending || !eldenVectorValid(plan)))) return false;
         uint64_t arg=(slot<<16)|plan,seq=0;
         uint32_t count=1;
-        if (IOConnectCallScalarMethod(client,ELDEN_QTILES,&arg,1,&seq,&count) ||
+        if (IOConnectCallScalarMethod(client,eldenVectorValid(plan) ? ELDEN_QVECTOR : ELDEN_QTILES,&arg,1,&seq,&count) ||
             count!=1 || seq!=serial+pending+1) return false;
         ++pending; pushed=seq;
         return true;
