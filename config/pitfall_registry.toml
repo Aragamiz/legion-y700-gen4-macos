@@ -1179,8 +1179,10 @@ id = 89
 workspace_ids = []
 severity = "P1"
 subsystem = "powerkey_quick_wake"
-summary = "QuickWake turns the display off before the deferred sleep acknowledgement. Sm8750Policy can clear the pending sequence on that transition, leaving the tablet awake even after minutes of black screen. Verify each physical sleep test using same-boot suspend, abort, power-key wake and CXSD/DDR counter deltas."
+summary = "QuickWake blanks the panel before acknowledging sleep. Keep the pending sequence and its watchdog through blanking. A second press or a display wake during that request cancels it, including a simultaneous acknowledgement. Verify physical sleep using same-boot suspend, abort, power-key wake and CXSD/DDR counter deltas."
 enforcement = "script_and_live"
 guards = [
+  "run_upstream_host_tests.sh::suite:policy_host",
+  "patches/v1.0.0-elden/05-power-charge-thermal.patch::token:quickWake();",
   "tests/powerkey_wake_smoke.py::test_powerkey_wake",
 ]
