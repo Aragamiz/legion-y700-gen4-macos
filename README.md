@@ -27,7 +27,7 @@
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="系统设置关于本机实机截图" width="88%" /><br/>
-  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · 最新正式版 <code>v1.0.0-elden</code>（实机基线 <code>9ad51f6b</code>）</sub>
+  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · 最新正式版 <code>v1.0.0-elden</code>（实机基线 <code>b80c3c3f</code>）</sub>
 </p>
 
 </div>
@@ -132,7 +132,7 @@
 在用 **Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI**？直接把下面这段话发给它，它会先逐项确认你的机型配置并做只读体检，再带你安全走完整个流程：
 
 ```text
-请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.0.0-elden / 9ad51f6b）。
+请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.0.0-elden / b80c3c3f）。
 先阅读 docs/FIRST_INSTALL.md、docs/TROUBLESHOOTING.md、docs/PREBUILT_AND_INSTALLER_SPEC.md、docs/MULTI_OS_COEXISTENCE_SPEC.md、SECURITY.md 和 config/elden_config.toml，再向我逐项确认：
 1. 容量与内存（12+256 / 16+512 / 16+1TB）、首次安装还是无损升级、单 macOS 还是多系统共存；
 2. 当前激活槽位（A 槽 / B 槽，B 槽需备份 gpt_main4.bin）与 Bootloader 状态（原厂绿锁 / .259-.358 免降级 LUN4 重签 / 已解锁 BL）；

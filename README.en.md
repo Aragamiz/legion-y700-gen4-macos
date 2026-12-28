@@ -27,7 +27,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="macOS About This Mac screenshot on Lenovo Legion Y700 Gen 4" width="88%" /><br/>
-  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Latest release <code>v1.0.0-elden</code> (baseline <code>9ad51f6b</code>)</sub>
+  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Latest release <code>v1.0.0-elden</code> (baseline <code>b80c3c3f</code>)</sub>
 </p>
 
 </div>
@@ -132,7 +132,7 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this prompt so it confirms your exact hardware/ZUXOS setup and runs read-only checks before guiding you step by step:
 
 ```text
-Help me install or update native macOS (v1.0.0-elden / 9ad51f6b) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
+Help me install or update native macOS (v1.0.0-elden / b80c3c3f) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
 Read docs/FIRST_INSTALL.md, docs/TROUBLESHOOTING.md, docs/PREBUILT_AND_INSTALLER_SPEC.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, SECURITY.md, and config/elden_config.toml first, then confirm with me:
 1. Storage & RAM SKU (12+256 / 16+512 / 16+1TB), first install vs update, and single-OS vs multi-OS coexistence;
 2. Active A/B slot (Slot B needs backed-up gpt_main4.bin) and Bootloader mode (Locked BL green boot / .259-.358 zero-downgrade LUN4 re-sign / Unlocked BL);

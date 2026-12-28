@@ -310,7 +310,7 @@ EOF
 - 隔空投送（AirDrop）打通双向收发，性能模式交由系统动态调频。
 - 风险提示：内置 TF / microSD 卡槽已默认开启写入，目前仅在单张 exFAT 卡上做过小文件测试，持续写入、重插持久性与睡眠唤醒场景尚未全面实测，请先备份数据并在拔卡前安全弹出。
 
-**实机验证版本编号**：**\`9ad51f6b\`**（沿用的 macOS 27.3 系统基线）。
+**实机验证版本编号**：**\`b80c3c3f\`**（沿用的 macOS 27.3 系统基线）。
 
 ### Plain-Language Summary
 
@@ -322,7 +322,7 @@ This release rebuilds the v1.0.0 prebuilt archives and all 6 macOS arm64 compani
 - Native AirDrop verified in Everyone mode and kernel-managed dynamic frequency scaling in performance mode.
 - Warning: built-in microSD writes are enabled by default and only small-file checks on one exFAT card have been run so far; back up important data and always eject safely before removal.
 
-**Hardware-verified build**: **\`9ad51f6b\`** (existing macOS 27.3 baseline).
+**Hardware-verified build**: **\`b80c3c3f\`** (existing macOS 27.3 baseline).
 
 ### 文件校验值（SHA-256）
 
