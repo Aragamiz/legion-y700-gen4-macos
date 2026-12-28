@@ -63,6 +63,8 @@ start_sector = 113318
 num_sectors = 24576
 
 [firmware]
+# Off by default. Native tensor experiment only, from TB322FC dsp_a.
+cdsp_user_shell_sha256 = "5874f7cc7b7764f0b4200db5e517050709f47ea81647a4b5e8ffa57ddd206cf5"
 # Verified Lenovo TB322FC / elden stock firmware SHA-256 digests
 # Extract these locally from your own device's vendor_a and modem_a partitions; NEVER distribute binaries.
 zap_mbn_sha256 = "fe464b2249e03fbe9a60e14e5cc7f3747cabcec34d166bda22972678c7c2db47"
@@ -547,7 +549,7 @@ extra_boot_args = [
   "elden-cam-c2=1",
   "elden-cam-af=1",
   "sm8750-torch=2",
-  "elden-sdhc=1",
+  "elden-sdhc=2",  # Built-in microSD: 2 = read/write, 1 = read-only, 0 = off
   "sm8750-bt=1",
   "sm8750-dpu=2",
   "sm8750-dpu-ahb-vote=1",
@@ -695,8 +697,10 @@ extra_boot_args = [
   "elden-cam-c2=1",
   "elden-cam-af=1",
   "sm8750-torch=2",
-  "elden-sdhc=1",
+  "elden-sdhc=2",  # Built-in microSD: 2 = read/write, 1 = read-only, 0 = off
   "sm8750-bt=1",
+  "bt_pcie_srs=2",
+  "bt-transport-override=3",
   "sm8750-dpu=2",
   "sm8750-dpu-ahb-vote=1",
   "sm8750-dpu-flip=4",

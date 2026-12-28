@@ -699,8 +699,11 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             cfg_boot_tokens.extend(prof.get("extra_boot_args", []))
         errors.extend(_vr.check_boot_arg_keys(cfg_boot_tokens))
 
-        pub_patch_dir_static = repo_root / "patches/v0.17.0-elden"
-        if pub_patch_dir_static.is_dir():
+        for baseline in ("v0.17.0-elden", "v1.0.0-elden"):
+            pub_patch_dir_static = repo_root / "patches" / baseline
+            if not pub_patch_dir_static.is_dir():
+                errors.append(f"Missing patch series: {baseline}")
+                continue
             if pi_path.is_file():
                 _pi_spec = importlib.util.spec_from_file_location("check_patch_invariants", pi_path)
                 assert _pi_spec and _pi_spec.loader
@@ -715,7 +718,9 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             errors.extend(_pi.check_elden_charge_limit_patch(patch_all))
             errors.extend(_pi.check_touch_se4_dma_patch(patch_all))
             errors.extend(_pi.check_aw88461_audio_patch(patch_all))
-            errors.extend(_pi.check_turnip_metal_texture_usage_patch(patch_all))
+            if baseline == "v0.17.0-elden":
+                errors.extend(_pi.check_turnip_metal_texture_usage_patch(patch_all))
+            # The v1.0.0 driver lives in TurnipMetal. The host runner checks its pinned source.
             errors.extend(_pi.check_camera_auto_rotate_patch(patch_all))
             errors.extend(_pi.check_build_board_forwarding_patch(patch_all))
             errors.extend(_pi.check_usb_sleep_hold_and_bt_park_patch(patch_all))
@@ -796,8 +801,8 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                 errors.append(f"KNOWN_GOOD.BOOT.BIN symlink ({target_name}) != experiments.jsonl latest KNOWN_GOOD ({latest_kg})")
 
         # Dual-repo patch & tool parity (subsystem patch series vs monolithic z2 snapshot)
-        ws_patch = ws_root / "elden-9008/patches/z2_elden_v0.17.0.patch"
-        pub_patch_dir = repo_root / "patches/v0.17.0-elden"
+        ws_patch = ws_root / "elden-9008/patches/z2_elden_v1.0.0.patch"
+        pub_patch_dir = repo_root / "patches/v1.0.0-elden"
         if ws_patch.is_file() and pub_patch_dir.is_dir():
             import importlib.util
             _sp_path = repo_root / "scripts/split_elden_patch.py"
@@ -808,9 +813,9 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             try:
                 _sp.check_parity(ws_patch, pub_patch_dir)
             except (AssertionError, ValueError, FileNotFoundError) as exc:
-                errors.append(f"DRIFT: elden-9008/patches/z2_elden_v0.17.0.patch != public patches/v0.17.0-elden/: {exc}")
+                errors.append(f"DRIFT: elden-9008/patches/z2_elden_v1.0.0.patch != public patches/v1.0.0-elden/: {exc}")
         elif ws_patch.is_file():
-            errors.append("DRIFT: missing public subsystem patch directory patches/v0.17.0-elden/")
+            errors.append("DRIFT: missing public subsystem patch directory patches/v1.0.0-elden/")
 
         for rel_ws, rel_pub in (
             ("elden-9008/scripts/patch_invariants.py", "scripts/patch_invariants.py"),

@@ -234,6 +234,11 @@ def parse_and_assert_pre_sleep_safety(boot_args: str, sleep_sysctl: str) -> tupl
     return _vr.check_pre_sleep_safety(boot_args, sleep_sysctl)
 
 
+def ping_no_loss(raw: str) -> bool:
+    """Match a complete zero-loss field. A failed ping reports 100.0%."""
+    return bool(re.search(r"(?:^|[,\s])0(?:\.0+)?% packet loss\b", raw))
+
+
 def evaluate_unlock_hygiene(raw: str) -> tuple[str, str]:
     """Audit live EldenUnlock restore state so lockscreen is not accidentally left paused after unattended tests (Pitfall #60)."""
     txt = raw.strip()
@@ -249,6 +254,8 @@ def evaluate_unlock_hygiene(raw: str) -> tuple[str, str]:
         lock_off = bool(re.search(r"(?:^|\s)lock=0(?:\s|$)", txt))
         if auth_ok and auto_off and not lock_off:
             return "ok", "EldenUnlock active (authdbEnabled=true, autoLoginEnabled=false)"
+        if auth_ok and not lock_off and '"autoLoginEnabled": true' in txt:
+            return "warn", "EldenUnlock active with autoLoginEnabled=true"
         return (
             "warn",
             "EldenUnlock vault present but left paused/disabled after testing "
@@ -380,13 +387,13 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
     chunks = [
         ("UPTIME", "uptime"),
         ("RESET", "sysctl -n machdep.sm8750_last_reset 2>/dev/null || true"),
-        ("DISP_PWR", "ioreg -rc NativeGopDisplay -d 1 | grep -i sm8750-display-power | head -n 1"),
+        ("DISP_PWR", """ioreg -rk sm8750-display-power-messages -d 1 | grep -E '"(sm8750-display-power|IOMFBUUID)"'"""),
         ("PMSET", "pmset -g | grep -E 'displaysleep|^[[:space:]]+sleep'"),
         ("CAFF", "pgrep -x caffeinate >/dev/null && echo CAFF_UP || echo CAFF_DOWN"),
         ("PROCS", "for p in WindowServer Dock airportd sm8750-wifi-supplicant; do pgrep -x $p >/dev/null && echo PROC_UP:$p || echo PROC_DOWN:$p; done"),
-        ("ROT", "launchctl asuser $(id -u erhai) /opt/erhai/libexec/sm8750-rotated --probe 2>&1 | grep -E 'display 0x1:|ErhaiTouch:'"),
+        ("ROT", "launchctl asuser $(id -u erhai) /opt/erhai/libexec/sm8750-rotated --probe 2>&1 | grep -E 'built in|ErhaiTouch:'"),
         ("SENS", "ioreg -rc Sm8750Sensors -d 1 | grep -E 'sm8750-sensors-(pack|edge|seq)' | head -n 4"),
-        ("TOUCH_BB", "ioreg -rc NativeGopDisplay -d 1 | grep IOMFBUUID | head -n 1; ioreg -rc ErhaiTouchHID -d 1 | grep -E 'DisplayIntegrated|DisplayUUID|NativeErrors'"),
+        ("TOUCH_BB", "ioreg -rc ErhaiTouchHID -d 1 | grep -E 'DisplayIntegrated|DisplayUUID|NativeErrors'"),
         ("LOCK", "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>&1 || true"),
         ("BATT", "ioreg -rc ErhaiPower -d 1 | grep -E 'Ready|BatteryErrors|BatteryTimeouts' | head -n 6"),
         ("VKBD", "ioreg -rc EldenVirtualKbdHID -d 1 | grep -E 'HIDRMDeviceState|EldenKbdInjectCount' | head -n 4"),
@@ -468,13 +475,14 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
             rep.warn("Sensors pack & auto-rotate (Sm8750Sensors)", sens.replace("\n", " | ")[:140])
     tbb = section("TOUCH_BB")
     m_disp = re.search(r"rotation (\d+) degrees", rot)
-    m_gop_uuid = re.search(r'"IOMFBUUID"\s*=\s*"([^"]+)"', tbb)
+    m_gop_uuid = re.search(r'"IOMFBUUID"\s*=\s*"([^"]+)"', disp)
     m_tch_uuid = re.search(r'"ErhaiTouchNativeDisplayUUID"\s*=\s*"([^"]+)"', tbb)
     if '"ErhaiTouchNativeDisplayIntegrated" = Yes' in tbb and m_gop_uuid and m_tch_uuid and m_gop_uuid.group(1) == m_tch_uuid.group(1):
         deg_str = f"{m_disp.group(1)}°" if m_disp else "unknown°"
         rep.ok("BackBoard direct-touch UUID binding", f"display {deg_str}, UUID {m_tch_uuid.group(1)} matched (BackBoard owns finger rotation)")
     else:
-        rep.fail("BackBoard direct-touch UUID binding", tbb.replace("\n", " | ")[:160] or "UUID mismatch or DisplayIntegrated!=Yes")
+        panel = m_gop_uuid.group(1) if m_gop_uuid else "missing"
+        rep.fail("BackBoard direct-touch UUID binding", f"panel={panel}, " + tbb.replace("\n", " | ")[:180])
 
     lock_val = section("LOCK").strip()
     if lock_val == "1":
@@ -684,7 +692,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         rep.warn("Wi-Fi en0 link & DHCP", en0.replace("\n", " | ") or "inactive")
 
     ping_out = section("PING")
-    if "0.0% packet loss" in ping_out:
+    if ping_no_loss(ping_out):
         rtt = re.search(r"min/avg/max/stddev = ([^\r\n]+)", ping_out)
         rep.ok(f"Internet ping ({ping_target})", f"0% loss ({rtt.group(1) if rtt else 'ok'})")
     else:

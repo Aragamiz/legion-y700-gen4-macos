@@ -42,7 +42,7 @@ BOOT_PARTITION_BYTES = 100_663_296  # 96 MiB (24,576 x 4096 B)
 MAX_PAYLOAD_BYTES = BOOT_PARTITION_BYTES - 65_536
 
 DEFAULT_RELEASE_URL = (
-    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v0.17.0-elden-toolkit5.5"
+    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v0.17.0-elden-toolkit5.6"
 )
 
 # Strictly banned patterns inside the zero-proprietary-firmware initramfs staging tree
@@ -115,24 +115,20 @@ STDLIB_DROP = (
     "venv",
     "distutils",
 )
-PYTHON_SMOKE = (
-    "import os, sys, ctypes, ssl, lzma, json, tomllib, hashlib, struct; "
-    "from cryptography.hazmat.primitives.asymmetric import rsa; "
-    "from cryptography.hazmat.primitives.ciphers.aead import AESGCM; "
-    "AESGCM(bytes(32)).encrypt(bytes(12), b'', b''); "
-    "ctypes.CDLL('liblzfse.so.1'); "
-    "for req in ('/opt/erhai/src/drivers/soc/usb/host/tooling/k27/xhci-abi.py', "
-    "            '/opt/erhai/src/tools/boot-build-diagnostics.py', "
-    "            '/opt/erhai/src/boot/darwin/shim.c', "
-    "            '/opt/erhai/src/boot/menu/config.py'): "
-    "    assert os.path.isfile(req), f'missing {req}'; "
-    "sys.path.insert(0, '/opt/erhai/elden/scripts/installer'); "
-    "sys.path.insert(0, '/opt/erhai/elden/scripts'); "
-    "import elden_fw_extract, elden_tablet_install, elden_on_device_engine, elden_setup_server, elden_gpt_carve, elden_sensor_pack; "
-    "assert elden_on_device_engine.main(['--self-test']) == 0; "
-    "assert elden_setup_server.main(['--self-test']) == 0; "
-    "print('PYTHON_SMOKE_OK')"
-)
+PYTHON_SMOKE = """
+import ctypes, os, sys, ssl, lzma
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+AESGCM(bytes(32)).encrypt(bytes(12), b'', b'')
+ctypes.CDLL('liblzfse.so.1')
+sys.path.insert(0, '/opt/erhai/elden/scripts/installer')
+sys.path.insert(0, '/opt/erhai/elden/scripts')
+import elden_fw_extract, elden_tablet_install, elden_on_device_engine, elden_setup_server, elden_gpt_carve, elden_sensor_pack
+elden_on_device_engine.DeviceOps(elden_on_device_engine.EngineConfig()).check_assembly()
+assert elden_on_device_engine.main(['--self-test']) == 0
+assert elden_setup_server.main(['--self-test']) == 0
+print('PYTHON_SMOKE_OK')
+"""
 
 PUBLIC_AOSP_TESTKEY_SHA1 = "2597c218aae470a130f61162feaae70afd97f011"
 ALLOWED_PUBLIC_KEY_REL = "opt/erhai/keys/aosp_testkey_rsa4096.pem"
@@ -595,6 +591,56 @@ def write_v2_boot(kernel_gz: bytes, ramdisk: bytes, dtb: bytes, cmdline: bytes) 
     return bytes(hdr) + pad(kernel_gz) + pad(ramdisk) + pad(dtb)
 
 
+def stage_assembly_sources(root: Path, up_repo: Path, elden_repo: Path) -> None:
+    # Minimal upstream pure-Python assembly scripts (no firmware/vendor!)
+    for rel in (
+        "VERSION",
+        "NOTICE",
+        "LICENSE",
+        "LICENSES",
+        "tools/board.py",
+        "pins",
+        "boot/adt",
+        "boot/darwin/shim.c",
+        "boot/menu/config.py",
+        "drivers/soc/usb/host/tooling/k27/xhci-abi.py",
+        "image",
+        "tools/build-support",
+        "tools/installer",
+        "tools/boot-hook.py",
+        "tools/boot-build-diagnostics.py",
+        "tools/project_identity.py",
+        "tools/erhai-memory.py",
+        "tools/fetch-inputs.py",
+        "tools/apple_aea.py",
+        "tools/boot-build-kc.py",
+        "kernel/config/desktop-kc-keep.txt",
+        "userland/firmware-loader/org.unixnu.adreno-firmware.plist",
+    ):
+        src = up_repo / rel
+        dst = root / "opt/erhai/src" / rel
+        if src.is_dir():
+            shutil.copytree(
+                src,
+                dst,
+                ignore=shutil.ignore_patterns("__pycache__", "tests", "*.pyc", "vendor"),
+                dirs_exist_ok=True,
+            )
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    # collection.load_copyrights() needs local descriptors and the imported-tree exclusions.
+    for src in (up_repo / "drivers").rglob("*"):
+        if src.name not in ("ORIGIN.toml", "LICENSE", "NOTICE", "NOTICE.md") and src.suffix != ".json":
+            continue
+        if src.is_file():
+            dst = root / "opt/erhai/src" / src.relative_to(up_repo)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+    # Mirror boards/elden into /opt/erhai/src/boards/elden too
+    shutil.copytree(elden_repo / "boards/elden", root / "opt/erhai/src/boards/elden", dirs_exist_ok=True)
+
+
 def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dict) -> None:
     """Container-side stage: extract Ubuntu sysroot, cross-build arm64 tools/UI, smoke-test under qemu, pack."""
     deb_extract = runpy.run_path(str(up_repo / "tools/build-support/deb_extract.py"))["extract"]
@@ -897,41 +943,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         key_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(kp, key_dst)
         os.chmod(key_dst, 0o644)
-    # Minimal upstream pure-Python assembly scripts (no firmware/vendor!)
-    for rel in (
-        "VERSION",
-        "pins",
-        "boot/adt",
-        "boot/darwin/shim.c",
-        "boot/menu/config.py",
-        "drivers/soc/usb/host/tooling/k27/xhci-abi.py",
-        "image",
-        "tools/build-support",
-        "tools/installer",
-        "tools/boot-hook.py",
-        "tools/boot-build-diagnostics.py",
-        "tools/project_identity.py",
-        "tools/erhai-memory.py",
-        "tools/fetch-inputs.py",
-        "tools/apple_aea.py",
-        "tools/boot-build-kc.py",
-        "kernel/config/desktop-kc-keep.txt",
-        "userland/firmware-loader/org.unixnu.adreno-firmware.plist",
-    ):
-        src = up_repo / rel
-        dst = root / "opt/erhai/src" / rel
-        if src.is_dir():
-            shutil.copytree(
-                src,
-                dst,
-                ignore=shutil.ignore_patterns("__pycache__", "tests", "*.pyc", "vendor"),
-                dirs_exist_ok=True,
-            )
-        elif src.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-    # Mirror boards/elden into /opt/erhai/src/boards/elden too
-    shutil.copytree(elden_repo / "boards/elden", root / "opt/erhai/src/boards/elden", dirs_exist_ok=True)
+    stage_assembly_sources(root, up_repo, elden_repo)
 
     # 9. Board config, release metadata, PREBUILT-SHA256SUMS, and TB322FC /init
     board_cfg = tomllib.loads((elden_repo / "boards/elden/board.toml").read_text())
@@ -952,6 +964,9 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
                 "board": "elden",
                 "product": "Lenovo Legion Y700 Gen 4 (TB322FC)",
                 "version": options["version"],
+                "revision": os.environ.get("PROJECT_REVISION") or subprocess.check_output(
+                    ["git", "-C", up_repo, "rev-parse", "--short=12", "HEAD"], text=True
+                ).strip(),
                 "macos": "27.3 (26C62)",
                 "assets": options["release_url"],
             },
@@ -1011,7 +1026,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         )
         out = p.stdout + p.stderr
         if expect is not None:
-            if expect not in out:
+            if expect not in out or (expect == "PYTHON_SMOKE_OK" and p.returncode != 0):
                 raise RuntimeError(f"QEMU smoke failed for {cmd}: rc={p.returncode}, expected {expect!r}, got:\n{out[-500:]}")
         elif p.returncode != 0:
             raise RuntimeError(f"QEMU smoke failed for {cmd}: rc={p.returncode}\n{out[-500:]}")
@@ -1228,7 +1243,10 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         gki_p = Path(gki_v4_kernel)
         if not gki_p.is_file():
             raise FileNotFoundError(f"Missing --gki-v4-image kernel Image: {gki_p}")
-        v4_payload = write_gki_v4_boot(gki_p.read_bytes())
+        kernel_image = gki_p.read_bytes()
+        if initramfs_xz not in kernel_image:
+            raise ValueError("GKI kernel must be relinked with this build's initramfs.cpio.xz")
+        v4_payload = write_gki_v4_boot(kernel_image)
         if len(v4_payload) > MAX_PAYLOAD_BYTES:
             raise RuntimeError(
                 f"elden-installer-gki-v4.img payload {len(v4_payload):,} B exceeds 96 MiB AVB ceiling ({MAX_PAYLOAD_BYTES:,} B)!"
@@ -1253,7 +1271,7 @@ def main() -> int:
     ap.add_argument("--work", type=Path, required=True, help="Working directory (with inputs/, apfsprogs/, out-modules/, Image, dtb, prebuilt.sha256)")
     ap.add_argument("--up-repo", type=Path, required=True, help="Upstream onepluspad-2pro-macos repo path")
     ap.add_argument("--elden-repo", type=Path, default=REPO_ROOT, help="legion-y700-gen4-macos repo path")
-    ap.add_argument("--version", default="v0.17.0-elden-toolkit5.5")
+    ap.add_argument("--version", default="v0.17.0-elden-toolkit5.6")
     ap.add_argument("--release-url", default=DEFAULT_RELEASE_URL)
     ap.add_argument("--session-seconds", type=int, default=1800)
     ap.add_argument("--aosp-testkey", type=Path, default=None, help="Optional public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...) for standalone locked-BL boot_a signing")

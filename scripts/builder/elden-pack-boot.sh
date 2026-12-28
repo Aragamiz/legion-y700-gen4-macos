@@ -4,6 +4,7 @@
 # Reads module list, banned-module list, and boot-args directly from config/elden_config.toml.
 # NEVER silently falls back to full erhai modules and NEVER modifies disk.img.
 #
+# Set ELDEN_ROOT_IMAGE to reuse the existing system volume in a separate build directory.
 # Usage:
 #   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip [--rebuild-project] [--verbose]
 set -euo pipefail
@@ -26,7 +27,7 @@ while [[ $# -gt 0 ]]; do
     --rebuild-project) REBUILD_PROJECT=1; shift ;;
     --verbose) VERBOSE_BOOT=1; shift ;;
     -h|--help)
-      sed -n '3,8p' "$0"
+      sed -n '3,9p' "$0"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -35,10 +36,9 @@ done
 
 [[ -f "$CONFIG" ]] || { echo "ERROR: config not found: $CONFIG" >&2; exit 1; }
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.17.0}"
-OUT="${ELDEN_OUT:-/data/elden-macos/out-v0.17.0}"
-INP="${ELDEN_INP:-/data/elden-macos/inputs}"
-REL="${ELDEN_REL:-/data/elden-macos/elden-v0.17.0-release}"
+REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v1.0.0}"
+OUT="${ELDEN_OUT:-/data/elden-macos/out-v1.0.0}"
+REL="${ELDEN_REL:-/data/elden-macos/elden-v1.0.0-release}"
 ROOT_UUID="${ELDEN_ROOT_UUID:-}"
 if [[ -z "$ROOT_UUID" && -f "$OUT/desktop/volumes/disk.json" ]]; then
   ROOT_UUID="$(python3 -c 'import json, sys; d = json.loads(open(sys.argv[1]).read()); print(next(v["uuid"] for v in d["main"]["volumes"] if v["role"] == 1))' "$OUT/desktop/volumes/disk.json")"
@@ -53,17 +53,14 @@ if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
   source "$ENV_SCRIPT"
 fi
 cd "$REPO"
-
-# Prebuilt XNU 27.3 kernel.macho from upstream archive layout (if not already present).
-if [[ ! -f "$OUT/builder/out/k27/kernel.macho" ]]; then
-  for _pv in v0.17.0 v0.15.0; do
-    if [[ -f "$INP/prebuilt/${_pv}/erhai-prebuilt-kernel.tar.zst" ]]; then
-      echo "[1/5] Restoring prebuilt kernel.macho from ${_pv} erhai-prebuilt-kernel.tar.zst..."
-      tar --zstd -xf "$INP/prebuilt/${_pv}/erhai-prebuilt-kernel.tar.zst" -C "$OUT" builder/out/k27/kernel.macho
-      break
-    fi
-  done
+# The build host can receive a plain copy of the pinned source without Git metadata.
+if [[ ! -e .git && "$(<VERSION)" == 1.0.0 ]]; then
+  export PROJECT_REVISION="${PROJECT_REVISION:-4c19514fc784}"
 fi
+
+ROOT_IMAGE="${ELDEN_ROOT_IMAGE:-$OUT/desktop/volumes/disk.img}"
+[[ -f "$OUT/builder/out/k27/kernel.macho" ]] || { echo "Missing v1.0.0 Elden kernel in $OUT" >&2; exit 1; }
+[[ -f "$ROOT_IMAGE" ]] || { echo "Missing system image: $ROOT_IMAGE" >&2; exit 1; }
 
 # Pitfall #46 & #47 guard: block missing boards/elden/gop.toml and unadapted OnePlus prebuilt userland binaries
 python3 - "$CONFIG" "$OUT" <<'PY'
@@ -163,36 +160,50 @@ mkdir -p "$OUT/elden-release"
 cp "$OUT/kernelcollection-persistent.bin" "$OUT/elden-release/kernelcollection-elden.bin"
 cp "$OUT/kernelcollection-persistent.natives.json" "$OUT/elden-release/kernelcollection-elden.natives.json"
 
-DISK_BEFORE="$(stat -c '%i %Y %s' "$OUT/desktop/volumes/disk.img")"
+DISK_BEFORE="$(stat -Lc '%i %y %s' "$ROOT_IMAGE")"
 if [[ "$REBUILD_PROJECT" -eq 1 ]]; then
   echo "[3/5] Rebuilding ONLY project.img + scratch-project.img + graphics.trustcache (disk.img locked)..."
-  sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-  trap 'sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 >/dev/null 2>&1 || true' EXIT
-  ERHAI_BOARD=elden ELDEN_HIDPI_PORTRAIT="$ELDEN_HIDPI_PORTRAIT" APFS_PREBUILT_DIR="$OUT/prebuilt-host-tools" PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT" "$INP" <<'PY'
-import json, runpy, sys
+  ERHAI_BOARD=elden ELDEN_HIDPI_PORTRAIT="$ELDEN_HIDPI_PORTRAIT" APFS_PREBUILT_DIR="$OUT/prebuilt-host-tools" PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT" "$ROOT_IMAGE" <<'PY'
+import json, os, runpy, subprocess, sys, tempfile, tomllib
 from pathlib import Path
 
-output, inputs = Path(sys.argv[1]), Path(sys.argv[2])
-desktop_mod = runpy.run_path("tools/build-support/desktop.py")
+sys.path.insert(0, str(Path("image").resolve()))
+import apfs_vm
+import trust_gate
+
+output, root = map(Path, sys.argv[1:])
 directory = output / "desktop"
 work = directory / "volumes"
-profile = desktop_mod["desktop_recipe"](output, None, directory, development=False)
-digests = desktop_mod["_recipe_volume_digests"](profile)
-old_data_digest = (directory / "data-recipe.sha256").read_text()
-old_proj_digest = (directory / "project-recipe.sha256").read_text()
-assert digests["Data"] == old_data_digest, "ABORT: Data digest changed — refusing to risk touching 21 GiB disk.img!"
-if digests["Project"] == old_proj_digest:
-    print("Project digest unchanged; skipping redundant project.img rebuild.")
-else:
-    disk_json = json.loads((work / "disk.json").read_text())
-    disk_size_mib = int(disk_json.get("size_mib") or (work / "disk.img").stat().st_size // (1024 * 1024))
-    desktop_mod["build"](output, inputs, None, disk_size_mib, development=False, cryptex_in_system=False)
-    print("VERIFIED: project.img + scratch-project.img + graphics.trustcache rebuilt cleanly.")
+cached = work / "root-inventory.json"
+if not trust_gate.root_matches(json.loads(cached.read_text()), root):
+    sys.exit("The cached inventory does not match the selected system image")
+desktop = runpy.run_path("tools/build-support/desktop.py")
+recipe = desktop["desktop_recipe"](output, None, directory, development=False)
+digests = desktop["_recipe_volume_digests"](recipe)
+data_stamp = directory / "data-recipe.sha256"
+if data_stamp.exists() and digests["Data"] != data_stamp.read_text():
+    sys.exit("Data recipe changed. A project-only update cannot apply it")
+guest = tomllib.loads(Path("pins/image-tools.lock.toml").read_text())["guest"]
+os.environ.setdefault("APFS_GUEST_ROOT", str(work / "tools" / ("guest-" + guest["release"])))
+build = tomllib.loads(Path("pins/kernel-build.lock.toml").read_text())["desktop_collection"]["build"]
+# Only the project volume is writable in the guest. Reuse the verified system inventory.
+with tempfile.TemporaryDirectory(dir=work) as tmp:
+    stage = Path(tmp)
+    subprocess.run([sys.executable, "image/build_volumes.py", "Project", work / "apple" / build,
+                    stage, "--recipe", recipe], check=True)
+    inv = trust_gate.scan(root, work / "scratch-disk.img", stage, trust_gate.prepare_scanner(stage),
+                          root_inventory=cached, project_image=stage / "scratch-project.img",
+                          tools=apfs_vm.Tools(stage))
+    cache = trust_gate.make_trust(inv["records"], (work / "apple.trustcache").read_bytes())
+    (stage / "graphics.trustcache").write_bytes(cache)
+    for name in ("project.img", "scratch-project.img", "graphics.trustcache", "non-user-executable.json", "inventory.json"):
+        (stage / name).replace(work / name)
+(directory / "project-recipe.sha256").write_text(digests["Project"])
 PY
 else
   echo "[3/5] Skipping project.img rebuild (pass --rebuild-project if firmware files changed)."
 fi
-DISK_AFTER="$(stat -c '%i %Y %s' "$OUT/desktop/volumes/disk.img")"
+DISK_AFTER="$(stat -Lc '%i %y %s' "$ROOT_IMAGE")"
 if [[ "$DISK_BEFORE" != "$DISK_AFTER" ]]; then
   echo "CRITICAL: disk.img metadata changed! before=$DISK_BEFORE after=$DISK_AFTER" >&2
   exit 1
@@ -323,7 +334,7 @@ ERHAI_BOARD=elden PYTHONDONTWRITEBYTECODE=1 python3 tools/boot-build-kc.py \
   --board-config boards/elden/board.toml \
   --shim "$SHIM_BIN" \
   --board-dtb "$BOARD_DTB" \
-  --root-image "$OUT/desktop/volumes/disk.img" \
+  --root-image "$ROOT_IMAGE" \
   --trust-inventory "$OUT/desktop/volumes/inventory.json" \
   --root-volume-uuid "$ROOT_UUID" \
   --data-seed "$OUT/desktop/volumes/scratch-disk.img" \
@@ -335,7 +346,7 @@ ERHAI_BOARD=elden PYTHONDONTWRITEBYTECODE=1 python3 tools/boot-build-kc.py \
 
 # Pitfall #70 (Issue #8): upstream boot-build-kc.py writes Android Boot Header v2 (+ erhai-abl.dtb),
 # whereas TB322FC locked-BL ABL requires GKI v4 (header_version=4, header_size=1584, zero embedded DTB).
-SIGN_BOOT_SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/elden-sign-boot.py"
+SIGN_BOOT_SCRIPT="$REPO_ROOT/scripts/elden-sign-boot.py"
 if [[ -f "$SIGN_BOOT_SCRIPT" ]]; then
   python3 "$SIGN_BOOT_SCRIPT" repack-v4 --input "$RAW_ESP_BOOT" --output "$RAW_ESP_BOOT"
 fi
