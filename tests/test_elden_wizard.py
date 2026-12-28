@@ -245,16 +245,20 @@ class TestEldenWizardCore(unittest.TestCase):
             self.assertIn("ota_push.sh", out2)
             self.assertIn("--reboot", out2)
 
-            # 3. Dry-run restore Android
+            # 3. Dry-run restore Android (isolate from host ../elden-9008 to match clean CI runners)
             res_answers = iter([
                 "",                         # reuse stock_boot
                 "y",                        # restore GPT
                 "",                         # reuse gpt_main0
                 "",                         # skip backup gpt
-                "",                         # reuse firehose
+                "",                         # reuse dry-run firehose from state
             ])
             buf3 = io.StringIO()
-            with mock.patch("builtins.input", side_effect=lambda _p="": next(res_answers)), redirect_stdout(buf3):
+            with (
+                mock.patch.object(wiz, "auto_discover_firehose", return_value=None),
+                mock.patch("builtins.input", side_effect=lambda _p="": next(res_answers)),
+                redirect_stdout(buf3),
+            ):
                 rc3 = wiz.flow_restore_android(st, dry_run=True)
             self.assertEqual(rc3, 0)
             self.assertIn("restore_android_boot.sh", buf3.getvalue())

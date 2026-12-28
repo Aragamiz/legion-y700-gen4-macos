@@ -1657,7 +1657,11 @@ def flow_restore_android(state: WizardState, *, dry_run: bool = False) -> int:
             allow_empty=True,
             must_exist=not dry_run,
         )
-    auto_fh = Path(state.firehose_path) if state.firehose_path and Path(state.firehose_path).is_file() else auto_discover_firehose()
+    auto_fh = (
+        Path(state.firehose_path)
+        if state.firehose_path and (dry_run or Path(state.firehose_path).is_file())
+        else auto_discover_firehose()
+    )
     firehose = ask_path("指定 Firehose 引导文件", default=auto_fh, must_exist=not dry_run)
 
     allow_oem = False
