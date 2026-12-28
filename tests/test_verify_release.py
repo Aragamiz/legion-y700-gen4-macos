@@ -1063,6 +1063,86 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertNotIn("pendingLockAfterSleep = false", unlock_body)
         self.assertNotIn("resetAllStateOnSessionReturn", unlock_body)
 
+    def test_native_screenlock_wake_rescue_hardening(self) -> None:
+        """Pitfall #32 hardening: dark-wake separation, CGSSessionScreenIsLocked rescue, root wake fallback & installer linkage."""
+        import subprocess
+        es = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text(encoding="utf-8")
+        for marker in (
+            "struct EldenLockWakeState",
+            "onSystemWakeCompleted(displayAsleep:",
+            "shouldRescueAwakeNativeLock(",
+            "onSwitchVerifyTimeout(",
+            "onPowerKeyCancelOrTimeout(",
+            'dict["CGSSessionScreenIsLocked"]',
+            "CGDisplayIsAsleep(CGMainDisplayID())",
+            "primeCacheAsync(rescueIfNativeLocked: true)",
+        ):
+            self.assertIn(marker, es, f"EldenStatus.swift missing lock-wake hardening marker: {marker}")
+
+        ctl = (REPO_ROOT / "tools/EldenUnlock/elden-unlock-ctl.mm").read_text(encoding="utf-8")
+        for marker in (
+            '"rescue-native-lock"',
+            'sess[@"CGSSessionScreenIsLocked"]',
+            "CGDisplayIsAsleep(CGMainDisplayID())",
+        ):
+            self.assertIn(marker, ctl, f"elden-unlock-ctl.mm missing rescue-native-lock guard: {marker}")
+
+        pk = (REPO_ROOT / "scripts/elden_powerkey_sleep.c").read_text(encoding="utf-8")
+        for marker in (
+            "IORegisterForSystemPower",
+            "IOAllowPowerChange",
+            "kIOMessageCanSystemSleep",
+            "kIOMessageSystemWillSleep",
+            "kIOMessageSystemHasPoweredOn",
+            "kIOMessageDeviceHasPoweredOn",
+            '"rescue-native-lock"',
+            "cancel_pending_wake_rescue",
+        ):
+            self.assertIn(marker, pk, f"elden_powerkey_sleep.c missing system-level wake rescue guard: {marker}")
+
+        # Verify install_elden_toolkit.sh links EldenStatus autostart when installing status+unlock,
+        # while honoring --no-autostart.
+        inst_sh = REPO_ROOT / "tools/install_elden_toolkit.sh"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # Create dummy prebuilt paths inside a temporary copy of tools/ so find_artifact succeeds in --dry-run.
+            tools_copy = td_p / "tools"
+            (tools_copy / "EldenStatus/EldenStatus.app").mkdir(parents=True)
+            (tools_copy / "EldenStatus/elden-refreshd").write_text("", encoding="utf-8")
+            (tools_copy / "EldenStatus/org.elden.refreshd.plist").write_text("", encoding="utf-8")
+            for name in (
+                "EldenUnlockPlugin.bundle",
+                "EldenAdmin.bundle",
+                "EldenUnlock.app",
+            ):
+                (tools_copy / "EldenUnlock" / name).mkdir(parents=True)
+            for name in (
+                "pam_elden.so",
+                "elden-unlockd",
+                "elden-unlock-ctl",
+                "org.elden.unlockd.plist",
+                "restore_authdb.sh",
+            ):
+                (tools_copy / "EldenUnlock" / name).write_text("", encoding="utf-8")
+            script_copy = tools_copy / "install_elden_toolkit.sh"
+            script_copy.write_text(inst_sh.read_text(encoding="utf-8"), encoding="utf-8")
+
+            r_default = subprocess.run(
+                ["bash", str(script_copy), "--dry-run", "--yes", "--install", "status,unlock"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_default.returncode, 0, msg=r_default.stderr + r_default.stdout)
+            self.assertIn("org.elden.EldenStatus.plist", r_default.stdout)
+
+            r_no_auto = subprocess.run(
+                ["bash", str(script_copy), "--dry-run", "--yes", "--no-autostart", "--install", "status,unlock"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_no_auto.returncode, 0, msg=r_no_auto.stderr + r_no_auto.stdout)
+            self.assertNotIn("org.elden.EldenStatus.plist", r_no_auto.stdout)
+
     def test_elden_charge_limit_gate(self) -> None:
         """Track pd_pps_battery_limit: verify elden-charge-ctrl=1 binary gate & safety invariants."""
         # 1. Valid profile with EldenChargeLimit marker passes

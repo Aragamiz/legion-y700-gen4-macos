@@ -403,6 +403,9 @@ summary = "macOS 27.3 ARM loginwindow always broadcasts com.apple.screenIsLocked
 enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_powerkey_prelock_defer_and_offconsole_invariants",
+  "test_verify_release.py::test_native_screenlock_wake_rescue_hardening",
+  "tools/EldenStatus/EldenStatus.swift::token:EldenLockWakeState",
+  "scripts/elden_powerkey_sleep.c::token:rescue-native-lock",
 ]
 
 [[pitfalls]]

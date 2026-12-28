@@ -39,7 +39,8 @@ void usage() {
         "  elden-unlock-ctl enable-authdb [--keep-autologin]\n"
         "  elden-unlock-ctl disable-authdb [--enable-autologin [user]]\n"
         "  elden-unlock-ctl autologin <on|off> [user]\n"
-        "  elden-unlock-ctl lock | switch\n");
+        "  elden-unlock-ctl lock | switch\n"
+        "  elden-unlock-ctl rescue-native-lock\n");
 }
 
 bool readPasswordArg(int argc, char **argv, int startIdx, std::string &outPass) {
@@ -86,13 +87,29 @@ int main(int argc, char **argv) {
     if (argc < 2) { usage(); return 2; }
     std::string cmd = argv[1];
 
-    if (cmd == "lock" || cmd == "switch") {
+    if (cmd == "lock" || cmd == "switch" || cmd == "rescue-native-lock") {
+        const bool rescueOnly = (cmd == "rescue-native-lock");
         @autoreleasepool {
             NSDictionary *sess = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+            if (rescueOnly && !sess) {
+                printf("SKIP: no CGSession dictionary\n");
+                return 0;
+            }
             NSNumber *onConsole = sess ? sess[(__bridge NSString *)kCGSessionOnConsoleKey] : nil;
             if (onConsole && !onConsole.boolValue) {
                 printf("SKIP: already off-console (lock/login screen active)\n");
                 return 0;
+            }
+            if (rescueOnly) {
+                NSNumber *screenLocked = sess[@"CGSSessionScreenIsLocked"];
+                if (!screenLocked || !screenLocked.boolValue) {
+                    printf("SKIP: session is not on native screen lock\n");
+                    return 0;
+                }
+                if (CGDisplayIsAsleep(CGMainDisplayID())) {
+                    printf("SKIP: main display is asleep\n");
+                    return 0;
+                }
             }
         }
         void *h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY);
@@ -103,7 +120,8 @@ int main(int argc, char **argv) {
             return 1;
         }
         fn();
-        printf("OK: SACSwitchToLoginWindow invoked\n");
+        printf("OK: %s\n", rescueOnly ? "rescued native screen lock via SACSwitchToLoginWindow"
+                                      : "SACSwitchToLoginWindow invoked");
         return 0;
     }
 
