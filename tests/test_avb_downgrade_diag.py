@@ -311,6 +311,15 @@ class TestAvbDowngradeDiag(unittest.TestCase):
             self.assertFalse(res["slots"]["boot_a"]["unbootable"])
             self.assertTrue(res["slots"]["boot_b"]["unbootable"])
 
+    def test_inspect_rom_dir_recognizes_renamed_firehose_melf(self) -> None:
+        for fname in ("prog_firehose_ddr.elf", "xbl_s_devprg_ns.melf", "prog_firehose_y700g4.melf"):
+            with tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                (d / fname).write_bytes(_build_synthetic_mbn_v7_elf(0x36, oem_arb=0))
+                rep = diag.inspect_rom_dir(d, label=fname)
+                self.assertIn("prog_firehose", rep["lowlevel_mbn"])
+                self.assertEqual(rep["lowlevel_mbn"]["prog_firehose"]["file"], fname)
+
 
 if __name__ == "__main__":
     unittest.main()

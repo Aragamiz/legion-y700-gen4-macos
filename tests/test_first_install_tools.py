@@ -771,6 +771,112 @@ class TestFirstInstallTools(unittest.TestCase):
         self.assertIn("hudWindows", hud_src)
         self.assertIn("makeLockingHudWindow", hud_src)
 
+    def test_firehose_loader_resolution_and_override(self) -> None:
+        """flash_esp.sh and restore_android_boot.sh must accept prog_firehose_ddr.elf,
+        xbl_s_devprg_ns.melf, prog_firehose_y700g4.melf, and explicit --firehose / ELDEN_FIREHOSE."""
+        flash_sh = SCRIPTS_DIR / "flash_esp.sh"
+        restore_sh = SCRIPTS_DIR / "restore_android_boot.sh"
+
+        for sh in (flash_sh, restore_sh):
+            src = sh.read_text(encoding="utf-8")
+            self.assertNotIn("qdl -n -s ufs prog_firehose_ddr.elf", src)
+            self.assertNotIn('qdl -s ufs "${SERIAL_ARGS[@]}" prog_firehose_ddr.elf', src)
+            self.assertIn("xbl_s_devprg_ns.melf", src)
+            self.assertIn("prog_firehose_y700g4.melf", src)
+            self.assertIn("--firehose", src)
+
+        oem_priv = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            oem_boot = td_p / "stock_boot.img"
+            _make_signed_avb_boot(oem_boot, oem_priv, rollback_index=1738713600)
+
+            # 1. flash_esp.sh fails fast with actionable error when no firehose exists
+            r_missing = subprocess.run(
+                ["bash", str(flash_sh), "--workdir", str(td_p), "--dry-run"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_missing.returncode, 0)
+            self.assertIn("xbl_s_devprg_ns.melf", r_missing.stderr)
+            self.assertIn("prog_firehose_y700g4.melf", r_missing.stderr)
+
+            # 2. Auto-detect xbl_s_devprg_ns.melf and prog_firehose_y700g4.melf in restore_android_boot.sh
+            for fname in ("xbl_s_devprg_ns.melf", "prog_firehose_y700g4.melf"):
+                wdir = td_p / f"w_{fname}"
+                wdir.mkdir()
+                (wdir / fname).write_bytes(b"\x7fELF" + b"\x00" * 64)
+                r_auto = subprocess.run(
+                    [
+                        "bash",
+                        str(restore_sh),
+                        "--workdir",
+                        str(wdir),
+                        "--boot-img",
+                        str(oem_boot),
+                        "--allow-stock-oem",
+                        "--expected-rollback-index",
+                        "1738713600",
+                        "--dry-run",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_auto.returncode, 0, msg=r_auto.stderr + r_auto.stdout)
+                self.assertIn(f"(loader: {fname})", r_auto.stdout)
+
+                # flash_esp.sh gets past resolve_firehose into pre-flash gate
+                r_flash = subprocess.run(
+                    ["bash", str(flash_sh), "--workdir", str(wdir), "--dry-run"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertIn("[1/3] Running pre-flash hard gate", r_flash.stdout)
+                self.assertNotIn("Firehose loader not found", r_flash.stderr)
+
+            # 3. Explicit --firehose override and missing-path rejection
+            custom_loader = td_p / "custom_firehose.melf"
+            custom_loader.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            r_override = subprocess.run(
+                [
+                    "bash",
+                    str(restore_sh),
+                    "--workdir",
+                    str(td_p),
+                    "--boot-img",
+                    str(oem_boot),
+                    "--firehose",
+                    str(custom_loader),
+                    "--allow-stock-oem",
+                    "--expected-rollback-index",
+                    "1738713600",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_override.returncode, 0, msg=r_override.stderr + r_override.stdout)
+            self.assertIn("(loader: custom_firehose.melf)", r_override.stdout)
+
+            r_bad_fh = subprocess.run(
+                [
+                    "bash",
+                    str(restore_sh),
+                    "--workdir",
+                    str(td_p),
+                    "--boot-img",
+                    str(oem_boot),
+                    "--firehose",
+                    str(td_p / "nonexistent.melf"),
+                    "--allow-stock-oem",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_bad_fh.returncode, 0)
+            self.assertIn("Firehose loader not found", r_bad_fh.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -286,6 +286,7 @@ python3 scripts/verify_release.py \
 ## 6. 分步安全刷写（先 Stage 2A 验证引导，再 Stage 2B 写盘）
 
 1. **所有 XML 先跑 `qdl -n` 空跑（Dry-Run）**，确认零报错、**直连电脑主板原生 USB 口（禁用 USB Hub/扩展坞）**且电量 **≥ 50%**（`disk.sparse` 写入约 20 分钟，9008 下无 PD 快充，低电量易中途欠压重启）：
+   > **关于 Firehose 文件名**：SM8750 原厂 9008 引导在官方包中常名为 `xbl_s_devprg_ns.melf`，部分线刷包/工具箱将其改名为 `prog_firehose_ddr.elf` 或 `prog_firehose_y700g4.melf`；只要 SHA-256 与本机原厂引导一致（`a3899380...`），三者即为同一份文件，`qdl` 以及本仓库 `scripts/flash_esp.sh` / `scripts/restore_android_boot.sh`（支持自动识别及 `--firehose <路径>`）均直接兼容，无需手工改名。
    ```bash
    cd /tmp/elden-stage2b
    qdl -n -s ufs <你的prog_firehose_ddr.elf> flash_gpt0_macos.xml flash_stage2b_full.xml

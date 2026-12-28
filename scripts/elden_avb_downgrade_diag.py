@@ -111,7 +111,7 @@ LOWLEVEL_FIRMWARE_CANDIDATES = (
     ("multiimgoem", ("multi_image.mbn", "multiimgoem_a.img")),
     ("multiimgqti", ("multi_image_qti.mbn", "multiimgqti_a.img")),
     ("secdata", ("sec.dat",)),
-    ("prog_firehose", ("prog_firehose_ddr.elf", "xbl_s_devprg_ns.melf")),
+    ("prog_firehose", ("prog_firehose_ddr.elf", "xbl_s_devprg_ns.melf", "prog_firehose_y700g4.melf")),
 )
 
 CRITICAL_XML_PARTITIONS = (

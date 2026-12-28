@@ -20,6 +20,7 @@ SIGN_TOOL="$SCRIPT_DIR/elden-sign-boot.py"
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 STOCK_BOOT="${ELDEN_STOCK_BOOT:-$WORKDIR/boot.img}"
 EDL_SERIAL="${ELDEN_EDL_SERIAL:-}"
+FIREHOSE="${ELDEN_FIREHOSE:-}"
 GPT_MAIN=""
 GPT_BACKUP=""
 GPT4=""
@@ -30,11 +31,48 @@ ALLOW_STOCK_OEM=0
 
 DRY_RUN=0
 need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
+
+resolve_abs_file() {
+  local target="$1"
+  local dir base
+  dir="$(cd "$(dirname "$target")" && pwd)"
+  base="$(basename "$target")"
+  printf '%s/%s\n' "$dir" "$base"
+}
+
+resolve_firehose() {
+  local optional="${1:-0}"
+  if [[ -n "$FIREHOSE" ]]; then
+    if [[ -f "$FIREHOSE" ]]; then
+      FIREHOSE="$(resolve_abs_file "$FIREHOSE")"
+      return 0
+    elif [[ -f "$WORKDIR/$FIREHOSE" ]]; then
+      FIREHOSE="$(resolve_abs_file "$WORKDIR/$FIREHOSE")"
+      return 0
+    fi
+    echo "ERROR: Firehose loader not found: $FIREHOSE" >&2
+    exit 1
+  fi
+  local cand
+  for cand in prog_firehose_ddr.elf xbl_s_devprg_ns.melf prog_firehose_y700g4.melf; do
+    if [[ -f "$WORKDIR/$cand" ]]; then
+      FIREHOSE="$(resolve_abs_file "$WORKDIR/$cand")"
+      return 0
+    fi
+  done
+  if [[ "$optional" -eq 1 ]]; then
+    return 0
+  fi
+  echo "ERROR: Firehose loader not found in $WORKDIR (expected one of: prog_firehose_ddr.elf, xbl_s_devprg_ns.melf, prog_firehose_y700g4.melf; or pass --firehose <path> / ELDEN_FIREHOSE)." >&2
+  exit 1
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
     --workdir) need_arg "$@"; WORKDIR="$2"; STOCK_BOOT="$WORKDIR/boot.img"; shift 2 ;;
     --boot-img) need_arg "$@"; STOCK_BOOT="$2"; shift 2 ;;
+    --firehose) need_arg "$@"; FIREHOSE="$2"; shift 2 ;;
     --restore-gpt) need_arg "$@"; GPT_MAIN="$2"; shift 2 ;;
     --gpt-backup) need_arg "$@"; GPT_BACKUP="$2"; shift 2 ;;
     --slot) need_arg "$@"; SLOT="$2"; shift 2 ;;
@@ -50,6 +88,8 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+resolve_firehose "$DRY_RUN"
 
 [[ "$SLOT" == "a" || "$SLOT" == "b" ]] || { echo "ERROR: --slot must be 'a' or 'b' (got '$SLOT')" >&2; exit 2; }
 [[ -f "$STOCK_BOOT" ]] || { echo "ERROR: stock boot.img not found at $STOCK_BOOT" >&2; exit 1; }
@@ -197,7 +237,7 @@ fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   rm -f "$GPT_MAIN_SAFE"
-  echo "[DRY-RUN PASS] Stock boot.img$( [[ -n "$GPT_MAIN" ]] && echo " + LUN0 GPT backup" ) verified. No device write performed."
+  echo "[DRY-RUN PASS] Stock boot.img$( [[ -n "$GPT_MAIN" ]] && echo " + LUN0 GPT backup" ) verified$( [[ -n "$FIREHOSE" ]] && echo " (loader: $(basename "$FIREHOSE"))" ). No device write performed."
   exit 0
 fi
 
@@ -206,7 +246,7 @@ if [[ -n "$EDL_SERIAL" ]]; then
   SERIAL_ARGS=(-S "$EDL_SERIAL")
 fi
 
-echo "[2/3] Flashing stock boot_${SLOT} (4/${BOOT_START_SECTOR}+24576)$( [[ -n "$GPT_MAIN" ]] && echo " + LUN0 GPT metadata" ) and reading back..."
+echo "[2/3] Flashing stock boot_${SLOT} (4/${BOOT_START_SECTOR}+24576)$( [[ -n "$GPT_MAIN" ]] && echo " + LUN0 GPT metadata" ) via $(basename "$FIREHOSE") and reading back..."
 cd "$WORKDIR"
 TMP_READBACK="$WORKDIR/verify_restore_readback.img"
 TMP_GPT_RB="$WORKDIR/verify_restore_gpt_readback.bin"
@@ -221,7 +261,7 @@ if [[ -n "$GPT_MAIN" ]]; then
   fi
 fi
 
-qdl -s ufs "${SERIAL_ARGS[@]}" prog_firehose_ddr.elf "${QDL_OPS[@]}"
+qdl -s ufs "${SERIAL_ARGS[@]}" "$FIREHOSE" "${QDL_OPS[@]}"
 rm -f "$GPT_MAIN_SAFE"
 
 echo "[3/3] Comparing readback SHA-256..."
