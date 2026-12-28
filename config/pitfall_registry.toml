@@ -1494,3 +1494,16 @@ guards = [
   "tools/EldenStatus/EldenStatus.swift::token:eldenTryLockSwitch()",
   "tools/EldenUnlock/elden-unlock-ctl.mm::token:eldenTryLockSwitch()",
 ]
+
+[[pitfalls]]
+id = 114
+workspace_ids = []
+severity = "P1"
+subsystem = "camera_front_live_wake"
+summary = "A front capture can time out after delivering frames. Keep pending DMA isolated if completion never arrives, request front sensor power-off and report the sticky fault to EldenUnlock. A cancelled calibration read before power-up must not latch a hardware failure."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:elden_camera_c2_host",
+  "test_verify_release.py::test_camera_wake_interlocks",
+  "tools/EldenUnlock/tests/test_display_state.mm::token:testLoginFaceStartup()",
+]

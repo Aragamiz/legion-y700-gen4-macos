@@ -1814,10 +1814,10 @@ index 00000000..b1e2132f
 +}
 diff --git a/drivers/soc/camera/EldenCamera.cpp b/drivers/soc/camera/EldenCamera.cpp
 new file mode 100644
-index 00000000..f3c0eb6e
+index 00000000..9e45299b
 --- /dev/null
 +++ b/drivers/soc/camera/EldenCamera.cpp
-@@ -0,0 +1,1856 @@
+@@ -0,0 +1,1877 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room SM8750 front camera driver (Phase C1 probe + Phase C2 RAW10 DMA + Phase C3 ABI v2 live 30 fps)
 +// for Lenovo Legion Y700 Gen 4 (TB322FC / elden, GalaxyCore GC08A8).
@@ -2922,10 +2922,22 @@ index 00000000..f3c0eb6e
 +    self->release();
 +}
 +
++// Called with gSequenceLock held. Publish the sticky state before waking clients.
++static void markCameraUnsafe(IOService *camera) {
++    IOLockLock(gServeLock);
++    gHardwareUnsafe = true;
++    IOLockUnlock(gServeLock);
++    if (camera) {
++        camera->setProperty("EldenCamHardwareUnsafe", kOSBooleanTrue);
++        camera->setProperty("EldenCamLiveReady", kOSBooleanFalse);
++    }
++}
++
 +void Sm8750Camera::serveLiveSession(uint32_t sensor, uint32_t antiBandingHz) {
 +    IOLockLock(gSequenceLock);
 +    IOLockLock(gServeLock);
-+    const bool cancelled = gLiveStop || gSuspended;
++    // An EEPROM transaction can latch a hardware fault while this request waits.
++    const bool cancelled = gLiveStop || gSuspended || gHardwareUnsafe;
 +    IOLockUnlock(gServeLock);
 +
 +    eldencamc2::CaptureResult res{};
@@ -2956,6 +2968,13 @@ index 00000000..f3c0eb6e
 +        }
 +    }
 +
++    if (ran && (!res.cleanOff || res.guardFault || (res.fault.fsr & eldencamc2::smmu::kFsrFaults)))
++        markCameraUnsafe(this);
++    if (ran && (res.waitedForLateFrame || res.quarantined)) {
++        IOLog("EldenCamLive: sensor=%u frames=%u sof=%u eof=%u early=%u late_wait=%u quarantine=%u rx=%08x rdi=%08x\n",
++              sensor, res.frames, res.sof, res.eof, res.earlyDone, res.waitedForLateFrame ? 1u : 0u,
++              res.quarantined ? 1u : 0u, res.rxOr, res.rdiOr);
++    }
 +    IOLockLock(gServeLock);
 +    gLiveStatus.cleanOff = !ran || res.cleanOff;
 +    gLiveStatus.failedStep = ran ? res.failedStepCode : 0u;
@@ -2963,7 +2982,6 @@ index 00000000..f3c0eb6e
 +    gLiveStatus.smmuFault = ran ? (res.fault.fsr & eldencamc2::smmu::kFsrFaults) : 0u;
 +    gLiveStatus.aeSamples = ran ? res.aeSamples : 0u;
 +    gLiveStatus.state = (!ran || res.ok) ? kSm8750CameraStopped : kSm8750CameraFailed;
-+    if (!gLiveStatus.cleanOff || gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
 +    IOLog("EldenCamLive: session stop sensor=%u state=%u clean=%u guard=%u smmu=%08x produced=%llu dropped=%llu ae=%u end=0x%02x leak=%u err=%s\n",
 +          sensor, gLiveStatus.state, gLiveStatus.cleanOff, gLiveStatus.guardFault, gLiveStatus.smmuFault,
 +          (unsigned long long)gLiveStatus.produced, (unsigned long long)gLiveStatus.dropped,
@@ -3577,13 +3595,21 @@ index 00000000..f3c0eb6e
 +        IOLockLock(gServeLock);
 +        const bool busy2 = closed_ || gLiveActive || gSuspended || gHardwareUnsafe;
 +        IOLockUnlock(gServeLock);
-+        if (!busy2 && gBacklightService) {
++        // A sleep or stream start while waiting for the sequence lock has not
++        // touched the PMIC. The default empty dump is not a failed power-off.
++        if (busy2) {
++            IOLockUnlock(gSequenceLock);
++            IOFreeData(buf, wantBytes);
++            return kIOReturnBusy;
++        }
++        if (gBacklightService) {
 +            auto *hw = static_cast<EldenCamHwOps *>(IOMallocData(sizeof(EldenCamHwOps)));
 +            if (hw) {
 +                memset(hw, 0, sizeof(EldenCamHwOps));
 +                hw->lastI2c = I2c::ok;
 +                if (hw->acquire(gBacklightService, rear, rear)) {
 +                    dr = eldeneeprom::dumpReadOnly(*hw, buf, wantBytes);
++                    if (!dr.zeroLeak) markCameraUnsafe(getProvider());
 +                } else {
 +                    dr.step = "mmio_acquire";
 +                }
@@ -3593,7 +3619,7 @@ index 00000000..f3c0eb6e
 +                dr.step = "oom";
 +            }
 +        } else {
-+            dr.step = busy2 ? "busy" : "no_backlight";
++            dr.step = "no_backlight";
 +        }
 +        IOLockUnlock(gSequenceLock);
 +
@@ -3601,11 +3627,6 @@ index 00000000..f3c0eb6e
 +              req.sensor, dr.ok ? 1u : 0u, dr.i2cAddr, dr.bytesRead,
 +              dr.endEnable, dr.zeroLeak ? 1u : 0u, dr.step);
 +
-+        if (!dr.zeroLeak) {
-+            IOLockLock(gServeLock);
-+            gHardwareUnsafe = true;
-+            IOLockUnlock(gServeLock);
-+        }
 +        if (!dr.ok || !dr.zeroLeak) {
 +            IOFreeData(buf, wantBytes);
 +            return dr.zeroLeak ? kIOReturnIOError : kIOReturnDeviceError;
@@ -3676,10 +3697,10 @@ index 00000000..f3c0eb6e
 +}
 diff --git a/drivers/soc/camera/EldenCamssC2.h b/drivers/soc/camera/EldenCamssC2.h
 new file mode 100644
-index 00000000..3c69255e
+index 00000000..de0e327d
 --- /dev/null
 +++ b/drivers/soc/camera/EldenCamssC2.h
-@@ -0,0 +1,1752 @@
+@@ -0,0 +1,1769 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Clean-room SM8750 CAMSS Phase C2/C3 RAW10 DMA capture & live 30 fps ping-pong engine for
 +// Lenovo Legion Y700 Gen 4 (TB322FC / elden) front camera (GC08A8 on CSIPHY4).
@@ -4504,6 +4525,8 @@ index 00000000..3c69255e
 +    uint32_t sof = 0;
 +    uint32_t eof = 0;
 +    uint32_t polls = 0;
++    uint32_t earlyDone = 0;
++    bool waitedForLateFrame = false;
 +    uint32_t firstFrameMs = 0;
 +    uint32_t lastIntervalMs = 0;
 +    uint32_t topOr = 0;
@@ -5156,6 +5179,7 @@ index 00000000..3c69255e
 +                        ++r.sof;
 +                    }
 +                    if (rdi & kRdiInputEof) ++r.eof;
++                    if ((buf & kCsidBufRdi0) && now - lastFrameUs < 5000ULL) ++r.earlyDone;
 +                    if (top | buf | rx | rdi) {
 +                        ops.wrCsid(kCsidTopClear, top);
 +                        ops.wrCsid(kCsidBufClear, buf);
@@ -5178,6 +5202,15 @@ index 00000000..3c69255e
 +                        return true;
 +                    }
 +                    if (now >= frameDeadline) {
++                        // Give one late front frame up to three more frame periods.
++                        // Keep the same target and deadline origin, including on drain.
++                        // Only a real BUF_DONE can retire it. Never resubmit pending DMA.
++                        if (!spec.isRear && targetPending && r.frames && !r.waitedForLateFrame &&
++                            now < frameDeadline + 100000ULL) {
++                            r.waitedForLateFrame = true;
++                            frameDeadline += 100000ULL;
++                            continue;
++                        }
 +                        if (targetPending) quarantineDma();
 +                        fail(28u, "live_poll", r.frames ? "frame_timeout" : "no_frame");
 +                        return false;
@@ -5382,6 +5415,11 @@ index 00000000..3c69255e
 +            ops.dmaFree(dma);
 +            dmaOwned = false;
 +        }
++    }
++    // Quarantine keeps the CAMSS clocks, mappings and DMA pinned. For a live
++    // front sensor, perform the same reset, MCLK and PMIC shutdown as on stop.
++    // The caller would otherwise drop MCLK in close() with the rails still on.
++    if (!quarantined || (liveMode && !spec.isRear)) {
 +        if (resetOwned) {
 +            (void)ops.setReset(false);
 +            ops.delayUs(1000u);
@@ -10441,10 +10479,10 @@ index 00000000..137be207
 +}
 diff --git a/drivers/soc/camera/tests/elden_camera_c2_host.cpp b/drivers/soc/camera/tests/elden_camera_c2_host.cpp
 new file mode 100644
-index 00000000..cda1d465
+index 00000000..c94b137b
 --- /dev/null
 +++ b/drivers/soc/camera/tests/elden_camera_c2_host.cpp
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,357 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for TB322FC GC08A8 Phase C2/C3 CAMSS + SMMU + ping-pong 30 fps live capture & AE.
 +#include <assert.h>
@@ -10484,6 +10522,8 @@ index 00000000..cda1d465
 +    uint32_t liveDelivered = 0;
 +    uint32_t liveCancelAfter = 0;
 +    uint32_t maxFramesToEmit = 4u;
++    uint64_t pauseAfterThirdUs = 0;
++    bool failPowerOff = false;
 +    uint16_t synthR = 401u, synthGr = 602u, synthGb = 603u, synthB = 201u;
 +    uint8_t *lastDmaCpu = nullptr;
 +    uint64_t lastDmaBytes = 0;
@@ -10514,6 +10554,8 @@ index 00000000..cda1d465
 +    bool setReset(bool high) { resetOwned = true; resetHigh = high; return true; }
 +    void releaseReset() { resetOwned = false; }
 +    bool setRails(bool on, uint8_t *outEn) {
++        if (!on && !spec.isRear) assert(!resetHigh && !mclkOn);
++        if (!on && failPowerOff) return false;
 +        railsOn = on;
 +        if (outEn) *outEn = on ? (spec.isRear ? 0xc9u : 0xc6u) : 0x80u;
 +        return true;
@@ -10598,7 +10640,8 @@ index 00000000..cda1d465
 +
 +    uint32_t rdCsid(uint32_t off) {
 +        if (off == kCsidBufStatus && sensorStreaming && (tfe[kWm0 + kWmCfg] & kWmEnable) && framesEmitted < maxFramesToEmit) {
-+            if (clockUs >= 100000ULL + uint64_t(framesEmitted + 1u) * 33000ULL) {
++            const uint64_t pause = framesEmitted >= 3u ? pauseAfterThirdUs : 0u;
++            if (clockUs >= 100000ULL + uint64_t(framesEmitted + 1u) * 33000ULL + pause) {
 +                ++framesEmitted;
 +                const uint32_t slotArena = frameArenaBytes(spec.frameBytes);
 +                const uint32_t rel = lastArmedBus >= kIovaWindowBase ? (lastArmedBus - kIovaWindowBase) : 0u;
@@ -10719,6 +10762,34 @@ index 00000000..cda1d465
 +        assert(hw.lastGainDelivered > eldengc08a8::kDefaultGain);  // AE boosted gain for dark scene!
 +        assert(hw.dmaAllocCount == 1u && hw.dmaFreeCount == 1u);
 +        assert(!hw.railsOn && !hw.mclkOn && !hw.mm1On && !hw.hfAxiOn && !hw.sensorStreaming);
++    }
++
++    // A late fourth BUF_DONE must complete the original target, including during a drain.
++    for (unsigned cancelAt : {3u, 6u}) {
++        FakeC2Hw hw;
++        hw.maxFramesToEmit = 7u;
++        hw.liveCancelAfter = cancelAt;
++        hw.pauseAfterThirdUs = 990000u;  // 1023 ms between completions
++        const CaptureResult r = runLiveC2(hw, 50u);
++        assert(r.ok && r.cleanOff && !r.quarantined && r.zeroLeak);
++        assert(hw.liveDelivered == cancelAt && hw.framesEmitted == cancelAt + 1u);
++        assert(hw.dmaFreeCount == 1u && !hw.railsOn);
++    }
++
++    // No completion: keep DMA quarantined but stop the front sensor, even on cancellation.
++    for (bool failOff : {false, true}) {
++        FakeC2Hw hw;
++        hw.maxFramesToEmit = 3u;
++        hw.liveCancelAfter = failOff ? 3u : 0u;
++        hw.failPowerOff = failOff;
++        const CaptureResult r = runLiveC2(hw, 50u);
++        assert(!r.ok && !r.cleanOff && r.quarantined && !strcmp(r.error, "frame_timeout"));
++        assert(hw.liveDelivered == 3u && hw.dmaFreeCount == 0u);
++        assert(hw.rdSmmu(smmu::s2crOff(r.smmuSlot)) == smmu::kS2crFault);
++        assert(!hw.sensorStreaming && !hw.resetHigh && !hw.mclkOn && hw.railsOn == failOff);
++        assert(hw.mm1On && hw.hfAxiOn);
++        assert(r.zeroLeak == !failOff && r.wl2868cEndEnable == (failOff ? 0xffu : 0x80u));
++        assert(hw.clockUs < 1400000u);
 +    }
 +
 +    // 3. Live guard corruption MUST trigger quarantine (DMA pinned, S2CR faulted)

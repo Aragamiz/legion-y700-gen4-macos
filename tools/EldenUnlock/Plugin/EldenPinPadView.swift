@@ -356,6 +356,7 @@ struct EldenUnlockRootView: View {
     @State private var faceMatched = false
     @State private var faceScanning = false
     @State private var faceInfo = ""
+    @State private var cameraBlocked = false
     @State private var faceTried = false
     @State private var faceEpoch = 0
 
@@ -374,6 +375,7 @@ struct EldenUnlockRootView: View {
 
     private func faceFailure(_ code:String?) {
         switch code {
+        case "face_camera_blocked": cameraBlocked = true; status.faceReady = false
         case "face_camera": faceInfo = "前摄不可用，请使用图案"
         case "face_missing", "face_move": faceInfo = ""
         case "face_multiple": faceInfo = "请保持画面中只有一人"
@@ -787,7 +789,8 @@ struct EldenUnlockRootView: View {
         let gridSz = isLandscape ? min(physicalGrid, geo.size.height - 230.0) : min(physicalGrid, geo.size.width - 76.0)
 
         VStack(spacing: 14) {
-            Text(faceScanning ? "" : faceInfo.isEmpty ? (hidePattern ? "绘制手势（隐私模式）" : "绘制手势解锁") : faceInfo)
+            Text(cameraBlocked ? "前摄已停用，请用手势解锁后重启" :
+                 faceScanning ? "" : faceInfo.isEmpty ? (hidePattern ? "绘制手势（隐私模式）" : "绘制手势解锁") : faceInfo)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth:gridSz+30, minHeight: 21)
                 .font(.system(size: 16, weight: .medium, design: .rounded))
