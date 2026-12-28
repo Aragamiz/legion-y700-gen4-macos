@@ -51,7 +51,7 @@ struct PadGesture {
     }
 
     mutating func cancelActive() {
-        let hadContact = prior > 0 || ids != 0
+        let hadContact = canceled || prior > 0 || ids != 0
         self = Self()
         if hadContact { canceled = true }
     }

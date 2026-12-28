@@ -30,6 +30,7 @@ for r in [0,90,180,270] {
 // Rotation while a finger is down must suppress contacts until all fingers lift (no stray click).
 assert(go(10,1,4.0)==[])
 g.cancelActive()
+g.cancelActive() // More than one display notification can arrive before lift.
 assert(go(10,1,4.05)==[])
 assert(go(10,0,4.10)==[])
 assert(go(10,1,4.20)==[])
