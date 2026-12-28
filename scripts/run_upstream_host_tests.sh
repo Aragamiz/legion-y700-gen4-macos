@@ -203,6 +203,8 @@ rm -rf "$UP/boards/elden"
 cp -R "$BOARD_SRC" "$UP/boards/elden"
 echo "  Applied $PATCH_COUNT patches cleanly (0 fuzz) and installed boards/elden/."
 
+python3 "$REPO_ROOT/tests/installer_assembly_smoke.py" "$UP"
+
 echo "[3/4] Generating board headers & shared host fixtures..."
 cd "$UP"
 

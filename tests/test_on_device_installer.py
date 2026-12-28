@@ -316,7 +316,8 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertTrue((REPO_ROOT / "scripts/builder/elden-ui/ui.c").is_file())
             self.assertTrue((REPO_ROOT / "scripts/builder/elden-ui/lv_conf.h").is_file())
 
-            # Verify builder stages all 4 upstream helper/shim files & asserts them in PYTHON_SMOKE
+            compile(BLD.PYTHON_SMOKE, "installer-smoke", "exec")
+            # Verify builder stages the upstream helper/shim files.
             bld_src = (REPO_ROOT / "scripts/builder/elden-installer-build.py").read_text(encoding="utf-8")
             for rel_need in (
                 "boot/darwin/shim.c",
@@ -806,6 +807,9 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                         self.ro_calls: list[bool] = []
                         self.last_verified_fw: dict[str, Path] = {}
 
+                    def check_assembly(self) -> None:
+                        pass
+
                     def set_lun0_ro(self, readonly: bool) -> None:
                         self.ro_calls.append(readonly)
 
@@ -905,6 +909,12 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                     prog_events: list[tuple[int, int, int]] = []
                     cfg_inst = make_cfg("install", "w-install")
                     ops_inst = SyntheticOps(cfg_inst, esp_dir)
+                    with mock.patch.object(ops_inst, "check_assembly", side_effect=FileNotFoundError("board.py")):
+                        with self.assertRaisesRegex(FileNotFoundError, "board.py"):
+                            ENG.run_on_device_install(cfg_inst, ops=ops_inst)
+                        self.assertEqual(ops_inst.formatted_esp, 0)
+                        with lun0_img.open("rb") as disk:
+                            self.assertEqual(disk.read(len(pri_gpt)), pri_gpt)
                     res_inst = ENG.run_on_device_install(cfg_inst, progress_cb=lambda s, p, e: prog_events.append((s, p, e)), ops=ops_inst)
                     self.assertTrue(res_inst["ok"])
                     self.assertEqual(res_inst["slot"], "a")
@@ -1021,8 +1031,8 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         self.assertGreaterEqual(ENG.userdata_gib_for_layout("android-macos", 1024), 700)
         self.assertEqual(ENG.userdata_gib_for_layout("macos", 1024), 1)
 
-        # 2. DEFAULT_RELEASE_URL targets v0.17.0-elden-toolkit5.5 & write_gki_v4_boot passes PREP inspector
-        self.assertIn("v0.17.0-elden-toolkit5.5", BLD.DEFAULT_RELEASE_URL)
+        # 2. DEFAULT_RELEASE_URL targets v0.17.0-elden-toolkit5.6 & write_gki_v4_boot passes PREP inspector
+        self.assertIn("v0.17.0-elden-toolkit5.6", BLD.DEFAULT_RELEASE_URL)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_img = bytearray(8192)

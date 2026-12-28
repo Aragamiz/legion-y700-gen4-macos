@@ -1147,3 +1147,17 @@ guards = [
   "test_verify_release.py::test_issue17_custom_gpt_metadata_and_stage2b_sparse_header_pair",
   "test_multiboot_toolkit.py::test_full_cli_stage_and_doctor_with_negative_counterexamples",
 ]
+
+[[pitfalls]]
+id = 87
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_embedded_assembly"
+summary = "A bootable installer UI can reach partition changes with incomplete assembly sources. Check the staged board, project revision, identity, macOS record API and Apple inputs before partitioning. Link the same tested initramfs into the released kernel."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-installer-build.py::stage_assembly_sources",
+  "scripts/installer/elden_on_device_engine.py::check_assembly",
+  "test_on_device_installer.py::test_on_device_engine_e2e_install_update_reinstall_and_redlines",
+  "tests/installer_assembly_smoke.py::test_real_assembly_entry",
+]
