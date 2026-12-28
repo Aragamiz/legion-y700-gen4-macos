@@ -1173,3 +1173,14 @@ guards = [
   "scripts/builder/elden-pack-prebuilt.py::pack_prebuilt",
   "test_prebuilt_and_macos_assembly.py::test_pack_verify_and_hydrate_clean_roundtrip",
 ]
+
+[[pitfalls]]
+id = 89
+workspace_ids = []
+severity = "P1"
+subsystem = "powerkey_quick_wake"
+summary = "QuickWake turns the display off before the deferred sleep acknowledgement. Sm8750Policy can clear the pending sequence on that transition, leaving the tablet awake even after minutes of black screen. Verify each physical sleep test using same-boot suspend, abort, power-key wake and CXSD/DDR counter deltas."
+enforcement = "script_and_live"
+guards = [
+  "tests/powerkey_wake_smoke.py::test_powerkey_wake",
+]
