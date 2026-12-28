@@ -96,7 +96,7 @@ index d64d039..5697614 100644
 +           stockFirmwareContainsAscii(bytes, length, "Elden Root CA1");
 +}
 diff --git a/drivers/soc/bluetooth/BtBringup.h b/drivers/soc/bluetooth/BtBringup.h
-index 737f342..0e18583 100644
+index 737f342..b40c533 100644
 --- a/drivers/soc/bluetooth/BtBringup.h
 +++ b/drivers/soc/bluetooth/BtBringup.h
 @@ -179,10 +179,19 @@ struct Port {
@@ -315,7 +315,46 @@ index 737f342..0e18583 100644
  }
  
  namespace detail {
-@@ -813,6 +942,12 @@ inline int uartSuspend(Bringup &b, const Hw &hw)
+@@ -795,9 +924,26 @@ inline void withdrawClockVotes(UartState &u, const Hw &hw)
+ }
+ }  // namespace detail
+ 
++// portStopRx takes two FIFO snapshots. SE_HW_PARAM_1 has at most eight depth bits
++// (Linux geni-se.h, RX_FIFO_DEPTH_MSK_256_BYTES), and each word carries four bytes.
++constexpr size_t kSleepRxTail = 2 * UINT8_MAX * sizeof(uint32_t);
++
++inline void portReleaseRfr(Port &p)
++{
++  if (p.rawHave <= p.rawCap) detail::seWr(p, kUartManualRfr, 0, "RFR by the engine");
++}
++
++inline void portConsumeRaw(Port &p, size_t n)
++{
++  const bool held = p.rawHave > p.rawCap;
++  p.rawHave -= n;
++  if (held) portReleaseRfr(p);
++}
++
+ // Parks QUP2 SE6 for system sleep while keeping WCN7860 powered (BT_EN high, rails held, b.up and
+ // p.raw/p.baud intact; Linux qcom_geni_serial_suspend/deactivate, sm8750-erhai.dts default pins).
+-inline int uartSuspend(Bringup &b, const Hw &hw)
++// rawBytes is the full size of the backing array, including kSleepRxTail, or zero for the decoder.
++inline int uartSuspend(Bringup &b, const Hw &hw, size_t rawBytes)
+ {
+   if (!hwUsable(hw)) return kBtArgument;
+   UartState &u = b.uart;
+@@ -807,12 +953,22 @@ inline int uartSuspend(Bringup &b, const Hw &hw)
+     p.hw = &hw;
+     detail::seWr(p, kUartManualRfr, kRfrManual | kRfrNotReady, "RFR held not ready");
+     (void)portDrain(p, 100);  // 100 ms TX drain matching portSetBaud/portSetFlow and Linux qcom_geni_serial.c
+-    portStopTx(p); portStopRx(p);
++    portStopTx(p);
++    const size_t limit = p.rawCap;
++    p.rawCap = rawBytes;
++    portStopRx(p);
++    p.rawCap = limit;
+     hw.write(hw.ctx, kWinSe, kMIrqClear, hw.read(hw.ctx, kWinSe, kMIrqStatus), "clear the main sequencer's status");
+     hw.write(hw.ctx, kWinSe, kSIrqClear, hw.read(hw.ctx, kWinSe, kSIrqStatus), "clear the secondary sequencer's status");
      hw.write(hw.ctx, kWinSe, kSeIrqEn, 0, "interrupt outputs off (polled)");
      u.engineUp = false;
    }
@@ -327,6 +366,16 @@ index 737f342..0e18583 100644
 +  }
    detail::withdrawClockVotes(u, hw);
    return kBtOk;
+ }
+@@ -898,7 +1054,8 @@ inline int uartResume(Bringup &b, const Hw &hw, const Options &o)
+   }
+   u.engineUp = true; p.baud = plan.clock.baud; p.flow = true;
+   portStartRx(p);
+-  detail::seWr(p, kUartManualRfr, 0, "RFR by the engine");
++  // Keep room for another park even if the reader has not consumed the previous tail.
++  portReleaseRfr(p);
+   u.ios = hw.read(hw.ctx, kWinSe, kGeniIos);
+   return u.error = kBtOk;
  }
 diff --git a/drivers/soc/bluetooth/BtFirmware.c b/drivers/soc/bluetooth/BtFirmware.c
 index 9638283..3e01352 100644
@@ -546,7 +595,7 @@ index b1c86dd..9470bfc 100644
  // answers; no gap between the two enable pins (its gpio_enable_delay is 0 for this part). Ubuntu runs Bluetooth with no RF
  // clock vote on the PMU (K:f46f8386ed88).
 diff --git a/drivers/soc/bluetooth/ErhaiBtHciShim.h b/drivers/soc/bluetooth/ErhaiBtHciShim.h
-index 76b903d..7f4426e 100644
+index 76b903d..ea9090d 100644
 --- a/drivers/soc/bluetooth/ErhaiBtHciShim.h
 +++ b/drivers/soc/bluetooth/ErhaiBtHciShim.h
 @@ -109,6 +109,13 @@ struct ErhaiBtHciShim {
@@ -563,7 +612,26 @@ index 76b903d..7f4426e 100644
    uint64_t leAclPbFixed = 0;
    uint64_t leReadySynth = 0;
  
-@@ -1129,10 +1136,36 @@ struct ErhaiBtHciShim {
+@@ -243,12 +250,15 @@ struct ErhaiBtHciShim {
+ 
+   bool isLeHandle(uint16_t handle) const { return findLeHandle(handle) >= 0; }
+ 
++  bool translating() const { return scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle; }
+   bool txPending() const
+   {
+-    return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 ||
+-           scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle;
++    return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 || translating();
++  }
++  bool hasTxWork(bool hostQueued = false) const
++  {
++    return txReady || synthTxLen != 0 || (hostQueued && !translating());
+   }
+-  bool hasTxWork() const { return txReady || synthTxLen != 0; }
+   bool hasDrainableRx() const
+   {
+     return scanFlushLen != 0 || advRandFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
+@@ -1129,10 +1139,36 @@ struct ErhaiBtHciShim {
          unknownVsc(params, plen, ev, evLen);
        }
        break;
@@ -600,7 +668,16 @@ index 76b903d..7f4426e 100644
      if (!enqueueRx(ev, evLen)) return false;
      ++vscCount;
      return true;
-@@ -1262,6 +1295,10 @@ struct ErhaiBtHciShim {
+@@ -1176,7 +1212,7 @@ struct ErhaiBtHciShim {
+       txReady = true;
+       return 1;
+     }
+-    if (scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle) return 0;
++    if (translating()) return 0;
+     for (;;) {
+       while (txDiscard > 0) {
+         const uint32_t want = txDiscard < kTxBufBytes ? uint32_t(txDiscard) : uint32_t(kTxBufBytes);
+@@ -1262,6 +1298,10 @@ struct ErhaiBtHciShim {
          txNeed = 0;
          continue;
        }
@@ -1125,7 +1202,7 @@ index 1d99dc5..5916f5f 100644
    r.nvmPlan = planDownload(nvmBuffer, bytes, bytes, true);
    e = s.download(r.nvm, bytes, r.nvmPlan, nvmBuffer);
 diff --git a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
-index 2f9cb24..e2e3296 100644
+index 2f9cb24..37672d9 100644
 --- a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
 +++ b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
 @@ -35,6 +35,7 @@ void *operator new(size_t, void *) noexcept;
@@ -1235,7 +1312,15 @@ index 2f9cb24..e2e3296 100644
    fUartIrq.destroy();
    if (fTransport) qbt_transport_unregister_sysctls();
    if (fShim) {
-@@ -1019,6 +1074,14 @@ void Sm8750Bluetooth::transportResult()
+@@ -1012,15 +1067,23 @@ int Sm8750Bluetooth::transportPower(void *context, bool enabled)
+ namespace {
+ // The owner retains bytes the tty cannot take. portPoll refuses to pop a FIFO
+ // snapshot unless it fits here, including when portSend polls RX while waiting.
+-uint8_t gStream[QBT_TTY_FIFO_BYTES];
++uint8_t gStream[QBT_TTY_FIFO_BYTES + kSleepRxTail];
+ }
+ 
+ void Sm8750Bluetooth::transportResult()
  {
    if (!fBootError) {
      const bool freshBringup = (gB.port.raw != gStream);
@@ -1248,8 +1333,11 @@ index 2f9cb24..e2e3296 100644
 +    gB.port.capturePeri = true;
 +#endif
      gB.port.raw = gStream;
-     gB.port.rawCap = sizeof gStream;
+-    gB.port.rawCap = sizeof gStream;
++    gB.port.rawCap = QBT_TTY_FIFO_BYTES;
      // Reset shim/stream state only on a fresh bring-up so a repeated healthy power query keeps live LE handles intact.
+     if (freshBringup) {
+       gB.port.rawHave = 0;
 @@ -1038,7 +1101,8 @@ void Sm8750Bluetooth::transportResult()
    setProperty("sm8750-bt-irq-active", fUartIrq.attached);
    qbt_transport_boot_result(fBootError, gB.setup.build, kOperBaud);
@@ -1286,7 +1374,14 @@ index 2f9cb24..e2e3296 100644
              note("bt-path1: command complete opcode=%04x status=%02x", le16(packet + 3), bytes > 5 ? packet[5] : 255);
          }
          if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
-@@ -1137,8 +1209,16 @@ void Sm8750Bluetooth::pump()
+@@ -1131,14 +1203,22 @@ void Sm8750Bluetooth::pump()
+       });
+       if (!taken) break;
+       memmove(gStream, gStream + taken, p.rawHave - taken);
+-      p.rawHave -= taken;
++      portConsumeRaw(p, taken);
+       fObserved -= taken;
+       drainShimRx();
      }
      return true;
    };
@@ -1362,7 +1457,28 @@ index 2f9cb24..e2e3296 100644
      note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu IBS=%llu",
           p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports, (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts,
           framing.resyncs, framing.oversized, framing.ibs);
-@@ -1457,7 +1568,9 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
+@@ -1389,17 +1500,16 @@ void Sm8750Bluetooth::run()
+       const bool rxPending = !fBootError && (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
+       const bool attached = qbt_transport_active();
+-      const bool txWork = attached && fShim->hasTxWork();
++      const bool txWork = attached && fShim->hasTxWork(qbt_transport_tx_pending() != 0);
+       const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError &&
+                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
+-                        !gB.port.rawHave && !qbt_transport_tx_pending() &&
+-                        !txWork && !fShim->hasDrainableRx() && !drainPending;
++                        !gB.port.rawHave && !txWork && !fShim->hasDrainableRx() && !drainPending;
+       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
+       const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
+                          (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+       // Never put stalled/backpressured shim RX buffers into fastYield: let IOSleep(1) pace retries.
+       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
+-                             fShimRxDelivered != shimBefore || txWork ||
++                             fShimRxDelivered != shimBefore || (attached && fShim->hasTxWork()) ||
+                              fWant || fPowerRequest || fSuspended ||
+                              fUartIrq.wake.load() != obs ||
+                              (rxNow && gB.port.rawHave < gB.port.rawCap));
+@@ -1457,9 +1567,11 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
        IOLockUnlock(fLock);
        return sm8750power::kAckNow;
      }
@@ -1371,10 +1487,90 @@ index 2f9cb24..e2e3296 100644
 +    setProperty("sm8750-bt-park", allowPark);
 +    if (sleepMode(fTransport && !fBootError, gB.up, gB.power.high, gB.power.railsHeld, gB.port.baud, allowPark) == SleepMode::kParkUart) {
        fUartIrq.mask(true);
-       const int rc = uartSuspend(gB, gHw);
+-      const int rc = uartSuspend(gB, gHw);
++      const int rc = uartSuspend(gB, gHw, sizeof gStream);
        if (rc == kBtOk) {
+         fSuspended = true;
+         fUartSuspended = true;
+diff --git a/drivers/soc/bluetooth/tests/bt_bringup_host.cpp b/drivers/soc/bluetooth/tests/bt_bringup_host.cpp
+index 23dfd8e..0d529cd 100644
+--- a/drivers/soc/bluetooth/tests/bt_bringup_host.cpp
++++ b/drivers/soc/bluetooth/tests/bt_bringup_host.cpp
+@@ -612,7 +612,7 @@ static void testUartSuspendResume()
+ 
+   // Wi-Fi drops its rail owner bit for sleep; Bluetooth parks only the UART and keeps rails + BT_EN alive.
+   CHECK(sm8750_wcn_rails_put(&b.wifi, SM8750_WCN_WLAN) == SM8750_WCN_BT);
+-  CHECK(uartSuspend(gB, hw) == kBtOk);
++  CHECK(uartSuspend(gB, hw, 0) == kBtOk);
+   CHECK(b.rails.allOn() && b.powered && b.pmicWrites.size() == pmicBefore && b.rails.txs == railsTxsBefore);
+ 
+   // Wake: Wi-Fi verifies rails, Bluetooth restores UART at 3.2 Mbps with 0 rail txs and 0 PMIC writes.
+diff --git a/drivers/soc/bluetooth/tests/firmware_host.c b/drivers/soc/bluetooth/tests/firmware_host.c
+index d64f7d1..0e6566f 100644
+--- a/drivers/soc/bluetooth/tests/firmware_host.c
++++ b/drivers/soc/bluetooth/tests/firmware_host.c
+@@ -12,7 +12,7 @@
+ #include "BtFirmware.h"
+ #include "FatVolume.h"
+ 
+-static uint8_t *disk;
++static uint8_t *disk, *modem;
+ static size_t disk_size, alloc_calls, fail_alloc, live_allocs, reads, escaped;
+ static int ready = 1, fail_read, bad_a;
+ void *bt_fw_alloc(size_t size) {
+@@ -24,18 +24,24 @@ void *bt_fw_alloc(size_t size) {
+ void bt_fw_free(void *p) { if (p) { assert(live_allocs); --live_allocs; free(p); } }
+ int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) {
+     if (!ready) return 0;
++    if (!strcmp(name, "modem_a")) return 0;
++    if (!strcmp(name, "modem_b")) {
++        if (!modem) return 0;
++        *lun = 3; *first = 0; *blocks = disk_size / 4096;
++        return 1;
++    }
+     assert(!strcmp(name, "bluetooth_a") || !strcmp(name, "bluetooth_b"));
+     *lun = 4; *first = !strcmp(name, "bluetooth_a") ? 56710 : 239036; *blocks = disk_size / 4096;
+     return 1;
+ }
+ int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) {
+-    assert(lun == 4 && blocks && blocks <= 256);
+-    uint64_t first = lba >= 239036 ? 239036 : 56710;
++    assert((lun == 4 || (lun == 3 && modem)) && blocks && blocks <= 256);
++    uint64_t first = lun == 3 ? 0 : (lba >= 239036 ? 239036 : 56710);
+     uint64_t at = (lba - first) * 4096, n = (uint64_t)blocks * 4096;
+     ++reads;
+     if (at > disk_size || n > disk_size - at) { ++escaped; return 0; }
+     if (fail_read) return 0;
+-    memcpy(dst, disk + at, (size_t)n);
++    memcpy(dst, (lun == 3 ? modem : disk) + at, (size_t)n);
+     if (bad_a && first == 56710 && !at) memset(dst, 0, (size_t)n);
+     return 1;
+ }
+@@ -90,6 +96,22 @@ int main(void) {
+     fixture(); fail_read=1; assert(sm8750_bt_firmware_open(NULL) == Sm8750BtFwReadError); assert(!live_allocs && !escaped);
+     fixture(); disk[510]=0; assert(sm8750_bt_firmware_open(NULL) == Sm8750BtFwNotFat); assert(!live_allocs);
+     fixture(); bad_a=1; assert(!sm8750_bt_firmware_open(&part) && !strcmp(part, "bluetooth_b"));
++    /* Elden can also read WCN7861 files from image/peach on the second modem partition. */
++    fixture();
++    entry(45056, "PEACH      ", 1, 3, 0);
++    put16(4102, 0xffff);
++    memset(disk + 61440, 0, 16384);
++    entry(61440, "PATCH   BIN", 0, 4, 5);
++    memcpy(disk + 77824, "elden", 5);
++    modem = malloc(disk_size); assert(modem);
++    memcpy(modem, disk, disk_size);
++    fixture();  /* Restore the distinct bluetooth_a volume. */
++    assert(!sm8750_bt_firmware_open(&part) && !strcmp(part, "bluetooth_a"));
++    assert(!sm8750_bt_firmware_stat("patch.bin", &size) && size == 5);
++    assert(!sm8750_bt_firmware_read("patch.bin", 0, out, size) && !memcmp(out, "elden", 5));
++    assert(!sm8750_bt_firmware_stat("test.bin", &size) && size == sizeof out);
++    assert(!escaped); sm8750_bt_firmware_close(); assert(!live_allocs);
++    free(modem); modem = NULL;
+     /* A chain or directory can name a declared cluster outside the physical prefix. */
+     fixture(); put16(4102, 600); assert(!fat_mount_prefix(&v, disk_size, image_read, NULL));
+     assert(!fat_open(&v, "image/test.bin", &f)); assert(fat_read(&v, &f, 0, out, sizeof out) == FatDamaged); assert(!escaped);
 diff --git a/drivers/soc/bluetooth/tests/hci_shim.cpp b/drivers/soc/bluetooth/tests/hci_shim.cpp
-index 4733637..89ff581 100644
+index 4733637..17ec352 100644
 --- a/drivers/soc/bluetooth/tests/hci_shim.cpp
 +++ b/drivers/soc/bluetooth/tests/hci_shim.cpp
 @@ -330,7 +330,7 @@ static void testHfpScoVscRoutingAndFraming()
@@ -1424,11 +1620,83 @@ index 4733637..89ff581 100644
  }
  
  static void testLeEventMaskAndLinkReadySynthesis()
+@@ -873,6 +886,7 @@ static void testSrsAtomicScanTranslation()
+   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0xe0, 0x01, 0x30, 0x00}));
+   assert(shim.txPending());
+   toCtrl.clear();
++  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
+ 
+   // Feed an interleaved unrelated Command Complete (0x0c01), an Extended Adv Report (0x3e/0x0d),
+   // an ACL packet, AND the 0x2041 Command Complete — split 1 byte at a time with 1-byte deliver backpressure!
+@@ -903,12 +917,14 @@ static void testSrsAtomicScanTranslation()
+   assert(rxOut.size() == 7u + 8u + 7u);  // all 3 unrelated packets intact, 0x2041 CC suppressed
+   assert(std::memcmp(rxOut.data(), rxBurst.data(), rxOut.size()) == 0);
+   assert(shim.rxAvailable() == 0u);  // not done yet; 0x2042 staged
++  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork());
+ 
+   // Step 2: pullFrame emits staged 0x2042 (enable=1, fdup=1), STILL holding queued 0x1001!
+   drainAllTx(shim, txIn, toCtrl, toHost);
+   assert(toCtrl.size() == 1u);
+   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+   toCtrl.clear();
++  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
+ 
+   // Feed 0x2042 Command Complete followed back-to-back by another ExtAdvReport
+   const uint8_t cc2042AndAdv[] = {
+@@ -929,6 +945,7 @@ static void testSrsAtomicScanTranslation()
+     return n;
+   });
+   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x01}));
++  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork(true));
+   // Trailing ExtAdvReport passes cleanly afterward
+   rxOut.clear();
+   assert(shim.forwardRealRx(cc2042AndAdv + c1, sizeof(cc2042AndAdv) - c1, [&](const uint8_t *p, size_t n) {
+@@ -1114,6 +1131,7 @@ static void testExtAdvSetRandDeferredReplay()
+   assert(shim.txPending());
+   toHost.clear();
+   toCtrl.clear();
++  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
+ 
+   // Interleaved ExtAdvReport + 0x207f Command Complete (Selected_Tx_Power=0x04), 1 byte at a time
+   // with 1-byte backpressure.
+@@ -1146,6 +1164,7 @@ static void testExtAdvSetRandDeferredReplay()
+   assert(toCtrl.size() == 1u);
+   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x35, 0x20, 0x07, 0x02, 0xc2, 0x11, 0x22, 0x33, 0x44, 0x02}));
+   toCtrl.clear();
++  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
+ 
+   // Controller completes 0x2035 (ncmd=3) -> shim releases original 0x207f reply with ncmd=3 and tx_power=0x04.
+   const uint8_t cc2035[7] = {0x04, 0x0e, 0x04, 0x03, 0x35, 0x20, 0x00};
+@@ -1164,6 +1183,7 @@ static void testExtAdvSetRandDeferredReplay()
+   }
+   assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x03, 0x7f, 0x20, 0x00, 0x04}));
+   toHost.clear();
++  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork(true));
+ 
+   // Queued 0x2039 now flows cleanly, and subsequent 0x2035 rotation on created handle 2 forwards directly!
+   txIn.push({0x01, 0x35, 0x20, 0x07, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x5f});
 diff --git a/drivers/soc/bluetooth/tests/sleep_resume_host.cpp b/drivers/soc/bluetooth/tests/sleep_resume_host.cpp
-index 92076ae..7bc4422 100644
+index 92076ae..a28da3a 100644
 --- a/drivers/soc/bluetooth/tests/sleep_resume_host.cpp
 +++ b/drivers/soc/bluetooth/tests/sleep_resume_host.cpp
-@@ -391,6 +391,8 @@ static void testTtyBlockingWriteAndSelect()
+@@ -35,6 +35,7 @@ struct SleepBoard {
+   std::deque<uint32_t> txFifo;
+   std::deque<uint8_t> rxFifo, chipTx;
+   static constexpr size_t kRxBytes = 64;
++  std::deque<uint8_t> onCancel;
+   Sim chip;
+   bool powered = false, railsOn = false;
+   uint64_t poweredAt = 0;
+@@ -262,6 +263,8 @@ struct SleepBoard {
+       break;
+     case kSCmdCtrl:
+       if (v & (kCmdCancel | kCmdAbort)) {
++        rxFifo.insert(rxFifo.end(), onCancel.begin(), onCancel.end());
++        onCancel.clear();
+         sActive = false;
+         sIrq |= (v & kCmdCancel) ? kIrqCmdCancel : kIrqCmdAbort;
+       }
+@@ -391,6 +394,8 @@ static void testTtyBlockingWriteAndSelect()
  static void testSleepModeSelection()
  {
    CHECK(sleepMode(true, true, true, true, 3200000) == SleepMode::kParkUart);
@@ -1437,10 +1705,61 @@ index 92076ae..7bc4422 100644
    CHECK(sleepMode(false, true, true, true, 3200000) == SleepMode::kQuiesce);
    CHECK(sleepMode(true, false, true, true, 3200000) == SleepMode::kQuiesce);
    CHECK(sleepMode(true, true, false, true, 3200000) == SleepMode::kQuiesce);
-@@ -413,6 +415,41 @@ static void testFrameBegunBeforeSleepIsSentWhole()
+@@ -413,6 +418,92 @@ static void testFrameBegunBeforeSleepIsSentWhole()
    CHECK(portSend(gB.port, frame, sizeof frame, 1000) == kBtCancelled && gB.port.txBytes == before + sizeof frame);
  }
  
++static void testParkWithBlockedReader()
++{
++  SleepBoard b;
++  const Hw hw = hwFor(b);
++  const Options o = level4Options();
++  gB = Bringup{};
++  CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
++  const unsigned resets = b.chip.resets;
++  Port &p = gB.port;
++  p.raw = gStream;
++  p.capturePeri = true;  // WCN7861 interprets IBS only between H4 packets.
++  p.rawHave = p.rawCap = sizeof gStream - kSleepRxTail;
++  const size_t limit = p.rawCap;
++  const uint8_t event[] = {0x04, 0x0e, 0x04, 0x01, kIbsWakeInd, 0x10, 0x00};
++  b.rxFifo = {event[0], event[1], event[2], event[3]};
++  b.onCancel = {event[4], event[5], event[6]};
++  CHECK(portPoll(p) == 0 && b.rxFifo.size() == 4);
++  for (unsigned cycle = 0; cycle < 2; ++cycle) {
++    CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
++    CHECK(b.rxFifo.empty() && p.rawHave == limit + sizeof event);
++    CHECK(p.chipSleeping && !p.pendingWakeAck && p.rawH4BodyNeed == 0);
++    b.se.clear();
++    CHECK(uartResume(gB, hw, o) == kBtOk);
++    CHECK(b.sActive && !b.rfrReady() && p.rawCap == limit);
++    CHECK(!std::memcmp(gStream + limit, event, sizeof event));
++  }
++  auto consume = [&](size_t n) {
++    std::memmove(gStream, gStream + n, p.rawHave - n);
++    portConsumeRaw(p, n);
++  };
++  b.chipTx.push_back(kH4Event);
++  consume(sizeof event - 1);
++  b.tick();
++  CHECK(p.rawHave == limit + 1 && !b.rfrReady() && b.rxFifo.empty());
++  consume(1);
++  CHECK(p.rawHave == limit && b.rfrReady());
++  consume(limit - sizeof event);
++  CHECK(portPoll(p) == 1 && p.rawHave == sizeof event + 1);
++  CHECK(!std::memcmp(gStream, event, sizeof event) && gStream[sizeof event] == kH4Event);
++
++  // Complete the event started by the first byte delivered after flow control was released.
++  b.rxFifo = {0x0e, 0x01, 0x00};
++  CHECK(portPoll(p) == 3 && p.rawH4HdrNeed == 0 && p.rawH4BodyNeed == 0);
++  p.rawHave = limit - sizeof event;
++  b.rxFifo.assign(event, event + sizeof event);
++  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk && p.rawHave == limit);
++  CHECK(uartResume(gB, hw, o) == kBtOk && b.rfrReady());
++  CHECK(!std::memcmp(gStream + limit - sizeof event, event, sizeof event));
++  CHECK(b.powered && b.chip.resets == resets && !b.railsPuts && !b.unclocked);
++}
++
 +static void testWcn7861IbsParkResumeAndPartialH4Frame()
 +{
 +  SleepBoard b;
@@ -1460,7 +1779,7 @@ index 92076ae..7bc4422 100644
 +  b.rxFifo.push_back(0x0e);
 +  b.rxFifo.push_back(0x04);
 +  b.rxFifo.push_back(0x01);
-+  CHECK(uartSuspend(wb, hw) == kBtOk);
++  CHECK(uartSuspend(wb, hw, sizeof stream) == kBtOk);
 +  CHECK(wb.port.chipSleeping && !wb.port.pendingWakeAck);
 +  CHECK(wb.port.rawHave == 4 && wb.port.rawH4BodyNeed == 3);
 +
@@ -1479,9 +1798,50 @@ index 92076ae..7bc4422 100644
  static void testUartSuspendResumePreservesControllerAndState()
  {
    SleepBoard b;
-@@ -549,6 +586,7 @@ int main()
+@@ -424,7 +515,7 @@ static void testUartSuspendResumePreservesControllerAndState()
+ 
+   // Attach runtime raw stream and populate shim controller state (as after bluetoothd init + LE connect).
+   gB.port.raw = gStream;
+-  gB.port.rawCap = sizeof gStream;
++  gB.port.rawCap = sizeof gStream - kSleepRxTail;
+   gB.port.rawHave = 0;
+   ErhaiBtHciShim shim;
+   shim.resetController();
+@@ -451,9 +542,9 @@ static void testUartSuspendResumePreservesControllerAndState()
+   const unsigned railsPutsBefore = b.railsPuts;
+   b.writeOrder.clear();
+ 
+-  CHECK(uartSuspend(gB, hw) == kBtOk);
++  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
+   // Idempotent second suspend must do nothing and touch no unclocked SE6.
+-  CHECK(uartSuspend(gB, hw) == kBtOk);
++  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
+   CHECK(b.unclocked == 0);
+   CHECK(!gB.uart.clocked && !gB.uart.engineUp && gB.uart.added == 0);
+   CHECK(b.g(kGccQup2Vote) == 0);
+@@ -513,7 +604,7 @@ static void testUartSuspendResumePreservesControllerAndState()
+   CHECK(gStream[3] == kH4Event && gStream[4] == kEvCommandComplete && gStream[6] == 0x01 && gStream[7] == 0x01 && gStream[8] == 0x10);
+ 
+   // Branch failure during uartResume must withdraw votes cleanly and report kBtBranch.
+-  CHECK(uartSuspend(gB, hw) == kBtOk);
++  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
+   b.stuckBranch = true;
+   CHECK(uartResume(gB, hw, o) == kBtBranch);
+   CHECK(!gB.uart.clocked && gB.uart.added == 0 && b.g(kGccQup2Vote) == 0);
+@@ -536,7 +627,7 @@ static void testUartSuspendResumePreservesControllerAndState()
+   Bringup db;
+   const Hw dhw = hwFor(dfsBoard);
+   CHECK(bringUp(db, dhw, o, fwFor(dfsBoard), gNvm, sizeof gNvm) == kBtOk);
+-  CHECK(uartSuspend(db, dhw) == kBtOk);
++  CHECK(uartSuspend(db, dhw, 0) == kBtOk);
+   dfsBoard.se.clear();
+   CHECK(uartResume(db, dhw, o) == kBtOk);
+   CHECK(dfsBoard.hostBaud() == 3200000 && dfsBoard.unclocked == 0);
+@@ -548,7 +639,9 @@ int main()
+   testTtyBlockingWriteAndSelect();
    testSleepModeSelection();
    testFrameBegunBeforeSleepIsSentWhole();
++  testParkWithBlockedReader();
    testUartSuspendResumePreservesControllerAndState();
 +  testWcn7861IbsParkResumeAndPartialH4Frame();
    if (failures) {
