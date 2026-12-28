@@ -176,19 +176,28 @@ def add_tensor(root, hmx=False, queue=False):
     hw.write_text(body)
 
 
-def add_shared_dma(root, queue=False):
+def add_shared_dma(root, queue=False, release=False):
     power, sensors = root / POWER, root / SENSORS
     shutil.copyfile(HERE/"DmaBuffer.inc", power/"DmaBuffer.inc")
     for folder in (sensors, power):
         with (folder/"ProbeABI.h").open("a") as f:
             f.write("#define ELDEN_SHARED_DMA 1\n")
     if queue:
-        shutil.copyfile(HERE/"ResidentQueue.inc",power/"ResidentQueue.inc")
+        for name in ("ResidentQueue.inc","ArenaBinding.inc"):
+            shutil.copyfile(HERE/name,power/name)
         for folder in (sensors,power):
             path=folder/"ProbeABI.h"
             path.write_text(path.read_text().replace("#pragma once", "#pragma once\n#define ELDEN_RESIDENT_QUEUE 1"))
     hw = power/"CdspHardware.inc"
     text = swap(hw.read_text(), "bool prepareSmmu() {", '#include "DmaBuffer.inc"\n\nbool prepareSmmu() {')
+    if release:
+        # The release daemon binds a verified arena before its first queue
+        # command. Leave the data window unmapped between clients.
+        text = swap(text, "gInvokeBuf, invokeFirst, kInvokePages,", "gInvokeBuf, invokeFirst, ELDEN_MAP_OFFSET/kPage,")
+        text = swap(text, "    cleanToPoc(gPtVa, kTableBytes);", """    memset(gPtVa+1024+ELDEN_MAP_OFFSET/kPage,0,ELDEN_MAP_LENGTH/kPage*sizeof(*gPtVa));
+    cleanToPoc(gPtVa, kTableBytes);""")
+        hw.write_text(text)
+        return
     text = swap(text, "    uint32_t invokeFirst = 0;", """    if (!preparePanel()) {
         strlcpy(gText, "CDSP panel allocation failed", sizeof gText);
         return false;
@@ -279,7 +288,7 @@ int opPrepare(void *) {return gBindAttempt.prepare(applySmmu);}""")
         if mix:
             add_tensor(root, hmx, queue)
         if shared_dma:
-            add_shared_dma(root, queue)
+            add_shared_dma(root, queue, release)
         if not (root / POWER / "Sm8750CdspWire.h").is_file():
             raise ValueError("upstream patch was skipped")
         root.rename(destination)

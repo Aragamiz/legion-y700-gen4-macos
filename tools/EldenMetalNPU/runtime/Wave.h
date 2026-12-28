@@ -43,7 +43,7 @@ struct Retained {
     }
 };
 template<class Queue>
-bool receiveWave(int fd,unsigned count,Queue &dma,Retained &history,unsigned &completed,uint8_t *shared=nullptr) {
+bool receiveWave(int fd,unsigned count,Queue &dma,Retained &history,unsigned &completed,bool wired=false) {
     auto prior=history;
     history={};
     if (!count || count>ELDEN_QSLOTS || dma.pending) return false;
@@ -55,21 +55,16 @@ bool receiveWave(int fd,unsigned count,Queue &dma,Retained &history,unsigned &co
     for (unsigned i=0;i<count;++i) {
         auto &t=tiles[i];
         if (!read(&t,sizeof t) || !t.valid(i,tiles[0]) || (!i && !prior.permits(fd,t))) return false;
-        auto input=[&](uint8_t *p,size_t bytes) {
-            if (!shared) return read(p,bytes);
-            memcpy(p,shared+i*ELDEN_DMA_BYTES+(p-dma.payload(i)),bytes);
-            return true;
-        };
-        if (!t.inputs(dma.payload(i),input) || !dma.post(i,t.bits)) return false;
+        // In wired mode Metal has already written the exact pages seen by
+        // the DSP. Never touch the private IOBuffer, even for a short tile.
+        if ((!wired && !t.inputs(dma.payload(i),read)) || !dma.post(i,t.bits)) return false;
     }
     for (unsigned i=0;i<count;++i) {
         WaveResult reply{waveMagic,i,{}};
         if (!dma.pop(reply.stats)) return false;
         ++completed;
-        auto *out=dma.payload(i)+ELDEN_DMA_INPUT;
-        if (shared) memcpy(shared+i*ELDEN_DMA_BYTES+ELDEN_DMA_INPUT,out,tiles[i].y());
         if (!transfer(fd,&reply,sizeof reply,true) ||
-            (!shared && !transfer(fd,out,tiles[i].y(),true))) return false;
+            (!wired && !transfer(fd,dma.payload(i)+ELDEN_DMA_INPUT,tiles[i].y(),true))) return false;
     }
     history={fd,tiles[0].x(),count==1 ? tiles[0].w() : 0};
     return true;

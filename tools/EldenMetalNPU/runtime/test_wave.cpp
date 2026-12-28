@@ -10,14 +10,16 @@
 using namespace elden;
 struct Fake {
     std::vector<uint8_t> data=std::vector<uint8_t>(ELDEN_QBYTES);
+    uint8_t *wired=nullptr;
     unsigned pending=0,read=0;
     uint8_t *payload(unsigned i) {return data.data()+i*ELDEN_DMA_BYTES;}
     bool post(unsigned i,unsigned plan) {
         if (i!=pending || pending>=ELDEN_QSLOTS) return false;
         if (!i) read=0;
-        auto a=payload(plan&ELDEN_QREUSE ? 0 : i)[0];
-        auto b=payload(i)[weightOffset];
-        memset(payload(i)+ELDEN_DMA_INPUT,a+b,Tile{plan}.y());
+        auto slot=[&](unsigned j){return wired ? wired+j*ELDEN_DMA_BYTES : payload(j);};
+        auto a=slot(plan&ELDEN_QREUSE ? 0 : i)[0];
+        auto b=slot(i)[weightOffset];
+        memset(slot(i)+ELDEN_DMA_INPUT,a+b,Tile{plan}.y());
         ++pending;
         return true;
     }
@@ -29,7 +31,7 @@ struct Fake {
     }
 };
 
-void pairs(bool shared) {
+void pairs(bool wired) {
     Relay q;
     Fake dma;
     unsigned completed=0;
@@ -37,23 +39,24 @@ void pairs(bool shared) {
     int peer=q.channel.openTestPair();
     assert(peer>=0 && q.arena.create());
     q.base=q.arena.bytes;
-    q.shared=shared;
+    q.shared=wired;
     q.queued=true;
     q.owner=getpid();
     const auto b=eldenTilePlan(3,4,5);
     const unsigned counts[]={4,1,1,2};
     std::thread consumer([&] {
         Arena arena;
-        if (shared) {
+        if (wired) {
             Request r{};
             assert(transfer(peer,&r,sizeof r,false) && r.magic==arenaMagic && !r.method);
             assert(arena.receive(peer,getuid()));
             assert(transfer(peer,&r.magic,sizeof r.magic,true));
         }
+        if (wired) dma.wired=arena.bytes;
         for (unsigned n:counts) {
             Request r{};
             assert(transfer(peer,&r,sizeof r,false) && r.magic==waveMagic && r.method==n);
-            assert(receiveWave(peer,n,dma,retained,completed,arena.bytes));
+            assert(receiveWave(peer,n,dma,retained,completed,wired));
             assert(!retained.permits(peer+1,Tile{b|ELDEN_QREUSE}));
         }
     });
@@ -66,8 +69,8 @@ void pairs(bool shared) {
         for (unsigned i=0;i<n;i++) {
             auto bits=b|(i || round==1 ? ELDEN_QREUSE : round==2 ? ELDEN_QSAME_W : 0);
             auto p=q.payload(i);
-            p[0]=bits&ELDEN_QREUSE ? 99 : a;
-            p[weightOffset]=bits&ELDEN_QSAME_W ? 99 : w+i;
+            if (!(bits&ELDEN_QREUSE)) p[0]=a;
+            if (!(bits&ELDEN_QSAME_W)) p[weightOffset]=w+i;
             memset(p+ELDEN_DMA_INPUT,0xff,Tile{bits}.y()+1);
             assert(q.post(i,bits));
         }
@@ -79,6 +82,7 @@ void pairs(bool shared) {
         }
     }
     consumer.join();
+    if (wired) for (auto value:dma.data) assert(value==0);
     assert(completed==8 && !dma.pending && q.serial==completed);
     close(peer);
     assert(!q.begin(1));
@@ -140,5 +144,5 @@ int main() {
     assert(nativeGrid(l,124,32,grid) && grid.axis==0 && grid.prefix(64)==8);
     assert(!nativeGrid(l,123,32,grid));
     assert(!denseLayout({256,992,512},s(992*1024+1),s(256*1024),s(256*992*4),l));
-    puts("PASS queue waves, shared arena, retention, descriptor isolation, compact grids");
+    puts("PASS queue waves, direct pages, retention, descriptor isolation, compact grids");
 }

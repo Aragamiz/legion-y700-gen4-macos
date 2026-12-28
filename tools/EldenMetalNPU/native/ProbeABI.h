@@ -74,6 +74,7 @@ static inline unsigned eldenInputBytes(unsigned s) {
 // One bounded scalar. All dimensions are tile counts minus one. Only
 // the fixed slots of the current lease can be named, never byte offsets.
 #define ELDEN_QTILES (ELDEN_QPROFILE+1u)
+#define ELDEN_QBIND (ELDEN_QTILES+1u)
 #define ELDEN_QREUSE 0x4000u
 #define ELDEN_QSAME_W 0x8000u
 #define ELDEN_QFULL 0x3fffu

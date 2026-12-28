@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included by the isolated --shared-dma build before prepareSmmu().
-// Reserve the tail of the IOVA window for data. Never rebuild live tables,
-// import arbitrary process memory, or map the RPC descriptor to a client.
+// Only isolated diagnostics allocate an IOBuffer for direct mapping.
+// Release kernels have no private DMA panel and no user mapping to export.
 IOBufferMemoryDescriptor *panelBuffer;
 uint8_t *panelBytes;
 static_assert(kInvokeBytes==28u*1024*1024);
@@ -9,6 +9,7 @@ static_assert(ELDEN_MAP_OFFSET+ELDEN_MAP_LENGTH==sm8750cdsp::smmu::kWindowBytes)
 static_assert((elden_pd::attributes(ELDEN_MAP_OFFSET,sm8750cdsp::smmu::kDescPageCoherent)&
                elden_pd::xn)==elden_pd::xn);
 
+#ifndef ELDEN_NPU_RELEASE
 bool preparePanel() {
     // Only the IOVA must be contiguous. Request page-aligned wired storage,
     // then check each physical segment against the SMMU and RAM allowlist
@@ -36,3 +37,4 @@ bool preparePanel() {
     cleanToPoc(panelBytes,ELDEN_MAP_LENGTH);
     return true;
 }
+#endif

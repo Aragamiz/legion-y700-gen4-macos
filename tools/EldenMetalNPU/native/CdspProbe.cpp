@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Y700 opt-in diagnostic. Runs synchronously at most once, with the sensor RPC
 // listener already active. DMA mode shares only a dedicated data descriptor.
-// No client-supplied pages are mapped for DMA or exposed to FastRPC.
+// Only the broker can bind a wired data arena. RPC control stays private.
 #include "Query.h"
 #include "DmaRange.h"
 #ifdef ELDEN_MIX_ENABLED
@@ -268,6 +268,9 @@ extern "C" int elden_stream(bool *live,bool (*canRun)(),unsigned method,IOMemory
     }
 #ifdef ELDEN_SHARED_DMA
     const bool begin=method==ELDEN_DMA_BEGIN, shared=method==ELDEN_DMA_EXEC;
+#ifdef ELDEN_NPU_RELEASE
+    if (shared) return -1; // No direct user IOBuffer in a brokered build.
+#endif
     if ((begin || shared) && (x || y || (shared && !*live) || (begin && *live))) return -1;
 #else
     constexpr bool begin=false,shared=false;
@@ -298,7 +301,7 @@ extern "C" int elden_stream(bool *live,bool (*canRun)(),unsigned method,IOMemory
     residentTransport.renew();
     const uint64_t start=nowUs(nullptr);
     // The descriptor is copied straight to the fixed staging area. Never
-    // pin user pages into the CDSP domain or let a client choose an IOVA.
+    // mix legacy panel submission with a broker-bound queue.
     bool ok=false;
     if (idle) {
         ok=resident.idle();
@@ -355,10 +358,16 @@ extern "C" void elden_panel_clear() {
     }
 }
 #ifdef ELDEN_RESIDENT_QUEUE
+#ifdef ELDEN_NPU_RELEASE
+#include "ArenaBinding.inc"
+#endif
 extern "C" int elden_queue(unsigned method,uint64_t *stats,uint64_t arg) {
     if (!stats || !healthy || !healthy() || !resident.moduleHandle || gError) return -1;
     if (method==ELDEN_QPROFILE) return ring.readProfile(stats) ? 0 : -1;
     if (method==ELDEN_QDRAIN) { *stats=resident.completed; return ring.close() ? 0 : -1; }
+#ifdef ELDEN_NPU_RELEASE
+    if (!boundArena || bindingLost) return -1;
+#endif
     if (method==ELDEN_QWAIT) return ring.take(stats) ? 0 : -1;
     if (method==ELDEN_QTILES)
         return arg<4ull*65536 && ring.submit(unsigned(arg>>16),stats,unsigned(arg)&65535) ? 0 : -1;

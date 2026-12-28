@@ -108,7 +108,8 @@ struct Conversion {
         if (!io.shared) {
             packet=nil;
             io.arena.clear();
-            packet=[d newBufferWithLength:ELDEN_QBYTES options:MTLResourceStorageModeShared];
+            // Fail back to the original grid. Never stage a second payload.
+            return;
         }
         if (!packet || !packet.contents) return;
         io.base=static_cast<uint8_t *>(packet.contents);

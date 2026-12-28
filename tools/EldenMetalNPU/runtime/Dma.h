@@ -30,6 +30,9 @@ struct Dma {
     ~Dma(){close();}
     void close() {
         if (client && pid==getpid()) {
+#ifdef ELDEN_NPU_RELEASE
+            if (!queued)
+#endif
             if (address) IOConnectUnmapMemory64(client,mapping(),mach_task_self(),address);
             IOServiceClose(client);
         }
@@ -42,7 +45,7 @@ struct Dma {
     }
     bool open(bool resident=false) {
         if (geteuid()) return false;
-        if (client) return pid==getpid() && address;
+        if (client) return pid==getpid() && (address || queued);
         pid=getpid();
         auto service=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("Sm8750Sensors"));
         if (!service) return false;
@@ -52,6 +55,11 @@ struct Dma {
         length=0;
         const char *env=getenv("ELDEN_RESIDENT");
         queued=resident || (env && !strcmp(env,"1"));
+#ifdef ELDEN_NPU_RELEASE
+        // Opening owns only the lease. No IOBuffer is exported by this
+        // kernel. A successful bind supplies the actual queue payload.
+        if (!rc && queued) return true;
+#endif
         if (!rc) rc=IOConnectMapMemory64(client,mapping(),mach_task_self(),&address,&length,kIOMapAnywhere);
         if (rc || length!=(queued ? ELDEN_QBYTES : ELDEN_DMA_BYTES) || !address || address%16384) {
             fprintf(stderr,"DMA refused %#x bytes=%llu\n",rc,(unsigned long long)length);
@@ -63,6 +71,16 @@ struct Dma {
     }
     uint8_t *payload(unsigned index=0) const {
         return reinterpret_cast<uint8_t *>(address)+(queued ? index*ELDEN_DMA_BYTES : 0);
+    }
+    // A new window cannot inherit the previous owner's HMX state.
+    bool bindWindow(uint8_t *base) {
+        if (!queued || !client || pid!=getpid() || pending) return false;
+        uint64_t arg=uintptr_t(base),sequence=0;
+        uint32_t count=1;
+        if ((arg&16383) || IOConnectCallScalarMethod(client,ELDEN_QBIND,&arg,1,&sequence,&count) ||
+            count!=1 || sequence!=serial) return false;
+        address=arg;
+        return true;
     }
     bool post(unsigned slot,unsigned plan) {
         if (!queued || !address || pid!=getpid() || slot>=ELDEN_QSLOTS ||
@@ -94,7 +112,7 @@ struct Dma {
     }
     bool drain() {
         uint64_t seq=0;
-        if (!queued || !address || pid!=getpid() || command(client,ELDEN_QDRAIN,seq)) return false;
+        if (!queued || !client || pid!=getpid() || command(client,ELDEN_QDRAIN,seq)) return false;
         pending=0;serial=pushed=seq;
         return true;
     }

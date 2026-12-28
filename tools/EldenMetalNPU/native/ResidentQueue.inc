@@ -22,7 +22,10 @@ struct ResidentRing {
     }
     bool open() {
         using namespace elden_pd;
-        if (active || busy || !panelBytes || !resident.moduleHandle) return false;
+        if (active || busy || !resident.moduleHandle) return false;
+#ifndef ELDEN_NPU_RELEASE
+        if (!panelBytes) return false;
+#endif
         memset(gInvokeVa+request,0,8192);
         cleanToPoc(gInvokeVa+request,8192);
         WireArg a[10]{};

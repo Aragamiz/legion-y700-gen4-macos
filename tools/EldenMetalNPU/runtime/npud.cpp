@@ -6,6 +6,7 @@
 #include "System.h"
 #include "Wave.h"
 #include "Dma.h"
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <sys/poll.h>
 #include <sys/file.h>
 #include <sys/mount.h>
@@ -20,7 +21,16 @@ constexpr char control[] = "/var/run/elden-npu-control-v1.sock";
 constexpr char marker[] = "/System/Library/Extensions/TurnipMetal.bundle/Contents/Resources/elden-npu-queue-v1";
 constexpr unsigned method = ELDEN_PANEL_1024;
 volatile sig_atomic_t stopping;
-void stop(int) { stopping=1; }
+volatile sig_atomic_t wakeWriter=-1;
+void stop(int) {
+    const int saved=errno;
+    stopping=1;
+    // Also wake poll if the signal landed just before it went to sleep.
+    // A full nonblocking pipe already guarantees the same wakeup.
+    const char byte=1;
+    if (wakeWriter>=0) (void)write(wakeWriter,&byte,1);
+    errno=saved;
+}
 
 bool authorized(int fd) {
     struct stat st{};
@@ -71,10 +81,34 @@ int acceptPeer(int listener) {
 struct Service {
     Dma dma;
     Retained retained{};
+    // -1 means no mappings. The legacy socket-only protocol lazily owns
+    // a separate scratch window and never shares data with Metal clients.
+    static constexpr int legacy=-2;
+    Arena scratch;
+    int bound=-1;
+    unsigned direct=0,staged=0,switches=0,refused=0;
+    bool selectWindow(int fd,uint8_t *base) {
+        const int target=base || fd<0 ? fd : legacy;
+        if (target==bound) return true;
+        retained={};
+        if (target==legacy) {
+            if (!scratch.bytes && !scratch.create()) return false;
+            base=scratch.bytes;
+        }
+        if (!dma.bindWindow(base)) {
+            ++refused;
+            release();
+            return false;
+        }
+        ++switches;
+        bound=target;
+        return true;
+    }
     struct Mapping {int peer=-1; Arena arena;};
     std::array<Mapping,8> mappings{};
     void forget(int fd) {
         if (retained.peer==fd) retained={};
+        if (bound==fd) selectWindow(-1,nullptr);
         for (auto &m:mappings) if (m.peer==fd) {
             m.peer=-1;
             m.arena.clear();
@@ -82,39 +116,65 @@ struct Service {
     }
     int listener=-1;
     // Persistent connections, one bounded operation per poll iteration.
-    std::array<pollfd,10> sockets{};
+    static constexpr size_t wake=0, controlSlot=1, listenerSlot=2, peers=3;
+    std::array<pollfd,peers+8> sockets{};
     unsigned completed=0;
     bool failed=false;
     Clock::time_point idle{};
+    IOPMAssertionID work=kIOPMNullAssertionID;
+    void beginWork() {
+        // An idle sleep can invalidate a live cDSP queue between two
+        // packets. Hold no display or system-wide sleep override. The
+        // listener and its idle clients alone never keep the device up.
+        if (!work) {
+            IOPMAssertionID id=kIOPMNullAssertionID;
+            if (IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep,kIOPMAssertionLevelOn,
+                                          CFSTR("Elden Metal compute queue"),&id)==kIOReturnSuccess) work=id;
+        }
+        idle=Clock::now()+std::chrono::seconds(2);
+    }
     Service() { for (auto &p:sockets) p={-1,POLLIN,0}; }
     bool execute() {
         uint64_t stats[ELDEN_QFIELDS]{};
-        idle=Clock::now()+std::chrono::seconds(2);
+        beginWork();
         return dma.push(0) && dma.pop(stats) && stats[4];
     }
     bool test() {
         if (!dma.open(true)) return false;
         // A single nonzero dot product (2 * 3). Verify every output,
         // including the padded rows. Never count probes as client work.
-        auto *p=reinterpret_cast<uint16_t *>(dma.payload());
+        // Self-test the same page binding as an application. This also
+        // rejects an older kernel which implements the queue but not QBIND.
+        Arena testArena;
+        if (!testArena.create() || !dma.bindWindow(testArena.bytes)) return false;
+        auto *p=reinterpret_cast<uint16_t *>(testArena.bytes);
         memset(p,0,ELDEN_DMA_INPUT);
-        memset(dma.payload()+ELDEN_DMA_INPUT,0xff,ELDEN_DMA_BYTES-ELDEN_DMA_INPUT);
+        memset(testArena.bytes+ELDEN_DMA_INPUT,0xff,ELDEN_DMA_BYTES-ELDEN_DMA_INPUT);
         p[0]=0x4000;
         p[512*1024]=0x4200;
-        if (!execute()) return false;
+        if (!execute() || !dma.bindWindow(nullptr)) {
+            release();
+            return false;
+        }
         p+=ELDEN_DMA_INPUT/2;
         return *p==0x4600 && std::all_of(p+1,p+512*1024,[](uint16_t x){return !(x&0x7fff);});
     }
     void release() {
         retained={};
-        if (dma.address && !dma.drain()) failed=true;
+        if (dma.client && !dma.drain()) failed=true;
         // IOServiceClose idles the resident PD, zeroes the DMA arena and
         // drops the lease. DMA_STOP would consume the once-per-boot session.
         dma.close();
+        scratch.clear();
+        if (work) {
+            IOPMAssertionRelease(work);
+            work=kIOPMNullAssertionID;
+        }
+        bound=-1;
     }
     void disable() {
         if (listener>=0) unlink(socketPath);
-        for (size_t i=1;i<sockets.size();++i) {
+        for (size_t i=listenerSlot;i<sockets.size();++i) {
             if (sockets[i].fd>=0) {forget(sockets[i].fd);close(sockets[i].fd);}
             sockets[i]={-1,POLLIN,0};
         }
@@ -122,10 +182,16 @@ struct Service {
         release();
     }
     void command() {
-        int fd=acceptPeer(sockets[0].fd);
+        int fd=acceptPeer(sockets[controlSlot].fd);
         if (fd<0) return;
         char op=0;
-        if (recv(fd,&op,1,0)==1 && (op=='?' || op=='0' || op=='1')) {
+        if (recv(fd,&op,1,0)!=1) {close(fd);return;}
+        if (op=='D') {
+            char data[144];
+            int n=snprintf(data,sizeof data,"wired=%u staged=%u switches=%u refused=%u active=%u\n",
+                           direct,staged,switches,refused,unsigned(bound>=0));
+            (void)send(fd,data,n,0);
+        } else if (op=='?' || op=='0' || op=='1') {
             if (op=='0') disable();
             bool available=supported();
             if (!available && listener>=0) disable();
@@ -133,7 +199,7 @@ struct Service {
                 failed=false;
                 if (test()) listener=listenAt(socketPath);
                 if (listener<0) { failed=true; disable(); }
-                sockets[1]={listener,POLLIN,0};
+                sockets[listenerSlot]={listener,POLLIN,0};
             }
             char reply[40];
             int n=snprintf(reply,sizeof reply,"%c %u\n",
@@ -159,46 +225,55 @@ struct Service {
             }
             return false;
         }
-        if (!dma.address && !dma.open(true)) { failed=true; return false; }
-        idle=Clock::now()+std::chrono::seconds(2);
+        if (req.magic==waveMagic && (!req.method || req.method>ELDEN_QSLOTS)) return false;
+        if (!dma.client && !dma.open(true)) { failed=true; return false; }
+        beginWork();
         if (req.magic==waveMagic) {
-            bool ok=receiveWave(fd,req.method,dma,retained,completed,shared);
+            // Only the daemon's verified mmap can name a window. Peers
+            // send geometry, never a task, an address or an IOVA.
+            if (!selectWindow(fd,shared)) return false;
+            const unsigned before=completed;
+            bool ok=receiveWave(fd,req.method,dma,retained,completed,bound==fd);
+            (bound==fd ? direct : staged)+=completed-before;
             // A disconnect after the first tile must not strand the other
             // slots, even if it happens during an OFF transition.
             if (!ok && dma.pending && !dma.drain()) failed=true;
             return ok;
         }
         retained={};
-        if (!transfer(fd,dma.payload(),ELDEN_DMA_INPUT,false)) return false;
+        if (!selectWindow(legacy,nullptr) || !transfer(fd,dma.payload(),ELDEN_DMA_INPUT,false)) return false;
         const auto start=Clock::now();
         if (!execute()) { failed=true; return false; }
         unsigned us=unsigned(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count());
+        ++staged;
         Reply reply{signature,method,us,++completed};
         return transfer(fd,&reply,sizeof reply,true) &&
                transfer(fd,dma.payload()+ELDEN_DMA_INPUT,ELDEN_DMA_BYTES-ELDEN_DMA_INPUT,true);
     }
-    int serve() {
+    int serve(int wakeReader) {
+        sockets[wake].fd=wakeReader;
         unlink(socketPath);
         unlink(control);
-        sockets[0].fd=listenAt(control);
-        if (sockets[0].fd<0) return 1;
+        sockets[controlSlot].fd=listenAt(control);
+        if (sockets[controlSlot].fd<0) return 1;
         while (!stopping) {
-            int n=poll(sockets.data(),sockets.size(),dma.address ? 500 : 1000);
+            int n=poll(sockets.data(),sockets.size(),dma.client ? 500 : -1);
             if (n<0 && errno!=EINTR) break;
-            if (stopping || n<0) continue;
-            if (dma.address && Clock::now()>=idle) release();
+            if (n<0) continue;
+            if (stopping || sockets[wake].revents) break;
+            if (dma.client && Clock::now()>=idle) release();
             if (failed && listener>=0) disable();
-            if (sockets[0].revents&POLLIN) { command(); continue; }
+            if (sockets[controlSlot].revents&POLLIN) { command(); continue; }
             if (listener<0) continue;
-            if (sockets[1].revents&POLLIN) {
+            if (sockets[listenerSlot].revents&POLLIN) {
                 int fd=acceptPeer(listener);
                 if (fd>=0) {
-                    auto slot=std::find_if(sockets.begin()+2,sockets.end(),[](pollfd p){return p.fd<0;});
+                    auto slot=std::find_if(sockets.begin()+peers,sockets.end(),[](pollfd p){return p.fd<0;});
                     if (slot==sockets.end()) close(fd);
                     else *slot={fd,POLLIN,0};
                 }
             }
-            for (size_t i=2;i<sockets.size();++i) {
+            for (size_t i=peers;i<sockets.size();++i) {
                 auto &p=sockets[i];
                 if (p.fd<0 || !p.revents) continue;
                 if (!(p.revents&POLLIN) || !calculate(p.fd)) {
@@ -213,7 +288,7 @@ struct Service {
             }
         }
         disable();
-        close(sockets[0].fd);
+        close(sockets[controlSlot].fd);
         unlink(control);
         return 0;
     }
@@ -225,8 +300,13 @@ int main(int argc,char **) {
     umask(0077);
     int lock=open("/var/run/elden-npud.lock",O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
     if (lock<0 || flock(lock,LOCK_EX|LOCK_NB)) return 1;
-    signal(SIGTERM,stop);
-    signal(SIGINT,stop);
+    int notification[2];
+    if (pipe(notification) || fcntl(notification[1],F_SETFL,O_NONBLOCK)) return 1;
+    wakeWriter=notification[1];
+    struct sigaction action{};
+    action.sa_handler=stop;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM,&action,nullptr) || sigaction(SIGINT,&action,nullptr)) return 1;
     Service service;
-    return service.serve();
+    return service.serve(notification[0]);
 }
