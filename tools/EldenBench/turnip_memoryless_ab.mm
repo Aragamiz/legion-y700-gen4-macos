@@ -57,12 +57,13 @@ struct PoolStats {
 
 class HarnessPool {
 public:
-    void configure(int64_t idleMs, size_t kept, bool pressureDrain) {
+    void configure(int64_t idleMs, size_t kept, bool pressureDrain, bool expiryRelative) {
         std::lock_guard lock(mu_);
         entries_.clear();
         idleMs_ = idleMs;
         kept_ = kept;
         pressureDrain_ = pressureDrain;
+        expiryRelative_ = expiryRelative;
         ++generation_;
         trimming_ = false;
         stats_ = {};
@@ -79,6 +80,17 @@ public:
             std::lock_guard lock(mu_);
             dropped.swap(entries_);
             if (isPressure && !dropped.empty()) stats_.pressureDrains += dropped.size();
+        }
+        dropped.clear();
+    }
+
+    void drainOnPressure() {
+        std::vector<PoolEntry> dropped;
+        {
+            std::lock_guard lock(mu_);
+            if (!pressureDrain_) return;
+            dropped.swap(entries_);
+            if (!dropped.empty()) stats_.pressureDrains += dropped.size();
         }
         dropped.clear();
     }
@@ -166,12 +178,7 @@ public:
             DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
             dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_event_handler(pressureSource_, ^{
-            bool enabled = false;
-            {
-                std::lock_guard lock(mu_);
-                enabled = pressureDrain_;
-            }
-            if (enabled) drainNow(true);
+            drainOnPressure();
         });
         dispatch_resume(pressureSource_);
     }
@@ -217,7 +224,13 @@ private:
                 if (!entries_.empty()) {
                     trimming_ = true;
                     rearm = true;
-                    nextDelay = idleMs_;
+                    if (expiryRelative_) {
+                        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now - entries_.front().since).count();
+                        nextDelay = std::max<int64_t>(0, idleMs_ - std::max<int64_t>(0, elapsedMs));
+                    } else {
+                        nextDelay = idleMs_;
+                    }
                 }
             }
             expired.clear();
@@ -230,6 +243,7 @@ private:
     int64_t idleMs_ = 2000;
     size_t kept_ = 4;
     bool pressureDrain_ = false;
+    bool expiryRelative_ = false;
     bool trimming_ = false;
     uint64_t generation_ = 0;
     PoolStats stats_{};
@@ -373,15 +387,21 @@ bool buildPipelines(id<MTLDevice> device, Pipelines &p) {
         d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
         p.plainUnusedPSO = [device newRenderPipelineStateWithDescriptor:d error:&err];
+        if (!p.plainUnusedPSO) {
+            std::fprintf(stderr, "ERROR: plainUnusedPSO failed: %s\n", err.localizedDescription.UTF8String);
+            return false;
+        }
     }
     return true;
 }
 
 // Run one frame of the chosen workload; creates fresh MTLStorageModeMemoryless targets per frame
 // (matching CoreAnimation creating per-frame memoryless scratch textures) and destroys them on scope exit.
+// Returns negative on GPU command-buffer failure so failed work is never recorded as a timing sample.
 double runOneFrame(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &p,
                    id<MTLTexture> dstColor, const std::string &workload, uint32_t width, uint32_t height) {
     const auto t0 = SteadyClock::now();
+    bool ok = false;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
@@ -436,7 +456,14 @@ double runOneFrame(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipeli
         }
         [cb commit];
         [cb waitUntilCompleted];
+        ok = (cb.status == MTLCommandBufferStatusCompleted);
+        if (!ok) {
+            std::fprintf(stderr, "ERROR: command buffer failed (workload=%s status=%lu err=%s)\n",
+                         workload.c_str(), static_cast<unsigned long>(cb.status),
+                         cb.error ? cb.error.localizedDescription.UTF8String : "none");
+        }
     }
+    if (!ok) return -1.0;
     return std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
 }
 
@@ -523,8 +550,9 @@ int main(int argc, char **argv) {
         id<MTLTexture> dstColor = [device newTextureWithDescriptor:cd];
 
         // Control check: verify CoreAnimation unused trailing memoryless attachment triggers 0 takeMemoryless calls!
-        gPool.configure(2000, 4, false);
+        gPool.configure(2000, 4, false, false);
         const double ctrlMs = runOneFrame(device, queue, pipes, dstColor, "ca-unused-memoryless", width, height);
+        if (ctrlMs < 0.0) return 4;
         const PoolStats ctrlStats = gPool.snapshotStats();
         std::printf("[CONTROL] ca-unused-memoryless (leaveOutUnused check): %.2f ms, takes=%llu (expected 0)\n\n",
                     ctrlMs, ctrlStats.takes);
@@ -538,7 +566,8 @@ int main(int argc, char **argv) {
         wd.storageMode = MTLStorageModePrivate;
         wd.usage = MTLTextureUsageRenderTarget;
         id<MTLTexture> wakeTex = [device newTextureWithDescriptor:wd];
-        auto wakeGpu = [&]() {
+        auto wakeGpu = [&]() -> bool {
+            bool ok = false;
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
@@ -549,7 +578,14 @@ int main(int argc, char **argv) {
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
+                ok = (cb.status == MTLCommandBufferStatusCompleted);
+                if (!ok) {
+                    std::fprintf(stderr, "ERROR: wakeGpu command buffer failed (status=%lu err=%s)\n",
+                                 static_cast<unsigned long>(cb.status),
+                                 cb.error ? cb.error.localizedDescription.UTF8String : "none");
+                }
             }
+            return ok;
         };
 
         std::vector<std::string> workloads = {"gmem-memoryless-3att"};
@@ -567,25 +603,28 @@ int main(int argc, char **argv) {
                     const bool bFirst = (r % 2) == 1;
                     for (int step = 0; step < 2; ++step) {
                         const bool isB = bFirst ? (step == 0) : (step == 1);
-                        gPool.configure(isB ? bIdleMs : 2000, isB ? bKept : 4, isB);
+                        gPool.configure(isB ? bIdleMs : 2000, isB ? bKept : 4, isB, isB);
                         // Prime pool with 2 frames so textures are allocated, backed, and returned to pool.
-                        (void)runOneFrame(device, queue, pipes, dstColor, wl, width, height);
-                        (void)runOneFrame(device, queue, pipes, dstColor, wl, width, height);
+                        if (runOneFrame(device, queue, pipes, dstColor, wl, width, height) < 0.0) return 4;
+                        if (runOneFrame(device, queue, pipes, dstColor, wl, width, height) < 0.0) return 4;
                         gPool.resetStats();
 
                         // Reading pause!
                         std::this_thread::sleep_for(std::chrono::milliseconds(pauseMs));
                         const double idleFoot = physFootprintMiB();
                         // Wake GPU out of IFPC so clock-ramp jitter doesn't confound pool alloc/givePages latency.
-                        wakeGpu();
+                        if (!wakeGpu()) return 4;
 
                         // Resume burst: frame 0 is first-frame resume; frames 1..5 are steady-state.
                         const double f0 = runOneFrame(device, queue, pipes, dstColor, wl, width, height);
+                        if (f0 < 0.0) return 4;
                         const PoolStats stFirst = gPool.snapshotStats();
                         double steadySum = 0;
                         constexpr int kSteady = 5;
                         for (int k = 0; k < kSteady; ++k) {
-                            steadySum += runOneFrame(device, queue, pipes, dstColor, wl, width, height);
+                            const double fk = runOneFrame(device, queue, pipes, dstColor, wl, width, height);
+                            if (fk < 0.0) return 4;
+                            steadySum += fk;
                         }
                         if (isB) {
                             firstB.push_back(f0);
@@ -623,8 +662,8 @@ int main(int argc, char **argv) {
 
         // Memory pressure drain test on BOTH workloads (lazy IOVA vs backed givePages physical RAM!).
         for (const auto &drainWl : workloads) {
-            gPool.configure(bIdleMs, bKept, true);
-            (void)runOneFrame(device, queue, pipes, dstColor, drainWl, width, height);
+            gPool.configure(bIdleMs, bKept, true, true);
+            if (runOneFrame(device, queue, pipes, dstColor, drainWl, width, height) < 0.0) return 4;
             const size_t beforeCnt = gPool.pooledCount();
             const uint64_t beforeBytes = gPool.pooledBytes();
             const double footBefore = physFootprintMiB();

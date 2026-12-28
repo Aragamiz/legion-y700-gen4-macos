@@ -907,6 +907,7 @@ private final class FullKeyboardCanvasView: NSView {
     private var lastModTapTime: [ModKind: TimeInterval] = [:]
     private var capsTracker = CapsLockTracker()
     private var flagsMonitor: Any?
+    private var localFlagsMonitor: Any?
     var fnMode: Bool = false {
         didSet { needsDisplay = true }
     }
@@ -949,6 +950,13 @@ private final class FullKeyboardCanvasView: NSView {
                     self.needsDisplay = true
                 }
             }
+        }
+        localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            let sysCaps = event.modifierFlags.contains(.capsLock)
+            if let self, self.capsTracker.syncSystemCapsLock(sysCaps) {
+                self.needsDisplay = true
+            }
+            return event
         }
 
         trail.frame = bounds
@@ -1004,6 +1012,7 @@ private final class FullKeyboardCanvasView: NSView {
 
     deinit {
         if let m = flagsMonitor { NSEvent.removeMonitor(m) }
+        if let lm = localFlagsMonitor { NSEvent.removeMonitor(lm) }
     }
 
     @objc func inputSourceChanged() {
@@ -1599,6 +1608,9 @@ private extension FullKeyboardCanvasView {
         contacts.removeAll()
         stickyMods.removeAll()
         capsTracker.resetVirtual()
+        _ = capsTracker.syncSystemCapsLock(
+            CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        )
         selecting = false
         callout.hideNow()
         clearTrail()

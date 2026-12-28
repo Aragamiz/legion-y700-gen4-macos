@@ -145,9 +145,7 @@ struct ShaderWarmupLedger {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(strikes)
-        let tmp = strikesURL.appendingPathExtension("tmp")
-        try data.write(to: tmp, options: .atomic)
-        _ = try? FileManager.default.replaceItemAt(strikesURL, withItemAt: tmp)
+        try data.write(to: strikesURL, options: .atomic)
     }
 
     func clearCrashStrike(for stage: String) {
@@ -425,6 +423,8 @@ struct ShaderCachePreloader {
         )
         var stats = PreloadStats()
         for item in items {
+            let remaining = maxTotalBytes - stats.bytes
+            guard remaining > 0 else { break }
             let fd = open(item.url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
             guard fd >= 0 else { continue }
             defer { close(fd) }
@@ -434,6 +434,7 @@ struct ShaderCachePreloader {
                   st.st_size > 0,
                   Int64(st.st_size) <= maxFileBytes else { continue }
             let size = Int64(st.st_size)
+            guard size <= remaining else { continue }
             var rad = radvisory(ra_offset: 0, ra_count: Int32(min(size, Int64(Int32.max))))
             _ = fcntl(fd, F_RDADVISE, &rad)
             if size <= mmapThresholdBytes {
@@ -875,8 +876,10 @@ struct EldenShaderWarmupMain {
             if let rec = res.recovery {
                 if rec.quarantined {
                     print("quarantined prior crashed stage (strike \(rec.strikes)): \(rec.stage)")
-                } else {
+                } else if res.ran {
                     print("retrying prior interrupted stage (strike \(rec.strikes)): \(rec.stage)")
+                } else {
+                    print("recorded prior interrupted stage (strike \(rec.strikes), already warm): \(rec.stage)")
                 }
             }
             if !res.ran {

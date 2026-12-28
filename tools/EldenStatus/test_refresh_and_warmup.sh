@@ -322,6 +322,14 @@ let stats = ShaderCachePreloader.preload(
     maxFiles: 8
 )
 assert(stats.files == 2 && stats.bytes == 12_288)
+
+// Forced re-warm crash while state.json is already warm: next non-force run records strike 1 with ran == false
+// and preserves prior completedStages/skippedStages in progress file.
+try! lockLedger.beginStage("s2")
+let rWarmSkip = try! lockLedger.runAll(cacheKey: keyA, stages: stages, force: false) { _ in true }
+assert(!rWarmSkip.ran && rWarmSkip.recovery == CrashRecoveryResult(stage: "s2", strikes: 1, quarantined: false))
+assert(lockLedger.loadCrashStrikes()["s2"] == 1)
+lockLedger.clearCrashStrike(for: "s2")
 print("PASS ShaderWarmupLedger 2-strike quarantine, compiler-bump, flock, reset-quarantine, and ShaderCachePreloader")
 TEST
 swiftc "$tmp/warmup_core.swift" -framework AppKit -framework CoreImage -framework Foundation -framework Metal -o "$tmp/test_warmup"

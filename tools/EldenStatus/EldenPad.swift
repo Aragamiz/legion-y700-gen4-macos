@@ -270,6 +270,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     private var bounds=CGRect.zero
     private var pointerScale: CGFloat = 1.0
     private var scrollScale: CGFloat = 1.0
+    private var lastSpeedRefreshAt: TimeInterval = -.infinity
+    private static let speedRefreshIntervalSec: TimeInterval = 15.0
     private let source=CGEventSource(stateID:.hidSystemState)
     private var pos:CGPoint { CGEvent(source:nil)?.location ?? CGPoint(x:bounds.midX,y:bounds.midY) }
 
@@ -296,7 +298,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
               IOHIDDeviceOpen(d,IOOptionBits(kIOHIDOptionsTypeSeizeDevice))==0 else { stop();return }
         device=d
         if desktop && !startDesktop() { stop(); return }
-        refreshSpeedScales()
+        refreshSpeedScales(force: true)
         rotate()
         IOHIDDeviceRegisterRemovalCallback(d, { context, _, _ in
             guard let context else { return }
@@ -317,7 +319,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self,selector:#selector(rotate),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
             guard let self else {return}
-            self.refreshSpeedScales()
+            self.refreshSpeedScales(force: false)
             guard self.allowed(),
                   !NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenStatus").isEmpty,
                   !self.desktop || self.refreshDesktop() else {
@@ -367,7 +369,9 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         }
     }
     @objc func stop() { releaseDevice(); NSApp.terminate(nil) }
-    private func refreshSpeedScales() {
+    private func refreshSpeedScales(force: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard force || (now - lastSpeedRefreshAt >= Self.speedRefreshIntervalSec) else { return }
+        lastSpeedRefreshAt = now
         let m = PadSpeedCurve.currentMultipliers()
         pointerScale = m.pointer
         scrollScale = m.scroll
