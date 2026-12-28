@@ -42,6 +42,7 @@ struct ShaderWarmupLedger {
     let dir: URL
 
     var stateURL: URL { dir.appendingPathComponent("state.json") }
+    var attemptedKeyURL: URL { dir.appendingPathComponent("attempted_key") }
     var currentURL: URL { dir.appendingPathComponent("current") }
     var quarantineURL: URL { dir.appendingPathComponent("quarantine") }
     var progressURL: URL { dir.appendingPathComponent("progress") }
@@ -92,6 +93,17 @@ struct ShaderWarmupLedger {
         let tmp = quarantineURL.appendingPathExtension("tmp")
         try body.write(to: tmp, atomically: true, encoding: .utf8)
         _ = try? FileManager.default.replaceItemAt(quarantineURL, withItemAt: tmp)
+    }
+
+    func loadAttemptedKey() -> String? {
+        guard let raw = try? String(contentsOf: attemptedKeyURL, encoding: .utf8) else { return nil }
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return key.isEmpty ? nil : key
+    }
+
+    func saveAttemptedKey(_ key: String) throws {
+        try ensureDir()
+        try (key + "\n").write(to: attemptedKeyURL, atomically: true, encoding: .utf8)
     }
 
     func clearQuarantine() {
@@ -146,9 +158,16 @@ struct ShaderWarmupLedger {
         execute: (String) throws -> Bool
     ) throws -> (ran: Bool, completed: [String], skipped: [String], quarantined: String?) {
         let prev = loadState()
-        if let prev, prev.cacheKey != cacheKey {
-            // Compiler identity changed: clear old quarantine so fixed compiler retries previously failing stages.
+        let lastAttemptedKey = loadAttemptedKey() ?? prev?.cacheKey
+        if let lastAttemptedKey, lastAttemptedKey != cacheKey {
+            // Compiler identity changed since the last attempt: clear old quarantine once so
+            // the updated compiler retries previously failing stages. Persist `attempted_key`
+            // BEFORE recoverCrashMarker() and stage execution so a crash on the first run
+            // after an upgrade is quarantined on the second run instead of retrying forever.
             clearQuarantine()
+        }
+        if lastAttemptedKey != cacheKey {
+            try saveAttemptedKey(cacheKey)
         }
         let newlyQuarantined = try recoverCrashMarker()
         guard shouldRun(cacheKey: cacheKey, forceFlag: force) else {

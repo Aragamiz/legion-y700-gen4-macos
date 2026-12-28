@@ -231,17 +231,23 @@ struct EldenSnapshot {
         return ""
     }
 
+    struct RefreshDaemonState {
+        var activeHz: Int = 0
+        var configMode: String = ""
+        var reason: String = ""
+        var idleDropped: Bool? = nil
+        var displayOn: Bool = true
+        var powerProfile: String = ""
+        var powerNote: String = ""
+    }
+
     @MainActor
     private static var cachedRefreshStateMtime: Double = -1
     @MainActor
-    private static var cachedRefreshHz: Int = 0
-    @MainActor
-    private static var cachedRefreshReason: String = ""
-    @MainActor private static var cachedPowerProfile = ""
-    @MainActor private static var cachedPowerNote = ""
+    private static var cachedRefreshState = RefreshDaemonState()
 
     @MainActor
-    private static func readRefreshStateCached(into s: inout EldenSnapshot) {
+    static func readRefreshDaemonStateCached() -> RefreshDaemonState {
         let path = "/Users/Shared/elden-refresh-state.json"
         var st = stat()
         let mtime: Double = (stat(path, &st) == 0)
@@ -249,23 +255,30 @@ struct EldenSnapshot {
             : -1
         if mtime != cachedRefreshStateMtime {
             cachedRefreshStateMtime = mtime
-            cachedRefreshHz = 0
-            cachedRefreshReason = ""
-            cachedPowerProfile = ""
-            cachedPowerNote = ""
+            var fresh = RefreshDaemonState()
             if mtime >= 0,
                let stData = try? Data(contentsOf: URL(fileURLWithPath: path)),
                let obj = try? JSONSerialization.jsonObject(with: stData) as? [String: Any] {
-                cachedPowerProfile = obj["power_profile"] as? String ?? ""
-                cachedPowerNote = obj["power_note"] as? String ?? ""
-                if let r = obj["reason"] as? String { cachedRefreshReason = r }
-                if let ah = obj["active_hz"] as? Int, ah > 0 { cachedRefreshHz = ah }
+                fresh.powerProfile = obj["power_profile"] as? String ?? ""
+                fresh.powerNote = obj["power_note"] as? String ?? ""
+                if let r = obj["reason"] as? String { fresh.reason = r }
+                if let ah = obj["active_hz"] as? Int, ah > 0 { fresh.activeHz = ah }
+                if let cm = obj["config_mode"] as? String { fresh.configMode = cm }
+                if let id = obj["idle_dropped"] as? Bool { fresh.idleDropped = id }
+                if let disp = obj["display_on"] as? Bool { fresh.displayOn = disp }
             }
+            cachedRefreshState = fresh
         }
-        s.powerProfile = cachedPowerProfile
-        s.powerNote = cachedPowerNote
-        if !cachedRefreshReason.isEmpty { s.refreshReason = cachedRefreshReason }
-        if cachedRefreshHz > 0 { s.refreshHz = cachedRefreshHz }
+        return cachedRefreshState
+    }
+
+    @MainActor
+    private static func readRefreshStateCached(into s: inout EldenSnapshot) {
+        let st = readRefreshDaemonStateCached()
+        s.powerProfile = st.powerProfile
+        s.powerNote = st.powerNote
+        if !st.reason.isEmpty { s.refreshReason = st.reason }
+        if st.activeHz > 0 { s.refreshHz = st.activeHz }
     }
 
     @MainActor
@@ -439,12 +452,67 @@ struct EldenSnapshot {
 enum DisplayRefreshSync {
     private static let kEldenVendor: UInt32 = 0x0610
     private static let kEldenModel: UInt32 = 0x8750
+    private static let kConfigPath = "/Users/Shared/elden-refresh.json"
+
+    /// Debouncer for daemon-driven WindowServer refresh-rate switches (e.g. auto game boost
+    /// 120 -> 165 Hz and game exit 165 -> 120 Hz) so rapid Alt-Tab never thrashes display
+    /// reconfiguration while sustained mode changes still converge cleanly.
+    struct Debouncer {
+        let dwellSec: TimeInterval
+        let cooldownSec: TimeInterval
+        private(set) var pendingHz: Int?
+        private(set) var pendingSince: TimeInterval = 0
+        private(set) var lastCommitTime: TimeInterval = -.infinity
+
+        init(dwellSec: TimeInterval = 1.0, cooldownSec: TimeInterval = 1.5) {
+            self.dwellSec = dwellSec
+            self.cooldownSec = cooldownSec
+        }
+
+        mutating func recordExternalCommit(at now: TimeInterval) {
+            pendingHz = nil
+            pendingSince = 0
+            lastCommitTime = now
+        }
+
+        mutating func evaluate(desiredHz: Int?, now: TimeInterval) -> Int? {
+            guard let desired = desiredHz else {
+                pendingHz = nil
+                pendingSince = 0
+                return nil
+            }
+            if pendingHz != desired {
+                pendingHz = desired
+                pendingSince = now
+                return nil
+            }
+            guard (now - pendingSince) >= dwellSec,
+                  (now - lastCommitTime) >= cooldownSec else {
+                return nil
+            }
+            pendingHz = nil
+            pendingSince = 0
+            lastCommitTime = now
+            return desired
+        }
+    }
+
+    @MainActor private static var debouncer = Debouncer()
+    @MainActor private static var cachedCfgMtime: Double = -1
+    @MainActor private static var cachedCfgMode: String = "auto"
+    @MainActor private static var cachedDailyHz: Int = 120
 
     /// Pure decision helper: returns the WindowServer CGDisplayMode Hz to switch to, or nil if no change is needed.
     /// - Fixed mode ("60".."165"): sync whenever WindowServer Hz differs from target.
-    /// - Auto mode: sync to dailyHz (90/120) only when WindowServer is at a non-integer-mismatch rate
-    ///   (e.g. 144/165 Hz vs 120 Hz, which causes beat-frequency judder). Never fires on 120 <-> 60 idle drops.
-    static func targetWsHz(configMode: String, dailyHz: Int, currentWsHz: Int) -> Int? {
+    /// - Auto mode (`userInitiated == true`): always restore dailyHz (90/120), including fixed 60 Hz -> auto 120 Hz.
+    /// - Auto mode (`userInitiated == false`): passive launch guard that fixes non-integer beat-frequency
+    ///   mismatches (e.g. 144/165 Hz vs 120 Hz) while leaving exact integer divisors (60 divides 120) untouched.
+    static func targetWsHz(
+        configMode: String,
+        dailyHz: Int,
+        currentWsHz: Int,
+        userInitiated: Bool = false
+    ) -> Int? {
         guard currentWsHz > 0 else { return nil }
         switch configMode {
         case "60", "90", "120", "144", "165":
@@ -453,11 +521,46 @@ enum DisplayRefreshSync {
         default: // "auto"
             let ceiling = (dailyHz == 90) ? 90 : 120
             if currentWsHz == ceiling { return nil }
+            if userInitiated { return ceiling }
             // Avoid non-integer beat frequencies (e.g. 144/165 Hz WindowServer vs 120 Hz DPU).
             if currentWsHz > ceiling || (ceiling % currentWsHz != 0) {
                 return ceiling
             }
             return nil
+        }
+    }
+
+    /// Pure decision helper for syncing WindowServer to elden-refreshd's active non-idle target Hz
+    /// (covers auto-mode game boost 120 -> 144/165 Hz, exit back to 120/90 Hz, and sustained
+    /// thermal/battery/low-power caps while explicitly excluding transient idle drops and dark screen).
+    static func daemonTargetWsHz(
+        configMode: String,
+        dailyHz: Int,
+        daemonHz: Int,
+        daemonConfigMode: String,
+        daemonReason: String,
+        idleDropped: Bool?,
+        displayOn: Bool,
+        currentWsHz: Int
+    ) -> Int? {
+        guard displayOn, currentWsHz > 0 else { return nil }
+        // Wait for elden-refreshd to reload elden-refresh.json after a config mode change.
+        if !daemonConfigMode.isEmpty && daemonConfigMode != configMode {
+            return nil
+        }
+        switch configMode {
+        case "60", "90", "120", "144", "165":
+            guard let fixed = Int(configMode), currentWsHz != fixed else { return nil }
+            return fixed
+        default: // "auto"
+            let isIdle = (idleDropped == true) || daemonReason.contains("静置")
+            if isIdle {
+                return nil
+            }
+            guard daemonHz > 0 else {
+                return targetWsHz(configMode: configMode, dailyHz: dailyHz, currentWsHz: currentWsHz, userInitiated: false)
+            }
+            return (currentWsHz != daemonHz) ? daemonHz : nil
         }
     }
 
@@ -473,7 +576,7 @@ enum DisplayRefreshSync {
         if let matched = active.first(where: { CGDisplayVendorNumber($0) == kEldenVendor && CGDisplayModelNumber($0) == kEldenModel }) {
             return matched
         }
-        return active.count == 1 ? active.first : nil
+        return nil
     }
 
     static func currentInternalPanelHz() -> Int? {
@@ -484,7 +587,7 @@ enum DisplayRefreshSync {
     }
 
     @discardableResult
-    static func syncInternalPanel(toHz targetHz: Int) -> Bool {
+    static func syncInternalPanel(toHz targetHz: Int, persist: Bool = true) -> Bool {
         guard targetHz > 0,
               let id = internalPanelDisplayID(),
               let current = CGDisplayCopyDisplayMode(id) else { return false }
@@ -503,16 +606,85 @@ enum DisplayRefreshSync {
             CGCancelDisplayConfiguration(cfg)
             return false
         }
-        return CGCompleteDisplayConfiguration(cfg, .permanently) == .success
+        let opt: CGConfigureOption = persist ? .permanently : .forSession
+        return CGCompleteDisplayConfiguration(cfg, opt) == .success
     }
 
+    @MainActor
+    private static func readConfigCached() -> (mode: String, dailyHz: Int) {
+        var st = stat()
+        let mtime: Double = (stat(kConfigPath, &st) == 0)
+            ? (Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) * 1e-9)
+            : -1
+        if mtime != cachedCfgMtime {
+            cachedCfgMtime = mtime
+            cachedCfgMode = "auto"
+            cachedDailyHz = 120
+            if mtime >= 0,
+               let data = try? Data(contentsOf: URL(fileURLWithPath: kConfigPath)),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                cachedCfgMode = (dict["mode"] as? String) ?? "auto"
+                cachedDailyHz = (dict["daily_hz"] as? Int) ?? 120
+            }
+        }
+        return (cachedCfgMode, cachedDailyHz)
+    }
+
+    @MainActor
     @discardableResult
-    static func syncIfNeeded(configMode: String, dailyHz: Int) -> Bool {
+    static func syncIfNeeded(
+        configMode: String,
+        dailyHz: Int,
+        userInitiated: Bool = false,
+        persist: Bool = true
+    ) -> Bool {
+        if userInitiated {
+            debouncer.recordExternalCommit(at: ProcessInfo.processInfo.systemUptime)
+        }
         guard let cur = currentInternalPanelHz(),
-              let target = targetWsHz(configMode: configMode, dailyHz: dailyHz, currentWsHz: cur) else {
+              let target = targetWsHz(
+                  configMode: configMode,
+                  dailyHz: dailyHz,
+                  currentWsHz: cur,
+                  userInitiated: userInitiated
+              ) else {
             return false
         }
-        return syncInternalPanel(toHz: target)
+        let ok = syncInternalPanel(toHz: target, persist: persist)
+        if ok {
+            debouncer.recordExternalCommit(at: ProcessInfo.processInfo.systemUptime)
+        }
+        return ok
+    }
+
+    @MainActor
+    @discardableResult
+    static func syncFromDaemon(
+        daemonHz: Int,
+        daemonConfigMode: String,
+        daemonReason: String,
+        idleDropped: Bool?,
+        displayOn: Bool,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        let cfg = readConfigCached()
+        guard let cur = currentInternalPanelHz() else { return false }
+        let desired = daemonTargetWsHz(
+            configMode: cfg.mode,
+            dailyHz: cfg.dailyHz,
+            daemonHz: daemonHz,
+            daemonConfigMode: daemonConfigMode,
+            daemonReason: daemonReason,
+            idleDropped: idleDropped,
+            displayOn: displayOn,
+            currentWsHz: cur
+        )
+        guard let target = debouncer.evaluate(desiredHz: desired, now: now) else {
+            return false
+        }
+        // In auto mode, dynamic game-boost / thermal / low-power switches use .forSession
+        // to avoid DisplaySets plist churn on Alt-Tab and preserve daily_hz across reboots.
+        return syncInternalPanel(toHz: target, persist: cfg.mode != "auto")
     }
 }
 
@@ -1074,9 +1246,13 @@ final class StatusPopoverController: NSViewController {
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         var dict = loadRefreshConfigDict()
         dict["mode"] = mode
-        saveRefreshConfigDict(dict)
+        guard saveRefreshConfigDict(dict) else {
+            syncRefreshControlsFromDisk()
+            resizePanel()
+            return
+        }
         let daily = (dict["daily_hz"] as? Int) ?? 120
-        DisplayRefreshSync.syncIfNeeded(configMode: mode, dailyHz: daily)
+        DisplayRefreshSync.syncIfNeeded(configMode: mode, dailyHz: daily, userInitiated: true, persist: true)
         let hideAuto = (mode != "auto")
         autoSubRow.isHidden = hideAuto
         autoSmartRow.isHidden = hideAuto
@@ -1093,9 +1269,13 @@ final class StatusPopoverController: NSViewController {
         dict["idle_drop"] = (idleDrop.state == .on)
         dict["thermal_cap"] = (thermalCap.state == .on)
         dict["battery_smart"] = (batterySmart.state == .on)
-        saveRefreshConfigDict(dict)
+        guard saveRefreshConfigDict(dict) else {
+            syncRefreshControlsFromDisk()
+            resizePanel()
+            return
+        }
         let mode = (dict["mode"] as? String) ?? "auto"
-        DisplayRefreshSync.syncIfNeeded(configMode: mode, dailyHz: daily)
+        DisplayRefreshSync.syncIfNeeded(configMode: mode, dailyHz: daily, userInitiated: true, persist: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
         }
@@ -2471,6 +2651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let preferences = StatusPreferences()
     private var barWidth: CGFloat = 0
     private var lifecycleObservers: [NSObjectProtocol] = []
+    private var daemonSyncTasks: [DispatchWorkItem] = []
 
     private var showingPadAlert = false
 
@@ -2595,6 +2776,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         timer = nil
+        cancelDaemonRefreshSync()
         let wsnc = NSWorkspace.shared.notificationCenter
         for obs in lifecycleObservers { wsnc.removeObserver(obs) }
         lifecycleObservers.removeAll()
@@ -2605,17 +2787,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func setPollingSuspended(displaySleep: Bool) {
-        if displaySleep { powerHold.reset(); closePanel() }
+        if displaySleep { powerHold.reset(); closePanel(); cancelDaemonRefreshSync() }
         displaySleeping = displaySleep
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
     }
 
     private func setSessionActive(_ active: Bool) {
-        if !active { powerHold.reset(); closePanel() }
+        if !active { powerHold.reset(); closePanel(); cancelDaemonRefreshSync() }
         sessionActive = active
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
+    }
+
+    private func cancelDaemonRefreshSync() {
+        for task in daemonSyncTasks { task.cancel() }
+        daemonSyncTasks.removeAll()
+    }
+
+    private func syncDisplayRefreshFromDaemon() {
+        guard !displaySleeping && sessionActive else { return }
+        let st = EldenSnapshot.readRefreshDaemonStateCached()
+        DisplayRefreshSync.syncFromDaemon(
+            daemonHz: st.activeHz,
+            daemonConfigMode: st.configMode,
+            daemonReason: st.reason,
+            idleDropped: st.idleDropped,
+            displayOn: st.displayOn
+        )
+    }
+
+    private func scheduleDaemonRefreshSync() {
+        cancelDaemonRefreshSync()
+        guard !displaySleeping && sessionActive else { return }
+        // Probe at +0.6s (after elden-refreshd 0.5s hint pickup) to arm dwell, and +1.8s to commit
+        // once the target Hz stays stable across the 1.0s debounce window.
+        for delay in [0.6, 1.8] {
+            let item = DispatchWorkItem { [weak self] in
+                Task { @MainActor in self?.syncDisplayRefreshFromDaemon() }
+            }
+            daemonSyncTasks.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
     }
 
     private func rescheduleTimer() {
@@ -2631,6 +2844,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func refresh() {
+        syncDisplayRefreshFromDaemon()
         let fields = preferences.layout.visible
         let s = popover.isShown ? EldenSnapshot.collect() : EldenSnapshot.collectMenuBar(
             thermal: fields.contains(.cpu) || fields.contains(.skin))
@@ -2657,10 +2871,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            app.processIdentifier != ProcessInfo.processInfo.processIdentifier { closePanel() }
         writeRefreshHint()
+        scheduleDaemonRefreshSync()
     }
 
     @objc private func powerStateChanged(_ note: Notification) {
         writeRefreshHint()
+        scheduleDaemonRefreshSync()
     }
 
     private func writeRefreshHint() {

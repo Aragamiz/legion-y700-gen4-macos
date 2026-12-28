@@ -29,8 +29,8 @@ assert(DisplayRefreshSync.targetWsHz(configMode: "165", dailyHz: 120, currentWsH
 assert(DisplayRefreshSync.targetWsHz(configMode: "90", dailyHz: 120, currentWsHz: 144) == 90)
 assert(DisplayRefreshSync.targetWsHz(configMode: "60", dailyHz: 120, currentWsHz: 120) == 60)
 
-// Auto mode: sync on non-integer beat-frequency mismatch (144/165 vs 120; 120/144/165 vs 90),
-// but preserve matched ceiling (120==120) and exact integer divisors (60 divides 120).
+// Auto mode (passive launch, userInitiated=false): sync on non-integer beat-frequency mismatch
+// (144/165 vs 120; 120/144/165 vs 90), preserve matched ceiling (120==120) and exact integer divisors (60 divides 120).
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 144) == 120)
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 165) == 120)
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 90) == 120)
@@ -40,7 +40,77 @@ assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 90, currentWsH
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 90, currentWsHz: 144) == 90)
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 90, currentWsHz: 90) == nil)
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 0) == nil)
-print("PASS DisplayRefreshSync.targetWsHz")
+
+// Auto mode (explicit user switch, userInitiated=true): Fixed 60 Hz -> Auto (120/90) MUST restore ceiling.
+assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 60, userInitiated: true) == 120)
+assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 90, currentWsHz: 60, userInitiated: true) == 90)
+assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 120, userInitiated: true) == nil)
+assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 90, currentWsHz: 120, userInitiated: true) == 90)
+
+// Full daemon-follow transition matrix:
+// auto 120 -> Steam 165 -> exit Steam 120 -> idle drop 60 (ignored!) -> thermal cap 90 -> fixed 60 -> auto 120 -> Steam 165
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 120, daemonConfigMode: "auto",
+    daemonReason: "自动 · 日常交互", idleDropped: false, displayOn: true, currentWsHz: 120) == nil)
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 165, daemonConfigMode: "auto",
+    daemonReason: "自动 · 游戏加速", idleDropped: false, displayOn: true, currentWsHz: 120) == 165)
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 144, daemonConfigMode: "auto",
+    daemonReason: "自动 · 游戏加速", idleDropped: false, displayOn: true, currentWsHz: 120) == 144)
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 120, daemonConfigMode: "auto",
+    daemonReason: "自动 · 日常交互", idleDropped: false, displayOn: true, currentWsHz: 165) == 120)
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 90, daemonHz: 90, daemonConfigMode: "auto",
+    daemonReason: "自动 · 日常交互", idleDropped: false, displayOn: true, currentWsHz: 165) == 90)
+// Transient idle drops MUST be ignored (both via idleDropped flag and legacy reason fallback).
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 60, daemonConfigMode: "auto",
+    daemonReason: "自动 · 静置省电", idleDropped: true, displayOn: true, currentWsHz: 120) == nil)
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 60, daemonConfigMode: "auto",
+    daemonReason: "自动 · 离电静置省电", idleDropped: nil, displayOn: true, currentWsHz: 120) == nil)
+// Non-idle thermal/low-power caps still follow daemon Hz cleanly.
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 90, daemonConfigMode: "auto",
+    daemonReason: "自动 · 温控降刷", idleDropped: false, displayOn: true, currentWsHz: 120) == 90)
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 60, daemonConfigMode: "auto",
+    daemonReason: "自动 · 低电量模式", idleDropped: false, displayOn: true, currentWsHz: 120) == 60)
+// Stale daemonConfigMode (daemon hasn't reloaded config after user switched 60 -> auto) is ignored.
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 60, daemonConfigMode: "60",
+    daemonReason: "手动省电", idleDropped: false, displayOn: true, currentWsHz: 120) == nil)
+// Dark display must never reconfigure WindowServer.
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 165, daemonConfigMode: "auto",
+    daemonReason: "息屏休眠", idleDropped: false, displayOn: false, currentWsHz: 120) == nil)
+// Fixed 60 -> auto 120 -> Steam 165 end-to-end decision check:
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "60", dailyHz: 120, daemonHz: 60, daemonConfigMode: "60",
+    daemonReason: "手动省电", idleDropped: false, displayOn: true, currentWsHz: 120) == 60)
+assert(DisplayRefreshSync.daemonTargetWsHz(
+    configMode: "auto", dailyHz: 120, daemonHz: 120, daemonConfigMode: "auto",
+    daemonReason: "自动 · 日常交互", idleDropped: false, displayOn: true, currentWsHz: 60) == 120)
+
+// Debouncer: rapid Alt-Tab (120 -> 165 -> 120 within 0.6s) must NOT commit; sustained >=1.0s commits once.
+var db = DisplayRefreshSync.Debouncer(dwellSec: 1.0, cooldownSec: 1.5)
+assert(db.evaluate(desiredHz: 165, now: 10.0) == nil)
+assert(db.evaluate(desiredHz: 165, now: 10.5) == nil)
+assert(db.evaluate(desiredHz: nil, now: 10.6) == nil) // Alt-Tab back to desktop cancelled boost
+assert(db.evaluate(desiredHz: 165, now: 20.0) == nil)
+assert(db.evaluate(desiredHz: 165, now: 21.1) == 165) // Sustained Steam session commits 165 Hz
+// Cooldown suppresses immediate flip right after commit, then commits once dwell + cooldown pass.
+assert(db.evaluate(desiredHz: 120, now: 21.5) == nil)
+assert(db.evaluate(desiredHz: 120, now: 22.5) == nil) // dwell 1.0 ok, cooldown 1.4 < 1.5
+assert(db.evaluate(desiredHz: 120, now: 22.7) == 120) // cooldown 1.6 >= 1.5 -> commits 120 Hz
+// Explicit user switch suppresses daemon override during cooldown window.
+db.recordExternalCommit(at: 30.0)
+assert(db.evaluate(desiredHz: 60, now: 30.2) == nil)
+assert(db.evaluate(desiredHz: 60, now: 31.3) == nil) // cooldown 1.3 < 1.5
+assert(db.evaluate(desiredHz: 60, now: 31.6) == 60)
+print("PASS DisplayRefreshSync targetWsHz, daemonTargetWsHz, and Debouncer")
 TEST
 swiftc "$tmp/sync_core.swift" -framework CoreGraphics -framework Foundation -o "$tmp/test_sync"
 "$tmp/test_sync"
@@ -91,7 +161,75 @@ let r4 = try! ledger.runAll(cacheKey: keyB, stages: stages, force: false) { st i
     executed.append(st); return true
 }
 assert(r4.ran && r4.completed == stages && r4.skipped.isEmpty && executed == stages && ledger.loadQuarantine().isEmpty)
-print("PASS ShaderWarmupLedger narrow-key, warm-skip, crash-quarantine, and compiler-bump recovery")
+
+// Regression (compiler upgrade 1st-run crash): keyB is warm in state.json -> bump to keyC ->
+// run 1 crashes inside s2 (leaving `current` on disk without updating state.json) ->
+// run 2 with keyC MUST quarantine s2 and complete s1, s3 instead of clearing `current` forever.
+let keyC = ShaderWarmupLedger.computeCacheKey(compilerIdentityData: Data([7, 7, 7, 7]), osBuild: "26C62")
+assert(keyC != keyB)
+// Simulate run 1 after bump to keyC: clearQuarantine + saveAttemptedKey(keyC) + beginStage("s2") then crash!
+// We reproduce it naturally via runAll throwing/abruptly exiting by simulating the exact process-death boundary:
+// First pre-seed an old quarantine under keyB so we also confirm run 1 clears keyB's old quarantine.
+try! ledger.appendQuarantine("s1")
+assert(ledger.loadQuarantine().contains("s1"))
+enum SimCrash: Error { case boom }
+// Drive run 1 through a helper that clears/records attempted_key and writes current="s2" then leaves without endStage:
+// (In real life SIGSEGV/SIGKILL stops right inside execute("s2") before endStage() / saveState().)
+let preState = ledger.loadState()
+assert(preState?.cacheKey == keyB)
+// Mimic process death right after runAll begins s2 on keyC:
+var crashedInS2 = false
+// Verify runAll clears old keyB quarantine, writes attempted_key=keyC, and we re-create the crash marker `current="s2"`
+// without saving state.json (keeping state.json at keyB just like a SIGSEGV in s2!).
+let rootCrash = FileManager.default.temporaryDirectory.appendingPathComponent("elden-warmup-bump-crash-\(UUID().uuidString)", isDirectory: true)
+defer { try? FileManager.default.removeItem(at: rootCrash) }
+let crashLedger = ShaderWarmupLedger(dir: rootCrash)
+// Step 1: Warm on keyA (with s1 quarantined previously, then state.json saved with keyA).
+_ = try! crashLedger.runAll(cacheKey: keyA, stages: stages, force: false) { _ in true }
+try! crashLedger.appendQuarantine("s1")
+assert(crashLedger.loadState()?.cacheKey == keyA)
+assert(crashLedger.loadQuarantine().contains("s1"))
+// Step 2: Upgrade to keyB; run 1 clears keyA quarantine, persists attempted_key=keyB, starts s2, and "crashes" (no saveState).
+// Test the exact state left behind if SIGKILL hits inside execute("s2") by checking ledger state inside execute("s2"):
+var sawAttemptedKeyInRun1: String? = nil
+var sawClearedQuarantineInRun1 = false
+let snapStateBefore = try! Data(contentsOf: crashLedger.stateURL)
+_ = try! crashLedger.runAll(cacheKey: keyB, stages: stages, force: false) { st in
+    if st == "s2" {
+        sawAttemptedKeyInRun1 = crashLedger.loadAttemptedKey()
+        sawClearedQuarantineInRun1 = crashLedger.loadQuarantine().isEmpty
+        crashedInS2 = true
+    }
+    return true
+}
+assert(crashedInS2 && sawAttemptedKeyInRun1 == keyB && sawClearedQuarantineInRun1)
+// Rewind state.json back to keyA and leave current="s2" (exact disk state after SIGSEGV inside s2 on run 1 of keyB!).
+try! snapStateBefore.write(to: crashLedger.stateURL, options: .atomic)
+try! crashLedger.beginStage("s2")
+assert(crashLedger.loadState()?.cacheKey == keyA)
+assert(crashLedger.loadAttemptedKey() == keyB)
+// Step 3: Run 2 with keyB MUST NOT wipe `current` — it must quarantine s2 and complete s1, s3!
+executed.removeAll()
+let rBump2 = try! crashLedger.runAll(cacheKey: keyB, stages: stages, force: false) { st in
+    executed.append(st); return true
+}
+assert(rBump2.ran && rBump2.quarantined == "s2")
+assert(rBump2.completed == ["s1", "s3"] && rBump2.skipped == ["s2"] && executed == ["s1", "s3"])
+assert(crashLedger.loadQuarantine() == ["s2"])
+assert(crashLedger.loadState()?.cacheKey == keyB)
+// Step 4: Run 3 with keyB is now warm (0 executions).
+executed.removeAll()
+let rBump3 = try! crashLedger.runAll(cacheKey: keyB, stages: stages, force: false) { st in
+    executed.append(st); return true
+}
+assert(!rBump3.ran && executed.isEmpty)
+// Step 5: Upgrade again to keyC clears keyB's s2 quarantine and runs all stages!
+executed.removeAll()
+let rBump4 = try! crashLedger.runAll(cacheKey: keyC, stages: stages, force: false) { st in
+    executed.append(st); return true
+}
+assert(rBump4.ran && rBump4.completed == stages && rBump4.skipped.isEmpty && crashLedger.loadQuarantine().isEmpty)
+print("PASS ShaderWarmupLedger narrow-key, warm-skip, crash-quarantine, and compiler-bump crash recovery")
 TEST
 swiftc "$tmp/warmup_core.swift" -framework AppKit -framework CoreImage -framework Foundation -framework Metal -o "$tmp/test_warmup"
 "$tmp/test_warmup"

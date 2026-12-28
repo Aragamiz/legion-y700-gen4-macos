@@ -257,6 +257,79 @@ def evaluate_unlock_hygiene(raw: str) -> tuple[str, str]:
     return "skip", txt[:120]
 
 
+def evaluate_refreshd_state(
+    ref_d: str,
+    ref_cfg: str = "",
+    *,
+    internal_uuid: str = "4E474F50-4449-5350-0000-000000008750",
+) -> tuple[str, str]:
+    """Evaluate elden-refreshd liveness and WindowServer DisplaySets Hz sync (Pitfalls #42, #83 & #87).
+
+    With Pitfall #87 DisplayRefreshSync active, EldenStatus syncs WindowServer CGDisplayMode Hz
+    (and DisplaySets) to the active DPU refresh rate (e.g. 'daily_hz' 90/120 Hz in 'auto' mode).
+    When UUID lines from plutil -p are present, only internal panel entries matching internal_uuid
+    are checked so external 60 Hz DP/HDMI monitor topologies (Pitfall #83) do not cause false fails.
+    """
+    valid_rates = {"60", "90", "120", "144", "165"}
+    mode = ""
+    m_mode = re.search(r'"mode"\s*:\s*"([^"]+)"', ref_cfg)
+    if m_mode:
+        mode = m_mode.group(1).strip().lower()
+    daily_hz = ""
+    m_daily = re.search(r'"daily_hz"\s*:\s*"?(\d+)"?', ref_cfg)
+    if m_daily and m_daily.group(1) in valid_rates:
+        daily_hz = m_daily.group(1)
+    if mode in valid_rates:
+        allowed_hz = {mode, "165"}
+    else:
+        # 'auto' or unset: allow configured daily_hz (default 120 Hz) and 165 Hz (max native mode).
+        allowed_hz = {daily_hz or "120", "165"}
+
+    # Parse per-display Hz when UUID lines are present; otherwise fall back to flat Hz extraction.
+    # macOS plutil -p sorts dict keys case-insensitively ("CurrentInfo" -> "UnmirrorInfo" -> "UUID"),
+    # while synthetic fixtures may place "UUID" before "UnmirrorInfo". Grouping each DisplayConfig entry
+    # starting at "CurrentInfo" handles both key orders cleanly.
+    uuid_upper = internal_uuid.strip().upper()
+    if re.search(r'"UUID"\s*=>\s*"', ref_d):
+        hz_vals: list[str] = []
+        entry_uuid = ""
+        entry_hz: list[str] = []
+
+        def _flush_entry() -> None:
+            nonlocal entry_uuid, entry_hz
+            if entry_uuid == uuid_upper and entry_hz:
+                hz_vals.extend(entry_hz)
+            entry_uuid = ""
+            entry_hz = []
+
+        for line in ref_d.splitlines():
+            if '"CurrentInfo"' in line:
+                _flush_entry()
+                continue
+            m_hz = re.search(r'"Hz"\s*=>\s*(\d+)', line)
+            if m_hz:
+                entry_hz.append(m_hz.group(1))
+                continue
+            m_u = re.search(r'"UUID"\s*=>\s*"([^"]+)"', line)
+            if m_u:
+                if entry_uuid:
+                    _flush_entry()
+                entry_uuid = m_u.group(1).strip().upper()
+        _flush_entry()
+    else:
+        hz_vals = re.findall(r'"Hz"\s*=>\s*(\d+)', ref_d)
+
+    stale_hz = [h for h in hz_vals if h not in allowed_hz]
+    if "REFRESHD_UP" in ref_d and not stale_hz:
+        hz_str = f"DisplaySets Hz={','.join(sorted(set(hz_vals), key=int))}" if hz_vals else "DisplaySets ok"
+        mode_str = f" (mode={mode}" + (f", daily={daily_hz}" if daily_hz and mode not in valid_rates else "") + ")" if mode else ""
+        return "ok", f"elden-refreshd UP, {hz_str}{mode_str}"
+    if stale_hz:
+        exp = "/".join(sorted(allowed_hz, key=int))
+        return "fail", f"stale DisplaySets Hz={stale_hz} (expected {exp}; check elden-refreshd!)"
+    return "warn", ref_d.replace("\n", " | ")[:120]
+
+
 def usb_shell_exec(dev: str, cmd: str, timeout: float = 20.0) -> str:
     if not os.path.exists(dev):
         raise FileNotFoundError(f"{dev} not present")
@@ -331,7 +404,8 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("CHG_CTRL", "ioreg -rc ErhaiPower -d 1 | grep -E 'EldenChargeCtrlEnabled|EldenChargeWritesFailed' | head -n 4"),
         ("OTA_GUARD", "ls /Library/LaunchAgents/org.*.boot-healthy.plist 2>/dev/null | head -n 2; ioreg -rc ErhaiBootMailbox -d 1 | grep -c ErhaiBootMailbox"),
         ("GPU_PERF", "sysctl -n machdep.sm8750_gpu_recovery 2>/dev/null; ioreg -rc Sm8750Gpu -d 1 | grep -E 'llcc-island|gpu-suspend' | head -n 4"),
-        ("REFRESHD", "pgrep -x elden-refreshd >/dev/null&&echo REFRESHD_UP||echo REFRESHD_DOWN;plutil -p /Library/Preferences/com.apple.windowserver.displays.plist|grep -m4 '\"Hz\" =>'"),
+        ("REFRESHD", "pgrep -x elden-refreshd >/dev/null&&echo REFRESHD_UP||echo REFRESHD_DOWN;cat /Users/Shared/elden-refresh.json 2>/dev/null||true"),
+        ("REFRESHD_WS", "plutil -p /Library/Preferences/com.apple.windowserver.displays.plist|grep -m32 -E '(Current|Unmirror)Info|\"(Hz|UUID)\"'"),
         ("EN0", "ifconfig en0 2>&1 | grep -E 'inet |status:'"),
         ("EN1", "ifconfig en1 2>&1 | grep -E 'status:|ether '"),
         ("PING", f"ping -c 2 -W 2000 {ping_target} 2>&1 | tail -n 2"),
@@ -585,15 +659,19 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
 
     ref_d = section("REFRESHD")
     if ref_d:
-        hz_vals = re.findall(r'"Hz"\s*=>\s*(\d+)', ref_d)
-        stale_hz = [h for h in hz_vals if h != "165"]
-        if "REFRESHD_UP" in ref_d and not stale_hz:
-            hz_str = f"DisplaySets Hz={','.join(sorted(set(hz_vals)))}" if hz_vals else "DisplaySets ok"
-            rep.ok("Refresh daemon & lockscreen sync", f"elden-refreshd UP, {hz_str}")
-        elif stale_hz:
-            rep.fail("Refresh daemon & lockscreen sync", f"stale DisplaySets Hz={stale_hz} (expected 165; check elden-refreshd!)")
+        m_panel_uuid = re.search(r'"IOMFBUUID"\s*=\s*"([^"]+)"', section("TOUCH_BB"))
+        panel_uuid = m_panel_uuid.group(1) if m_panel_uuid else "4E474F50-4449-5350-0000-000000008750"
+        ref_state, ref_detail = evaluate_refreshd_state(
+            ref_d + "\n" + section("REFRESHD_WS"),
+            ref_d,
+            internal_uuid=panel_uuid,
+        )
+        if ref_state == "ok":
+            rep.ok("Refresh daemon & lockscreen sync", ref_detail)
+        elif ref_state == "fail":
+            rep.fail("Refresh daemon & lockscreen sync", ref_detail)
         else:
-            rep.warn("Refresh daemon & lockscreen sync", ref_d.replace("\n", " | ")[:120])
+            rep.warn("Refresh daemon & lockscreen sync", ref_detail)
 
     en0 = section("EN0")
     m_ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", en0)
