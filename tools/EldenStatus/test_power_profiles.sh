@@ -83,6 +83,36 @@ for p in [PowerPreset.balanced,.eco,.performance] {
     assert(c.evaluate(p,s,low:true,now:8).0==PowerPreset.eco.limits(1))
 }
 print("PASS performance recovery, raw pressure, sensor checks, sample gaps and unchanged hot recovery")
+// Clear a prior preset once. Repeated warm/hot checks must not write
+// any caps, even while the status label is waiting for its cooldown.
+do {
+    let keys = ["kern.erhai_cpu.cap0_khz","kern.erhai_cpu.cap1_khz","machdep.sm8750_gpu_max_mhz"]
+    var caps = Dictionary(uniqueKeysWithValues: zip(keys,[Int32(3072000),3801600,967]))
+    var writes = 0
+    var c = PowerCurve()
+    let free = ClockLimits(0,0,0)
+    for (i,s) in [sample(),sample(76),sample(82),sample(50,48),
+                  sample(50,37,88),sample(85,46,60,1),sample()].enumerated() {
+        let limits = c.evaluate(.performance,s,low:false,now:Double(i*3)).0
+        assert(limits == free)
+        assert(limits.apply(read:{caps[$0]},write:{ key,value in
+            assert(value == 0)
+            caps[key] = value
+            writes += 1
+            return true
+        }))
+        assert(writes == 3 && caps.values.allSatisfy { $0 == 0 })
+    }
+    for state in [2,3] {
+        assert(c.evaluate(.performance,sample(85,46,60,state),low:false,now:21).0 == PowerPreset.eco.limits(2))
+    }
+    assert(c.evaluate(.performance,ThermalReading(),low:false,now:24).0 == PowerPreset.eco.limits(2))
+    assert(c.evaluate(.performance,sample(),low:false,now:27).0 == free)
+    assert(c.evaluate(.performance,sample(76),low:true,now:30).0 == PowerPreset.eco.limits(2))
+    assert(c.evaluate(.balanced,sample(72),low:false,now:33).0 == ClockLimits(2745600,3283200,832))
+    assert(c.evaluate(.performance,sample(76),low:false,now:36).0 == free)
+    print("PASS performance releases stale caps once, no thermal-band writes, safety overrides preserved")
+}
 let k = ["kern.erhai_cpu.cap0_khz","kern.erhai_cpu.cap1_khz","machdep.sm8750_gpu_max_mhz"]
 let oldValues = Dictionary(uniqueKeysWithValues:k.map{($0,Int32(0))})
 var values=oldValues

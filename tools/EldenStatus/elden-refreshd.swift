@@ -522,7 +522,10 @@ enum PowerPreset: String {
         switch self {
         case .eco: table = [.init(2227200,2649600,660), .init(1996800,2246400,525), .init(1555200,1958400,443)]
         case .balanced: table = [.init(3072000,3801600,967), .init(2745600,3283200,832), .init(2227200,2649600,660)]
-        case .performance: table = [.init(0,0,0), .init(3321600,3801600,967), .init(2400000,2841600,734)]
+        // Performance stages describe temperature only. Zero releases the
+        // userspace caps. DVFS, kernel thermal limits and the emergency
+        // fallback in PowerCurve.evaluate remain active.
+        case .performance: return .init(0,0,0)
         }
         return table[stage]
     }
@@ -581,10 +584,8 @@ struct PowerCurve {
     private var recoveredSamples = 0
     private var lastRecoverySample: Double?
 
-    // A short CPU burst can otherwise hold *both* clusters and the GPU in
-    // the warm band indefinitely while skin settles between 43 and 44 C.
-    // Only shorten the last step back to nominal. Do not skip the hot stage,
-    // change the entry trips or count the time the monitor was asleep.
+    // Avoid a stale warm label after a short burst. This only affects
+    // display hysteresis in performance mode, never the hardware limits.
     private mutating func recovered(_ r: ThermalReading, chip: Double, now: Double) -> Bool {
         guard r.thermalState == 0, r.rawState == 0, chip <= 64,
               r.xoC > 0, r.xoC <= 43, r.skinC <= 44 else {
