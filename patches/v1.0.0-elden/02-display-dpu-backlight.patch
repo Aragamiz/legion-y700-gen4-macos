@@ -1,5 +1,5 @@
 diff --git a/drivers/board/erhai/backlight/Backlight.cpp b/drivers/board/erhai/backlight/Backlight.cpp
-index 1a87d074..6dc59d32 100644
+index 1a87d074..932abc79 100644
 --- a/drivers/board/erhai/backlight/Backlight.cpp
 +++ b/drivers/board/erhai/backlight/Backlight.cpp
 @@ -1,8 +1,8 @@
@@ -13,13 +13,14 @@ index 1a87d074..6dc59d32 100644
  #include <IOKit/IOService.h>
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/IODeviceMemory.h>
-@@ -17,6 +17,628 @@
+@@ -17,6 +17,662 @@
  #include "Sm8750BoardServices.h"
  #include "BacklightLogic.h"
  #include "ErhaiBacklightBoard.h"
 +#include "EldenWl2868c.h"
 +
 +#ifdef ELDEN_BACKLIGHT_AW99706
++#include "../../../common/privilege/CallerPrivilege.h"
 +
 +namespace {
 +using sm8750i2c::BitI2c;
@@ -258,6 +259,7 @@ index 1a87d074..6dc59d32 100644
 +    void stop(IOService *provider) override;
 +    void free() override;
 +    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
++    IOReturn setProperties(OSObject *properties) override;
 +    using IOService::callPlatformFunction;
 +    IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 +};
@@ -311,6 +313,10 @@ index 1a87d074..6dc59d32 100644
 +        setProperty("erhai-backlight-errors", errs, 64);
 +    }
 +    setProperty("erhai-backlight-applied", done);
++    IOLockLock(stateLock);
++    const bool blanked = done && !st.enabled && policy.blankDeadline && policy.seq == seq;
++    IOLockUnlock(stateLock);
++    setProperty("elden-panel-blanked", blanked);
 +    setProperty("erhai-backlight-request", seq, 64);
 +    return done;
 +}
@@ -360,7 +366,10 @@ index 1a87d074..6dc59d32 100644
 +    for (;;) {
 +        IOLockLock(stateLock);
 +        while (!workerStop && (!policy.ready || policy.seq == policy.appliedSeq)) {
-+            IOLockSleep(stateLock, &policy, THREAD_UNINT);
++            if (!policy.blankDeadline) IOLockSleep(stateLock, &policy, THREAD_UNINT);
++            else if (mach_absolute_time() < policy.blankDeadline)
++                IOLockSleepDeadline(stateLock, &policy, policy.blankDeadline, THREAD_UNINT);
++            else policy.setBlankDeadline(0);
 +        }
 +        if (workerStop) {
 +            workerDone = true;
@@ -372,6 +381,29 @@ index 1a87d074..6dc59d32 100644
 +        erhaibacklight::Aw99706State rb{};
 +        (void)syncNow(rb, nullptr, true);
 +    }
++}
++
++IOReturn ErhaiBacklight::setProperties(OSObject *properties) {
++    auto *dict = OSDynamicCast(OSDictionary, properties);
++    auto *raw = dict ? dict->getObject("elden-panel-blank") : nullptr;
++    if (!raw) return IOService::setProperties(properties);
++    auto *flag = OSDynamicCast(OSBoolean, raw);
++    if (!flag || dict->getCount() != 1) return kIOReturnBadArgument;
++    if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
++    if (readOnlyMode || !stateLock) return kIOReturnNotReady;
++    uint64_t deadline = 0;
++    if (flag->isTrue()) {
++        clock_interval_to_deadline(4000, kMillisecondScale, &deadline);
++    }
++    IOLockLock(stateLock);
++    if (!policy.ready || (deadline && (!policy.systemAwake || !policy.displayPower))) {
++        IOLockUnlock(stateLock);
++        return kIOReturnNotReady;
++    }
++    const bool changed = policy.setBlankDeadline(deadline);
++    if (changed) IOLockWakeup(stateLock, &policy, true);
++    IOLockUnlock(stateLock);
++    return kIOReturnSuccess;
 +}
 +
 +IOReturn ErhaiBacklight::request(bool powerRequest, int64_t value, bool sync) {
@@ -415,6 +447,7 @@ index 1a87d074..6dc59d32 100644
 +    IOLockLock(stateLock);
 +    if (!policy.ready) { IOLockUnlock(stateLock); return kIOPMAckImplied; }
 +    policy.systemAwake = wake;
++    if (!wake) policy.blankDeadline = 0;
 +    ++policy.seq;
 +    const uint32_t sleepId = wake ? 0u : ++policy.sleepSeq;
 +    IOLockUnlock(stateLock);
@@ -561,6 +594,7 @@ index 1a87d074..6dc59d32 100644
 +    }
 +    thread_set_thread_name(worker, "ErhaiBacklight");
 +    thread_deallocate(worker);
++    setProperty("elden-panel-blank-supported", kOSBooleanTrue);
 +    IOLockLock(stateLock);
 +    policy.ready = true;
 +    IOLockUnlock(stateLock);
@@ -639,23 +673,54 @@ index 1a87d074..6dc59d32 100644
 +}
 +
 +#else  // !ELDEN_BACKLIGHT_AW99706 (upstream OnePlus Pad 2 Pro dual KTZ8868)
- 
+
  namespace {
  using sm8750i2c::BitI2c;
-@@ -403,3 +1025,5 @@ void ErhaiBacklight::free() {
+@@ -403,3 +1059,5 @@ void ErhaiBacklight::free() {
      if (hwLock) { IOLockFree(hwLock); hwLock = nullptr; }
      IOService::free();
  }
 +
 +#endif  // ELDEN_BACKLIGHT_AW99706
 diff --git a/drivers/board/erhai/backlight/BacklightLogic.h b/drivers/board/erhai/backlight/BacklightLogic.h
-index d2235453..388de8ad 100644
+index d2235453..eac20e26 100644
 --- a/drivers/board/erhai/backlight/BacklightLogic.h
 +++ b/drivers/board/erhai/backlight/BacklightLogic.h
-@@ -182,4 +182,228 @@ inline void formatSleepLine(char *buf, size_t cap, uint32_t sleepSeq, bool readO
+@@ -31,7 +31,17 @@ struct PolicyState {
+     bool appliedOk = false;
+     uint32_t sleepSeq = 0;
+
+-    bool wantOn() const { return ready && systemAwake && displayPower && target != 0u; }
++    // The desktop helper renews this lease while it owns a working external display.
++    // Retain CoreBrightness changes while dark; expiry applies the latest target.
++    uint64_t blankDeadline = 0;
++    bool setBlankDeadline(uint64_t deadline) {
++        const bool changed = (blankDeadline != 0) != (deadline != 0);
++        blankDeadline = deadline;
++        if (changed) ++seq;
++        return changed;
++    }
++
++    bool wantOn() const { return ready && systemAwake && displayPower && !blankDeadline && target != 0u; }
+     unsigned wantCode() const { return wantOn() ? target : 0u; }
+
+     // Records a brightness or display-power request and reports whether the lamps need a new I2C sync.
+@@ -40,7 +50,10 @@ struct PolicyState {
+     bool updateRequest(bool powerRequest, unsigned code, bool powerOn, bool forceSync = false) {
+         const bool prevOn = wantOn();
+         const unsigned prevCode = wantCode();
+-        if (powerRequest) displayPower = powerOn;
++        if (powerRequest) {
++            displayPower = powerOn;
++            if (!powerOn) blankDeadline = 0;
++        }
+         else target = code;
+         const bool nextOn = wantOn();
+         const unsigned nextCode = wantCode();
+@@ -182,4 +195,228 @@ inline void formatSleepLine(char *buf, size_t cap, uint32_t sleepSeq, bool readO
               unsigned(s[0].sinks), unsigned(s[1].sinks));
  }
- 
+
 +
 +// ---- Lenovo Legion Y700 Gen 4 (TB322FC / elden): AW99706 single-chip backlight ----
 +// Register contract verified against TB322FC I2C trace and UNIXNU_elden Aw99706.c:
@@ -1218,13 +1283,13 @@ index db3b4fd9..a126f7bd 100644
 +if __name__ == "__main__":
      generate(Path(sys.argv[1]), Path(sys.argv[2]))
 diff --git a/drivers/board/erhai/backlight/tests/backlight.cpp b/drivers/board/erhai/backlight/tests/backlight.cpp
-index 3b48b086..ba527a79 100644
+index 3b48b086..f469a038 100644
 --- a/drivers/board/erhai/backlight/tests/backlight.cpp
 +++ b/drivers/board/erhai/backlight/tests/backlight.cpp
-@@ -339,8 +339,184 @@ static void testRequestDeduplication()
+@@ -339,8 +339,200 @@ static void testRequestDeduplication()
    CHECK(e2e.seq == 2u && hw.writes.empty());
  }
- 
+
 +
 +struct FakeAw99706 {
 +  bool hwen = true;
@@ -1397,8 +1462,24 @@ index 3b48b086..ba527a79 100644
 +  CHECK(st.failed && st.lastError == -5 && st.observedShort == 0x02u && hw.writes.empty());
 +}
 +
++static void testDesktopBlank()
++{
++    PolicyState p;
++    p.ready = p.displayPower = true;
++    p.target = 900;
++    CHECK(p.setBlankDeadline(4000) && !p.wantOn() && !p.wantCode());
++    CHECK(!p.setBlankDeadline(5000) && p.seq == 1 && p.blankDeadline == 5000);
++    CHECK(!p.updateRequest(false, 1300, true) && p.wantCode() == 0);
++    CHECK(p.setBlankDeadline(0) && p.wantCode() == 1300);
++    CHECK(p.setBlankDeadline(6000));
++    p.updateRequest(true, 0, false);
++    CHECK(!p.blankDeadline && !p.wantOn());
++    CHECK(p.updateRequest(true, 0, true) && p.wantCode() == 1300);
++}
++
  int main()
  {
++    testDesktopBlank();
 +  testAw99706InspectAndGuardrails();
 +  testAw99706DimSleepAndWakeSequence();
 +  testAw99706RetryAndFaultStop();

@@ -1445,3 +1445,25 @@ guards = [
   "run_upstream_host_tests.sh::suite:dpu_flip_host",
   "test_verify_release.py::test_pitfall87_ubwc_hidpi_refresh_sync_and_warmup_guard",
 ]
+
+[[pitfalls]]
+id = 110
+workspace_ids = []
+severity = "P1"
+subsystem = "peripheral_display_wake"
+summary = "The built-in Elden virtual keyboard presents as a USB keyboard. Exclude built-in devices from the external input hold and require a new activity timestamp from a connected peripheral to request display wake."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenStatus/test_sleep_policy.sh::token:assert(!PeripheralActivity.accepts(usage: 6, builtIn: true",
+]
+
+[[pitfalls]]
+id = 111
+workspace_ids = []
+severity = "P2"
+subsystem = "transfer_sleep_hold"
+summary = "After a local copy, isolated small network bursts or disk flushes can renew the idle-sleep assertion indefinitely. Require sustained low-rate traffic and recognize bulk transfers immediately."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenStatus/test_sleep_policy.sh::token:testCopyReleaseWithBackgroundTraffic()",
+]

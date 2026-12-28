@@ -243,6 +243,7 @@ PYTM
 python3 drivers/common/touch/board-header.py boards/elden/board.toml "$OUT/gen-elden/TouchBoard.h"
 python3 drivers/soc/audio/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiAudioBoard.h"
 python3 drivers/soc/display/dpu/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiDpuBoard.h"
+python3 drivers/soc/sensors/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiSensorsBoard.h"
 python3 drivers/soc/thermal/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiThermalConnectors.h"
 python3 drivers/soc/usb/host/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiUsbHostBoard.h"
 python3 drivers/soc/video/video-pin.py boards/elden/board.toml boards/elden/pins/vendor-firmware.lock.toml "$OUT/gen-elden/ErhaiVideoBoard.h"
@@ -549,6 +550,10 @@ run_cxx gop_host -O2 -I"$TURNIPMETAL_SOURCE" -Idrivers/common/include -Idrivers/
 # --- Section C: Board / Touch / Backlight / Policy / Camera / Video ---
 run_cxx backlight -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp
 run_cxx policy_host -Idrivers/common/policy/Sm8750Policy drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
+sensors=drivers/soc/sensors/Sm8750Sensors
+run_c sensor_discovery -DELDEN_SENSOR_DISCOVERY_TEST -I"$OUT/gen-elden" -Idrivers/common/include -Idrivers/soc/power/Sm8750Power \
+  "$sensors/tests/erhai_board.c" "$sensors"/Sensors{Guard,Policy,Fixed,Orient,Ssc,Pb,Rpc,Arena,Pack,Client}.c \
+  drivers/soc/power/Sm8750Power/QcomQrtr.c -lm
 run_cxx touch_display_sync -I"$OUT/shim-follow" -I"$OUT/gen-elden" -Idrivers/common/include/tests -Idrivers/common/include -Idrivers/common/touch -Idrivers/board/erhai/touch drivers/common/touch/tests/display-sync.cpp
 run_cxx touch_irq -I"$OUT/gen-elden" -Idrivers/common/touch -Idrivers/board/erhai/touch -Idrivers/common/tlmm -Idrivers/common/irq drivers/board/erhai/touch/tests/irq.cpp
 printf '#include "EldenSpiTiming.h"\nusing erhaitouch::pollTrimReady;\nusing erhaitouch::spiFastTxHalfCycleTicks;\n' > "$OUT/gen-elden/EldenSpiTimingShim.h"

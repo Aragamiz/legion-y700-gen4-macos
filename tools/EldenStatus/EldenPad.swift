@@ -4,6 +4,7 @@ import AppKit
 import Darwin
 import IOKit.hid
 import ApplicationServices
+import ColorSync
 
 struct PadGesture {
     enum Output: Equatable {
@@ -124,6 +125,83 @@ func padCanPostEvents(requestIfNeeded: Bool,
 }
 
 final class PadDriver: NSObject, NSApplicationDelegate {
+    private let externalOnly = CommandLine.arguments.contains("--external-only")
+    private let externalPad = CommandLine.arguments.contains("--external-pad")
+    private var desktop: Bool { externalOnly || externalPad }
+    private var panel: CGDirectDisplayID = 0
+    private var monitor: CGDirectDisplayID = 0
+    private var backlight: io_service_t = 0
+    private var missedBlanks = 0
+    private var desktopActivity: NSObjectProtocol?
+
+    // The DP framebuffer also exists while disconnected, with an all-zero UUID.
+    // Match the physical output even when a virtual display is already online.
+    private func externalDisplay() -> CGDirectDisplayID? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"),
+                                           &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            func property(_ key: String) -> String? {
+                IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? String
+            }
+            guard property("NativeGopDisplayRole") == "external",
+                  let id = property("IOMFBUUID"), id != "00000000-0000-0000-0000-000000000000",
+                  let uuid = CFUUIDCreateFromString(nil, id as CFString) else { continue }
+            let display = CGDisplayGetDisplayIDFromUUID(uuid)
+            if display != 0 && CGDisplayIsOnline(display) != 0 && CGDisplayIsAsleep(display) == 0 {
+                return display
+            }
+        }
+        return nil
+    }
+
+    private func startDesktop() -> Bool {
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(16, &displays, &count) == .success else { return false }
+        let online = displays.prefix(Int(count))
+        guard let internalID = online.first(where: { CGDisplayIsBuiltin($0) != 0 ||
+            (CGDisplayVendorNumber($0) == 0x0610 && CGDisplayModelNumber($0) == 0x8750) }),
+              let externalID = externalDisplay(), externalID != internalID, online.contains(externalID)
+        else { return false }
+        panel = internalID
+        monitor = externalID
+        backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"))
+        guard backlight != 0 else { return false }
+        // Keep all windows and the pointer on one desktop. WindowServer restores the
+        // previous layout when this helper releases the digitizer and exits.
+        if !mirrored {
+            var config: CGDisplayConfigRef?
+            guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+            guard CGConfigureDisplayMirrorOfDisplay(config, panel, monitor) == .success else {
+                CGCancelDisplayConfiguration(config)
+                return false
+            }
+            guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else { return false }
+        }
+        // App Nap may otherwise coalesce the lease timer while a physical mouse is in use.
+        desktopActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                               reason: "外接显示器正在使用")
+        return refreshDesktop()
+    }
+
+    private var mirrored: Bool {
+        CGDisplayMirrorsDisplay(panel) == monitor || CGDisplayMirrorsDisplay(monitor) == panel
+    }
+
+    private func refreshDesktop() -> Bool {
+        guard externalDisplay() == monitor, mirrored, allowed() else { return false }
+        guard IORegistryEntrySetCFProperties(backlight,
+            ["elden-panel-blank": true] as NSDictionary) == KERN_SUCCESS else { return false }
+        let applied = IORegistryEntryCreateCFProperty(backlight, "elden-panel-blanked" as CFString,
+                                                       kCFAllocatorDefault, 0)?.takeRetainedValue()
+        missedBlanks = applied as? Bool == true ? 0 : missedBlanks + 1
+        return missedBlanks < 3
+    }
+
     private var device: IOHIDDevice?
     private var manager: IOHIDManager?
     private let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity:64)
@@ -146,7 +224,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         // XNU AMP 2P+6E placement: elevate HID forwarding thread QoS without hard-pinning onto 2 Prime cores.
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
         guard allowed() else { stop(); return }
-        guard padCanPostEvents(requestIfNeeded: true) else {
+        guard externalOnly || padCanPostEvents(requestIfNeeded: true) else {
             permissionLost()
             return
         }
@@ -158,7 +236,12 @@ final class PadDriver: NSObject, NSApplicationDelegate {
               (IOHIDDeviceGetProperty(d,kIOHIDMaxInputReportSizeKey as CFString) as? NSNumber)?.intValue==49,
               IOHIDDeviceOpen(d,IOOptionBits(kIOHIDOptionsTypeSeizeDevice))==0 else { stop();return }
         device=d
+        if desktop && !startDesktop() { stop(); return }
         rotate()
+        IOHIDDeviceRegisterRemovalCallback(d, { context, _, _ in
+            guard let context else { return }
+            Unmanaged<PadDriver>.fromOpaque(context).takeUnretainedValue().stop()
+        }, Unmanaged.passUnretained(self).toOpaque())
         IOHIDDeviceRegisterInputReportCallback(d,buffer,64,{ctx,rc,_,_,id,p,n in
             guard let ctx else {return}
             let selfRef=Unmanaged<PadDriver>.fromOpaque(ctx).takeUnretainedValue()
@@ -175,12 +258,15 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
             guard let self else {return}
             guard self.allowed(),
-                  !NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenStatus").isEmpty else {
+                  !NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenStatus").isEmpty,
+                  !self.desktop || self.refreshDesktop() else {
                 self.stop()
                 return
             }
-            if !padCanPostEvents(requestIfNeeded: false) { self.permissionLost() }
+            if !self.externalOnly && !padCanPostEvents(requestIfNeeded: false) { self.permissionLost() }
         }
+        // An external mouse may be used for the entire desktop session.
+        if desktop { return }
         // Never keep a panel that isn't delivering contact reports.
         DispatchQueue.main.asyncAfter(deadline:.now()+12) { [weak self] in
             if self?.hasContact == false {self?.stop()}
@@ -199,13 +285,22 @@ final class PadDriver: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ n:Notification) { releaseDevice() }
     func releaseDevice() {
+        if let desktopActivity {
+            ProcessInfo.processInfo.endActivity(desktopActivity)
+            self.desktopActivity = nil
+        }
+        if backlight != 0 {
+            IORegistryEntrySetCFProperties(backlight, ["elden-panel-blank": false] as NSDictionary)
+            IOObjectRelease(backlight)
+            backlight = 0
+        }
         guard let d=device else {return}
         device=nil
         timer?.invalidate()
         if down {click(.leftMouseUp,.left,1)}
         IOHIDDeviceUnscheduleFromRunLoop(d,CFRunLoopGetMain(),CFRunLoopMode.commonModes.rawValue)
         IOHIDDeviceClose(d,IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
-        if allowed() && NSScreen.screens.count == 1 {
+        if !desktop && allowed() && NSScreen.screens.count == 1 {
             CGWarpMouseCursorPosition(CGPoint(x:bounds.maxX-1,y:bounds.maxY-1))
             NSCursor.setHiddenUntilMouseMoves(true)
         }
@@ -216,7 +311,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         gesture.cancelActive()
         let d=CGMainDisplayID()
         bounds=CGDisplayBounds(d)
-        rotation=(Int(CGDisplayRotation(d).rounded())+360)%360
+        rotation=(Int(CGDisplayRotation(desktop ? panel : d).rounded())+360)%360
     }
     private func activeDisplayBounds() -> [CGRect] {
         var count: UInt32 = 0
@@ -240,7 +335,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         e?.post(tap:.cghidEventTap)
     }
     func report(_ p:UnsafePointer<UInt8>,n:Int) {
-        guard device != nil else {return}
+        guard device != nil && !externalOnly else {return}
         var x=0,y=0,mask=0,cancel=false
         for i in 0..<8 {
             let j=n-48+6*i

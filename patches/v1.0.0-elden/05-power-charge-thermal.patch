@@ -142,7 +142,7 @@ index 0f946f4f..a2b53dff 100644
  }
  good = samples['User']
 diff --git a/drivers/common/policy/Sm8750Policy/Policy.h b/drivers/common/policy/Sm8750Policy/Policy.h
-index 529767bb..b3346e3f 100644
+index 529767bb..4f226e96 100644
 --- a/drivers/common/policy/Sm8750Policy/Policy.h
 +++ b/drivers/common/policy/Sm8750Policy/Policy.h
 @@ -57,6 +57,15 @@ constexpr const char *kDisplayMessagesKey = "sm8750-display-power-messages";
@@ -158,34 +158,35 @@ index 529767bb..b3346e3f 100644
 +  if (ms > kSleepDeferMaxMs) return kSleepDeferMaxMs;
 +  return ms;
 +}
- 
+
  // Power Saver's GPU ceiling: the same tablet's Ubuntu power-saver profile caps the GPU devfreq at 342 MHz (erhai-power-saver
  // tuned.conf). Sm8750Gpu applies the lowest of its ceiling slots.
-@@ -86,6 +95,9 @@ struct Inputs {
+@@ -86,6 +95,10 @@ struct Inputs {
    uint32_t wakeMask = 0;         // its "wake mask"
    Thermal thermal = Thermal::unknown;   // Sm8750Thermal's sm8750_thermal_state (with thermalOwnsGpu, only while the slot is shared)
    uint32_t gpuClients = 0;       // Sm8750Gpu's sm8750-gpu-ceiling-clients (0: no Sm8750Gpu seen yet, or one without the slots)
 +  uint32_t sleepDeferMs = 0;     // machdep.sm8750_policy_sleep_defer (0: immediate kIOPMSleepNow; else pre-lock watchdog ms)
 +  uint32_t publishedSleepSeq = 0; // request visible to the power-key bridge before this display sample
 +  uint32_t displayMessages = 0;   // NativeGopDisplay sends one message per panel power change
++  uint32_t keyMode = 0;           // 0 sleep, 1 blank after locking, 2 lock only
  };
- 
+
  // What one set of inputs means (no history but whether the cover was ever seen open).
-@@ -135,7 +147,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
+@@ -135,7 +148,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
    return v;
  }
- 
+
 -enum class Kind : uint8_t { root, userActive, thermalProfile, gpuCeiling };
 +enum class Kind : uint8_t { root, userActive, displaySleep, deferSleep, thermalProfile, gpuCeiling };
  struct Action {
    Kind kind;
    uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: unused
-@@ -165,18 +177,30 @@ class Engine {
+@@ -165,18 +178,30 @@ class Engine {
    // Sm8750Gpu keeps a slot for us (seen in an input or in the slot a write went to); once seen, for the rest of the boot.
    bool gpuOwnSlot() const { return ownSlot_; }
    bool profileUnsupported() const { return profileUnsupported_; }
 +  uint32_t deferPendingSeq() const { return deferPendingSeq_; }
- 
+
    // After any input change (and on the tick): brings what IOPMrootDomain, Sm8750Thermal and Sm8750Gpu were told in line with the
    // inputs. Each action is sent (or, at level 1, logged) in order; then gpuDone / profileDone for the calls to other drivers.
 -  Actions step(const Inputs &in, uint64_t nowMs)
@@ -209,13 +210,13 @@ index 529767bb..b3346e3f 100644
 +      if (in.screen == Screen::off) deferSawOff_ = true;
 +      const bool cycled = in.displayMessages - deferDisplayMessages_ >= 2;
 +      if (in.screen == Screen::on && (deferSawOff_ || cycled)) clearDeferredSleep();
-+      else ackDeferredSleep(ackSeq, nowMs, out);
++      else ackDeferredSleep(in, ackSeq, nowMs, out);
 +    }
      const View v = view(c_, in, seenOpen_);
      if (sm8750policy::gpuOwnSlot(in.gpuClients)) ownSlotSeen();
      const bool allow = v.close == Close::sleep;
-@@ -248,16 +272,44 @@ class Engine {
- 
+@@ -248,16 +273,45 @@ class Engine {
+
    // The power key's short press (ErhaiButtons's "sm8750-policy-power-key"): sleep now with the display on (or not known), a display
    // wake with it off; without system sleep, or at level 1, or for a long press, macOS's own power key (ErhaiButtons's HID usage).
 -  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why) const
@@ -234,12 +235,13 @@ index 529767bb..b3346e3f 100644
        return *why = "the display is off: wake it", Key::wakeDisplay;
      }
 +    const uint64_t reqMs = __atomic_load_n(&displaySleepReqMs_, __ATOMIC_ACQUIRE);
-+    if (!in.sleepOn && reqMs != 0ULL && nowMs >= reqMs && (nowMs - reqMs) < kSleepTransitionMs) {
++    if (reqMs != 0ULL && nowMs >= reqMs && (nowMs - reqMs) < kSleepTransitionMs) {
 +      __atomic_store_n(&displaySleepReqMs_, 0ULL, __ATOMIC_RELEASE);
 +      out.add(Kind::userActive, 0, "power key (cancel pending sleep)");
 +      return *why = "display sleep transition in flight: wake it instead of double-sleeping", Key::wakeDisplay;
 +    }
-+    if (!in.sleepOn) {
++    const uint32_t deferMs = clampSleepDeferMs(in.sleepDeferMs);
++    if ((!in.sleepOn && !in.keyMode) || (in.keyMode && !deferMs)) {
 +      __atomic_store_n(&displaySleepReqMs_, nowMs ? nowMs : 1ULL, __ATOMIC_RELEASE);
 +      out.add(Kind::displaySleep, 0, "power key");
 +      return *why = in.screen == Screen::on ? "the display is on: sleep display now" : "display state unknown: sleep display now", Key::sleep;
@@ -249,19 +251,19 @@ index 529767bb..b3346e3f 100644
 +      out.add(Kind::userActive, 0, "power key (cancel deferred sleep)");
 +      return *why = "deferred power-key sleep in flight: cancel and keep awake", Key::wakeDisplay;
 +    }
-+    const uint32_t deferMs = clampSleepDeferMs(in.sleepDeferMs);
 +    if (deferMs > 0) {
 +      const uint32_t seq = (++deferSeq_ != 0) ? deferSeq_ : ++deferSeq_;
 +      deferPendingSeq_ = seq;
 +      deferDeadlineMs_ = nowMs + deferMs;
 +      deferDisplayMessages_ = in.displayMessages;
++      deferKeyMode_ = in.keyMode;
 +      out.add(Kind::deferSleep, seq, "power key (pre-lock defer)");
 +      return *why = in.screen == Screen::on ? "the display is on: defer sleep for pre-lock" : "display state unknown: defer sleep for pre-lock", Key::sleep;
 +    }
      out.add(Kind::root, kSleepNow, "power key");
      return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
    }
-@@ -292,9 +344,34 @@ class Engine {
+@@ -292,9 +346,44 @@ class Engine {
      if (c_.thermalOwnsGpu && !ownSlot_ && (gpuWritten_ || gpuHeld_)) return Tick::gpuShared;
      return Tick::none;
    }
@@ -279,7 +281,7 @@ index 529767bb..b3346e3f 100644
 +    }
 +    return base;
 +  }
- 
+
   private:
 +  void clearDeferredSleep()
 +  {
@@ -287,17 +289,27 @@ index 529767bb..b3346e3f 100644
 +    deferDeadlineMs_ = 0;
 +    deferSawOff_ = false;
 +  }
-+  void ackDeferredSleep(uint32_t seq, uint64_t nowMs, Actions &out)
++  void ackDeferredSleep(const Inputs &in, uint32_t seq, uint64_t nowMs, Actions &out)
 +  {
 +    const bool ready = seq == deferPendingSeq_;
 +    if (!ready && nowMs < deferDeadlineMs_) return;
++    // Keep the original action through a charger change. A new hold can still veto sleep.
++    const uint32_t mode = deferKeyMode_ ? deferKeyMode_ : (in.keyMode ? 1u : 0u);
 +    clearDeferredSleep();
++    if (mode != 0) {
++      // Only a completed lock may leave the display lit. A missed ACK still blanks it.
++      if (in.screen != Screen::off && !(ready && mode == 2)) {
++        __atomic_store_n(&displaySleepReqMs_, nowMs ? nowMs : 1ULL, __ATOMIC_RELEASE);
++        out.add(Kind::displaySleep, 0, "power key (display only)");
++      }
++      return;
++    }
 +    out.add(Kind::root, kSleepNow, ready ? "power key (lock-ready ack)" : "power key (defer watchdog timeout)");
 +  }
    void ownSlotSeen()
    {
      if (ownSlot_) return;
-@@ -333,6 +410,12 @@ class Engine {
+@@ -333,6 +422,13 @@ class Engine {
    bool ownSlot_ = false;                        // Sm8750Gpu's slot 1 is ours (kGpuClientPolicy)
    Screen screen_ = Screen::unknown;
    uint64_t screenOffMs_ = 0;
@@ -306,12 +318,13 @@ index 529767bb..b3346e3f 100644
 +  uint32_t deferPendingSeq_ = 0;
 +  uint64_t deferDeadlineMs_ = 0;
 +  uint32_t deferDisplayMessages_ = 0;
++  uint32_t deferKeyMode_ = 0;
 +  bool deferSawOff_ = false;
    bool keyboardWoke_ = false;
  };
- 
+
 diff --git a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
-index cc9a0f4d..73b29257 100644
+index cc9a0f4d..4bdc5f1b 100644
 --- a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
 +++ b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
 @@ -57,6 +57,7 @@
@@ -322,17 +335,18 @@ index cc9a0f4d..73b29257 100644
  #include <libkern/c++/OSBoolean.h>
  #include <libkern/c++/OSNumber.h>
  #include <libkern/c++/OSString.h>
-@@ -162,6 +163,8 @@ int numberProperty(IOService *s, const char *key)
+@@ -162,6 +163,9 @@ int numberProperty(IOService *s, const char *key)
  // ---------------------------------------------------------------------------------------------------------------- sysctls
  volatile uint32_t gLidArm;
  volatile uint32_t gLpm;                 // machdep.sm8750_policy_lpm
 +volatile uint32_t gSleepDeferMs;        // machdep.sm8750_policy_sleep_defer (0=off, 500..6000 ms)
 +volatile uint32_t gSleepAckSeq;         // machdep.sm8750_policy_sleep_ack (root writes seq to trigger sleep)
++volatile uint32_t gKeyMode;
  IOLock *gStatusLock;
  char gStatus[640] = "starting\n";
  void kickFromSysctl();
-@@ -200,7 +203,33 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
- 
+@@ -200,7 +204,43 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+
  // machdep.sm8750_policy (read only) and machdep.sm8750_policy_lpm (root writes), registered at start. Filled in at run time rather
  // than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e.
 -struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm;
@@ -362,11 +376,21 @@ index cc9a0f4d..73b29257 100644
 +  return 0;
 +}
 +
-+struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm, gOidSleepDefer, gOidSleepAck;
- 
++int sysctlKeyMode(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int mode = int(__atomic_load_n(&gKeyMode, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int(oidp, &mode, 0, req);
++  if (err || !req->newptr) return err;
++  if (mode < 0 || mode > 2) return EINVAL;
++  __atomic_store_n(&gKeyMode, uint32_t(mode), __ATOMIC_RELEASE);
++  return 0;
++}
++
++struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm, gOidSleepDefer, gOidSleepAck, gOidKeyMode;
+
  }  // namespace
- 
-@@ -234,13 +263,15 @@ class Sm8750Policy : public IOService {
+
+@@ -234,13 +274,15 @@ class Sm8750Policy : public IOService {
   public:
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
@@ -377,14 +401,14 @@ index cc9a0f4d..73b29257 100644
 -  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32 };   // what woke the thread (log)
 +  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32, kPowerKey = 64 };   // what woke the thread (log)
    void kick(uint32_t bits);
- 
+
   private:
 -  enum : uintptr_t { kRefKeyboard = 1, kRefPower = 2, kRefOther = 3, kRefDisplay = 4 };
 +  enum : uintptr_t { kRefKeyboard = 1, kRefPower = 2, kRefOther = 3, kRefDisplay = 4, kRefUsbDp = 5 };
- 
+
    static void threadMain(void *self, wait_result_t);
    static bool published(void *target, void *ref, IOService *service, IONotifier *notifier);
-@@ -254,13 +285,18 @@ class Sm8750Policy : public IOService {
+@@ -254,13 +296,18 @@ class Sm8750Policy : public IOService {
    void perform(const Actions &a, const Inputs &in, bool fromThread);
    Result call(const char *service, const char *function, uint32_t value);
    Result gpuCall(uint32_t khz, uint32_t *client);
@@ -392,7 +416,7 @@ index cc9a0f4d..73b29257 100644
 +  void describe(const Inputs &in, const View &v, uint32_t tick);
    void publishView(const View &v, const Inputs &in);
 +  bool syncUsbSleepHold(bool forceActive = false);
- 
+
    Config fConfig;
    Engine fEngine{Config()};
    IOLock *fLock = nullptr;
@@ -404,7 +428,7 @@ index cc9a0f4d..73b29257 100644
    uint32_t fPending = 0;
    IOService *fKeyboard = nullptr, *fPowerSource = nullptr, *fGpu = nullptr;   // retained once found
    // NativeGopDisplay (the panel's): retained once found, its messages listened to; one with sm8750-display-power-messages replaces
-@@ -277,6 +313,7 @@ class Sm8750Policy : public IOService {
+@@ -277,6 +324,7 @@ class Sm8750Policy : public IOService {
    uint32_t fWakeMask = 0;
    // Counters.
    uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fChanges = 0;
@@ -412,7 +436,7 @@ index cc9a0f4d..73b29257 100644
    Inputs fLast;
    bool fHaveLast = false;
    View fLastView;
-@@ -317,9 +354,11 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -317,9 +365,11 @@ bool Sm8750Policy::start(IOService *provider)
  {
    if (!IOService::start(provider)) return false;
    fLock = IOLockAlloc();
@@ -425,7 +449,7 @@ index cc9a0f4d..73b29257 100644
      note("FAILED: no lock");
      return false;
    }
-@@ -377,17 +416,24 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -377,17 +427,27 @@ bool Sm8750Policy::start(IOService *provider)
    fillOid(gOidLpm, "sm8750_policy_lpm", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlLpm, "I",
            "Sm8750Policy: macOS Low Power Mode (0/1), mirrored by erhai-thermald");
    fillOid(gOidLidArm,"sm8750_policy_lid_arm",CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,sysctlLidArm,"I","Explicit lid sleep gate; physical polarity observation first");
@@ -438,6 +462,9 @@ index cc9a0f4d..73b29257 100644
    sysctl_register_oid(&gOidLpm);
 +  sysctl_register_oid(&gOidSleepDefer);
 +  sysctl_register_oid(&gOidSleepAck);
++  fillOid(gOidKeyMode, "sm8750_policy_key_mode", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlKeyMode, "I",
++          "Short power key after lock: 0 sleep, 1 display off, 2 stay lit");
++  sysctl_register_oid(&gOidKeyMode);
    setProperty("sm8750-policy", gArgs.level, 32);
    // The services watched: their appearance (now or later) is an event; the board's keyboard, the power source and NativeGopDisplay are also
    // listened to (each change of theirs a message: no polling).
@@ -452,7 +479,7 @@ index cc9a0f4d..73b29257 100644
      IOService::addMatchingNotification(gIOPublishNotification, match, &Sm8750Policy::published, this, reinterpret_cast<void *>(ref));
      match->release();
    }
-@@ -399,6 +445,8 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -399,6 +459,8 @@ bool Sm8750Policy::start(IOService *provider)
      if (r != kIOReturnSuccess) note("scheduled wakes: not registered (%#x)", r);
      OSSafeReleaseNULL(settings[0]);
    }
@@ -461,7 +488,7 @@ index cc9a0f4d..73b29257 100644
    registerService();
    kick(kService);   // the first turn, whatever is published yet
    thread_t t = nullptr;
-@@ -428,6 +476,12 @@ bool Sm8750Policy::published(void *target, void *ref, IOService *service, IONoti
+@@ -428,6 +490,12 @@ bool Sm8750Policy::published(void *target, void *ref, IOService *service, IONoti
      self->kick(kDisplay);
      return true;
    }
@@ -474,7 +501,7 @@ index cc9a0f4d..73b29257 100644
    IOService **slot = which == kRefKeyboard ? &self->fKeyboard : which == kRefPower ? &self->fPowerSource : nullptr;
    if (slot && !*slot) {
      service->retain();
-@@ -464,6 +518,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService
+@@ -464,6 +532,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService
      self->kick(kPower);
      return kIOReturnSuccess;
    }
@@ -484,8 +511,8 @@ index cc9a0f4d..73b29257 100644
 +  }
    return kIOReturnUnsupported;
  }
- 
-@@ -543,12 +601,14 @@ Inputs Sm8750Policy::gather(bool readProfiles)
+
+@@ -543,12 +615,15 @@ Inputs Sm8750Policy::gather(bool readProfiles)
        display = copyDisplay(&marked);
      }
    }
@@ -498,13 +525,14 @@ index cc9a0f4d..73b29257 100644
    in.sleepOn = fSleepOn;
    in.wakeMask = fWakeMask;
 +  in.sleepDeferMs = __atomic_load_n(&gSleepDeferMs, __ATOMIC_ACQUIRE);
++  in.keyMode = __atomic_load_n(&gKeyMode, __ATOMIC_ACQUIRE);
    if (!readProfiles) return in;
    in.lpm = __atomic_load_n(&gLpm, __ATOMIC_ACQUIRE) != 0;
    // Sm8750Gpu's slots (published before its service is: a service found has the property, or never will).
-@@ -592,6 +652,103 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
+@@ -592,6 +667,103 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
    return r == kIOReturnSuccess ? Result::taken : Result::unsupported;
  }
- 
+
 +static bool usbHostOrDpDockActive()
 +{
 +  // AppleUSBXHCI (Sm8750XhciHost) does not implement SM8750 DWC3 s2idle suspend/resume:
@@ -605,7 +633,7 @@ index cc9a0f4d..73b29257 100644
  void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
  {
    IOPMrootDomain *root = getPMRootDomain();
-@@ -600,6 +757,22 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+@@ -600,6 +772,22 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
      const sm8750policy::Action &x = a.a[i];
      switch (x.kind) {
        case Kind::root:
@@ -628,7 +656,7 @@ index cc9a0f4d..73b29257 100644
          __atomic_add_fetch(&fRootSent, 1u, __ATOMIC_RELAXED);
          if (fConfig.act && root) root->receivePowerNotification(x.value);
          note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
-@@ -609,6 +782,26 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+@@ -609,6 +797,26 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
          if (fConfig.act && root) root->requestUserActive(this, x.why);
          note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
          break;
@@ -655,7 +683,7 @@ index cc9a0f4d..73b29257 100644
        case Kind::thermalProfile: {
          ++fProfileCalls;
          const Result r = fConfig.act ? call("Sm8750Thermal", "sm8750-thermal-profile", x.value) : Result::taken;
-@@ -651,7 +844,7 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+@@ -651,7 +859,7 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
    (void)in;
  }
 
@@ -664,7 +692,7 @@ index cc9a0f4d..73b29257 100644
  {
    IOLockLock(gStatusLock);
    snprintf(gStatus, sizeof gStatus,
-@@ -664,8 +857,7 @@ void Sm8750Policy::describe(const Inputs &in, const View &v)
+@@ -664,8 +872,7 @@ void Sm8750Policy::describe(const Inputs &in, const View &v)
             fEngine.gpuOwnSlot() ? ", client 1" : fEngine.gpuHeld() ? ", Sm8750Thermal holds the slot" : ", shared slot",
             v.keyboardWake ? 1u : 0u, v.keyboardLatch ? 1u : 0u, __atomic_load_n(&fRootSent, __ATOMIC_RELAXED),
             __atomic_load_n(&fUserActive, __ATOMIC_RELAXED), fProfileCalls, fGpuCalls, __atomic_load_n(&fKeys, __ATOMIC_RELAXED),
@@ -674,7 +702,7 @@ index cc9a0f4d..73b29257 100644
    IOLockUnlock(gStatusLock);
  }
 
-@@ -706,6 +898,7 @@ void Sm8750Policy::run()
+@@ -706,6 +913,7 @@ void Sm8750Policy::run()
  {
    sm8750_policy_stage = 2;
    uint32_t tick = 0, clamshellSeen = 0;
@@ -682,7 +710,7 @@ index cc9a0f4d..73b29257 100644
    for (;;) {
      IOLockLock(fLock);
      while (!fPending) {
-@@ -721,8 +914,10 @@ void Sm8750Policy::run()
+@@ -721,8 +929,10 @@ void Sm8750Policy::run()
      fPending = 0;
      IOLockUnlock(fLock);
 
@@ -694,7 +722,7 @@ index cc9a0f4d..73b29257 100644
      const bool inputsChanged = !fHaveLast || in.lid != fLast.lid || in.attached != fLast.attached || in.power != fLast.power ||
                                 in.screen != fLast.screen || in.lpm != fLast.lpm || in.thermal != fLast.thermal ||
                                 in.gpuClients != fLast.gpuClients;
-@@ -739,7 +934,23 @@ void Sm8750Policy::run()
+@@ -739,7 +949,23 @@ void Sm8750Policy::run()
          note("Sm8750Gpu publishes no sm8750-gpu-ceiling-clients (one shared slot): Power Saver's ceiling is never written over "
               "Sm8750Thermal's passive one (breadcrumb read, a 5 s tick while ours is in, put back after a race)");
      }
@@ -719,7 +747,7 @@ index cc9a0f4d..73b29257 100644
      perform(a, in, true);
      // gpio95 rising since the last turn: a display wake if the rules allow it.
      const uint32_t rises = __atomic_load_n(&fStatusRises, __ATOMIC_ACQUIRE);
-@@ -767,10 +978,14 @@ void Sm8750Policy::run()
+@@ -767,10 +993,14 @@ void Sm8750Policy::run()
               v.closeWhy, profileName(v.profile), v.profileWhy, v.gpuKhz / 1000, v.keyboardWake ? "on" : "off",
               v.keyboardLatch ? "on" : "off");
      publishView(v, in);
@@ -736,7 +764,7 @@ index cc9a0f4d..73b29257 100644
      if (fEngine.tickWhy(in) == Engine::Tick::displayPoll && !fConfig.displayTick && !fDisplayPollLogged) {
        fDisplayPollLogged = true;   // once a boot
        note("keyboard wake: NativeGopDisplay sends no display-power messages (%s): its sm8750-display-power is read every %u ms while "
-@@ -790,7 +1005,12 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
+@@ -790,7 +1020,12 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
      Actions out;
      const char *why = "";
      const uint32_t held = uint32_t(uintptr_t(param1));
@@ -751,7 +779,7 @@ index cc9a0f4d..73b29257 100644
      if (logged(n))
        note("power key: short press (%u ms), display %s: %s%s", held, screenName(in.screen), why,
 diff --git a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
-index f47a60fe..0d364a57 100644
+index f47a60fe..0b0d095b 100644
 --- a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
 +++ b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
 @@ -1,3 +1,4 @@
@@ -779,7 +807,7 @@ index f47a60fe..0d364a57 100644
                      else CHECK(k == Key::sleep && str(out) == "root:kIOPMSleepNow");
                      Actions longPress;
                      CHECK(e.powerKey(in, 1500, longPress, &why) == Key::passThrough && longPress.n == 0);
-@@ -695,6 +698,82 @@ static void wakeDates()
+@@ -695,8 +698,132 @@ static void wakeDates()
    CHECK(wakeSecond(0, 0, 0, 0, 0, 0) == 0);
  }
 
@@ -859,10 +887,60 @@ index f47a60fe..0d364a57 100644
 +  CHECK(run(e, in, 85000).empty());
 +}
 +
++static void displayOnlyKeys()
++{
++  for (uint32_t mode : {1u, 2u}) {
++    Inputs in = base();
++    in.screen = Screen::on;
++    in.sleepOn = true;
++    in.keyMode = mode;
++    in.sleepDeferMs = 5000;
++    Engine e(actLid());
++    run(e, in, 0);
++    auto press = [&](uint64_t t) {
++      Actions out;
++      const char *why = "";
++      const Key key = e.powerKey(in, 90, out, &why, t);
++      in.publishedSleepSeq = e.deferPendingSeq();
++      return key;
++    };
++    CHECK(press(100) == Key::sleep);
++    CHECK(str(e.step(in, 400, in.publishedSleepSeq)) == (mode == 1 ? "displaySleep" : ""));
++    CHECK(!e.deferPendingSeq() && !e.step(in, 5200).n);
++    CHECK(press(6000) == Key::sleep);
++    CHECK(str(e.step(in, 11000)) == "displaySleep");
++    CHECK(press(11100) == Key::wakeDisplay);
++    CHECK(press(12000) == Key::sleep);
++    uint32_t stale = in.publishedSleepSeq;
++    CHECK(press(12100) == Key::wakeDisplay);
++    CHECK(!e.step(in, 12200, stale).n);
++    CHECK(press(13000) == Key::sleep);
++    in.screen = Screen::off;
++    CHECK(!e.step(in, 13100, in.publishedSleepSeq).n);
++    CHECK(press(13200) == Key::wakeDisplay);
++    in.screen = Screen::on;
++    in.sleepOn = false;
++    run(e, in, 15000);
++    CHECK(press(16000) == Key::sleep && in.publishedSleepSeq);
++    in.keyMode = 0;
++    CHECK(str(e.step(in, 16400, in.publishedSleepSeq)) == (mode == 1 ? "displaySleep" : ""));
++    in.keyMode = mode;
++    in.sleepOn = true;
++    in.sleepDeferMs = 0;
++    Actions missingBridge;
++    const char *why = "";
++    CHECK(e.powerKey(in, 90, missingBridge, &why, 20000) == Key::sleep);
++    CHECK(str(missingBridge) == "displaySleep");
++  }
++}
++
  int main()
  {
++  displayOnlyKeys();
    table();
-@@ -714,10 +793,106 @@ int main()
+   coverOnBattery();
+   coverRecovery();
+@@ -714,10 +841,106 @@ int main()
    parse();
    resolve();
    wakeDates();
@@ -5154,3 +5232,93 @@ index 00000000..58ca7f3e
 +    std::puts("Sm8750Thermal: DVFS idle-churn + asymmetric rate-limit + P8 damped soak PASS");
 +    return 0;
 +}
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c
+index c3e8fc7e..f98004c4 100644
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c
+@@ -3,9 +3,13 @@
+ /* Level 3's SNS client: see SensorsClient.h. */
+ #include "SensorsClient.h"
+ #include "SensorsText.h"
+-#include "ErhaiSensorsBoard.h"
+
+-const char *const sc_type_name[SC_TYPES] = {"registry", "accel", "gyro", "mag", PS_TYPE_LIGHT, "proximity"};
++const char *const sc_type_name[SC_TYPES] = {
++    "registry", "accel", "gyro", "mag", PS_TYPE_LIGHT, "proximity",
++#if PS_DISCOVER_HALL
++    "hall",  /* Discovery and attributes only. No stream or lid events. */
++#endif
++};
+
+ static uint64_t now(ScClient *c) {return c->ops->now_ms(c->ops->context);}
+
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.h b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.h
+index 7b44e630..ae472af2 100644
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.h
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.h
+@@ -14,17 +14,19 @@
+ #define SENSORS_CLIENT_H
+ #include <stdint.h>
+ #include "SensorsSsc.h"
++#include "ErhaiSensorsBoard.h"
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+
+-enum {SC_REGISTRY = 0, SC_ACCEL = 1, SC_GYRO = 2, SC_MAG = 3, SC_LIGHT = 4, SC_PROX = 5, SC_TYPES = 6};
++enum {SC_REGISTRY = 0, SC_ACCEL = 1, SC_GYRO = 2, SC_MAG = 3, SC_LIGHT = 4, SC_PROX = 5,
++      SC_HALL = 6, SC_TYPES = 6 + PS_DISCOVER_HALL};
+ enum {SC_LOOKUP_TODO = 0, SC_LOOKUP_SENT = 1, SC_LOOKUP_ANSWERED = 2};
+ enum {SC_ATTR_NONE = 0, SC_ATTR_TODO = 1, SC_ATTR_SENT = 2, SC_ATTR_READ = 3, SC_ATTR_GAVE_UP = 4};
+ #define SC_RESPONSE_MS 2000u
+ #define SC_ATTR_MS 5000u
+ #define SC_ATTR_TRIES 3u
+-extern const char *const sc_type_name[SC_TYPES];   /* the data types: registry, accel, gyro, mag, the board's light sensor, proximity */
++extern const char *const sc_type_name[SC_TYPES];
+
+ typedef struct {
+     void *context;
+diff --git a/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c b/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c
+index ed949b4a..c32a8fdd 100644
+--- a/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c
++++ b/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c
+@@ -659,6 +659,14 @@ static void client(void)
+     CHECK(!sc_settled(&sc) && sc.sensor[SC_PROX].found == 1);
+     hub_serve(found, 20);
+     CHECK(sc_settled(&sc) && sc.sensor[SC_PROX].attr == SC_ATTR_READ);
++#if PS_DISCOVER_HALL
++    CHECK(sc.sensor[SC_HALL].lookup == SC_LOOKUP_ANSWERED && !sc.sensor[SC_HALL].found);
++    hub_suid_event("hall", 1, 0xa000);
++    CHECK(!sc_settled(&sc) && sc.sensor[SC_HALL].suid.low == 0xa000);
++    hub_serve(found, 20);
++    CHECK(sc_settled(&sc) && sc.sensor[SC_HALL].attr == SC_ATTR_READ);
++    CHECK(sc.sensor[SC_HALL].attrs.available && sc.sensor[SC_ACCEL].suid.low == 0x2000);
++#endif
+     // a new generation: everything over; while the guard says no, nothing goes out
+     sc_service(&sc, 1, 2);
+     CHECK(sc.sensor[SC_ACCEL].lookup == SC_LOOKUP_TODO && !sc.sensor[SC_ACCEL].found && !sc_settled(&sc));
+@@ -804,6 +812,12 @@ static void health_arena(void)
+
+ int main(void)
+ {
++#ifdef ELDEN_SENSOR_DISCOVERY_TEST
++    _Static_assert(PS_DISCOVER_HALL, "Elden must query hall availability");
++    client();
++    printf("PASS Elden SSC discovery: %u checks\n", checks);
++    return 0;
++#endif
+     guard();
+     policy();
+     qmi_sns();
+diff --git a/drivers/soc/sensors/board-header.py b/drivers/soc/sensors/board-header.py
+index 89d39d27..955f5727 100755
+--- a/drivers/soc/sensors/board-header.py
++++ b/drivers/soc/sensors/board-header.py
+@@ -35,6 +35,7 @@ def main(board, output):
+         "// SPDX-License-Identifier: BSD-2-Clause-Patent", "#pragma once",
+         f'#define PS_ACCEL_AXES {json.dumps(axis_map(sensors["mount_matrix"]))}',
+         f'#define PS_TYPE_LIGHT {json.dumps(light)}', f'#define PS_LIGHT_RGB {int(light == "rgb")}',
++        f'#define PS_DISCOVER_HALL {int(sensors.get("discover_hall", False))}',
+         f'#define SL_PARTITION {json.dumps(sensors["esp_label"])}',
+         f'#define SL_PATH {json.dumps(sensors["esp_path"])}',
+         f'#define PS_CONTEXT_BANK {bank}u',

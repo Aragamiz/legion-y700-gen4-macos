@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v2.2.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
+// EldenStatus.app v2.3.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
@@ -977,6 +977,7 @@ final class StatusPopoverController: NSViewController {
         NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first
     }
     @objc private func pointerChanged(_ sender:NSSegmentedControl) {
+        guard !DesktopController.shared.ownsPointer else { return }
         if sender.selectedSegment == 0 {
             padApp?.terminate()
         } else if padApp == nil, let root=Bundle.main.builtInPlugInsURL {
@@ -985,6 +986,7 @@ final class StatusPopoverController: NSViewController {
             config.activates=false
             dismiss?()
             DispatchQueue.main.asyncAfter(deadline:.now()+0.25) {
+                guard !DesktopController.shared.ownsPointer else { return }
                 NSWorkspace.shared.openApplication(at:url,configuration:config) { _,error in
                     if error != nil { NSLog("EldenPad did not launch") }
                 }
@@ -994,6 +996,10 @@ final class StatusPopoverController: NSViewController {
 
     private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
     private let caffeinateTile = ShortcutButton("保持常亮", symbol: "sun.max", toggle: true)
+    private let keepTile = ShortcutButton("保持运行", symbol: "bolt.horizontal", toggle: true)
+    private let displayTile = ShortcutButton("立即息屏", symbol: "moon.fill")
+    private let timerTile = ShortcutButton("定时休眠", symbol: "timer")
+    private let sleepTile = ShortcutButton("显示与休眠", symbol: "display")
     private var caffeinateProc: Process?
 
     override func loadView() {
@@ -1013,7 +1019,7 @@ final class StatusPopoverController: NSViewController {
         root.addSubview(scroll)
         stack.widthAnchor.constraint(equalToConstant: 390).isActive = true
         scroll.documentView = stack
-        for section in [makeHeader(), overview, makeRefreshSection(), controls, makeShortcuts()] {
+        for section in [makeHeader(), overview, makeRefreshSection(), controls, makeShortcuts(), makeSleepShortcuts()] {
             stack.addArrangedSubview(section)
             section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
         }
@@ -1048,6 +1054,7 @@ final class StatusPopoverController: NSViewController {
     @objc private func showMenu(_ sender: NSButton) {
         let menu = NSMenu()
         menu.addItem(withTitle: "EldenStatus 设置…", action: #selector(preferences), keyEquivalent: ",").target = self
+        menu.addItem(withTitle: "显示与休眠…", action: #selector(showSleepSettings), keyEquivalent: "").target = self
         menu.addItem(withTitle: "系统设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 EldenStatus", action: #selector(quitApp), keyEquivalent: "").target = self
@@ -1154,6 +1161,80 @@ final class StatusPopoverController: NSViewController {
         row.alignment = .top
         row.distribution = .fillEqually
         return row
+    }
+
+    private func makeSleepShortcuts() -> NSStackView {
+        keepTile.action = #selector(toggleRunning)
+        displayTile.action = #selector(blankNow)
+        displayTile.toolTip = "关闭屏幕，按当前电源设置决定何时休眠"
+        timerTile.action = #selector(sleepTimer(_:))
+        sleepTile.action = #selector(showSleepSettings)
+        let buttons = [keepTile, displayTile, timerTile, sleepTile]
+        for button in buttons { button.target = self }
+        let row = Theme.row(buttons, spacing: 7)
+        row.distribution = .fillEqually
+        return row
+    }
+
+    @objc private func toggleRunning() {
+        SleepPreferences.shared.change { $0.keepRunning.toggle() }
+        updateSleepShortcuts()
+    }
+
+    @objc private func blankNow() {
+        stopAlwaysOn()
+        dismiss?()
+        SleepPreferences.shared.change { $0.displayRequest = Date().timeIntervalSince1970 }
+    }
+
+    @objc private func showSleepSettings() {
+        dismiss?()
+        DispatchQueue.main.async { SleepPreferences.shared.show() }
+    }
+
+    @objc private func sleepTimer(_ sender: NSButton) {
+        let menu = NSMenu()
+        let docked = SleepPreferences.shared.report?.docked == true
+        if docked {
+            menu.addItem(withTitle: "使用扩展坞时仅支持息屏", action: nil, keyEquivalent: "")
+        }
+        for (minutes, title) in [(0, "立即休眠"), (15, "15 分钟后"), (30, "30 分钟后"),
+                                 (60, "1 小时后"), (120, "2 小时后")] {
+            if docked { break }
+            let item = menu.addItem(withTitle: title, action: #selector(setTimer(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = minutes
+        }
+        if let time = SleepPreferences.shared.timerLabel {
+            menu.addItem(.separator())
+            let item = menu.addItem(withTitle: "取消 \(time) 休眠", action: #selector(setTimer(_:)), keyEquivalent: "")
+            item.tag = -1
+            item.target = self
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+    }
+
+    @objc private func setTimer(_ sender: NSMenuItem) {
+        let minutes = sender.tag
+        if minutes == 0 { stopAlwaysOn() }
+        SleepPreferences.shared.change {
+            $0.sleepAt = minutes < 0 ? nil : Date().timeIntervalSince1970 + Double(minutes * 60)
+        }
+        if minutes == 0 { dismiss?() }
+        updateSleepShortcuts()
+    }
+
+    private func updateSleepShortcuts() {
+        let prefs = SleepPreferences.shared
+        let report = prefs.report
+        keepTile.isToggled = prefs.settings.keepRunning && report != nil && report?.saving != true
+        keepTile.toolTip = report?.saving == true ? "低电量，保持运行已暂停" : "锁屏、息屏后继续运行后台任务"
+        timerTile.isToggled = prefs.timerLabel != nil
+        timerTile.toolTip = prefs.timerLabel.map { "\($0) 休眠" } ?? "选择休眠时间"
+        for button in [keepTile, timerTile, displayTile] { button.isEnabled = report != nil }
+        keepTile.isEnabled = report != nil && report?.saving != true
+        caffeinateTile.isEnabled = report?.saving != true
+        sleepTile.toolTip = prefs.status
     }
 
     func prepareToShow(from button: NSStatusBarButton) {
@@ -1355,7 +1436,9 @@ final class StatusPopoverController: NSViewController {
 
         profileNote.stringValue = s.powerProfile.isEmpty ? "等待功耗服务" :
             (s.powerProfile == profileCodes[profileSeg.selectedSegment] ? s.powerNote : "正在切换…")
-        pointerSeg.selectedSegment = padApp == nil ? 0 : 1
+        let desktop = DesktopController.shared
+        pointerSeg.isEnabled = !desktop.ownsPointer
+        pointerSeg.selectedSegment = desktop.ownsPointer ? (desktop.mode == .pad ? 1 : -1) : (padApp == nil ? 0 : 1)
         chargeRow.isHidden = !s.chargeCtrlEnabled
         if s.chargeCtrlEnabled {
             // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
@@ -1384,6 +1467,7 @@ final class StatusPopoverController: NSViewController {
         }
         rotLockTile.isToggled = isRotationLocked()
         caffeinateTile.isToggled = (caffeinateProc?.isRunning == true)
+        updateSleepShortcuts()
         resizePanel()
     }
 
@@ -1472,6 +1556,16 @@ final class StatusPopoverController: NSViewController {
         update(with: EldenSnapshot.collect())
     }
 
+    func stopAlwaysOn() {
+        if caffeinateProc?.isRunning == true { caffeinateProc?.terminate() }
+        caffeinateProc = nil
+    }
+
+    func checkAlwaysOn() {
+        guard caffeinateProc != nil, let report = SleepPreferences.shared.report else { return }
+        if report.saving { stopAlwaysOn() }
+    }
+
     @objc private func toggleCaffeinate() {
         if let proc = caffeinateProc, proc.isRunning {
             proc.terminate()
@@ -1479,7 +1573,7 @@ final class StatusPopoverController: NSViewController {
         } else {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-            p.arguments = ["-dimsu"]
+            p.arguments = ["-dimsu", "-w", String(getpid())]
             try? p.run()
             caffeinateProc = p
         }
@@ -1979,6 +2073,8 @@ final class EldenLockManager: NSObject {
                 let shouldRetry = self.state.onSwitchVerifyTimeout(onConsole: onConsole, screenLocked: locked)
                 if shouldRetry && !Self.isMainDisplayAsleep() {
                     _ = self.switchToLockScreen(allowNativeFallback: false)
+                } else if onConsole && !locked && !self.state.isSleeping && !self.prelockInFlight {
+                    DesktopController.shared.resume()
                 }
             }
         }
@@ -1993,12 +2089,15 @@ final class EldenLockManager: NSObject {
         let authdbEnabled = resolveAuthDBEnabled()
         if authdbEnabled {
             guard state.beginSwitchAttempt(onConsole: onConsole) else { return false }
+            DesktopController.shared.restore()
             Self.sacSwitchToLoginWindowFn?()
             armSwitchVerifyTimeout()
             return true
         }
         if allowNativeFallback {
+            DesktopController.shared.restore()
             Self.sacLockScreenImmediateFn?()
+            armSwitchVerifyTimeout()
             return true
         }
         return false
@@ -2151,6 +2250,7 @@ final class EldenLockManager: NSObject {
                 self.dismissLockingHud(animated: true)
                 self.state.onPowerKeyCancelOrTimeout(onConsole: Self.isSessionOnConsole())
                 self.activePrelockSeq = 0
+                self.resumeDesktopIfUnlocked()
             }
         }
         hudTimeoutWork = timeout
@@ -2212,6 +2312,13 @@ final class EldenLockManager: NSObject {
         cancelPendingSwitchTimers()
         state.onPowerKeyCancelOrTimeout(onConsole: Self.isSessionOnConsole())
         activePrelockSeq = 0
+        resumeDesktopIfUnlocked()
+    }
+
+    private func resumeDesktopIfUnlocked() {
+        if !state.isSleeping && Self.isSessionOnConsole() && !Self.isSessionScreenLocked() {
+            DesktopController.shared.resume()
+        }
     }
 
     private func handleDisplaySleepBegan() {
@@ -2276,6 +2383,7 @@ final class EldenLockManager: NSObject {
     }
 
     @objc private func handleScreenIsLocked(_ note: Notification) {
+        DesktopController.shared.restore()
         // CRITICAL (macOS 27.3 ARM): loginwindow always broadcasts com.apple.screenIsLocked ~6.15 s
         // into display-sleep even when sysadminctl -screenLock is off. NEVER invoke SACSwitchToLoginWindow()
         // during sleep transition (causes mid-s2idle frozen FUS switch or stuck black shield).
@@ -2289,6 +2397,7 @@ final class EldenLockManager: NSObject {
         // screen-lock shield and emits com.apple.screenIsUnlocked right before/during screensDidWake.
         if !isDisplaySleeping && !prelockInFlight && Self.isSessionOnConsole() {
             switchedForCurrentLock = false
+            resumeDesktopIfUnlocked()
         }
     }
 }
@@ -2476,6 +2585,356 @@ private final class StatusPreferences: NSObject {
     @objc private func moveDown(_ b: NSButton) { layout.move(b.tag,1); commit() }
     @objc private func changeWake(_ b: NSSwitch) {
         UserDefaults.standard.set(b.state == .on,forKey:"QuickWake")
+    }
+}
+
+// MARK: - Desktop display routing
+@MainActor
+private final class DesktopController: NSObject {
+    static let shared = DesktopController()
+    enum Mode: Int {
+        case extended, external, pad
+    }
+
+    private(set) var mode = Mode(rawValue: UserDefaults.standard.integer(forKey: "ExternalDisplayMode")) ?? .extended
+    private var helper: NSRunningApplication?
+    private var launching = false
+    private var requested: Mode?
+    private var transition = false
+    private var failed = false
+    private var retried = false
+    private var suspended = false
+    private var running: Bool { launching || helper?.isTerminated == false }
+    var ownsPointer: Bool { running || (!failed && !suspended && mode != .extended && connected && supported) }
+    private var blanked: Bool {
+        helper?.isTerminated == false && requested == mode &&
+            IOKitReader.property(ofClass: "ErhaiBacklight", key: "elden-panel-blanked") as? Bool == true
+    }
+    var supported: Bool {
+        IOKitReader.property(ofClass: "ErhaiBacklight", key: "elden-panel-blank-supported") as? Bool == true
+    }
+    private var connected: Bool {
+        guard IOKitReader.property(ofClass: "Sm8750Dp", key: "HPD") as? Bool == true else { return false }
+        var online: UInt32 = 0
+        return CGGetOnlineDisplayList(0, nil, &online) == .success && online > 1
+    }
+    var status: String {
+        if !supported { return "独立关闭内屏需要更新显示驱动" }
+        if !connected { return "等待连接显示器" }
+        if failed { return "切换失败，检查镜像和触控权限后重试" }
+        switch mode {
+        case .extended: return "使用系统显示布局"
+        case .external: return blanked ? "内屏与触控已关闭" : "等待切换"
+        case .pad: return blanked ? "内屏已转为触控板" : "等待切换"
+        }
+    }
+
+    func choose(_ next: Mode) {
+        mode = next
+        UserDefaults.standard.set(next.rawValue, forKey: "ExternalDisplayMode")
+        failed = false
+        retried = false
+        reconcile()
+    }
+
+    func padAccessDenied() {
+        guard requested == .pad else { return }
+        // A permission denial needs a user action, not a hotplug retry.
+        requested = nil
+        failed = true
+    }
+
+    func restore() {
+        suspended = true
+        failed = false
+        retried = false
+        if running {
+            IOKitReader.setProperty(ofClass: "ErhaiBacklight", key: "elden-panel-blank", value: false)
+            helper?.terminate()
+        }
+        requested = nil
+    }
+
+    func resume() {
+        suspended = false
+        reconcile()
+    }
+
+    func reconcile() {
+        if mode == .extended && helper == nil && !launching { return }
+        let online = connected
+        if !online || blanked { failed = false; retried = false }
+        if let app = helper, app.isTerminated {
+            if requested != nil && online {
+                failed = retried
+                retried = true
+                displayChanged()
+            }
+            helper = nil
+            requested = nil
+        }
+        let desired = !suspended && mode != .extended && online && supported ? mode : nil
+        if launching || transition { return }
+        if requested != desired, let app = helper {
+            requested = nil
+            app.terminate()
+            return
+        }
+        guard let desired, !failed, helper == nil, !suspended,
+              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session[kCGSessionOnConsoleKey as String] as? Bool == true,
+              session["CGSSessionScreenIsLocked"] as? Bool != true,
+              let url = Bundle.main.builtInPlugInsURL?.appendingPathComponent("EldenPad.app") else { return }
+        if let pad = NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenPad").first {
+            pad.terminate()
+            return
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = false
+        cfg.arguments = [desired == .pad ? "--external-pad" : "--external-only"]
+        launching = true
+        requested = desired
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] app, error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.launching = false
+                self.helper = app
+                if error != nil || app == nil {
+                    self.failed = self.requested == self.mode && !self.suspended && self.connected
+                    self.requested = nil
+                }
+                if self.suspended || self.requested != self.mode || !self.connected {
+                    self.requested = nil
+                    app?.terminate()
+                }
+                self.displayChanged()
+            }
+        }
+    }
+
+    @objc func displayChanged() {
+        guard !transition else { return }
+        transition = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            self.transition = false
+            self.reconcile()
+        }
+    }
+}
+
+// MARK: - Display and sleep
+@MainActor
+private final class SleepPreferences: NSObject {
+    static let shared = SleepPreferences()
+    private(set) var settings = SleepSettings()
+    private var window: NSWindow?
+    private let state = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private let desktop = NSSegmentedControl(labels: ["双屏", "仅外屏", "黑屏触控板"],
+        trackingMode: .selectOne, target: nil, action: nil)
+    private let desktopState = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private var options = [(button: NSPopUpButton, path: WritableKeyPath<SleepSettings, SleepProfile>, row: Int)]()
+    private var switches = [(button: NSSwitch, path: WritableKeyPath<SleepSettings, Bool>)]()
+    private var loadError: Error?
+
+    override init() {
+        super.init()
+        do { settings = try SleepSettings.load() }
+        catch { loadError = error }
+    }
+
+    var report: SleepReport? {
+        guard let current = SleepReport.read(), current.pid > 0,
+              kill(current.pid, 0) == 0 || errno == EPERM else { return nil }
+        return current
+    }
+
+    var timerLabel: String? {
+        guard let deadline = settings.sleepAt, deadline > Date().timeIntervalSince1970 else { return nil }
+        return Date(timeIntervalSince1970: deadline).formatted(date: .omitted, time: .shortened)
+    }
+
+    var status: String {
+        if let error = loadError { return error.localizedDescription }
+        guard let report else { return "请安装并启动新版 Elden 电源服务" }
+        if let error = report.error { return error }
+        if let date = settings.sleepAt, report.lastTimer == date,
+           Date().timeIntervalSince1970 - date < 60 {
+            switch report.timerState {
+            case .blanking, .dark: return "准备休眠"
+            case .docked: return "已连接扩展坞，定时休眠已取消"
+            case .interrupted: return "屏幕已唤亮，定时休眠已取消"
+            case .failed: return "定时休眠失败"
+            case .expired: return "错过定时休眠时间"
+            case .requested, nil: break
+            }
+        }
+        if report.saving { return "低电量省电中" }
+        if let timerLabel { return "\(timerLabel) 休眠" }
+        if report.transfer && report.hold { return "正在传输，保持运行中" }
+        if report.audio && report.hold { return "正在播放，保持运行中" }
+        if report.peripheral && report.hold { return "键鼠已连接，保持运行中" }
+        if settings.keepRunning && report.hold { return "保持运行中" }
+        return report.keyMode == nil ? "电源键自定义需要更新系统驱动" : "电源策略已启用"
+    }
+
+    var isVisible: Bool { window?.isVisible == true }
+
+    func change(_ edit: (inout SleepSettings) -> Void) {
+        do {
+            var next: SleepSettings
+            do { next = try SleepSettings.load() }
+            catch is DecodingError { next = settings }
+            catch CocoaError.fileReadCorruptFile { next = settings }
+            edit(&next)
+            try next.save()
+            settings = next
+            loadError = nil
+        } catch {
+            loadError = error
+            NSAlert(error: error).runModal()
+        }
+        refresh()
+    }
+
+    func show() {
+        if window == nil { build() }
+        refresh()
+        NSApp.activate()
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func refresh() {
+        guard window != nil else { return }
+        let current = report
+        for (button, path, row) in options {
+            let profile = settings[keyPath: path]
+            let tags = [Int(profile.key.rawValue), profile.idleSeconds, profile.sleepSeconds]
+            button.selectItem(withTag: tags[row])
+            button.isEnabled = row == 0 ? current?.keyMode != nil : current != nil
+            if row == 0 {
+                button.toolTip = current?.keyMode == nil ? "电源键自定义需要更新系统驱动" :
+                    "保持运行或连接扩展坞时，「锁屏并休眠」会改为锁屏并息屏"
+            }
+        }
+        for (button, path) in switches {
+            button.state = settings[keyPath: path] ? .on : .off
+            if path == \SleepSettings.keepRunning && current?.saving == true {
+                button.state = .off
+                button.isEnabled = false
+            } else {
+                button.isEnabled = current != nil
+            }
+        }
+        state.stringValue = status
+        state.toolTip = state.stringValue
+        desktop.selectedSegment = DesktopController.shared.mode.rawValue
+        desktop.isEnabled = DesktopController.shared.supported
+        desktopState.stringValue = DesktopController.shared.status
+    }
+
+    private func build() {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
+        func add(_ row: NSView) {
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalToConstant: 438).isActive = true
+        }
+        func column(_ text: String) -> NSTextField {
+            let field = Theme.label(text, size: 12, color: .secondaryLabelColor)
+            field.alignment = .center
+            field.widthAnchor.constraint(equalToConstant: 131).isActive = true
+            return field
+        }
+        add(Theme.row([Theme.icon("power", size: 15), Theme.label("电源策略", size: 16, weight: .semibold),
+                       Theme.spacer(), state]))
+        let times = [(30, "30 秒"), (60, "1 分钟"), (120, "2 分钟"), (300, "5 分钟"),
+                     (600, "10 分钟"), (900, "15 分钟"), (1800, "30 分钟")]
+        let fields = [
+            ("短按电源键", [(0, "锁屏并休眠"), (1, "锁屏并息屏"), (2, "仅锁屏")]),
+            ("自动息屏", [(0, "跟随系统")] + times),
+            ("息屏后休眠", [(-1, "跟随系统"), (0, "永不")] + times)
+        ]
+        var rows = [Theme.row([Theme.spacer(), column("使用电池"), column("接入电源")])]
+        let sources = [\SleepSettings.battery, \SleepSettings.plugged]
+        for (index, field) in fields.enumerated() {
+            var controls: [NSView] = [Theme.label(field.0), Theme.spacer()]
+            for (source, path) in sources.enumerated() {
+                let button = NSPopUpButton()
+                button.controlSize = .large
+                button.widthAnchor.constraint(equalToConstant: 131).isActive = true
+                button.setAccessibilityLabel((source == 0 ? "使用电池" : "接入电源") + field.0)
+                for (value, title) in field.1 {
+                    button.addItem(withTitle: title)
+                    button.lastItem?.tag = value
+                }
+                button.target = self
+                button.action = #selector(select(_:))
+                options.append((button, path, index))
+                controls.append(button)
+            }
+            rows.append(Theme.row(controls))
+        }
+        add(PanelSection(rows: rows))
+        func toggle(_ name: String, _ symbol: String, _ key: WritableKeyPath<SleepSettings, Bool>,
+                    _ tip: String) -> NSStackView {
+            let button = NSSwitch()
+            button.target = self
+            button.action = #selector(toggleOption(_:))
+            button.setAccessibilityLabel(name)
+            switches.append((button, key))
+            let row = Theme.row([Theme.icon(symbol), Theme.label(name), Theme.spacer(), button], spacing: 9)
+            row.toolTip = tip
+            return row
+        }
+        add(PanelSection(rows: [
+            toggle("保持运行", "bolt.horizontal", \.keepRunning, "锁屏或息屏后继续运行，定时休眠优先"),
+            toggle("传输时保持运行", "arrow.up.arrow.down", \.protectTransfers, "按网络和磁盘读写速度判断，传输结束 30 秒后恢复"),
+            toggle("播放音频时允许息屏", "speaker.wave.2", \.protectAudio, "音频输出活跃时阻止休眠，屏幕仍可按时关闭"),
+            toggle("低电量自动省电", "battery.25percent", \.saveAtLowCharge, "电池不超过 10% 时暂停保持运行，最长 2 分钟息屏，息屏 1 分钟后休眠")
+        ]))
+        desktop.target = self
+        desktop.action = #selector(selectDesktop(_:))
+        desktop.controlSize = .large
+        desktop.segmentDistribution = .fillEqually
+        desktop.setAccessibilityLabel("连接外接显示器时")
+        add(PanelSection(rows: [
+            Theme.row([Theme.icon("display.2"), Theme.label("外接显示器"), Theme.spacer(), desktopState]),
+            desktop,
+            toggle("外接键鼠唤亮", "keyboard", \.wakeWithKeyboard, "连接 USB 或蓝牙键鼠时保持运行，按键或移动鼠标唤亮屏幕")
+        ]))
+        let w = NSWindow(contentRect: NSRect(origin: .zero, size: stack.fittingSize),
+                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "显示与休眠"
+        w.isReleasedWhenClosed = false
+        w.contentView = stack
+        w.center()
+        window = w
+    }
+
+    @objc private func selectDesktop(_ sender: NSSegmentedControl) {
+        guard let mode = DesktopController.Mode(rawValue: sender.selectedSegment) else { return }
+        DesktopController.shared.choose(mode)
+        refresh()
+    }
+
+    @objc private func select(_ sender: NSPopUpButton) {
+        guard let choice = options.first(where: { $0.button === sender }) else { return }
+        change { settings in
+            let value = sender.selectedTag()
+            switch choice.row {
+            case 0: settings[keyPath: choice.path].key = ShortPress(rawValue: Int32(value))!
+            case 1: settings[keyPath: choice.path].idleSeconds = value
+            default: settings[keyPath: choice.path].sleepSeconds = value
+            }
+        }
+    }
+
+    @objc private func toggleOption(_ sender: NSSwitch) {
+        guard let entry = switches.first(where: { $0.button === sender }) else { return }
+        change { $0[keyPath: entry.path] = sender.state == .on }
     }
 }
 
@@ -2864,6 +3323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var showingPadAlert = false
 
     @objc private func padAccessDenied(_ notification: Notification) {
+        DesktopController.shared.padAccessDenied()
         guard !showingPadAlert, sessionActive, !displaySleeping else { return }
         showingPadAlert = true
         defer { showingPadAlert = false }
@@ -2873,7 +3333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         alert.informativeText = """
         已回到直接触控。请前往“系统设置”→“隐私与安全性”→“系统与App保护覆盖”，允许 EldenPad 控制指针。
 
-        更新后可能需要重新授权。开启权限后，请回到状态中心重新选择“触控板”。
+        开启权限后，请回到状态中心重新选择“触控板”，或在“显示与休眠”里重新选择“黑屏触控板”。
         """
         alert.addButton(withTitle: "打开系统设置")
         alert.addButton(withTitle: "稍后")
@@ -2887,6 +3347,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         EldenLockManager.shared.start()
+        NotificationCenter.default.addObserver(DesktopController.shared,
+            selector: #selector(DesktopController.displayChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(DesktopController.shared,
+            selector: #selector(DesktopController.displayChanged),
+            name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         powerHold.desktop = { [weak self] in
             guard let self else { return false }
             return self.sessionActive && !self.displaySleeping
@@ -2989,14 +3455,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for obs in lifecycleObservers { wsnc.removeObserver(obs) }
         lifecycleObservers.removeAll()
         removePanelMonitors()
+        DesktopController.shared.restore()
         NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first?.terminate()
         powerHold.stop()
         EldenLockManager.shared.stop()
     }
 
     private func setPollingSuspended(displaySleep: Bool) {
-        if displaySleep { powerHold.reset(); closePanel(); cancelDaemonRefreshSync() }
+        if displaySleep {
+            powerHold.reset()
+            panelVC.stopAlwaysOn()
+            closePanel()
+            cancelDaemonRefreshSync()
+        }
         displaySleeping = displaySleep
+        if displaySleep { DesktopController.shared.restore() }
+        else if sessionActive { DesktopController.shared.resume() }
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
     }
@@ -3004,6 +3478,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func setSessionActive(_ active: Bool) {
         if !active { powerHold.reset(); closePanel(); cancelDaemonRefreshSync() }
         sessionActive = active
+        if !active { DesktopController.shared.restore() }
+        else if !displaySleeping { DesktopController.shared.resume() }
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
     }
@@ -3054,6 +3530,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func refresh() {
         syncDisplayRefreshFromDaemon()
         let fields = preferences.layout.visible
+        panelVC.checkAlwaysOn()
+        DesktopController.shared.reconcile()
         let s = popover.isShown ? EldenSnapshot.collect() : EldenSnapshot.collectMenuBar(
             thermal: fields.contains(.cpu) || fields.contains(.skin))
         if let btn = statusItem.button {
@@ -3070,6 +3548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             btn.toolTip = description
         }
         if preferences.isVisible { preferences.update(popover.isShown ? s : EldenSnapshot.collect()) }
+        if SleepPreferences.shared.isVisible { SleepPreferences.shared.refresh() }
         if popover.isShown {
             panelVC.update(with: s)
         }

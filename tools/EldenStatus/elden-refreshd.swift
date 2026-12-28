@@ -108,14 +108,14 @@ private func hz(forModeIndex idx: Int32) -> Int {
     }
 }
 
-private func readSysctlInt32(_ name: String) -> Int32? {
+func readSysctlInt32(_ name: String) -> Int32? {
     var val: Int32 = 0
     var sz = MemoryLayout<Int32>.size
     guard sysctlbyname(name, &val, &sz, nil, 0) == 0 else { return nil }
     return val
 }
 
-private func writeSysctlInt32(_ name: String, _ newVal: Int32) -> Bool {
+func writeSysctlInt32(_ name: String, _ newVal: Int32) -> Bool {
     var v = newVal
     return sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) == 0
 }
@@ -173,13 +173,14 @@ private final class CachedIOService {
         return service
     }
 
-    func property(_ key: CFString) -> AnyObject? {
+    func property(_ key: CFString, optional: Bool = false) -> AnyObject? {
         for attempt in 0..<2 {
             let s = ensure()
             guard s != IO_OBJECT_NULL else { return nil }
             if let prop = IORegistryEntryCreateCFProperty(s, key, kCFAllocatorDefault, 0)?.takeRetainedValue() {
                 return prop
             }
+            if optional { return nil }
             if attempt == 0 { invalidate() }
         }
         return nil
@@ -893,6 +894,19 @@ for key in ClockLimits.sysctlKeys {
 
 ensureDefaultConfig()
 
+private let sleepService = SleepService()
+private let policyService = CachedIOService("Sm8750Policy")
+private let usbHostService = CachedIOService("Sm8750UsbHost")
+private let dpService = CachedIOService("Sm8750Dp")
+
+private func dockActive() -> Bool {
+    // The policy thread receives role and hotplug changes asynchronously.
+    if policyService.property("sm8750-policy-usb-sleep-hold" as CFString) as? Bool != false { return true }
+    if usbHostService.property("sm8750-usbhost-role" as CFString) as? String == "host" { return true }
+    return dpService.property("HPD" as CFString, optional: true) as? Bool == true
+}
+
+private var lastSleepCheck = -Double.infinity
 var cfg = loadJSON(RefreshConfig.self, path: kConfigPath) ?? RefreshConfig()
 var hint = loadJSON(RefreshHint.self, path: kHintPath) ?? RefreshHint()
 var cfgMtime = fileMtime(kConfigPath)
@@ -987,6 +1001,18 @@ while gTerminateRequested == 0 {
         } else {
             thermalTracker = ThermalVrrTracker()
             cachedThermalTier = .normal
+        }
+    }
+
+    if uptime - lastSleepCheck >= 0.5 {
+        lastSleepCheck = uptime
+        let pending = policyService.property("sm8750-policy-power-sleep-pending" as CFString, optional: true) as? NSNumber
+        let sample = SleepSample(time: now, uptime: uptime, displayOn: isDisplayOn(),
+            plugged: cachedBattery.externalConnected, percent: cachedBattery.percent,
+            idle: hidIdleSeconds(), docked: dockActive(),
+            keyPending: pending?.uint32Value ?? 0 != 0)
+        autoreleasepool {
+            sleepService.tick(sample, configVersion: fileMtime(SleepSettings.url.path))
         }
     }
 
@@ -1095,4 +1121,5 @@ while gTerminateRequested == 0 {
     usleep(sleepUs)
 }
 
+sleepService.stop()
 ClockLimits.restoreOnExit(initialCaps: initialPowerCaps)

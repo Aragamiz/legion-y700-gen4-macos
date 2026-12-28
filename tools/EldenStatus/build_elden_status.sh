@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build EldenStatus.app v2.2.0 + elden-refreshd (arm64 macOS 27.3) for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+# Build EldenStatus.app v2.3.0 + elden-refreshd (arm64 macOS 27.3) for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 #
 # Usage:
 #   bash tools/EldenStatus/build_elden_status.sh [--out <dir>]
@@ -50,8 +50,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>EldenStatus</string>
   <key>CFBundleDisplayName</key><string>Legion Y700 状态中心</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.2.0</string>
-  <key>CFBundleVersion</key><string>220</string>
+  <key>CFBundleShortVersionString</key><string>2.3.0</string>
+  <key>CFBundleVersion</key><string>230</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSAppleEventsUsageDescription</key><string>点按电源菜单后显示系统的重新启动或关机确认窗口。</string>
   <key>LSUIElement</key><true/>
@@ -62,7 +62,8 @@ PLIST
 
 swiftc -O -target arm64-apple-macos15.0 \
   -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration \
-  "$DIR/../EldenLockBackdrop.swift" "$DIR/NPU.swift" "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
+  "$DIR/../EldenLockBackdrop.swift" "$DIR/NPU.swift" "$DIR/SleepPolicy.swift" \
+  "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
 
 ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$ICON_DIR"' EXIT
@@ -88,9 +89,11 @@ codesign --force --sign - "$APP"
 echo "[OK] Built $APP ($(ls -lh "$APP/Contents/MacOS/EldenStatus" | awk '{print $5}'))"
 
 DAEMON="$OUT_DIR/elden-refreshd"
+cp "$DIR/elden-refreshd.swift" "$ICON_DIR/main.swift"
 swiftc -O -target arm64-apple-macos15.0 \
-  -framework Foundation -framework IOKit \
-  "$DIR/elden-refreshd.swift" -o "$DAEMON"
+  -framework Foundation -framework IOKit -framework CoreAudio \
+  "$DIR/../EldenKeyboard/FocusPolicy.swift" "$DIR/SleepPolicy.swift" "$DIR/SleepService.swift" \
+  "$ICON_DIR/main.swift" -o "$DAEMON"
 codesign --force --sign - "$DAEMON"
 echo "[OK] Built $DAEMON ($(ls -lh "$DAEMON" | awk '{print $5}'))"
 

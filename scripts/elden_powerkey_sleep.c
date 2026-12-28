@@ -103,8 +103,19 @@ static void set_kernel_defer_ms(int ms) {
   (void)write_sysctl_int("machdep.sm8750_policy_sleep_defer", ms);
 }
 
+static bool is_console_at_loginwindow(uid_t *outDesktopUid);
+
+static int key_mode(void) {
+  int mode = 0;
+  size_t size = sizeof(mode);
+  if (sysctlbyname("machdep.sm8750_policy_key_mode", &mode, &size, NULL, 0) != 0) return 0;
+  return mode;
+}
+
 static void ack_kernel_sleep(uint64_t seq) {
   if (seq == 0) return;
+  // With lock-only selected, the watchdog blanks the display if the handoff failed.
+  if (key_mode() == 2 && !is_console_at_loginwindow(NULL)) return;
   int v = (int)(seq & 0x7fffffffULL);
   (void)write_sysctl_int("machdep.sm8750_policy_sleep_ack", v);
 }
@@ -305,6 +316,7 @@ static bool display_sleep_now(void) {
 // A second press clears that sequence and wakes the display. A stale worker
 // must never put a later session to sleep. The 5 s kernel watchdog stays armed.
 static void quick_wake_window(io_service_t svc, uint64_t seq, uint64_t start) {
+  if (key_mode() != 0) return;
   if (now_ms() - start >= 3900 || !is_seq_still_pending(svc, seq)) return;
   struct stat console;
   if (stat("/dev/console", &console) != 0 || console.st_uid != 0 ||
@@ -331,7 +343,8 @@ static void *power_sleep_worker(void *arg) {
   }
   uid_t desktopUid = 0;
   const bool alreadyLocked = is_console_at_loginwindow(&desktopUid);
-  const bool wantLock = !alreadyLocked && lock_on_sleep_enabled() && is_elden_unlock_authdb_enabled();
+  const bool wantLock = !alreadyLocked && (key_mode() != 0 ||
+                        (lock_on_sleep_enabled() && is_elden_unlock_authdb_enabled()));
 
   if (!wantLock) {
     if (alreadyLocked && __atomic_load_n(&gLoginQuick, __ATOMIC_ACQUIRE)) {

@@ -409,6 +409,8 @@ context_bank = 3
 stream_groups = [[0x1003, 0x80], [0x1043, 0x20]]
 esp_label = "macos_esp"
 esp_path = "EFI/DARWIN/erhai-sensors.pack"
+# Stock SSC registry contains a hall group. Query availability before enabling any cover behavior.
+discover_hall = true
 # Verified from TB322FC vendor_dtb_06.dts + dtbo_51.dts + elden-linux ramoops@0xc2000000.
 # Live-verified against ABL reserved-memory FDT on TB322FC (16 GB RAM).
 reserved = [

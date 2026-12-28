@@ -116,6 +116,8 @@ jobs:
           bash tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh --out "$OUT/EldenPowerKeySleep"
           bash tools/EldenStatus/build_elden_status.sh --out "$OUT/EldenStatus"
           bash tools/EldenStatus/test_lock_manager.sh
+          bash tools/EldenStatus/test_sleep_policy.sh
+          bash tools/EldenStatus/test_pad.sh
           SDK_MAJOR="$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)"
           echo "Detected macOS SDK major version: $SDK_MAJOR"
           if [ "${SDK_MAJOR:-0}" -ge 26 ]; then
