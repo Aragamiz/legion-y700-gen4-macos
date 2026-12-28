@@ -358,23 +358,25 @@ def make_aligned_image_cls(apfs_mod):
     """Subclass upstream apfs-add-volumes Image with 16 KiB-aligned mmap for Apple Silicon macOS."""
 
     class AlignedImage(apfs_mod.Image):
-        def __init__(self, path, offset=0, length=None):
+        def __init__(self, path, offset=0, length=None, *, readonly=False):
             self.path = Path(path)
-            self.handle = open(path, "r+b")
+            self.handle = open(path, "rb" if readonly else "r+b")
             total = self.handle.seek(0, os.SEEK_END)
             if length is None:
                 length = total - offset
             gran = mmap.ALLOCATIONGRANULARITY
             aligned = (offset // gran) * gran
             delta = offset - aligned
-            self._mm = mmap.mmap(self.handle.fileno(), delta + length, offset=aligned)
+            self._mm = mmap.mmap(self.handle.fileno(), delta + length, offset=aligned,
+                                 access=mmap.ACCESS_READ if readonly else mmap.ACCESS_WRITE)
             self.map = memoryview(self._mm)[delta : delta + length]
             self.blocks = length // apfs_mod.PAGE
             self.changed = set()
 
         def close(self):
             self.map.release()
-            self._mm.flush()
+            if self.handle.writable():
+                self._mm.flush()
             self._mm.close()
             self.handle.close()
 
@@ -437,7 +439,7 @@ def inspect_disk_layout(apfs_mod, sysdisk_mod, disk_path: Path) -> dict:
     logical = disk_path.stat().st_size
     result: dict = {"size_mib": logical // MIB}
     for name, (offset, size) in zip(("isc", "main"), sysdisk_mod.geometry(logical)):
-        image = AlignedImage(disk_path, offset, size)
+        image = AlignedImage(disk_path, offset, size, readonly=True)
         try:
             entries = []
             for index, _oid, _block, apsb in apfs_mod.Container(image).volumes():
@@ -472,7 +474,10 @@ def hdiutil_attach_raw(img_path: Path, *, readonly: bool = False) -> tuple[str, 
             whole = dev
             break
     if whole is None:
-        whole_cands = [ent["dev-entry"] for ent in ents if re.fullmatch(r"/dev/disk\d+", ent.get("dev-entry", ""))]
+        # With raw APFS images hdiutil may list the synthesized container first.
+        candidates = [ent for ent in ents if re.fullmatch(r"/dev/disk\d+", ent.get("dev-entry", ""))]
+        physical = [ent for ent in candidates if not ent.get("content-hint")]
+        whole_cands = [ent["dev-entry"] for ent in (physical if len(physical) == 1 else candidates)]
         whole = whole_cands[0] if whole_cands else ents[0]["dev-entry"]
     return whole, ents
 
@@ -1327,7 +1332,7 @@ def scan_volumes_macos(
     try:
         c_p = wait_for_apfs_container([dev_p])
         vol_p = f"/dev/{c_p['Volumes'][0]['DeviceIdentifier']}"
-        subprocess.run(["mount_apfs", "-o", "ro,nobrowse", vol_p, str(mp_proj)], check=True)
+        subprocess.run(["mount_apfs", "-o", "ro,nobrowse,noowners", vol_p, str(mp_proj)], check=True)
         try:
             proj_records = run_scan_mount("Project", mp_proj)
         finally:

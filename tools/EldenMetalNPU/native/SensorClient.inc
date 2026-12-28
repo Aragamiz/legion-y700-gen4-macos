@@ -169,6 +169,11 @@ public:
 #ifdef ELDEN_SHARED_DMA
 #ifdef ELDEN_RESIDENT_QUEUE
         if (selector>=ELDEN_QPUSH && selector<=ELDEN_QTILES) return shared(selector,a);
+#ifdef ELDEN_NPU_RELEASE
+        if (selector==ELDEN_DMA_BEGIN || selector==ELDEN_DMA_STOP) return shared(selector,a);
+        // Do not let diagnostic selectors claim the one-shot PD or arm sensors.
+        return kIOReturnUnsupported;
+#endif
         // The tail of the legacy wide range now belongs to the ring.
         if (eldenPanelSide(selector)) return kIOReturnUnsupported;
 #endif

@@ -1119,6 +1119,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             # Create dummy prebuilt paths inside a temporary copy of tools/ so find_artifact succeeds in --dry-run.
             tools_copy = td_p / "tools"
             (tools_copy / "EldenStatus/EldenStatus.app").mkdir(parents=True)
+            (tools_copy / "EldenStatus/elden-npud").write_text("", encoding="utf-8")
+            (tools_copy / "EldenStatus/org.elden.npud.plist").write_text("", encoding="utf-8")
             (tools_copy / "EldenStatus/elden-refreshd").write_text("", encoding="utf-8")
             (tools_copy / "EldenStatus/org.elden.refreshd.plist").write_text("", encoding="utf-8")
             for name in (
@@ -1148,6 +1150,9 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                         )
                         self.assertEqual(result.returncode, 0, msg=result.stderr + result.stdout)
                         self.assertEqual(result.stdout.count("org.elden.EldenStatus.plist"), expected)
+                        self.assertIn("/usr/local/bin/elden-npud", result.stdout)
+                        self.assertEqual("launchctl enable system/org.elden.npud" in result.stdout, bool(expected))
+                        self.assertNotIn("--npu-on", result.stdout)
 
     def test_elden_charge_limit_gate(self) -> None:
         """Track pd_pps_battery_limit: verify elden-charge-ctrl=1 binary gate & safety invariants."""

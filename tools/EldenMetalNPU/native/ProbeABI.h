@@ -2,6 +2,7 @@
 #pragma once
 #define ELDEN_CAPS_TYPE 0x45434431u
 #define ELDEN_CAPS_FIELDS 3u
+#define ELDEN_NPU_ABI "elden-npu-queue-v1"
 #define ELDEN_SENSOR_READY "elden-sensors-isolated-v1"
 #define ELDEN_SENSOR_ARM 1u
 #define ELDEN_TENSOR 2u

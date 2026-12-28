@@ -9,12 +9,32 @@
 #include <cstdlib>
 #include <cstdio>
 
+#ifdef ELDEN_NPU_RELEASE
+#include <sys/stat.h>
+#include "Transport.h"
+#endif
+
 namespace elden::compute {
+inline bool profileEligible(bool matrix) {
+#ifdef ELDEN_NPU_RELEASE
+    return matrix;
+#else
+    (void)matrix;
+    return true;
+#endif
+}
 
 // A single-device compute profile. The experimental capabilities never apply
 // to the compositor, or to an application that didn't select the trial.
 enum class Mode { Default, GPU, Audit, Serial, Fixed, Parallel };
 inline Mode mode() {
+#ifdef ELDEN_NPU_RELEASE
+    // A root-owned listener is published only after a real queue self-test.
+    // Never cache the setting for the lifetime of a Metal device.
+    struct stat st{};
+    return !lstat(socketPath,&st) && S_ISSOCK(st.st_mode) && !st.st_uid
+        ? Mode::Parallel : Mode::Default;
+#else
     static const Mode selected=[] {
         const char *v=std::getenv("ELDEN_COMPUTE_PROFILE");
         if (v) {
@@ -27,6 +47,7 @@ inline Mode mode() {
         return Mode::Default;
     }();
     return selected;
+#endif
 }
 
 // Matrix ABI with inline extents/byte strides and three Metal buffers.

@@ -37,7 +37,7 @@ struct Dma {
         auto kr=IOConnectCallScalarMethod(c,op,nullptr,0,&v,&count);
         return !kr && count!=1 ? KERN_FAILURE : kr;
     }
-    bool open() {
+    bool open(bool resident=false) {
         if (geteuid()) return false;
         if (client) return pid==getpid() && address;
         pid=getpid();
@@ -48,7 +48,7 @@ struct Dma {
         if (!rc) rc=command(client,ELDEN_DMA_BEGIN,serial);
         length=0;
         const char *env=getenv("ELDEN_RESIDENT");
-        queued=env && !strcmp(env,"1");
+        queued=resident || (env && !strcmp(env,"1"));
         if (!rc) rc=IOConnectMapMemory64(client,mapping(),mach_task_self(),&address,&length,kIOMapAnywhere);
         if (rc || length!=(queued ? ELDEN_QBYTES : ELDEN_DMA_BYTES) || !address || address%16384) {
             fprintf(stderr,"DMA refused %#x bytes=%llu\n",rc,(unsigned long long)length);
@@ -103,6 +103,10 @@ struct Dma {
     }
 };
 inline Dma &dmaSession() {static Dma dma;return dma;}
+#ifdef ELDEN_NPU_RELEASE
+inline bool dmaRequested() {return false;}
+inline bool ringRequested() {return false;}
+#else
 inline bool dmaRequested() {
     static const bool requested=[]{
         const char *v=getenv("ELDEN_SHARED_DMA");
@@ -117,4 +121,5 @@ inline bool ringRequested() {
     }();
     return active;
 }
+#endif
 } // namespace elden

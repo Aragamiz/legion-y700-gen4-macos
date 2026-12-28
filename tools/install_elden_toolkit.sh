@@ -52,7 +52,7 @@ usage() {
   -h, --help       显示本帮助
 
 可选工具代号与默认层级 / 自启策略:
-  status    [应用级 + 系统级] EldenStatus.app (/Applications) + elden-refreshd (/usr/local/bin + LaunchDaemon)
+  status    [应用级 + 系统级] EldenStatus.app (/Applications) + elden-refreshd / elden-npud（NPU 默认关闭）
             · EldenStatus.app 默认不自启（加 --autostart 写入 ~/Library/LaunchAgents/org.elden.EldenStatus.plist）
             · elden-refreshd 默认开机自启（系统级 /Library/LaunchDaemons/org.elden.refreshd.plist）
   keyboard  [应用级] EldenKeyboard.app (/Applications)
@@ -227,13 +227,17 @@ install_tool() {
   case "$item" in
     status)
       echo "==> [status] 安装 EldenStatus.app（应用级）+ elden-refreshd（系统级）..."
-      local app_src daemon_src plist_src
+      local app_src daemon_src plist_src npu_src
       app_src="$(find_artifact "EldenStatus/EldenStatus.app" "EldenStatus/build/EldenStatus.app")" || {
         echo "ERROR: 找不到预编译的 EldenStatus.app，请先下载 Releases toolkit 包或运行 tools/EldenStatus/build_elden_status.sh" >&2
         return 1
       }
       daemon_src="$(find_artifact "EldenStatus/elden-refreshd" "EldenStatus/build/elden-refreshd")" || {
         echo "ERROR: 找不到预编译的 elden-refreshd" >&2
+        return 1
+      }
+      npu_src="$(find_artifact "EldenStatus/elden-npud" "EldenStatus/build/elden-npud")" || {
+        echo "ERROR: 找不到预编译的 elden-npud" >&2
         return 1
       }
       plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
@@ -243,6 +247,8 @@ install_tool() {
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
       install_system_daemon_btm_safe "org.elden.refreshd" "$plist_src"
+      run_root install -o root -g wheel -m 755 "$npu_src" /usr/local/bin/elden-npud
+      install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
       STATUS_INSTALLED_IN_RUN=1
       ;;
 
@@ -366,6 +372,8 @@ uninstall_tool() {
       echo "==> [status] 卸载 EldenStatus.app 与 elden-refreshd（BTM 安全禁用自启）..."
       disable_user_app_agent "org.elden.EldenStatus"
       disable_system_daemon "org.elden.refreshd"
+      disable_system_daemon "org.elden.npud"
+      run_root rm -f /usr/local/bin/elden-npud
       # Restore default CPU frequency ceilings in case daemon termination bypassed its exit handler.
       run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
       run_cmd rm -rf /Applications/EldenStatus.app
@@ -469,9 +477,13 @@ set_autostart() {
         write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
         AUTOSTART_MODE="on"
         install_system_daemon_btm_safe "org.elden.refreshd" "$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
+        if [ -x /usr/local/bin/elden-npud ]; then
+          install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
+        fi
       else
         disable_user_app_agent "org.elden.EldenStatus"
         disable_system_daemon "org.elden.refreshd"
+        disable_system_daemon "org.elden.npud"
         run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
       fi
       ;;
@@ -527,7 +539,7 @@ show_status() {
   [ -d /Applications/EldenStatus.app ] && st_app="是"
   [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] && st_auto="App:开"
   [ -f /Library/LaunchDaemons/org.elden.refreshd.plist ] && st_auto="${st_auto}/Daemon:开" || st_auto="${st_auto}/Daemon:关"
-  printf "%-10s %-14s %-12s %-18s %s\n" "status" "应用+系统级" "$st_app" "$st_auto" "/Applications/EldenStatus.app + /usr/local/bin/elden-refreshd"
+  printf "%-10s %-14s %-12s %-18s %s\n" "status" "应用+系统级" "$st_app" "$st_auto" "/Applications/EldenStatus.app + elden-refreshd + elden-npud"
 
   local kb_app="否" kb_auto="关"
   [ -d /Applications/EldenKeyboard.app ] && kb_app="是"

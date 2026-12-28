@@ -70,13 +70,15 @@ def stage(root, out, isolated=True, reference=False, trial=False):
     return metal
 
 
-def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_trial=False):
+def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_trial=False, release_npu=False):
+    if release_npu and (simdgroup_trial or reference):
+        raise ValueError("release cannot advertise trial capabilities")
     if simdgroup_trial and (reference or not isolated):
         raise ValueError("experimental family is restricted to isolated trials")
     builder = root / "tools/metal_driver.py"
     if hashlib.sha256(builder.read_bytes()).hexdigest() != BUILDER:
         raise ValueError("unexpected upstream build helper")
-    metal = stage(root, out, isolated, reference, simdgroup_trial)
+    metal = stage(root, out, isolated, reference, simdgroup_trial or release_npu)
     os.environ["MACOS_SDK"] = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     spec = importlib.util.spec_from_file_location("metal_driver", builder)
     tool = importlib.util.module_from_spec(spec)
@@ -87,6 +89,8 @@ def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_
     tool.FLAGS[1] = "arm64e-apple-macos27.0"
     tool.FLAGS.extend(['-Wno-deprecated-declarations', '-Wno-unguarded-availability-new'])
     tool.PROJECT = metal
+    if release_npu:
+        tool.FLAGS.append("-DELDEN_NPU_RELEASE=1")
     if isolated:
         if simdgroup_trial:
             tool.FLAGS.append("-DELDEN_SIMDGROUP_TRIAL=1")
@@ -108,5 +112,6 @@ if __name__ == "__main__":
     mode.add_argument("--reference", action="store_true", help="isolated, no unified compute patch, for GPU comparisons")
     mode.add_argument("--candidate", action="store_true", help="build normal classes for offline packaging")
     mode.add_argument("--simdgroup-trial", action="store_true", help="isolated compute diagnostics only, unsafe for MPS")
+    mode.add_argument("--release-npu", action="store_true", help="system driver with runtime opt-in and native GPU families")
     args = parser.parse_args()
-    build(args.root.resolve(), args.out.resolve(), args.vulkan.resolve(), args.backend.resolve(), not args.candidate, args.reference, args.simdgroup_trial)
+    build(args.root.resolve(), args.out.resolve(), args.vulkan.resolve(), args.backend.resolve(), not (args.candidate or args.release_npu), args.reference, args.simdgroup_trial, args.release_npu)

@@ -4,7 +4,7 @@
 
 本仓库采用 **可执行配置 + 刷前门禁 + 自动化单测** 管理全部硬件约束，避免散文文档过时漂移。二次开发或让 AI Agent 协助时，请直接读取下方单一真源文件。
 
-有关 v1 诊断构建、离线检查和旧版实测的适用范围，见 [Metal 与 Hexagon 实验](../tools/EldenMetalNPU/README.md)。
+有关 v1 默认关闭的 NPU 开关、配套出包、实机回归和隔离实验的适用范围，见 [Metal 与 Hexagon 实验](../tools/EldenMetalNPU/README.md)。
 
 ## 单一真源索引
 

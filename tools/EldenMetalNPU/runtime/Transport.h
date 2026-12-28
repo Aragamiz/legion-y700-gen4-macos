@@ -11,7 +11,11 @@
 #include <chrono>
 
 namespace elden {
+#ifdef ELDEN_NPU_RELEASE
+constexpr const char socketPath[]="/var/run/elden-npu-v1.sock";
+#else
 constexpr const char socketPath[]="/var/run/elden-matrix.sock";
+#endif
 constexpr uint32_t signature=0x454d5801;
 struct Request {uint32_t magic,method;};
 struct Reply {uint32_t magic,method,us,serial;};
@@ -33,7 +37,14 @@ inline bool setup(int fd,int seconds,int micros=0) {
 }
 inline bool transfer(int fd,void *p,size_t bytes,bool sendData) {
     auto *data=static_cast<uint8_t *>(p);
+#ifdef ELDEN_NPU_RELEASE
+    // SO_RCVTIMEO alone allows an indefinitely slow writer to delay OFF.
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+#endif
     while(bytes) {
+#ifdef ELDEN_NPU_RELEASE
+        if (std::chrono::steady_clock::now()>=deadline) return false;
+#endif
         ssize_t n=sendData ? send(fd,data,bytes,0) : recv(fd,data,bytes,0);
         if(n<0 && errno==EINTR) continue;
         if(n<=0) return false;

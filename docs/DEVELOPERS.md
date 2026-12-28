@@ -4,7 +4,7 @@
 
 This repository enforces hardware invariants via **executable configs, pre-flash gates, and unit tests** rather than prose documentation. Read the structured truth files below directly instead of searching for narrative docs.
 
-[Metal and Hexagon diagnostics](../tools/EldenMetalNPU/README.md)
+[Default-off v1 NPU releases, on-device switch tests and Metal diagnostics](../tools/EldenMetalNPU/README.md)
 
 ## Single Source of Truth Map
 

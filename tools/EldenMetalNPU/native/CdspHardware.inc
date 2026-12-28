@@ -28,7 +28,7 @@ extern "C" {
 boolean_t pmap_valid_address(uint64_t addr);
 struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
 int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
-kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
+kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level);
 }
 
 namespace {
@@ -447,7 +447,7 @@ void releaseProxyPower(const char *why) {
     if (gArcsVoted) {
         for (unsigned i = 0; i < 3; ++i) {
             if (gArcAddrs[i]) {
-                const kern_return_t kr = sm8750_rpmh_proxy_arc(gArcAddrs[i], 0xffffffffu);
+                const kern_return_t kr = sm8750_rpmh_proxy_arc(kPasCdsp, gArcAddrs[i], 0);
                 say("rpmh: release proxy arc[%u] %#x (%s) kr=%d", i, gArcAddrs[i], why, kr);
             }
         }
@@ -554,7 +554,7 @@ bool preparePower() {
             return false;
         }
         gArcAddrs[i] = resource.address;
-        const kern_return_t kr = sm8750_rpmh_proxy_arc(resource.address, index);
+        const kern_return_t kr = sm8750_rpmh_proxy_arc(kPasCdsp, resource.address, index);
         say("rpmh: proxy %s addr=%#x levels=%u idx=%u top=%u kr=%d",
             names[i], resource.address, resource.level_count, index,
             resource.level_count ? resource.levels[resource.level_count - 1] : 0, kr);

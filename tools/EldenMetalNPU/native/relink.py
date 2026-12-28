@@ -103,6 +103,26 @@ def check_slots(old, new, caps):
         raise ValueError("unexpected sensor virtual method or callback layout")
 
 
+def install_objects(out, objects):
+    native = out/"native-kexts"
+    caps = (objects/"CdspProbe.o").is_file()
+    check_slots(native/"Sm8750Sensors/Sm8750Sensors.o", objects/"Sm8750Sensors.o", caps)
+    for obj in objects.glob("*.o"):
+        target = "Sm8750Sensors" if obj.stem.startswith(("Sensors","Sm8750Sensors")) else "ErhaiAdsp"
+        shutil.copyfile(obj,native/target/obj.name)
+    if caps:
+        listing = native/"ErhaiAdsp/objects.json"
+        paths = json.loads(listing.read_text())
+        if any(Path(path).name == "CdspProbe.o" for path in paths):
+            raise ValueError("already contains CDSP objects")
+        paths.append("/build/native-kexts/ErhaiAdsp/CdspProbe.o")
+        listing.write_text(json.dumps(paths))
+        spec = native/"ErhaiAdsp.json"
+        config = json.loads(spec.read_text())
+        config["libraries"]["org.erhai.driver.ARMPlatformStandIn"] = "1.0.0"
+        spec.write_text(json.dumps(config))
+
+
 def build(a):
     base = a.assembly.resolve()
     tree, out = a.tree.resolve(), a.output.resolve()
@@ -138,21 +158,7 @@ def build(a):
     objects = out/"changed"
     objects.mkdir()
     compile_objects(tree,a.hid,objects)
-    native = out/"native-kexts"
-    caps = (objects/"CdspProbe.o").is_file()
-    check_slots(native/"Sm8750Sensors/Sm8750Sensors.o", objects/"Sm8750Sensors.o", caps)
-    for obj in objects.glob("*.o"):
-        target = "Sm8750Sensors" if obj.stem.startswith(("Sensors","Sm8750Sensors")) else "ErhaiAdsp"
-        shutil.copyfile(obj,native/target/obj.name)
-    if caps:
-        listing = native/"ErhaiAdsp/objects.json"
-        paths = json.loads(listing.read_text())
-        paths.append("/build/native-kexts/ErhaiAdsp/CdspProbe.o")
-        listing.write_text(json.dumps(paths))
-        spec = native/"ErhaiAdsp.json"
-        config = json.loads(spec.read_text())
-        config["libraries"]["org.erhai.driver.ARMPlatformStandIn"] = "1.0.0"
-        spec.write_text(json.dumps(config))
+    install_objects(out, objects)
     linked = link()
     if linked == reference:
         raise ValueError("unexpected unmodified kernel")

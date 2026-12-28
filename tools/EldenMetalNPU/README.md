@@ -1,9 +1,41 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Y700 Gen 4 的 TurnipMetal 统一计算实验
 
-本目录适配 `migration/v1.0.0-elden` 的独立 TurnipMetal 源码。Elden 上游 `4c19514fc7847b5dd0d81e6828c0347e28923fb3` 在 `pins/turnipmetal.lock.toml` 固定 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal/tree/ccfdb6065efaf92800ea349ca9f4d16937202f92) 的 `ccfdb6065efaf92800ea349ca9f4d16937202f92`，Mesa 为 `410402205e4a54f6b596f30afbfa48903b2a574b`。实验驱动只在单个进程中加载。系统驱动、启动镜像、默认补丁序列和应用二进制均保持原样。
+本目录适配 `migration/v1.0.0-elden` 的独立 TurnipMetal 源码。Elden 上游 `4c19514fc7847b5dd0d81e6828c0347e28923fb3` 在 `pins/turnipmetal.lock.toml` 固定 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal/tree/ccfdb6065efaf92800ea349ca9f4d16937202f92) 的 `ccfdb6065efaf92800ea349ca9f4d16937202f92`，Mesa 为 `410402205e4a54f6b596f30afbfa48903b2a574b`。常规诊断构建只在单个进程中加载。发布版通过独立出包命令同时更新内核与系统驱动，保留默认板级补丁和应用二进制。
 
-## 适配范围
+## 随 v1 发布的实验开关
+
+安装配套启动镜像和 Toolkit 的 `status` 组件后，在 EldenStatus 功耗模式下方切换 **NPU 加速（实验性）**。系统重启或服务重新启动后默认关闭，退出菜单栏应用不会更改服务状态。旧内核、旧驱动或传感器未就绪时不可开启。普通开关无需注销、重启应用或重启系统。
+
+* 发布内核自动启动传感器，不依赖状态栏或控制服务。只在开启时分配计算缓冲区并加载设备自带的工厂固件。首次成功开启后，内核保留已隔离的映射和 DSP 会话直到重启。关闭会撤下计算入口，排空队列、清零缓冲区并释放租约。它不强制断电或回收全部常驻内存。
+* [服务](runtime/npud.cpp) 仅接受本机管理员进程（UID 0）或当前前台用户，先验证固件、队列和已知矩阵结果，再接收固定大小的数据包。状态中心显示成功完成的应用请求数，含资格检查，不计启用自检。超时或失败时保留完整 GPU 路径。硬件初始化失败后，单次启动保护可能要求重启后才能再次尝试。
+* 发布版不扩展 GPU 家族声明，不加载注入库，不接受环境变量强开。它只处理符合条件的单平面矩阵网格。普通进程通过本地套接字把数据传入特权服务映射的 DMA 区，存在进程间复制。直接共享、批量平面、向量和扩展能力实验仍只供下文的隔离测试。不同程序的吞吐量可能下降。
+* 关闭时已录制的候选任务仍能提交原始 GPU 网格。切换不会撤销已经执行完的计算。用户切换、睡眠唤醒、不同固件布局及长时间混合负载需要各自验证。
+
+[v1 实机记录](HARDWARE.md#v1-默认关闭及在线切换--155)包含开关计数、回退检查及原版 llama.cpp 对照结果。可在装有 Swift 工具链的前台用户桌面运行 `bash tools/EldenStatus/test_npu_switch.sh`，通过 AppKit 操作开关两轮。测试要求初始状态为关闭，退出时请求关闭。
+
+### 出包与回归
+
+在仓库根目录执行。使用与上面固定版本相符的原始 v1 预编译目录、上游源码、TurnipMetal、Mesa 头文件及 arm64e 后端。另需 IOHIDFamily 提交 `777ccd9698845aadf711e32d843c8c9b777431d9`、macOS 26.5 内核头、macOS 27 SDK、支持 Hexagon V79 的 LLVM 和 lld。目标目录必须是新路径。
+
+```bash
+python3 -B scripts/builder/elden-pack-prebuilt.py pack-npu \
+  --base "$PREBUILT" --repo "$UPSTREAM" --turnip "$TURNIP" --hid "$HID" \
+  --vulkan "$MESA_INCLUDE" --backend "$ADRENO" --dist "$DIST"
+bash scripts/package_toolkit_release.sh --npu --out "$DIST"
+python3 -B scripts/builder/elden-pack-prebuilt.py verify --dist "$DIST"
+```
+
+把同一目录中的三份预编译归档、清单、校验文件和 Toolkit 一起交付。内核和 Metal 驱动随本机组装的 BOOT.BIN 更新，状态中心和服务随 Toolkit 安装。保持同版编译器和 ABI，按 v1 流程用本机固件、传感器包和原系统盘组装，执行发布校验并保留回滚镜像。使用 12 GB 机型原有的显存预留值。仅给旧系统更新 Toolkit 不会安装新内核。
+
+在平板解压 Toolkit 后运行 `bash tools/install_elden_toolkit.sh --install status`。回归时从关闭状态开始，在同版系统上执行以下命令。测试复用同一个 Metal 设备和进程，轮流切换两次，检查每个输出元素、后续 GPU 消费者、启动时间和累计任务数。
+
+```bash
+bash tools/EldenMetalNPU/runtime/build.sh
+bash tools/EldenMetalNPU/runtime/check-switch.sh tools/EldenMetalNPU/build
+```
+
+## 隔离实验的适配范围
 
 * [驱动补丁](runtime/v1.patch) 按 v1 的 `StageArguments::Rest` 写入参数表，处理 imageblock 的共享内存边界。遇到动态步长、tile、间接区域、非串行编码器或在提交时遇到回调、等待、信号、显示表面，会保留原始矩阵网格。普通包和参考包只使用 [SDK 声明适配](runtime/sdk.patch)。
 * 单个默认逻辑设备。以可验证的缓冲区布局、步长、绑定权限和网格范围筛选候选。支持 FP16 或分块 Q8 的矩阵乘、FP16 权重批量乘与广播、向量点积与归约、能写作矩阵乘的展开卷积。任意着色器的计算语义不能由参数布局证明。首次比对全部候选输出，随后比对重叠区域和检查有限值，失败时恢复完整 GPU 计算。重叠校验不能发现所有非重叠区域的语义变化。
@@ -12,7 +44,7 @@
 
 ## 信号处理器与内核
 
-本目录还包含内核、DSP 模块和用户态服务的源码。它们是可选的诊断构建，默认的八个板级补丁和启动配置保持原样。上游 CDSP 代码依赖、许可与版本见 [NOTICE](../../NOTICE)。[硬件档案](HARDWARE.md) 汇总 v0.17 下的实验及负结果。**当前 v1 已通过离线构建和主机测试，尚未验证整机启动、睡眠唤醒或推理性能。**
+本目录还包含内核、DSP 模块和用户态服务的源码。它们是可选的诊断构建，默认的八个板级补丁和启动配置保持原样。上游 CDSP 代码依赖、许可与版本见 [NOTICE](../../NOTICE)。[硬件档案](HARDWARE.md) 汇总 v0.17 下的实验及负结果。v1 发布版使用独立的配套打包和验证流程。
 
 | 组件 | 职责 |
 | --- | --- |
@@ -42,7 +74,7 @@ bash runtime/build.sh
 
 如有从自有设备取得的拆分固件目录，可将其作为第二个参数传给 `native/check.sh`。主机检查加载段、元数据和地址冲突，不能确认设备端认证。工厂 shell 的 SHA-256 由 [配置](../../config/elden_config.toml) 固定，同时由 [发布检查](../../scripts/verify_release.py) 核对。仓库不含固件、预编译内核、模型或私有密钥。
 
-[离线重链接](native/relink.py) 只接受与设备和源树匹配的本地组装目录、头文件及基准摘要，要求先复现原始内核集合，再替换传感器和 ADSP 对象。工具依赖本机 SDK 和构建目录布局，不会刷写设备。本轮仅校验 v1 的对象和传感器 ABI，未在完整 v1 组装目录执行此步骤。旧版镜像不可代替 v1 基准。
+[离线重链接](native/relink.py) 只接受与设备和源树匹配的本地组装目录、头文件及基准摘要，要求先复现原始内核集合，再替换传感器和 ADSP 对象。工具依赖本机 SDK 和构建目录布局，不会刷写设备。发布流程直接以新对象组装内核，保留此脚本用于诊断对照。旧版镜像不可代替 v1 基准。
 
 ### 运行时与回归
 
@@ -63,7 +95,7 @@ python3 -B runtime/driver.py "$TURNIP" "$OUT/reference" "$MESA_INCLUDE" "$ADRENO
 python3 -B runtime/driver.py "$TURNIP" "$OUT/normal" "$MESA_INCLUDE" "$ADRENO" --candidate
 ```
 
-三个 arm64e 驱动已离线编译链接，主机侧 ASan、UBSan 和测试探针编译通过。**v1 尚未实机验证。** v1 GPU 接口版本为 2，旧版为 1。请勿把两版驱动、编译器或内核混用。需要使用上文的诊断构建提供 `ELDEN_QTILES`。硬件档案 #154 的成绩来自旧 GPU ABI。
+三个 arm64e 驱动已离线编译链接，主机侧 ASan、UBSan 和测试探针编译通过。v1 GPU 接口版本为 2，旧版为 1。请勿把两版驱动、编译器或内核混用。需要使用上文的诊断构建提供 `ELDEN_QTILES`。硬件档案 #154 的成绩来自旧 GPU ABI。
 
 ## 匹配诊断系统上的复测
 

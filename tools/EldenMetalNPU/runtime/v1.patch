@@ -210,7 +210,7 @@
  }
 
  void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect) {
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    const size_t prior=_lastMatrixEnd;
 +    _lastMatrixEnd=0;
 +#endif
@@ -221,12 +221,12 @@
          push(shader::recordAddressOffset(shader::Stage::Compute), written);
          _arguments.written();
      }
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    using namespace elden::compute;
 +    // An indirect region may be filled by another command. Imageblocks,
 +    // dynamic strides and tile data must keep their original dispatch.
 +    const auto profile=(_region || hasImageblock || used.strides || used.readsTiles || used.readsPositions ||
-+                        !_serial) ? Mode::Default : mode();
++                        !_serial || !profileEligible(_arguments->hasLayout)) ? Mode::Default : mode();
 +#ifdef ELDEN_SIMDGROUP_TRIAL
 +    if (profile!=Mode::Default && !indirect && !dispatch.indirect && _indirect.entries().empty() &&
 +        vectorProduct(_recording,_bound,*_arguments,dispatch)) {
@@ -353,7 +353,7 @@
  #import "ResidencySet.h"
  #import "Sparse.h"
  #include "Retirement.h"
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +#include "elden/runtime/Hybrid.inc"
 +#endif
 
@@ -369,13 +369,15 @@
          for (size_t p = 0; p < parts.size(); p++) {
              const auto &[recording, segment] = parts[p];
              // What came before a wait does not wait, not even to be called done.
-@@ -192,6 +198,83 @@
+@@ -192,6 +198,90 @@
              if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
              if (named != recording) nameSurfaces(*recording, batch.surfaces);
              named = recording;
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +#ifdef ELDEN_SIMDGROUP_TRIAL
 +            if (segment->call || !segment->waits.empty() || !segment->signals.empty()) reuse={};
-+            if (segment->prefix && !segment->call && segment->waits.empty() && segment->signals.empty() &&
++#endif
++            if (segment->prefix && elden::compute::mode()!=elden::compute::Mode::Default && !segment->call && segment->waits.empty() && segment->signals.empty() &&
 +                batch.surfaces.empty() && !failure && p+1<parts.size()) {
 +                using namespace elden::compute;
 +                // Keep independent GPU work in flight during conversion and
@@ -396,6 +398,7 @@
 +                    span+=2;
 +                    following+=other->product.columns;
 +                }
++#ifdef ELDEN_SIMDGROUP_TRIAL
 +                if (elden::ringRequested()) {
 +                    if (segment->batchReady && !failure && executePlanes(*segment,_state->device->_gpu,_state->queue,
 +                        [&](VkCommandBuffer commands) -> uint64_t {
@@ -410,7 +413,9 @@
 +                            submitPart();
 +                            return failure ? 0 : _state->submitted;
 +                        })) continue;
-+                } else if (worthTrying(*segment,following)) {
++                } else
++#endif
++                if (worthTrying(*segment,following)) {
 +                    submitPart();
 +                    if (!failure && split(*segment,following,_state->device->_gpu,_state->queue,_state->submitted,
 +                        [&](VkCommandBuffer commands) -> uint64_t {
@@ -431,6 +436,7 @@
 +                        })) continue;
 +                }
 +            }
++#ifdef ELDEN_SIMDGROUP_TRIAL
 +            if (segment->comparison.state && !segment->call && !failure && p+1<parts.size()) {
 +                batch.commands.push_back(segment->commands);
 +                batch.signals.insert(batch.signals.end(), segment->signals.begin(), segment->signals.end());
@@ -449,6 +455,7 @@
 +                }
 +                continue;
 +            }
++#endif
 +#endif
              if (segment->commands && !failure) batch.commands.push_back(segment->commands);
              batch.waits.insert(batch.waits.end(), segment->waits.begin(), segment->waits.end());

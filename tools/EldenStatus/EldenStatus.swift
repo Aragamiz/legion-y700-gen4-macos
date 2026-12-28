@@ -691,6 +691,7 @@ final class StatusPopoverController: NSViewController {
     private lazy var autoSmartRow = makeAutoSmartOptions()
     private let refreshConfigPath = "/Users/Shared/elden-refresh.json"
 
+    private let npu = NPUControl()
     private let profileCodes = ["eco","balanced","performance"]
     private let profileSeg = NSSegmentedControl(labels:["省电","平衡","性能"],trackingMode:.selectOne,target:nil,action:nil)
     private let profileNote = Theme.label("",size:11.5,color:.secondaryLabelColor)
@@ -809,7 +810,9 @@ final class StatusPopoverController: NSViewController {
         group.spacing = 4
         profile.widthAnchor.constraint(equalTo:group.widthAnchor).isActive = true
         profileNote.widthAnchor.constraint(equalTo:group.widthAnchor).isActive = true
-        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group])
+        let acceleration = Theme.row([Theme.icon("cpu"), Theme.label("NPU 加速（实验性）", size: 13),
+                                      Theme.spacer(), npu.note, npu.toggle], spacing: 6)
+        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group, acceleration])
     }
 
     private func makeRefreshSection() -> PanelSection {
@@ -1012,6 +1015,7 @@ final class StatusPopoverController: NSViewController {
     func update(with s: EldenSnapshot) {
         loadViewIfNeeded()
 
+        npu.update()
         uptime.stringValue = s.uptimeStr
         percent.stringValue = "\(s.percent)%"
         powerState.stringValue = s.powerState
@@ -2810,6 +2814,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 @main
 struct EldenStatusMain {
     @MainActor static func main() {
+        // The hardware regression uses exactly the same authenticated client as the switch.
+        if CommandLine.arguments.count == 2,
+           let op = ["--npu-status": "?", "--npu-on": "1", "--npu-off": "0"][CommandLine.arguments[1]] {
+            let state = NPUState.request(op)
+            print("NPU=\(state.code) panels=\(state.panels) \(state.detail)")
+            exit(state.available && (op == "?" || op == state.code) ? 0 : 1)
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate

@@ -56,7 +56,8 @@ kernel void consume_features(device const float *a [[buffer(0)]],
 int main(int argc,char **argv) {
     @autoreleasepool {
         const bool bench=argc==2 && !strcmp(argv[1],"--bench");
-        if (argc!=1 && !bench) return 64;
+        const bool step=argc==2 && !strcmp(argv[1],"--step");
+        if (argc!=1 && !bench && !step) return 64;
         using Clock=std::chrono::steady_clock;
         using namespace elden::compute;
         constexpr unsigned n=431,m=1859,k=896;
@@ -82,9 +83,9 @@ int main(int argc,char **argv) {
         auto *thirdData=static_cast<const float *>(third.contents);
         auto *sumData=static_cast<const float *>(sum.contents);
         for (unsigned i=0;i<m*k;i++) wData[i]=Half(int(i/k%5)-2);
-        for (int round=0;round<(bench?10:4);round++) {
-            const int sign=!bench && round==2?-1:1;
-            unsigned parity=bench ? round%2 : 0;
+        for (int round=0;step ? getchar()=='+' : round<(bench?10:4);round++) {
+            const int sign=!bench && !step && round==2?-1:1;
+            unsigned parity=bench || step ? round%2 : 0;
             for (unsigned i=0;i<n*k;i++) xData[i]=Half(sign*((i/k+parity)%2+1.f)/4.f);
             for (id<MTLBuffer> dest in @[out,second,third,sum]) memset(dest.contents,0xff,dest.length);
             auto start=Clock::now();
@@ -120,6 +121,7 @@ int main(int argc,char **argv) {
                     sumData[i]!=3*expected) return 5;
             }
             printf("PASS grid round=%d elements=%u tensors=3 sum=ok\n",round,n*m);
+            if (step) fflush(stdout);
             if (bench && round>=2) printf("GRID round=%d ms=%.5f\n",round,elapsed);
         }
     }

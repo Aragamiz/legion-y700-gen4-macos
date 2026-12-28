@@ -18,7 +18,7 @@ METAL = "ccfdb6065efaf92800ea349ca9f4d16937202f92"
 # snwct, yzddmr6/onepluspad-2pro-macos#510, 53c686a6b673e1479d9b1296edbf9a1bf57986ce.
 UPSTREAM = "8f2c1ea8f94b10b6b0ba2e23e86227a986da725690dba858022eaef9a8864ef8"
 SUPPORT = "6fe4ccf7023ea537ea66ff22785fe0badea11fe16c5dd24c9376a050d79e73d5"
-HARDWARE = "70d1e86ed9b516c4cb54ab367df19d01430f6bf7694e9cde637f6ce718ed37cd"
+HARDWARE = "a83cb01a1e495aab637e3f7f53e62ecd7dc063d08e95b64df828856c069176cf"
 POWER = "drivers/soc/power/Sm8750Power"
 SENSORS = "drivers/soc/sensors/Sm8750Sensors"
 
@@ -73,10 +73,18 @@ def hardware(source):
     return !rc;""")
     result = swap(result, "sm8750_scm_kernel_give(&gScmShared);\n    if (ok) say(",
                   "sm8750_scm_kernel_give(&gScmShared);\n    if (initialized && !ok) shutdownPas(pas);\n    if (ok) say(")
+    # v1 has separate ARC voters. PAS 18 must not overwrite the SoCCP,
+    # display or HLOS floor. Level zero releases only our own vote.
+    result = swap(result, "sm8750_rpmh_proxy_arc(uint32_t addr,",
+                  "sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr,")
+    result = swap(result, "sm8750_rpmh_proxy_arc(resource.address, index)",
+                  "sm8750_rpmh_proxy_arc(kPasCdsp, resource.address, index)")
+    result = swap(result, "sm8750_rpmh_proxy_arc(gArcAddrs[i], 0xffffffffu)",
+                  "sm8750_rpmh_proxy_arc(kPasCdsp, gArcAddrs[i], 0)")
     return swap(result, "if (ok && i.mdt.relocatable)", "const bool initialized = ok;\n    if (ok && i.mdt.relocatable)")
 
 
-def add_query(root):
+def add_query(root, release=False):
     power, sensors = root / POWER, root / SENSORS
     upstream = power / "Sm8750Cdsp.cpp"
     if upstream.exists():
@@ -105,14 +113,22 @@ class Sm8750Sensors : public IOService {""")
                 "  gSensorPlan = p;\n  __atomic_store_n(&gMappedBank,")
     text = swap(text, "volatile uint32_t gChannelUp, gChannelUps;",
                 '#include "ProbeABI.h"\nvolatile uint32_t gChannelUp, gChannelUps, gSensorRpcReady, gSensorArmed;')
-    text = swap(text, "  surveySmmu();", """  // No SMMU survey or bind at boot on the diagnostic kernel.
+    if release:
+        # The normal sensor service starts even when Toolkit is absent.
+        text = swap(text, "  surveySmmu();",
+                    "  surveySmmu();\n  setProperty(ELDEN_NPU_ABI, kOSBooleanTrue);")
+        for folder in (power, sensors):
+            with (folder / "ProbeABI.h").open("a") as header:
+                header.write("\n#define ELDEN_NPU_RELEASE 1\n")
+    else:
+        text = swap(text, "  surveySmmu();", """  // No SMMU survey or bind at boot on the diagnostic kernel.
   setProperty(ELDEN_SENSOR_WAITING, kOSBooleanTrue);""")
-    text = swap(text, '  stage(3, "the file service: attach when the guard allows, then serve");',
-                """  // Restore the known-good next boot before the operator releases this gate.
+        text = swap(text, '  stage(3, "the file service: attach when the guard allows, then serve");',
+                    """  // Restore the known-good next boot before the operator releases this gate.
   while (!__atomic_load_n(&gSensorArmed, __ATOMIC_ACQUIRE)) waitEvents(&gRpcEvents, 1000);
   setProperty(ELDEN_SENSOR_WAITING, kOSBooleanFalse);
   stage(3, "the file service: attach when the guard allows, then serve");""")
-    text = swap(text, "void surveySmmu()", "[[maybe_unused]] void surveySmmu()")
+        text = swap(text, "void surveySmmu()", "[[maybe_unused]] void surveySmmu()")
     text = swap(text, "  __atomic_store_n(&gChannelUp,",
                 "  if (!up) __atomic_store_n(&gSensorRpcReady, 0u, __ATOMIC_RELEASE);\n  __atomic_store_n(&gChannelUp,")
     text = swap(text, "void fileServiceStopped()\n{", """void fileServiceStopped()
@@ -187,7 +203,8 @@ def add_shared_dma(root, queue=False):
     hw.write_text(text)
 
 
-def stage(repo, patch, destination, caps, mix=False, hmx=False, shared_dma=False, queue=False):
+def stage(repo, patch, destination, caps, mix=False, hmx=False, shared_dma=False, queue=False, release=False):
+    queue = queue or release
     shared_dma = shared_dma or queue
     hmx = hmx or shared_dma
     mix = mix or hmx
@@ -258,7 +275,7 @@ int opPrepare(void *) {return gBindAttempt.prepare(applySmmu);}""")
                         "drivers/soc/adsp/ErhaiAdsp.json"]
         apply(diff, include)
         if caps:
-            add_query(root)
+            add_query(root, release)
         if mix:
             add_tensor(root, hmx, queue)
         if shared_dma:
@@ -279,5 +296,6 @@ if __name__ == "__main__":
     parser.add_argument("--hmx", action="store_true", help="opt-in V79 matrix session (implies --mix)")
     parser.add_argument("--shared-dma", action="store_true", help="privileged lab DMA session (implies --hmx)")
     parser.add_argument("--queue", action="store_true", help="isolated resident HMX queue (implies --shared-dma)")
+    parser.add_argument("--release", action="store_true", help="resident queue, independent sensor startup")
     args = parser.parse_args()
-    stage(args.repo, args.diff, args.destination, args.caps, args.mix, args.hmx, args.shared_dma, args.queue)
+    stage(args.repo, args.diff, args.destination, args.caps, args.mix, args.hmx, args.shared_dma, args.queue, args.release)
