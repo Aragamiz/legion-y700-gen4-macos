@@ -21,7 +21,21 @@ from .menu_builder import (
 )
 from .os_catalog import GUID_MACOS_NVRAM, OS_CATALOG
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 NVRAM_BYTES = 8 * 1024 * 1024  # Exact 8 MiB
+OPLUS_TOUCH_FW_SHA256_BANNED = "3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b"
+MIN_LENOVO_TOUCH_FW_BYTES = 253952
+
+
+def validate_touch_fw_file(path: Path) -> str:
+    """Validate a locally extracted Lenovo TB322FC NT36536 touch firmware before staging to ESP."""
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest == OPLUS_TOUCH_FW_SHA256_BANNED:
+        raise ValueError(f"Refusing banned OnePlus touch firmware ({digest[:12]}...): {path}")
+    if len(data) < MIN_LENOVO_TOUCH_FW_BYTES or len(data) > 524288:
+        raise ValueError(f"Unexpected TB322FC touch firmware size {len(data)} B (expected >= {MIN_LENOVO_TOUCH_FW_BYTES} B): {path}")
+    return digest
 
 
 def _sha256_file(path: Path) -> str:
@@ -322,6 +336,27 @@ def build_fat32_image_4k(esp_root: Path, out_fat: Path, *, size_mib: int = 1024)
             subprocess.run([mcopy, "-o", "-i", str(out_fat), str(src), f"::/{rel_file}"], check=True, env=env)
 
 
+def render_ipados_example_toml() -> str:
+    return (
+        "# SPDX-License-Identifier: BSD-2-Clause-Patent\n"
+        "# Template EFI/IPADOS/unixnu.toml for Tier 2 experimental UniXNU-elden (iPadOS 17.7.11 21H461)\n"
+        "# Place your locally assembled UniXNU-elden payloads under /EFI/IPADOS/Payloads/.\n"
+        "version = 1\n\n"
+        "[boot]\n"
+        'default = "ipados"\n'
+        "timeout = 3\n"
+        "fallback_timeout = 10\n\n"
+        "[[entry]]\n"
+        'id = "ipados"\n'
+        'title = "iPadOS (UniXNU-elden)"\n'
+        'type = "xnu"\n'
+        'path = "/EFI/IPADOS/Payloads/kernel.macho"\n'
+        'adt = "/EFI/IPADOS/Payloads/elden.adt"\n'
+        'trustcache = "/EFI/IPADOS/Payloads/static.trustcache"\n'
+        'ramdisk = "/EFI/IPADOS/Payloads/data.packed"\n'
+    )
+
+
 def stage_multiboot_esp_and_kits(
     *,
     out_dir: Path,
@@ -332,10 +367,12 @@ def stage_multiboot_esp_and_kits(
     boot_bin_path: Path | None = None,
     identity_bin_path: Path | None = None,
     sensors_pack_path: Path | None = None,
+    touch_fw_path: Path | None = None,
     ipados_efi_path: Path | None = None,
     windows_efi_path: Path | None = None,
     default_os: str | None = None,
     timeout: int | None = None,
+    theme: str | None = None,
     lang: str = "en",
     include_installer_entry: bool = False,
     build_esp_fat: bool = False,
@@ -380,6 +417,9 @@ def stage_multiboot_esp_and_kits(
         shutil.copy2(boot_bin_path, esp_root / "EFI/DARWIN/BOOT.BIN")
     if identity_bin_path is not None:
         shutil.copy2(identity_bin_path, esp_root / "EFI/DARWIN/IDENTITY.BIN")
+    if touch_fw_path is not None:
+        validate_touch_fw_file(touch_fw_path)
+        shutil.copy2(touch_fw_path, esp_root / "EFI/UniXNU/touch.bin")
     if sensors_pack_path is not None:
         import importlib.util
 
@@ -399,6 +439,7 @@ def stage_multiboot_esp_and_kits(
         ipados_dir = esp_root / "EFI/IPADOS"
         ipados_dir.mkdir(parents=True, exist_ok=True)
         (ipados_dir / "README_IPADOS_STAGE.md").write_text(render_ipados_stage_readme(layout), encoding="utf-8")
+        (ipados_dir / "unixnu-ipados.toml.example").write_text(render_ipados_example_toml(), encoding="utf-8")
         if ipados_efi_path is not None:
             shutil.copy2(ipados_efi_path, ipados_dir / "UniXNU-iPadOS.efi")
 
@@ -420,6 +461,7 @@ def stage_multiboot_esp_and_kits(
         systems,
         default=default_os,
         timeout=timeout,
+        theme=theme,
         lang=lang,
         macos=MacosMenuSpec(),
         linux=LinuxMenuSpec(volume=linux_part_name),

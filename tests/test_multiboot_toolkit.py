@@ -55,7 +55,9 @@ from multiboot.menu_builder import (  # noqa: E402
 from multiboot.os_catalog import (  # noqa: E402
     GUID_ANDROID_USERDATA,
     GUID_EFI_SYSTEM,
+    GUID_LINUX_FS,
     GUID_MACOS_NVRAM,
+    GUID_MS_BASIC_DATA,
     normalize_systems,
 )
 
@@ -180,10 +182,14 @@ class TestMultiBootGptPlanner(unittest.TestCase):
             self.assertEqual(by_name["macos_nvram"]["type_guid"], GUID_MACOS_NVRAM)
             self.assertEqual(by_name["macos_nvram"]["size_mib"], 8)
             self.assertIn("shared_data", by_name)
+            self.assertEqual(by_name["shared_data"]["type_guid"], GUID_LINUX_FS)
+            self.assertNotEqual(by_name["shared_data"]["type_guid"], GUID_MS_BASIC_DATA)
             self.assertGreater(by_name["macos"]["macos_disk_size_mib"], 60_000)
-            # Only ONE EF00 partition on entire disk
+            # Only ONE EF00 partition and ZERO 0700 partitions on LUN0 (Pitfall #115)
             ef00 = [p["name"] for p in res["inspected"]["partitions"] if p["type_guid"] == GUID_EFI_SYSTEM]
             self.assertEqual(ef00, ["macos_esp"])
+            ms_basic = [p["name"] for p in res["inspected"]["partitions"] if p["type_guid"] == GUID_MS_BASIC_DATA]
+            self.assertEqual(ms_basic, [])
 
     def test_all_5os_lab_fits_inside_stock_32_gpt_entries_on_512gb(self):
         stock = make_synthetic_stock_lun0_gpt(total_sectors=123_871_232, num_entries=32)
@@ -261,14 +267,7 @@ class TestMenuBuilder(unittest.TestCase):
         toml_3_lin = set_default_in_toml(toml_3, "linux")
         self.assertEqual(validate_unixnu_toml(toml_3_lin)["summary"]["default"], "linux")
 
-        # 5-OS menu must reject theme='picker' (PICKER_MAX_OS=4) and pass with theme='default'
-        with self.assertRaises(ValueError):
-            generate_multiboot_unixnu_toml(
-                ["android", "linux", "macos", "ipados", "windows"],
-                theme="picker",
-                allow_experimental=True,
-                allow_research=True,
-            )
+        # 5-OS menu now supports theme='picker' (upgraded PICKER_MAX_OS=6 on 3040x1904 rotated GOP)
         toml_5 = generate_multiboot_unixnu_toml(
             ["android", "linux", "macos", "ipados", "windows"],
             allow_experimental=True,
@@ -276,7 +275,21 @@ class TestMenuBuilder(unittest.TestCase):
         )
         v5 = validate_unixnu_toml(toml_5)
         self.assertTrue(v5["passed"], v5)
+        self.assertEqual(v5["summary"]["theme"], "picker")
         self.assertGreaterEqual(len(v5["warnings"]), 2)
+
+        # >6 OS cards (e.g. 7 synthetic entries) must still be rejected for theme='picker'
+        too_many_picker = (
+            'version = 1\n[boot]\ndefault = "os1"\ntimeout = 5\nfallback_timeout = 15\n'
+            '[ui]\ntheme = "picker"\n'
+            + "".join(
+                f'[[entry]]\nid = "os{i}"\ntitle = "OS {i}"\ntype = "efi"\npath = "/EFI/os{i}.efi"\n'
+                for i in range(1, 8)
+            )
+        )
+        v_over = validate_unixnu_toml(too_many_picker)
+        self.assertFalse(v_over["passed"])
+        self.assertTrue(any("PICKER_MAX_OS=6" in e for e in v_over["errors"]))
 
     def test_validator_catches_watchdog_timeout_and_missing_ext4(self):
         bad_timeout = (
@@ -517,6 +530,133 @@ class TestBootHookAndDoctorE2E(unittest.TestCase):
             doc_no_and = audit_multiboot_bundle(bundle)
             self.assertFalse(doc_no_and["passed"])
             self.assertTrue(any("have_android=0" in e for e in doc_no_and["errors"]))
+
+            # Negative counterexample 4: undersized EFI/UniXNU/touch.bin MUST fail doctor
+            (bundle / "esp_root/EFI/UniXNU/touch.bin").write_bytes(b"\x00" * 1024)
+            doc_bad_touch = audit_multiboot_bundle(bundle)
+            self.assertFalse(doc_bad_touch["passed"])
+            self.assertTrue(any("touch.bin" in e for e in doc_bad_touch["errors"]))
+
+            # Valid TB322FC-sized touch.bin passes esp_touch_fw check
+            (bundle / "esp_root/EFI/UniXNU/touch.bin").write_bytes(b"\xAA" * 253952)
+            # Re-hook Android back so bundle passes completely
+            build_multiboot_boot_a(
+                stage0_bytes=stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=bundle / "boot-elden-multiboot-unlocked.img",
+                android_boot_path=p_and,
+                unsigned_avb=True,
+            )
+            doc_touch_ok = audit_multiboot_bundle(bundle)
+            self.assertTrue(doc_touch_ok["passed"], doc_touch_ok)
+            self.assertTrue(any(c["check"] == "esp_touch_fw" and c["passed"] for c in doc_touch_ok["checks"]))
+
+    def test_5os_ipados_and_windows_scaffolding_and_touch_fw_cli(self):
+        stock = make_synthetic_stock_lun0_gpt()
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            gpt_p = tdir / "gpt_main0.bin"
+            gpt_p.write_bytes(stock)
+            touch_p = tdir / "novatek_ts_csot_3k_fw.bin"
+            touch_p.write_bytes(b"\x5A" * 253952)
+            ext4_p = tdir / "Ext4Dxe.efi"
+            ext4_p.write_bytes(b"MZ" + b"\x00" * 256)
+            bundle = tdir / "lab5os"
+            rc = elden_multiboot.main([
+                "stage",
+                "--preset", "all-5os-lab",
+                "--allow-experimental",
+                "--allow-research",
+                "--gpt-main", str(gpt_p),
+                "--ext4-dxe", str(ext4_p),
+                "--touch-fw", str(touch_p),
+                "--lang", "zh",
+                "--out-dir", str(bundle),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue((bundle / "esp_root/EFI/UniXNU/touch.bin").is_file())
+            self.assertTrue((bundle / "esp_root/EFI/IPADOS/unixnu-ipados.toml.example").is_file())
+            self.assertTrue((bundle / "esp_root/EFI/Microsoft/Boot/README_WOA_BLOCKERS.md").is_file())
+            toml_txt = (bundle / "esp_root/EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8")
+            self.assertIn('theme = "picker"', toml_txt)
+            self.assertIn('lang = "zh"', toml_txt)
+            doc_5os = audit_multiboot_bundle(bundle)
+            self.assertTrue(doc_5os["passed"], doc_5os)
+            self.assertTrue(any("PITFALL #115" in w for w in doc_5os["warnings"]), doc_5os["warnings"])
+
+    def test_pitfall115_blocks_lun0_0700_spss_conflict_and_stages_sensors_pack(self):
+        stock = make_synthetic_stock_lun0_gpt()
+        stage0 = make_synthetic_stage0()
+        shim = make_synthetic_bootshim()
+        android_v4, _ = make_synthetic_android_v4_boot()
+
+        # Build a minimal valid SSCPACK1 sensor pack for --sensors-pack regression (Issue #31: REPO_ROOT NameError)
+        import elden_sensor_pack as esp_mod  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            vendor_dir = tdir / "vendor_a"
+            (vendor_dir / "etc/sensors/config").mkdir(parents=True)
+            (vendor_dir / "etc/sensors/sns_reg_config").write_text("version=1\n", encoding="utf-8")
+            (vendor_dir / "etc/sensors/config/json.lst").write_text("test.json\n", encoding="utf-8")
+            (vendor_dir / "etc/sensors/config/test.json").write_text("{}\n", encoding="utf-8")
+            sensors_pack = tdir / "erhai-sensors.pack"
+            esp_mod.build_elden_sensor_pack(vendor_sensors_root=vendor_dir / "etc/sensors", out_path=sensors_pack)
+
+            p_gpt = tdir / "gpt_main0.bin"
+            p_s0 = tdir / "stage0.bin"
+            p_uefi = tdir / "uefi.bin"
+            p_and = tdir / "boot_a.img"
+            p_gpt.write_bytes(stock)
+            p_s0.write_bytes(stage0)
+            p_uefi.write_bytes(shim)
+            p_and.write_bytes(android_v4)
+
+            bundle = tdir / "dualboot-shared"
+            rc = elden_multiboot.main([
+                "stage",
+                "--preset", "android-macos",
+                "--gpt-main", str(p_gpt),
+                "--stage0", str(p_s0),
+                "--uefi", str(p_uefi),
+                "--android-boot", str(p_and),
+                "--unsigned-avb",
+                "--android-gib", "192",
+                "--shared-gib", "32",
+                "--sensors-pack", str(sensors_pack),
+                "--out-dir", str(bundle),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue((bundle / "esp_root/EFI/DARWIN/erhai-sensors.pack").is_file())
+            lay = json.loads((bundle / "layout_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(lay["by_name"]["shared_data"]["type_guid"], GUID_LINUX_FS)
+            doc_ok = audit_multiboot_bundle(bundle)
+            self.assertTrue(doc_ok["passed"], doc_ok)
+            self.assertTrue(
+                any(c["check"] == "gpt_no_0700_spss_conflict" and c["passed"] for c in doc_ok["checks"]),
+                doc_ok["checks"],
+            )
+
+            # Negative counterexample: mutate sda19 shared_data Type GUID in primary GPT to 0700 (EBD0A0A2-...)
+            pri_path = bundle / "gpt0_multiboot_primary.bin"
+            pri = bytearray(pri_path.read_bytes())
+            num_entries = struct.unpack_from("<I", pri, SECTOR_SIZE + 80)[0]
+            # sda19 is 0-based index 18
+            entry_off = 2 * SECTOR_SIZE + 18 * GPT_ENTRY_SIZE
+            pri[entry_off : entry_off + 16] = uuid.UUID(GUID_MS_BASIC_DATA).bytes_le
+            ecrc = _crc32(bytes(pri[2 * SECTOR_SIZE : 2 * SECTOR_SIZE + num_entries * GPT_ENTRY_SIZE]))
+            struct.pack_into("<I", pri, SECTOR_SIZE + 88, ecrc)
+            struct.pack_into("<I", pri, SECTOR_SIZE + 16, 0)
+            hcrc = _crc32(bytes(pri[SECTOR_SIZE : SECTOR_SIZE + GPT_HEADER_SIZE]))
+            struct.pack_into("<I", pri, SECTOR_SIZE + 16, hcrc)
+            pri_path.write_bytes(bytes(pri))
+
+            doc_bad = audit_multiboot_bundle(bundle)
+            self.assertFalse(doc_bad["passed"])
+            self.assertTrue(
+                any("gpt_no_0700_spss_conflict" in e and "PITFALL #115" in e for e in doc_bad["errors"]),
+                doc_bad["errors"],
+            )
 
     def test_privacy_and_spdx_compliance_on_multiboot_files(self):
         import re

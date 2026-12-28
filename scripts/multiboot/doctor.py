@@ -18,11 +18,13 @@ Independently verifies every redline invariant across a staged multi-OS bundle:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .boot_hook_elden import DEFAULT_BOARD_TOML, inspect_elden_boot_image
+from .esp_packager import MIN_LENOVO_TOUCH_FW_BYTES, OPLUS_TOUCH_FW_SHA256_BANNED
 from .gpt_planner import (
     BACKUP_GPT_BYTES,
     MIN_ESP_START_LBA,
@@ -33,7 +35,7 @@ from .gpt_planner import (
     inspect_lun0_gpt,
 )
 from .menu_builder import validate_unixnu_toml
-from .os_catalog import GUID_EFI_SYSTEM, GUID_MACOS_NVRAM
+from .os_catalog import GUID_EFI_SYSTEM, GUID_MACOS_NVRAM, GUID_MS_BASIC_DATA
 
 # User-supplied local payloads that may legitimately be added in a later step when staging a template bundle
 USER_SUPPLIED_ESP_PATHS = frozenset({
@@ -163,6 +165,35 @@ def audit_multiboot_bundle(
                     record("gpt_nvram_contract", False, f"macos_nvram contract invalid: {nvr}")
                 else:
                     record("gpt_nvram_contract", True, f"macos_nvram GUID={GUID_MACOS_NVRAM} 8 MiB")
+                # Pitfall #115 (Issue #31): stock SPSSDxe.efi -> PILDxe.efi requires LUN4 modem_a to be the ONLY 0700 partition
+                ms_basic = [p["name"] for p in ginfo["partitions"] if p["type_guid"] == GUID_MS_BASIC_DATA]
+                systems_in_layout = set(layout.get("systems", [])) if layout else set()
+                if not ms_basic:
+                    record(
+                        "gpt_no_0700_spss_conflict",
+                        True,
+                        "Zero LUN0 0700 (EBD0A0A2) partitions (preserves unique LUN4 modem_a for stock SPSSDxe; Pitfall #115)",
+                    )
+                elif ms_basic == ["windows"] and "windows" in systems_in_layout:
+                    record(
+                        "gpt_no_0700_spss_conflict",
+                        True,
+                        "Research-only 'windows' slot carries 0700 (see Android SPSSDxe coexistence warning)",
+                    )
+                    if "android" in systems_in_layout:
+                        warnings.append(
+                            "PITFALL #115 WARNING: Research 'windows' partition uses 0700 (EBD0A0A2-...), which duplicates "
+                            "LUN4 modem_a and causes stock Android to panic on 188101c.remoteproc-spss (SPSSDxe/PILDxe "
+                            "MaxHandles==1). Do not use 'all-5os-lab' if you need stock Android to boot!"
+                        )
+                else:
+                    record(
+                        "gpt_no_0700_spss_conflict",
+                        False,
+                        f"PITFALL #115: LUN0 partition(s) {ms_basic} use 0700 ({GUID_MS_BASIC_DATA}), duplicating LUN4 "
+                        "modem_a and breaking stock uefi_a SPSSDxe/PILDxe (Android 188101c.remoteproc-spss CrashDump). "
+                        "Use Linux Filesystem Data (0FC63DAF-8483-4772-8E79-3D69D8477DE4) for shared_data instead.",
+                    )
             except ValueError as exc:
                 record("gpt_primary_verify", False, str(exc))
 
@@ -211,6 +242,18 @@ def audit_multiboot_bundle(
                         warnings.append(f"Pending user-supplied ESP payload: {ref_path}")
                     else:
                         record("esp_file_present", False, f"unixnu.toml references missing ESP file: {ref_path}")
+            touch_bin = esp_root / "EFI/UniXNU/touch.bin"
+            if touch_bin.is_file():
+                tdata = touch_bin.read_bytes()
+                tdig = hashlib.sha256(tdata).hexdigest()
+                if tdig == OPLUS_TOUCH_FW_SHA256_BANNED:
+                    record("esp_touch_fw", False, "EFI/UniXNU/touch.bin matches BANNED OnePlus touch firmware!")
+                elif len(tdata) < MIN_LENOVO_TOUCH_FW_BYTES or len(tdata) > 524288:
+                    record("esp_touch_fw", False, f"EFI/UniXNU/touch.bin size {len(tdata)} B out of TB322FC bounds")
+                else:
+                    record("esp_touch_fw", True, f"EFI/UniXNU/touch.bin staged ({len(tdata)} B, sha256={tdig[:12]}...)")
+            elif menu_res["summary"].get("theme") == "picker":
+                warnings.append("EFI/UniXNU/touch.bin not staged (boot picker will use Vol+/Vol-/Power keys; pass --touch-fw for touch)")
 
     # 5. macos_nvram.img
     nvram_img = bundle_dir / "macos_nvram.img"

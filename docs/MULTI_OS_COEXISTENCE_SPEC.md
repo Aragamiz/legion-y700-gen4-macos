@@ -18,7 +18,7 @@ Every tier and blocker below is verified directly against `TB322FC` stock binari
 | **macOS 27.3 (`Mac17,11`)** | **Tier 1 — Production** | **Yes** | `UniXNU.efi` → linked `DarwinLoader` → `/EFI/DARWIN/BOOT.BIN` (+ `BOOT.PREV.BIN` auto-rollback) | `64` / `200 GiB` | Full daily-driver stack (Adreno 830 TurnipMetal, 60–165 Hz UBWC, touch/pen, Wi-Fi 6/BT 6, dual AW88461, cameras, DP Alt-Mode, `s2idle state=3`). |
 | **Mainline Linux (`elden-linux` 7.3/7.4+)** | **Tier 1 — Production** | **Yes** (no slot `_b` burn needed!) | `UniXNU.efi` + `Ext4Dxe.efi` → ARM64 **Linux EFI Stub** + live ABL FDT transplant (`/boot/elden/*`) | `32` / `96 GiB` | Daily-drivable Debian/Ubuntu/Phosh/ArmadaOS (Freedreno Adreno 830, Wi-Fi/BT, AudioReach, sensors, Waydroid/droidloom). **Constraints**: under UEFI `efifb` takes `card0` so `drm/msm` is **`card1`**; Gunyah holds EL2 (**no KVM**). |
 | **iPadOS (`UniXNU_elden`, 17.7.11 / 26+)** | **Tier 2 — Experimental** | **Yes** (via UEFI chainload) | `UniXNU.efi` → `type = "efi"` chainload → `/EFI/IPADOS/UniXNU-iPadOS.efi` (`DarwinBoot.efi`) | `32` / `64 GiB` | Real bare-metal bring-up exists (`UniXNU_elden`: 21H461 GUI, Wi-Fi r98, VPU35 H.264, GPU Phase 1.5 headless). **Blockers**: GUI GPU display publication, speakers, and `s2idle` are incomplete; uses unpacked `DarwinBoot` sidecars rather than `BOOT.BIN`, so it must stay isolated on its own `ipados` partition and `/EFI/IPADOS/`. |
-| **Windows 11 ARM64 (`WOA`)** | **Tier 3 — Research / Pre-Alpha** | **No** (needs custom ACPI UEFI & driver test-signing) | `UniXNU.efi` → `type = "efi"` chainload → ACPI-enabled UEFI / `/EFI/Microsoft/Boot/bootmgfw.efi` | `64` / `96 GiB` | **3 verified hard blockers**: (1) `erhai-esp.fd` explicitly comments out `AcpiTableDxe.inf`, `AcpiPlatformDxe.inf`, and `AcpiTables.inf` (`uefi-erhai.patch:1300-1302`), while `ntoskrnl.exe` strictly requires UEFI ACPI; (2) Qualcomm mobile `SM8750` lacks public Windows **PEP** (causes idle watchdog reset), **Adreno 830 mobile WDDM**, UFS+SMMU under Gunyah EL2, touch, Wi-Fi, and audio drivers; (3) community SM8750 WOA (`Project-Silicium` / `Mu-Aloha` / `SunUEFI`) is pre-shell / WinPE R&D only. **Practical alternative today**: Wine/CrossOver on macOS or FEX/Box64 + Proton + Turnip Vulkan on `elden-linux`. |
+| **Windows 11 ARM64 (`WOA`)** | **Tier 3 — Research / Pre-Alpha** | **No** (needs custom ACPI UEFI & driver test-signing) | `UniXNU.efi` → `type = "efi"` chainload → ACPI-enabled UEFI / `/EFI/Microsoft/Boot/bootmgfw.efi` | `64` / `96 GiB` | **4 verified hard blockers**: (1) `erhai-esp.fd` explicitly comments out `AcpiTableDxe.inf`, `AcpiPlatformDxe.inf`, and `AcpiTables.inf` (`uefi-erhai.patch:1300-1302`), while `ntoskrnl.exe` strictly requires UEFI ACPI; (2) Qualcomm mobile `SM8750` lacks public Windows **PEP** (causes idle watchdog reset), **Adreno 830 mobile WDDM**, UFS+SMMU under Gunyah EL2, touch, Wi-Fi, and audio drivers; (3) community SM8750 WOA (`Project-Silicium` / `Mu-Aloha` / `SunUEFI`) is pre-shell / WinPE R&D only; (4) **Pitfall #115 (Issue #31)**: assigning `0700` (`EBD0A0A2-...`) to a LUN0 `windows` partition duplicates active LUN4 `modem_a`'s unique `0700` GUID, causing stock `uefi_a` `SPSSDxe.efi`/`PILDxe.efi` (`MaxHandles == 1`) to fail and stock Android to panic on `188101c.remoteproc-spss`. **Practical alternative today**: Wine/CrossOver on macOS or FEX/Box64 + Proton + Turnip Vulkan on `elden-linux`. |
 
 ---
 
@@ -53,19 +53,22 @@ Qualcomm XBL -> ABL (Route 1 Locked-BL Green Lock [AOSP testkey] OR Route 2 Unlo
 1. **`macos_nvram` GPT Type GUID (`7E0056A9-C6BC-4A77-BDBA-D5535F1C827B`)**:
    - `ErhaiGuardStore.h`, `EspVolume.c`, `NativeUfs`, and `tools/boot-switch/boot-switch.c` ALL require `macos_nvram` to match **BOTH** partition name `macos_nvram` **AND** exact Type GUID `7E0056A9-C6BC-4A77-BDBA-D5535F1C827B` (`BOOT_GUARD_PART_TYPE`), sized to exactly `8 MiB` (`2048 × 4096 B` sectors).
    - Giving `macos_nvram` a generic Linux/Basic-Data GUID causes `UniXNU.efi` to print `Menu guard unavailable: no macos_nvram`, disabling Boot Guard and `boot-switch clear-attempts`. `scripts/multiboot/gpt_planner.py` enforces the exact canonical GUID unconditionally.
-2. **Strict `EF00` Uniqueness (`macos_esp` Only)**:
-   - Only `macos_esp` (`LBA >= 6,000,000`, `1 GiB` FAT32 with `4096 B` logical sectors) may carry `EF00` (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`). `windows`, `shared_data`, and `ipados` use `EBD0A0A2-...` (Microsoft Basic Data) or `7C3457EF-...` (Apple APFS) so `UniXNULaunchDxe::FindEsp()` is unambiguous.
+2. **Strict `EF00` Uniqueness (`macos_esp` Only) & Zero LUN0 `0700` (`EBD0A0A2-...`) Rule (Pitfall #115 / Issue #31)**:
+   - Only `macos_esp` (`LBA >= 6,000,000`, `1 GiB` FAT32 with `4096 B` logical sectors) may carry `EF00` (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`) so `UniXNULaunchDxe::FindEsp()` is unambiguous.
+   - **NEVER assign `0700` Microsoft Basic Data (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`) to `shared_data` or any Android-coexisting LUN0 partition!** Stock TB322FC `uefi_a` (`SPSSDxe.efi::SPSSLib_BuildLoadCfg` → `PILDxe.efi::MountFatPartition`) locates `\image\spss` solely by `PartitionType == 0700` (with empty `PartiLabel` & `PartiRootGuid`) and requires `MaxHandles == 1` (`cmp w8, #1`). Active LUN4 `modem_a` is the sole stock `0700` partition across all 6 LUNs; adding any `0700` partition on LUN0 makes `PILDxe` return `EFI_NOT_FOUND` and causes stock Android to panic on `188101c.remoteproc-spss` (`auth and reset failed`). `shared_data` therefore uses `0FC63DAF-8483-4772-8E79-3D69D8477DE4` (Linux Filesystem Data), which macOS, Linux, and Android all mount as exFAT by superblock content while remaining invisible to `SPSSDxe`. `ipados` uses `7C3457EF-...` (Apple APFS).
 3. **Zero Protected-Partition Writes (`sda1..sda15`)**:
    - Every carved primary GPT is strictly `24,576 B` (`LBA 0..5` only); `sda1..sda15` (`LBA 6..5,972,391`) are verified against [`boards/elden/board.toml`](../boards/elden/board.toml) and copied verbatim byte-for-byte.
 4. **Pitfall #70 & Pitfall #71 Enforcement in `boot_hook_elden.py`**:
    - Both `--android` and standalone `--no-android` outputs use **GKI v4** (`header_version=4`, `header_size=1584`, zero embedded DTB).
    - `BootShim` is statically audited to reject OnePlus `erhai` ramoops (`0xAFFF00000` / `0xAFFFA0000`) and require `TB322FC` `0xC2000000`.
    - `STAGE0-META-V1` (272 B) is populated from `TB322FC` SPMI (`0x0c400000`), CVP mailbox (`0x9cb00000`), GOP splash (`0xfc800000`, `0x2b00000`), PMK8550 SDAM2 (`0x071 @ 0x50`, stage `0x70`), and PON/GPIO button bits.
-5. **`UniXNU.efi` Menu Rules (`BootHandoff.h` & `PickerLogic.h`)**:
+5. **`UniXNU.efi` 3K Rotated Graphical Touch Picker (`BootHandoff.h`, `PickerLogic.h`, `UiPicker.c`, `ErhaiTouch.c`)**:
    - `FilterUninstalledEntries()` (`BootHandoff.h:406-413`) keeps custom entry IDs (`ipados`, `windows`, `installer`) untouched while excluding them from automatic fallback countdown (so experimental OSes can never hijack primary OS recovery).
-   - `UiPicker.c:171` disables the horizontal 4-card `picker` theme on portrait GOPs (`TB322FC` is `1904×3040`) and `PICKER_MAX_OS = 4`; menus with 5+ entries must use `theme = "default"` or `"oc-like"`.
+   - Upgraded `UiPicker.c` + `PickerLogic.h` detect `TB322FC`'s portrait `1904×3040` GOP (`picker_is_portrait_rotatable`) and rotate the graphical card picker 90° CW in software to `3040×1904` landscape (`PICKER_MAX_OS = 6`), matching macOS `native-gop-display-rotate=90` and supporting 1–6 OS cards in one row.
+   - To preserve 100% zero-proprietary-firmware compliance inside distributed `UniXNU.efi`, `ErhaiTouch.c` loads `/EFI/UniXNU/touch.bin` at runtime from `macos_esp` (`--touch-fw <novatek_ts_csot_3k_fw.bin>`), dynamically validates NT36536 headers, rejects banned OnePlus CRCs (`0xa6b863ae` / `0xdf14ad7e`), and maps portrait sensor coordinates via the exact 90° inverse (`lx = 3039 - raw_y`, `ly = raw_x`). When `/EFI/UniXNU/touch.bin` is absent, hardware Volume+/Volume-/Power keys remain active seamlessly.
    - `[boot].fallback_timeout` must stay in `1..15 s` to avoid tripping the `30 s` Gunyah hardware watchdog bark.
    - Linux entries require **all 4 files** (`/boot/elden/{vmlinuz,initrd.img,dtb,cmdline}`) on the `linux_rootfs` ext4 partition, AND Linux must run `boot-switch clear-attempts` on boot (`elden-linux-boot-healthy.service`) or `macos_nvram` Boot Guard will pause Linux auto-boot after 2 boots.
+   - In-OS switching on macOS works both via CLI (`sudo boot-switch next <os>`) and **zero-sudo GUI** inside [`tools/EldenStatus/BootSwitch.swift`](../tools/EldenStatus/BootSwitch.swift) (reads `have-android` / `have-linux` / `pending-next` and writes `request-next` directly through `ErhaiBootMailbox` console-user privilege).
 6. **Stock LUN0 `num_entries = 32` Capacity**:
    - Stock `TB322FC` LUN0 GPT carries `32` entry slots (`sda1..sda15` protected + `sda16` `userdata` = 16 used, leaving **16 free slots `sda17..sda32`**). Even a full 5-OS + `shared_data` lab layout (`macos_esp`, `macos_nvram`, `linux_rootfs`, `linux_data`, `ipados`, `windows_msr`, `windows`, `shared_data`, `macos` = 9 extra partitions → `sda17..sda25`) fits comfortably inside stock `32` entries with zero header expansion!
 
@@ -84,7 +87,7 @@ Stock protected prefix `sda1..sda15` (`LBA 6..5,972,391`, ~22.8 GiB) is always u
 | `android-linux-macos-ipados` | + Experimental iPadOS (`--allow-experimental`) | + `ipados` (`APFS`) | 128G Android + 96G Linux + 64G iPadOS + ~160G macOS | 32G Android + 40G Linux + 32G iPadOS + ~106G macOS *(custom sizing)* |
 | `all-5os-lab` | + Research WOA (`--allow-experimental --allow-research`) | + `ipados`, `windows_msr` (16M), `windows` (NTFS) | 64G Android + 64G Linux + 48G iPadOS + 80G Windows + ~192G macOS | Not recommended on 256 GB (exceeds minimum budgets without dropping an OS) |
 
-Add `--shared-gib <N>` (e.g. `32`) to carve a cross-OS `shared_data` exFAT partition (`EBD0A0A2-...`) readable/writable from Android, macOS, Linux, and Windows.
+Add `--shared-gib <N>` (e.g. `32`) to carve a cross-OS `shared_data` exFAT partition (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`, deliberately NOT `0700` to satisfy Pitfall #115 / `SPSSDxe`) readable/writable from Android, macOS, and Linux.
 
 ---
 
@@ -117,6 +120,7 @@ python3 scripts/elden_multiboot.py stage \
   --shared-gib 32 \
   --boot-bin <your_local_BOOT.BIN> \
   --identity-bin <your_local_IDENTITY.BIN> \
+  --touch-fw <your_local_novatek_ts_csot_3k_fw.bin> \
   --build-esp-fat \
   --out-dir /tmp/elden-tripleboot
 ```

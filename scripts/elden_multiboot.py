@@ -302,10 +302,12 @@ def cmd_stage(args) -> int:
         boot_bin_path=args.boot_bin,
         identity_bin_path=args.identity_bin,
         sensors_pack_path=args.sensors_pack,
+        touch_fw_path=args.touch_fw,
         ipados_efi_path=args.ipados_efi,
         windows_efi_path=args.windows_efi,
         default_os=args.default or preset_def,
         timeout=args.timeout,
+        theme=args.theme,
         lang=args.lang,
         include_installer_entry=args.include_installer,
         build_esp_fat=args.build_esp_fat,
@@ -449,10 +451,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_stg.add_argument("--boot-bin", type=Path, default=None, help="Optional locally assembled macOS BOOT.BIN")
     p_stg.add_argument("--identity-bin", type=Path, default=None, help="Optional per-device IDENTITY.BIN")
     p_stg.add_argument("--sensors-pack", type=Path, default=None, help="Optional erhai-sensors.pack")
+    p_stg.add_argument("--touch-fw", type=Path, default=None, help="Optional local TB322FC novatek_ts_csot_3k_fw.bin -> EFI/UniXNU/touch.bin")
     p_stg.add_argument("--ipados-efi", type=Path, default=None, help="Optional UniXNU-iPadOS.efi")
     p_stg.add_argument("--windows-efi", type=Path, default=None, help="Optional Windows bootmgfw.efi")
     p_stg.add_argument("--default", default=None, help="Default boot entry ID")
     p_stg.add_argument("--timeout", type=int, default=None)
+    p_stg.add_argument("--theme", choices=("picker", "default", "oc-like"), default=None, help="UniXNU menu theme (default: picker)")
     p_stg.add_argument("--lang", choices=("en", "zh"), default="en")
     p_stg.add_argument("--include-installer", action="store_true")
     p_stg.add_argument("--build-esp-fat", action="store_true", help="Pack 4096B-sector FAT32 esp.fat")

@@ -1507,3 +1507,17 @@ guards = [
   "test_verify_release.py::test_camera_wake_interlocks",
   "tools/EldenUnlock/tests/test_display_state.mm::token:testLoginFaceStartup()",
 ]
+
+[[pitfalls]]
+id = 115
+workspace_ids = []
+severity = "P0"
+subsystem = "multiboot_lun0_0700_spss_modem_conflict"
+summary = "Stock TB322FC uefi_a (SPSSDxe.efi::SPSSLib_BuildLoadCfg -> PILDxe.efi::MountFatPartition) loads \\image\\spss by matching PartitionType == EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 (0700 Microsoft Basic Data) with empty PartiLabel/PartiRootGuid and enforcing MaxHandles == 1 (cmp w8, #1; else EFI_NOT_FOUND). Active LUN4 modem_a is the sole stock 0700 partition across all 6 LUNs; assigning 0700 to LUN0 shared_data (or research windows alongside Android) yields 2 handles, fails SPSSDxe in UEFI, and causes stock Android (e.g. ZUXOS 1.5.10.259) to panic with 'auth and reset failed for remoteproc 188101c.remoteproc-spss' CrashDump (Issue #31). Fix: assign 0FC63DAF-8483-4772-8E79-3D69D8477DE4 (Linux Filesystem Data) to shared_data, forbid LUN0 0700 for all non-WOA layouts in gpt_planner.py and doctor.py (with loud warning when research windows coexists with android), and document 44 KiB GPT0-only recovery in TROUBLESHOOTING.md."
+enforcement = "automated_guard"
+guards = [
+  "scripts/multiboot/gpt_planner.py::carve_multiboot_gpt",
+  "scripts/multiboot/doctor.py::audit_multiboot_bundle",
+  "docs/TROUBLESHOOTING.md::token:remoteproc-spss",
+  "test_multiboot_toolkit.py::test_pitfall115_blocks_lun0_0700_spss_conflict_and_stages_sensors_pack",
+]

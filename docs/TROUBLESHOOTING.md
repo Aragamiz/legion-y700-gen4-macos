@@ -235,6 +235,15 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
      重启后再次执行 `ioreg -rc Sm8750Sensors -d 1 | grep sm8750-sensors-pack`，看到 `ok: ... sns_reg_config json.lst` 即生效（同时请确认未在 `EldenStatus` 菜单栏打开「方向锁定」）。
   3. **方式 B（9008 仅更新 6 秒 `esp.fat`）**：用 `prepare_stage2b.py --sensors-pack /tmp/erhai-sensors.pack ...` 重新生成带传感器包的 `esp.fat`，仅刷 `macos_esp` 即可。
 
+### 7.6 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115） {#multiboot-spss-0700}
+- **症状**：macOS 27.3 正常开机，但切回原厂安卓（ZUXOS `.259` 或其它版本）时直接卡重启或进入高通 CrashDump 红字报错 `Kernel panic - not syncing: Panicking, auth and reset failed for remoteproc 188101c.remoteproc-spss`；即使写回原厂 LUN4 分区并 Wipe data 仍复现，但仅换回原厂 44 KiB LUN0 GPT 即立刻正常开机。
+- **二进制实锤根因**：
+  1. TB322FC 原厂整机 6 个 LUN 中，**唯一**携带 GPT Type GUID `0700` Microsoft Basic Data（`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`）的分区是 LUN4 活动槽 **`modem_a`**（FAT16，存放 `\image\spss*`）。
+  2. 原厂 `uefi_a` 中的 `SPSSDxe.efi`（`SPSSLib_BuildLoadCfg`）构造 PIL 请求加载 `\image\spss` 时，**只填了 `PartiGuid = 0700`**，未填 `PartiLabel` 与 `PartiRootGuid`（跨全盘 LUN 扫描）；随后 `PILDxe.efi::MountFatPartition` 设 `MaxHandles = 2` 并硬性校验匹配句柄数 **`== 1`**（`cmp w8, #1`），否则直接返回 `EFI_NOT_FOUND`。
+  3. 旧版多系统工具为 `--shared-gib` 切出的 LUN0 `shared_data`（以及研发占位 `all-5os-lab` 的 `windows`）分配了 `0700`，导致全盘同时存在 2 个 `0700` 分区，UEFI 阶段 `SPSSDxe` 加载失败，进入安卓内核后 `188101c.remoteproc-spss` 触发 CrashDump。
+- **免重刷系统盘的快速修复**：
+  - 更新到最新版仓库（`gpt_planner.py` 已将 `shared_data` 改为 `0FC63DAF-8483-4772-8E79-3D69D8477DE4`，`doctor` 硬拦截非研究 LUN0 `0700` 分区），用原有相同的 `--android-gib` / `--shared-gib` 参数重新运行 `scripts/elden_multiboot.py plan`（或去掉 `--shared-gib` / 避免 `all-5os-lab`），**仅通过 9008 刷写新的 44 KiB `flash_gpt0_multiboot.xml`**（不动 `macos` 系统盘与 `userdata`）即可恢复原厂安卓正常启动。
+
 ---
 
 ## 8. 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明 {#dual-usbc-charging}

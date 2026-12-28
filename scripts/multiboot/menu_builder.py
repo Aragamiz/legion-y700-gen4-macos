@@ -8,9 +8,10 @@ Encodes exact runtime invariants verified from upstream `UniXNU.efi`,
   - Linux entries require `Ext4Dxe.efi` in `[[driver]]` and all 4 files
     (`path`, `initrd`, `dtb`, `args_file`) on `volume` (default `linux_rootfs`),
     otherwise `ErhaiBootBridge.c::ProbeInstalledOs()` silently hides Linux.
-  - TB322FC's GOP framebuffer is portrait `1904x3040` (`Ui->Portrait == TRUE`)
-    and `PICKER_MAX_OS == 4`; menus with >4 OS entries MUST use `default` or
-    `oc-like` theme rather than `picker`.
+  - TB322FC's GOP framebuffer is portrait `1904x3040`, which upgraded `UniXNU.efi`
+    rotates 90 deg CW in software to `3040x1904` landscape (`UiPicker.c` + `PickerLogic.h`),
+    supporting up to `PICKER_MAX_OS == 6` OS cards with direct touch (`/EFI/UniXNU/touch.bin`)
+    and volume/power keys. Menus with >6 OS entries fall back to `default` or `oc-like`.
   - Experimental/Research entries (`ipados`, `windows`) default to `confirm = ...`
     so countdown never accidentally auto-boots an incomplete OS, matching
     `BootHandoff.h::boot_entry_is_bootable_os()`.
@@ -29,7 +30,7 @@ SCHEMA_VERSION = 1
 DEFAULT_MULTI_TIMEOUT = 5
 DEFAULT_FALLBACK_TIMEOUT = 15
 MAX_SAFE_FALLBACK_TIMEOUT = 15  # Gunyah watchdog bark = 30 s
-PICKER_MAX_OS = 4
+PICKER_MAX_OS = 6
 EXT4_DRIVER_PATH = "/EFI/UniXNU/Ext4Dxe.efi"
 DEFAULT_LINUX_BOOT_DIR = "/boot/elden"
 
@@ -163,7 +164,7 @@ def generate_multiboot_unixnu_toml(
 
     os_card_count = len(installed) + (1 if inst_spec.enabled else 0)
     if theme is None:
-        chosen_theme = "default" if os_card_count > PICKER_MAX_OS else "default"
+        chosen_theme = "default" if os_card_count > PICKER_MAX_OS else "picker"
     else:
         chosen_theme = theme.strip().lower()
         if chosen_theme not in ("default", "picker", "oc-like"):

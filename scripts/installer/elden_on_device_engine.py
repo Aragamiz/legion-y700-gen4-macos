@@ -328,12 +328,19 @@ def render_user_recipe_toml(region: str, account: dict | None, *, clean_setup: b
 
 
 def userdata_gib_for_layout(layout_id: str, disk_gb: int) -> int:
-    """Translate UI layout choice ('android-macos' or 'macos') into LUN0 userdata_gib (>= 1 GiB)."""
+    """Translate UI layout choice ('macos', 'android-macos', or 'android-linux-macos') into LUN0 userdata_gib (>= 1 GiB)."""
     if layout_id == "macos":
         # Maximize macOS APFS space while keeping >= 1 GiB Android userdata (macos_esp >= LBA 6,000,000)
         return 1
-    # Balanced Android + macOS split: 64 GiB macOS on 256 GB, 128 GiB on 512 GB, 256 GiB on 1 TB SKU
     usable = max(120, int(disk_gb) - 26)
+    if layout_id == "android-linux-macos":
+        # Reserve balanced Android + Linux + macOS split across 256 GB / 512 GB / 1 TB SKUs
+        if disk_gb <= 256:
+            return 64
+        if disk_gb >= 900:
+            return 256
+        return 128
+    # Balanced Android + macOS split: 64 GiB macOS on 256 GB, 128 GiB on 512 GB, 256 GiB on 1 TB SKU
     if disk_gb <= 256:
         mac_gib = 64
     elif disk_gb >= 900:
@@ -341,6 +348,15 @@ def userdata_gib_for_layout(layout_id: str, disk_gb: int) -> int:
     else:
         mac_gib = 128
     return max(32, usable - mac_gib - 2)
+
+
+def systems_for_layout(layout_id: str) -> tuple[str, ...]:
+    """Return canonical multi-OS system list for an on-device installer layout."""
+    if layout_id == "macos":
+        return ("macos",)
+    if layout_id == "android-linux-macos":
+        return ("macos", "linux", "android")
+    return ("macos", "android")
 
 
 def _touch_installer_active(active_path: Path) -> None:
@@ -856,12 +872,19 @@ class DeviceOps:
 
 
 def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
-    """Install UniXNU.efi, BOOT.BIN, VERSION, optional erhai-sensors.pack, and scan/* onto macos_esp with backup & rollback on failure."""
+    """Install UniXNU.efi, BOOT.BIN, VERSION, optional touch.bin/unixnu.toml/Ext4Dxe.efi/erhai-sensors.pack, and scan/* onto macos_esp with backup & rollback on failure."""
     targets = [
         (assembled["unixnu_efi"], esp_root / "EFI/BOOT/BOOTAA64.EFI"),
+        (assembled["unixnu_efi"], esp_root / "EFI/UniXNU/UniXNU.efi"),
         (assembled["boot_bin"], esp_root / "EFI/DARWIN/BOOT.BIN"),
         (assembled["version_file"], esp_root / "EFI/DARWIN/VERSION"),
     ]
+    if assembled.get("unixnu_toml"):
+        targets.append((Path(assembled["unixnu_toml"]), esp_root / "EFI/UniXNU/unixnu.toml"))
+    if assembled.get("ext4_dxe"):
+        targets.append((Path(assembled["ext4_dxe"]), esp_root / "EFI/UniXNU/Ext4Dxe.efi"))
+    if assembled.get("touch_fw"):
+        targets.append((Path(assembled["touch_fw"]), esp_root / "EFI/UniXNU/touch.bin"))
     if assembled.get("sensors_pack"):
         targets.append((Path(assembled["sensors_pack"]), esp_root / "EFI/DARWIN/erhai-sensors.pack"))
     for name, src in sorted(assembled.get("scan_files", {}).items()):
@@ -973,9 +996,30 @@ def run_on_device_install(
         if cfg.mode == "install":
             emit(steps_map["partition"], 18, 240)
             ud_gib = userdata_gib_for_layout(cfg.layout, int(plan_check["disk_gib"]))
-            plan = ti.plan_lun0_carve_from_device(
-                cfg.lun0_dev, board_toml=board_toml, android_userdata_gib=ud_gib
-            )
+            if cfg.layout == "android-linux-macos":
+                scripts_dir = str(cfg.elden_repo / "scripts")
+                if scripts_dir not in sys.path:
+                    sys.path.insert(0, scripts_dir)
+                from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt  # noqa: E402
+
+                mb_carved = carve_multiboot_gpt(
+                    plan_check["original_primary_gpt_bytes"],
+                    ("macos", "linux", "android"),
+                    board_toml=board_toml,
+                    sizing=MultiBootSizing(android_gib=ud_gib),
+                    boot_slot=active_slot,
+                )
+                plan = {
+                    "primary_gpt_bytes": mb_carved["primary_blob"],
+                    "backup_gpt_bytes": mb_carved["backup_blob"],
+                    "backup_start_lba": mb_carved["layout"]["backup_gpt_start_lba"],
+                    "original_primary_gpt_bytes": plan_check["original_primary_gpt_bytes"],
+                    "layout": mb_carved["layout"],
+                }
+            else:
+                plan = ti.plan_lun0_carve_from_device(
+                    cfg.lun0_dev, board_toml=board_toml, android_userdata_gib=ud_gib
+                )
             carve_layout = plan["layout"]
             (ram_backup_dir / "gpt_primary_orig.bin").write_bytes(plan["original_primary_gpt_bytes"])
             ti.apply_carved_gpt(cfg.lun0_dev, plan, dry_run=cfg.dry_run)
@@ -1085,12 +1129,75 @@ def run_on_device_install(
                 raise RuntimeError("Invalid local erhai-sensors.pack: " + "; ".join(sp_info["errors"]))
             assembled["sensors_pack"] = local_sensors_pack
             sensors_pack_sha = sp_info["sha256"]
+
+        # Stage local TB322FC touch FW to EFI/UniXNU/touch.bin for 3K rotated graphical picker touch input
+        touch_fw_src = verified_fw.get("touch")
+        if touch_fw_src is not None and Path(touch_fw_src).is_file():
+            assembled["touch_fw"] = Path(touch_fw_src)
+
+        # Stage multi-OS UniXNU picker configuration (theme="picker", EN/ZH) and optional Ext4Dxe.efi
+        target_systems = systems_for_layout(cfg.layout)
+        multiboot_stage0_used = False
+        if len(target_systems) > 1:
+            scripts_dir = str(cfg.elden_repo / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            from multiboot.menu_builder import generate_multiboot_unixnu_toml  # noqa: E402
+
+            mb_lang = "zh" if (cfg.region or "").lower().startswith("zh") else "en"
+            toml_text = generate_multiboot_unixnu_toml(
+                target_systems,
+                default="macos",
+                theme="picker",
+                lang=mb_lang,
+            )
+            unixnu_toml_out = cfg.work_root / "unixnu.toml"
+            unixnu_toml_out.write_text(toml_text, encoding="utf-8")
+            assembled["unixnu_toml"] = unixnu_toml_out
+            if "linux" in target_systems and (hydrated_out / "Ext4Dxe.efi").is_file():
+                assembled["ext4_dxe"] = hydrated_out / "Ext4Dxe.efi"
         emit(steps_map["assemble"], 86, 30)
 
         # ---- STAGE 5: ATOMIC ESP + LOCKED-BL GREEN-SIGNED (OR UNLOCKED RAW GKI v4) BOOT + READBACK ----
         emit(steps_map["boot"], 90, 20)
         final_boot = cfg.work_root / "boot-elden-esp-final.img"
-        if ref_boot is not None and cfg.aosp_testkey.is_file():
+        stage0_bin = hydrated_out / "stage0.bin"
+        esp_shim_bin = hydrated_out / "boot-inputs/esp-shim.bin"
+        esp_fd_bin = hydrated_out / "erhai-esp.fd"
+        can_hook_stage0 = (
+            "android" in target_systems
+            and ref_boot is not None
+            and stage0_bin.is_file()
+            and esp_shim_bin.is_file()
+            and esp_fd_bin.is_file()
+        )
+        if can_hook_stage0:
+            scripts_dir = str(cfg.elden_repo / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            from multiboot.boot_hook_elden import (  # noqa: E402
+                build_multiboot_boot_a,
+                compose_bootshim_uefi,
+            )
+
+            use_avb_key = cfg.aosp_testkey if (not unlocked and cfg.aosp_testkey.is_file()) else None
+            mb_rep = build_multiboot_boot_a(
+                stage0_bytes=stage0_bin.read_bytes(),
+                bootshim_uefi_bytes=compose_bootshim_uefi(esp_shim_bin.read_bytes(), esp_fd_bin.read_bytes()),
+                out_path=final_boot,
+                android_boot_path=ref_boot,
+                board_toml=board_toml,
+                avb_key_path=use_avb_key,
+                reference_boot_path=ref_boot,
+                match_reference_rollback=True,
+                unsigned_avb=(use_avb_key is None and unlocked),
+                raw_only=False,
+            )
+            rb_out = int(mb_rep.get("rollback_index") or 0)
+            hv_out = int(mb_rep.get("boot_header_version") or 4)
+            boot_signed = use_avb_key is not None
+            multiboot_stage0_used = True
+        elif ref_boot is not None and cfg.aosp_testkey.is_file():
             sign_ver = ti.sign_and_verify_final_boot_a(
                 assembled["raw_esp_boot"],
                 ref_boot,
@@ -1154,6 +1261,8 @@ def run_on_device_install(
             "slot_marked": slot_marked,
             "sensors_pack_installed": bool(sensors_pack_sha),
             "sensors_pack_sha256": sensors_pack_sha,
+            "multiboot_stage0_used": multiboot_stage0_used,
+            "touch_fw_staged": bool(assembled.get("touch_fw")),
             "fw_warnings": fw_warnings,
             "carve_layout": carve_layout,
         }

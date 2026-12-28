@@ -72,7 +72,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "drivers/soc/ufs/",
         ),
     ),
-    ("08-build-tools-and-signing.patch", ("tools/", "kernel/patches/", "tests/")),
+    ("08-build-tools-and-signing.patch", ("firmware/", "tools/", "kernel/patches/", "tests/")),
 )
 
 

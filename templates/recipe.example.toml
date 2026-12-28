@@ -34,13 +34,10 @@ skip_setup = true
 # initial_rotation = 90
 
 # ==============================================================================
-# 模式 B（纯净原生引导 · 实验性）：不预建任何账号，首次开机直接进入苹果 Setup Assistant
-# Mode B (Clean Native Setup Assistant · Experimental):
-#   将上面全部字段删掉，仅保留下方两行（或者直接给组装脚本传 --clean-setup 参数）：
-#
-# [settings]
-# skip_setup = false
-#
-# 注意：纯净原生引导不会预启辅助功能软键盘与中文输入法，建议首次开机时准备一个 USB-C
-# 或蓝牙键盘；同时部分依赖硬件安全芯片的设置步骤（如 Touch ID / FileVault）请直接选择跳过。
+# 模式 B（纯净原生引导 · 当前实测不可用 / 见 Issue #31）：
+# Mode B (Clean Native Setup Assistant · Currently blocked on macOS 27.3 / Issue #31):
+#   不预建本地账号直接进原生 Setup Assistant（skip_setup = false 或 --clean-setup）在
+#   macOS 27.3 (26C62) 实机上会被系统拦截弹窗「检测到手动重新格式化的磁盘（Manually
+#   Reformatted Disk Detected）」，仅提供「关机」和「抹掉并恢复」两个按钮无法继续。
+#   日常装机请务必使用上方模式 A（预建自定义用户名与密码，skip_setup = true）。
 # ==============================================================================

@@ -20,6 +20,12 @@ GUID_APPLE_APFS = "7C3457EF-0000-11AA-AA11-00306543ECAC"
 # Exact BOOT_GUARD_PART_TYPE from boot/guard/boot_guard.h & firmware/ufs-loader/EspVolume.c
 GUID_MACOS_NVRAM = "7E0056A9-C6BC-4A77-BDBA-D5535F1C827B"
 GUID_MS_RESERVED = "E3C9E316-0B5C-4DB8-817D-F92DF00215AE"
+# WARNING (Pitfall #115 / Issue #31): Stock TB322FC uefi_a (SPSSDxe.efi::SPSSLib_BuildLoadCfg)
+# loads \image\spss via PILDxe.efi::MountFatPartition filtering solely by PartitionType == 0700
+# (with empty PartiLabel & PartiRootGuid) and enforcing MaxHandles == 1 (cmp w8, #1).
+# Active LUN4 modem_a is the ONLY stock 0700 partition on the tablet; creating ANY 0700 partition
+# on LUN0 causes SPSSDxe to fail (EFI_NOT_FOUND) and stock Android to panic with
+# `188101c.remoteproc-spss` auth and reset failed. NEVER use GUID_MS_BASIC_DATA for shared_data!
 GUID_MS_BASIC_DATA = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 
 TIER_PRODUCTION = "tier1_production"
@@ -179,6 +185,7 @@ OS_CATALOG: dict[str, OsTarget] = {
             "HARD BLOCKER #2: No public Qualcomm SM8750 mobile Windows PEP (power engine -> idle crash/watchdog reset), "
             "Adreno 830 mobile WDDM GPU driver, UFS+SMMU under Gunyah EL2, NT36536 touch, WCN7851 Wi-Fi, or AW88461 audio drivers",
             "HARD BLOCKER #3: Community SM8750 WOA efforts (Project-Silicium/Mu-Aloha/SunUEFI) are currently pre-shell / WinPE R&D only",
+            "HARD BLOCKER #4 (Pitfall #115 / Issue #31): Assigning 0700 (EBD0A0A2-...) to a LUN0 Windows partition duplicates active LUN4 modem_a's unique 0700 Type GUID, causing stock uefi_a SPSSDxe/PILDxe (MaxHandles==1) to fail and stock Android to panic on 188101c.remoteproc-spss",
         ),
     ),
 }

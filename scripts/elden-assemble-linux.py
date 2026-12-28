@@ -389,7 +389,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--clean-setup",
         action="store_true",
-        help="Experimental clean install: do not pre-create any local user; boot directly into native Apple Setup Assistant (skip_setup=false)",
+        help=(
+            "Experimental / NOT WORKING on macOS 27.3 (26C62, Issue #31): boots into Setup Assistant without a pre-seeded "
+            "user, which currently blocks at 'Manually Reformatted Disk Detected' (only Shut Down / Erase & Restore). "
+            "Use --user / --password (skip_setup=true) instead."
+        ),
     )
     ap.add_argument(
         "--initial-rotation",

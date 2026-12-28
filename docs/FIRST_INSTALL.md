@@ -169,8 +169,8 @@ sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
 - **默认行为**：如果不传 `--user`/`--password` 也不传 `--recipe`，脚本会回退到上游默认账号密码（`erhai` / `yzddmr6`、自动登录、跳过设置助理）。装机后在 `toolkit5.4+`（含 `no-effaceable-storage = 1` 修复）上也可直接在「系统设置 → 用户与群组 → 更改密码」无损修改密码（老版本遇错见 [TROUBLESHOOTING.md §7.4](TROUBLESHOOTING.md#stage2b-store-and-uefi-fb)）。
 - **方式 1（命令行直接改账号密码，最省事）**：组装时直接传入 `--user <用户名> --password <密码>`（可选加 `--no-auto-login` 让每次开机停在密码登录屏，或加 `--language en --locale en_US --time-zone UTC` 自定义语言时区）。
 - **方式 2（配置文件模板）**：复制 [`templates/recipe.example.toml`](../templates/recipe.example.toml) 到仓库外（如 `/tmp/my-recipe.toml`），编辑后传入 `--recipe /tmp/my-recipe.toml`。
-- **方式 3（纯净原生引导 · 实验性）**：传入 `--clean-setup`（不可与 `--user`/`--password` 同用），将**不预建任何本地账号**，首次开机直接进入苹果原生 Setup Assistant 欢迎设置向导。
-  > ⚠️ 实操提醒：原生 Setup Assistant 不会预启辅助功能软键盘与中文输入法，且当前尚未做过实机完整向导验证；如选用 `--clean-setup`，建议首次开机准备外接 USB-C / 蓝牙键盘，并跳过 Touch ID / FileVault 等依赖苹果硬件安全芯片的步骤。
+- **方式 3（纯净原生引导 · 当前实测不可用 / 见 Issue #31）**：`--clean-setup`（`skip_setup = false`）不预建任何本地账号直接进苹果原生 Setup Assistant。
+  > ⚠️ **实机已证实阻断（macOS 27.3 `26C62`）**：不预建账号进入原生 Setup Assistant 时会被系统拦截弹窗「**检测到手动重新格式化的磁盘（Manually Reformatted Disk Detected）**」，仅提供「关机」和「抹掉并恢复」两个按钮无法继续。日常装机请务必使用上方 **方式 1（`--user` / `--password`）** 或 **方式 2（`--recipe` 且保持 `skip_setup = true`）**。
 
 ### 路线 A2（无 Mac 的 Linux / Windows WSL2-KVM 用户推荐，免 Docker / Xcode / KDK 与源码编译）
 

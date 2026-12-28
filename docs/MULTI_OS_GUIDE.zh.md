@@ -5,8 +5,11 @@
 [返回中文首页](../README.md) · [首次单系统安装指南](FIRST_INSTALL.md) · [英文多系统架构规范](MULTI_OS_COEXISTENCE_SPEC.md) · [排错与黑匣子日志](TROUBLESHOOTING.md) · [安全红线](../SECURITY.md)
 
 > **当前状态诚实说明**：
-> - **多系统工具链与架构已就绪**：仓库内的 `scripts/elden_multiboot.py`、`scripts/multiboot/` 与离线单元测试（`tests/test_multiboot_toolkit.py`）已完整支持 **Android（ZUXOS）+ macOS 27.3 + Mainline Linux（`elden-linux`）** 任意组合、256GB / 512GB / 1TB、A/B 槽、免解 BL 绿锁（单 `boot_a` Stage 0 挂载）以及跨系统共享 exFAT 分区。
-> - **实机验证边界**：单系统 macOS 已通过 33/33 实机长期验证（`9ad51f6b`），多系统工具链目前已完成全部离线单测、GPT/AVB/Stage 0 二进制校验与 `doctor` 红线门禁；**多系统完整真机刷写切换尚未作为官方默认主线做破坏性实机烤机**，动手前务必做好第 1 步的原厂三件套双份备份。
+> - **多系统引导、图形选单与工具链已完整打通**：
+>   - 开机图形选单（`UniXNU.efi`）已适配 Y700 四代原生 `1904×3040` 竖屏 GOP，通过软件 90° 横屏旋转呈现 **3040×1904 暗色中英双语卡片选单**（最多支持 6 个 OS 卡片），并支持零专有固件合规的运行时触控加载（将本机 `novatek_ts_csot_3k_fw.bin` 放到 `/EFI/UniXNU/touch.bin` 即可直接触控点选，未放时自动无缝退回音量键+电源键操作）。
+>   - 系统内一键切换：macOS 侧 [EldenStatus](../tools/EldenStatus) 菜单栏已内置「多系统切换」面板（通过 `ErhaiBootMailbox` IOKit 直连，**免 `sudo` 密码**，一键预约下次重启进入 Android / Linux / 启动菜单并支持随时取消）。
+>   - 离线与机内安装方案：`scripts/elden_multiboot.py`、`scripts/multiboot/` 与机内安装引擎 `scripts/installer/elden_on_device_engine.py` 均已打通 **Android（ZUXOS）+ macOS 27.3 + Mainline Linux（`elden-linux`）** 任意组合、256GB / 512GB / 1TB、A/B 槽、免解 BL 绿锁（单 `boot_a` Stage 0 挂载）及共享 exFAT 分区。
+> - **实机验证边界**：单系统 macOS 已通过实机长期验证；多系统工具链、3K 旋转选单与 `EldenStatus` 一键切换已通过全部主机 C（ASan/UBSan）、Swift 与 Python 单元测试及 `doctor` 红线门禁，**多系统完整真机刷写切换仍建议动手前务必做好第 1 步的原厂三件套双份备份**。
 
 ---
 
@@ -21,7 +24,7 @@
 | `linux-macos` | Linux + macOS（留 1G 安卓占位） | ✅ | 1G 占位 + 96G Linux + ~351G macOS | 1G 占位 + 56G Linux + ~153G macOS |
 | `android-linux` | Android + Linux | ✅ | 128G 安卓 + ~320G Linux | 64G 安卓 + ~146G Linux |
 
-- 如需在 Android / macOS / Linux 之间互传文件，可追加 `--shared-gib 32` 切出一个独立的跨系统 `shared_data`（exFAT）分区。
+- 如需在 Android / macOS / Linux 之间互传文件，可追加 `--shared-gib 32` 切出一个独立的跨系统 `shared_data`（exFAT）分区。**注意（Pitfall #115 / Issue #31）**：`shared_data` 必须使用 `0FC63DAF-8483-4772-8E79-3D69D8477DE4`（Linux Filesystem Data，新版脚本已默认修正），**严禁在 LUN0 上创建任何 `0700` Microsoft Basic Data（`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`）分区**，否则会与 LUN4 `modem_a` 的唯一 `0700` 冲突，导致原厂 `uefi_a` 的 `SPSSDxe.efi` 加载失败并在切回安卓时触发 `188101c.remoteproc-spss` CrashDump！
 - 实验性 iPadOS（`--allow-experimental`）与研究占位 Windows ARM64（`--allow-research`，目前因无 ACPI UEFI 和 SM8750 移动驱动尚不可日常使用）详见英文架构文档 [MULTI_OS_COEXISTENCE_SPEC.md](MULTI_OS_COEXISTENCE_SPEC.md)。
 
 ---
@@ -133,6 +136,7 @@ python3 scripts/elden_multiboot.py stage \
   --shared-gib 32 \
   --boot-bin /tmp/elden-mb-macos/release/BOOT.BIN \
   --identity-bin /tmp/elden-mb-sparse/IDENTITY.BIN \
+  --touch-fw <本地固件目录>/novatek_ts_csot_3k_fw.bin \
   --lang zh \
   --build-esp-fat \
   --out-dir /tmp/elden-multiboot-bundle
@@ -193,15 +197,37 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
 ## 8. 日常系统切换与 1 分钟无损还原原厂安卓
 
 ### 8.1 怎么切换系统？
-- **开机菜单选择**：开机看到 UniXNU 菜单时用音量键上下选择、电源键确认；或在开机阶段按住音量键呼出菜单。
-- **在系统内命令行一键指定下次启动目标**（macOS 镜像内置 `/usr/local/bin/boot-switch`，Linux 侧按 7.3 安装后同样可用）：
+- **3K 图形化开机选单（触控 + 按键双支持）**：
+  - 开机自动弹出 `3040×1904` 暗色中英双语大卡片菜单（也可在开机瞬间按住音量键强制呼出）。
+  - 若打包时传入了 `--touch-fw`（本机触控固件已安装到 `/EFI/UniXNU/touch.bin`），**直接轻点卡片选中、再点一次启动**，右上角/底部胶囊支持中英文切换、重启、关机与 Fastboot；未放触控固件时自动使用 **音量加/减选择、电源键确认**。
+- **macOS 菜单栏免密一键切换（推荐）**：
+  - 打开菜单栏 **EldenStatus** 弹窗底部的「**多系统切换**」区域，直接点选 **Android** / **Linux** / **启动菜单**（无需终端、无需 `sudo` 密码），弹窗可选择「立即重启」「稍后重启」或随时点击「取消切换」。
+- **命令行一键指定下次启动目标**（macOS 镜像内置 `/usr/local/bin/boot-switch`，Linux 侧按 7.3 安装后同样可用）：
   ```bash
   sudo boot-switch next android   # 下次重启直接进原厂安卓
   sudo boot-switch next macos     # 下次重启进 macOS
   sudo boot-switch next linux     # 下次重启进 Linux
-  sudo boot-switch next menu      # 下次重启强制停留启动菜单
+  sudo boot-switch next menu      # 下次重启强制停留启动菜单（用于选 iPadOS / Windows 实验项等）
   ```
 - **修改默认启动项**：也可离线更新 `unixnu.toml`：`python3 scripts/elden_multiboot.py menu set-default <esp/EFI/UniXNU/unixnu.toml> macos`。
+
+---
+
+## 9. 扩展研究：iPadOS 与 Windows 11 ARM64 槽位现状与实验路径
+
+如果你想在同一块 512GB UFS 上预留 **iPadOS** 或 **Windows 11 ARM64** 实验槽位，可在第 2/5 步使用 `--preset android-linux-macos-ipados --allow-experimental` 或 `--preset all-5os-lab --allow-experimental --allow-research`（`UniXNU.efi` 3K 卡片菜单现已扩展至最多 6 张 OS 卡片，5 系统也能同屏显示）：
+
+1. **iPadOS（`UniXNU_elden` · Tier 2 实验级，支持免解 BL 绿锁链式启动）**
+   - **已验证实机进展**：基于 `UniXNU_elden`（v91，iPadOS 17.7.11 `21H461`）已在 TB322FC 上跑通自有源码构建链与 GUI 启动（软件上滑打开 Settings、帧缓冲 WC 优化 716→134 ms）。
+   - **隔离共存方式**：`elden_multiboot.py stage` 会自动划出独立 `ipados` APFS 分区，并在 ESP 生成 `/EFI/IPADOS/README_IPADOS_STAGE.md` 和 `/EFI/IPADOS/unixnu-ipados.toml.example`，主菜单通过 `type = "efi"` 链式拉起 `/EFI/IPADOS/UniXNU-iPadOS.efi`，与 macOS 的 `/EFI/DARWIN/BOOT.BIN` 完全物理隔离、互不污染。
+   - **当前仍未日用化的缺口**：真手指触控验收、GPU GUI 显示发布、带衰减保护的 AW88461 扬声器、持久 Data 分区标签动态绑定与深睡休眠（`s2idle`）仍在研发推进中。
+2. **Windows 11 ARM64（`WOA` · Tier 3 研发占位，当前不可日用）**
+   - **四道实测硬阻塞**：
+     1. 当前 `erhai-esp.fd` 为精简启动体积显式注释掉了 `AcpiTableDxe.inf` / `AcpiPlatformDxe.inf` / `AcpiTables.inf`（`uefi-erhai.patch:1300-1302`），而 Windows 内核强制要求 UEFI ACPI（`FADT`/`MADT`/`GTDT`/`DSDT`），不能像 Linux 那样靠设备树（DTB）启动；
+     2. 骁龙 8 至尊版移动端（`SM8750`）目前没有公开的 Windows **PEP 电源引擎驱动**（缺少会触发空闲看门狗重启）、**Adreno 830 移动版 WDDM 显卡驱动**，以及 Gunyah EL2 下的 UFS+SMMU、NT36536 触控、WCN7851 Wi-Fi 与 AW88461 音频驱动；
+     3. 社区 SM8750 WOA 移植（`Project-Silicium` / `Mu-Aloha` / `SunUEFI`）目前仅停留在早期 WinPE / 启动调研阶段；
+     4. **与原厂安卓 SPSS 互斥（Pitfall #115 / Issue #31）**：Windows 分区标准类型 GUID `0700`（`EBD0A0A2-...`）会与 LUN4 活动槽 `modem_a` 的全局唯一 `0700` 冲突，导致原厂 `SPSSDxe.efi` / `PILDxe.efi`（要求全盘仅 1 个 `0700`）失败并在原厂安卓开机时触发 `188101c.remoteproc-spss` CrashDump。需要保留原厂安卓时请勿启用 `all-5os-lab`。
+   - **实验与实用建议**：`all-5os-lab` 预设已为你预留 16 MiB `windows_msr` + NTFS `windows` 分区及 `/EFI/Microsoft/Boot/bootmgfw.efi` 链式菜单入口（未来只需将独立开启了 `AcpiTableDxe` 的 SM8750 Project Mu UEFI 链式接入即可实验）；**当下要在平板上运行 Windows 软件/游戏，优先推荐 macOS 侧 CrossOver / Wine / GPTK，或 Linux 侧 FEX/Box64 + Proton + Freedreno/Turnip Vulkan**。
 
 ### 8.2 不想折腾了：1 分钟无损恢复原厂单系统安卓
 

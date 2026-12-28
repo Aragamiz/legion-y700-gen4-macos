@@ -17,6 +17,11 @@ Physical & partition safety invariants enforced unconditionally:
      `EspVolume.c`, `NativeUfs`, and `boot-switch`) and exact 8 MiB (2048 sectors).
   5. Optional `--keep-existing` refuses any shift/resize of already-carved OS
      partitions to prevent accidental data loss during incremental OS additions.
+  6. Pitfall #115 (Issue #31): NEVER assign `0700` Microsoft Basic Data
+     (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`) to `shared_data` or any non-WOA
+     LUN0 partition — stock `uefi_a` (`SPSSDxe.efi` -> `PILDxe.efi`) requires
+     LUN4 `modem_a` to be the sole `0700` partition across all LUNs (`MaxHandles == 1`),
+     otherwise stock Android panics on `188101c.remoteproc-spss`.
 """
 from __future__ import annotations
 
@@ -469,8 +474,12 @@ def carve_multiboot_gpt(
         ]))
 
     if sz.shared_gib > 0:
+        # Pitfall #115 / Issue #31: MUST use GUID_LINUX_FS (0FC63DAF-...), NEVER GUID_MS_BASIC_DATA (0700).
+        # Stock TB322FC SPSSDxe.efi loads \image\spss via PILDxe MountFatPartition(PartiGuid=0700, MaxHandles==1),
+        # which relies on LUN4 modem_a being the sole 0700 partition across all LUNs. macOS, Linux, and Android
+        # all mount exFAT by superblock content regardless of GPT Type GUID.
         os_blocks.append(("shared", [
-            ("shared_data", "shared_data", GUID_MS_BASIC_DATA, None if grow_key == "shared" else gib_to_sectors(allocs["shared"])),
+            ("shared_data", "shared_data", GUID_LINUX_FS, None if grow_key == "shared" else gib_to_sectors(allocs["shared"])),
         ]))
 
     if "macos" in ordered_systems:
@@ -552,6 +561,19 @@ def carve_multiboot_gpt(
     ef00_parts = [p["name"] for p in placed if p["type_guid"] == GUID_EFI_SYSTEM]
     if ef00_parts != ["macos_esp"]:
         raise AssertionError(f"EF00 uniqueness violated: {ef00_parts} (only 'macos_esp' may have EF00)")
+
+    # Pitfall #115: forbid 0700 (EBD0A0A2-...) on LUN0 for all non-WOA partitions (conflicts with LUN4 modem_a in SPSSDxe)
+    ms_basic_parts = [p["name"] for p in placed if p["type_guid"] == GUID_MS_BASIC_DATA]
+    if "windows" not in ordered_systems:
+        if ms_basic_parts:
+            raise AssertionError(
+                f"Pitfall #115 violated: LUN0 partition(s) {ms_basic_parts} carry 0700 ({GUID_MS_BASIC_DATA}), "
+                "which duplicates LUN4 modem_a and breaks stock SPSSDxe/PILDxe (188101c.remoteproc-spss CrashDump)"
+            )
+    elif ms_basic_parts != ["windows"]:
+        raise AssertionError(
+            f"Pitfall #115 violated: unexpected LUN0 0700 partition(s) {ms_basic_parts} (only research 'windows' slot may carry 0700)"
+        )
 
     by_role = {p["role"]: p for p in placed}
     if by_role["esp"]["first_lba"] < MIN_ESP_START_LBA:
