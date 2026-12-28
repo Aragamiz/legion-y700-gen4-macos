@@ -985,6 +985,20 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                     # Restore testkey-signed boot_a for remaining tests
                     make_signed_stock_boot(boot_a_img, priv_key, rollback_index=0)
 
+                    # A metadata failure during assembly must stop before publishing the new ESP or boot image.
+                    cfg_fail = make_cfg("reinstall-macos", "w-metadata-fail")
+                    ops_fail = SyntheticOps(cfg_fail, esp_dir)
+                    boot_before = TAB.sha256_file(boot_a_img)
+                    with (
+                        mock.patch.object(ops_fail, "build_project_and_system", side_effect=OSError("metadata readback")),
+                        mock.patch.object(ENG, "_atomic_write_esp_payload") as publish,
+                        self.assertRaisesRegex(OSError, "metadata readback"),
+                    ):
+                        ENG.run_on_device_install(cfg_fail, ops=ops_fail)
+                    publish.assert_not_called()
+                    self.assertEqual(TAB.sha256_file(boot_a_img), boot_before)
+                    self.assertTrue(ops_fail.ro_calls[-1])
+
                     # C. E2E `reinstall-macos` mode: preserves GPT & backup/boot_a_ref.img across ESP reformat
                     shutil.copyfile(boot_a_img, esp_dir / "EFI/elden-installer/backup/boot_a_ref.img")
                     cfg_re = make_cfg("reinstall-macos", "w-reinstall")
