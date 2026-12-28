@@ -130,6 +130,12 @@ FORBIDDEN_ELDEN_AUDIO_MARKERS = (
 )
 
 ELDEN_SKIP_UTILITIES = (
+    "Applications/ErhaiPen.app",
+    "usr/local/bin/erhai-pen",
+    "usr/local/libexec/erhai-cover",
+    "Library/LaunchAgents/org.erhai.pen.plist",
+    "Library/LaunchAgents/org.erhai.cover.plist",
+    "Library/LaunchAgents/org.erhai.panel-rate.plist",
     "Library/LaunchAgents/org.erhai.osk.plist",
     "Library/LaunchAgents/org.erhai.status.plist",
     "Applications/ErhaiStatus.app",
@@ -707,8 +713,8 @@ def pack_prebuilt(
             "members": len(items),
         }
 
-    upstream_commit = ""
-    if (repo / ".git").exists():
+    upstream_commit = os.environ.get("PROJECT_REVISION", "")
+    if not upstream_commit and (repo / ".git").exists():
         res = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True)
         if res.returncode == 0:
             upstream_commit = res.stdout.strip()

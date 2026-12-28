@@ -78,10 +78,14 @@ case "$DRIVER" in
       exit 2
     fi
     ;;
+  Sm8750Gpu)
+    echo "Build Sm8750Gpu with drivers.py --groups gpu and mount the pinned TurnipMetal source at /turnipmetal:ro." >&2
+    exit 2
+    ;;
   Sm8750Dpu|NativeGopDisplay)
     echo "[WARN] (Pitfall #59) $DRIVER requires board flags SM8750_DPU_IOSURFACE_CACHE_MODE=1 and NATIVE_GOP_IOMFB_ABI=2." >&2
     if [[ "$ALLOW_SINGLE" != "1" ]]; then
-      echo "REFUSING generic single-object compile for $DRIVER: run 'ERHAI_BOARD=elden python3 /project/tools/build-support/drivers.py --groups backlight' inside locked Docker (or set ELDEN_ALLOW_SINGLE_COMPILE=1)." >&2
+      echo "REFUSING generic single-object compile for $DRIVER: run 'ERHAI_BOARD=elden python3 /project/tools/build-support/drivers.py --groups display' inside locked Docker (or set ELDEN_ALLOW_SINGLE_COMPILE=1)." >&2
       exit 2
     fi
     ;;
@@ -113,8 +117,8 @@ if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.17.0}"
-OUT="${ELDEN_OUT:-/data/elden-macos/out-v0.17.0}"
+REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v1.0.0}"
+OUT="${ELDEN_OUT:-/data/elden-macos/out-v1.0.0}"
 INP="${ELDEN_INP:-/data/elden-macos/inputs}"
 DOCKER_IMG="${ELDEN_DOCKER_IMG:-erhai-macos-build:72bd104aabefd5bd}"
 BOARD="${ERHAI_BOARD:-elden}"

@@ -2313,7 +2313,9 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertTrue(runner.is_file(), "Missing scripts/run_upstream_host_tests.sh")
         rtxt = runner.read_text()
         self.assertIn("SPDX-License-Identifier: BSD-2-Clause-Patent", rtxt)
-        self.assertIn("8ba1bacd308cd8c9f370867ffa0f331450a854c4", rtxt)
+        self.assertIn("4c19514fc7847b5dd0d81e6828c0347e28923fb3", rtxt)
+        self.assertIn("patches/v1.0.0-elden", rtxt)
+        self.assertIn("pins/turnipmetal.lock.toml", rtxt)
         for req_test in (
             "write_booster.cpp",
             "deliver_pool.cpp",

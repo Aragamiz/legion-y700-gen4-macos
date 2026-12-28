@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 #
-# Compile and execute patched upstream (8ba1bacd / v0.17.0 + patches/v0.17.0-elden + boards/elden)
+# Compile and execute patched upstream (4c19514f / v1.0.0 + patches/v1.0.0-elden + boards/elden)
 # C/C++ host regression test suites under AddressSanitizer + UndefinedBehaviorSanitizer.
 # Portable across Ubuntu Linux (ubuntu-latest CI) and macOS (bash 3.2+).
 set -euo pipefail
 
 UPSTREAM_REPO="https://github.com/yzddmr6/onepluspad-2pro-macos.git"
-UPSTREAM_COMMIT="8ba1bacd308cd8c9f370867ffa0f331450a854c4"
-UPSTREAM_SHORT="8ba1bacd"
+UPSTREAM_COMMIT="4c19514fc7847b5dd0d81e6828c0347e28923fb3"
+UPSTREAM_SHORT="4c19514f"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -21,13 +21,13 @@ usage() {
   cat <<'EOF'
 Usage: scripts/run_upstream_host_tests.sh [options]
 
-Shallow-fetches upstream onepluspad-2pro-macos pinned to 8ba1bacd (or copies
---upstream-dir), verifies and applies all patches in patches/v0.17.0-elden/,
+Shallow-fetches upstream onepluspad-2pro-macos pinned to 4c19514f (or copies
+--upstream-dir), verifies and applies all patches in patches/v1.0.0-elden/,
 copies boards/elden/, generates board headers, and compiles + executes all
 portable C/C++ host test suites under ASan + UBSan.
 
 Options:
-  --upstream-dir <dir>   Use an existing clean upstream checkout at 8ba1bacd (copied read-only)
+  --upstream-dir <dir>   Use an existing clean upstream checkout at 4c19514f (copied read-only)
   --repo-root <dir>      Path to legion-y700-gen4-macos repo root (default: auto-detected)
   --keep-workdir         Preserve temporary build/test directory for debugging
   --no-sanitizers        Build without -fsanitize=address,undefined
@@ -77,7 +77,7 @@ if [ ! -d "$REPO_ROOT" ]; then
   exit 2
 fi
 REPO_ROOT="$(cd "$REPO_ROOT" && pwd)"
-PATCH_DIR="$REPO_ROOT/patches/v0.17.0-elden"
+PATCH_DIR="$REPO_ROOT/patches/v1.0.0-elden"
 SERIES_FILE="$PATCH_DIR/series"
 BOARD_SRC="$REPO_ROOT/boards/elden"
 
@@ -184,7 +184,7 @@ if [ -n "$ACTUAL_HEAD" ] && [ "$ACTUAL_HEAD" != "$UPSTREAM_COMMIT" ]; then
   exit 1
 fi
 
-echo "[2/4] Verifying and applying patches/v0.17.0-elden/ + copying boards/elden/..."
+echo "[2/4] Verifying and applying patches/v1.0.0-elden/ + copying boards/elden/..."
 PATCH_COUNT=0
 while IFS= read -r p || [ -n "$p" ]; do
   case "$p" in
@@ -207,6 +207,37 @@ python3 "$REPO_ROOT/tests/installer_assembly_smoke.py" "$UP"
 
 echo "[3/4] Generating board headers & shared host fixtures..."
 cd "$UP"
+if [ -z "${TURNIPMETAL:-}" ] && [ -z "${TURNIPMETAL_DIR:-}" ]; then
+  TURNIPMETAL="$WORKDIR/metal-source.git"
+  export TURNIPMETAL
+  git init -q "$TURNIPMETAL"
+  python3 - "$TURNIPMETAL" <<'PYTM'
+import subprocess, sys, tomllib
+from pathlib import Path
+pin = tomllib.loads(Path("pins/turnipmetal.lock.toml").read_text())["source"]
+subprocess.run(["git", "-C", sys.argv[1], "fetch", "--depth=1", pin["url"], pin["commit"]], check=True)
+PYTM
+fi
+TURNIPMETAL_SOURCE="$(python3 tools/build-support/turnipmetal.py "$WORKDIR")"
+python3 - "$TURNIPMETAL_SOURCE" <<'PYTM'
+from pathlib import Path
+import sys
+import tomllib
+
+source = Path(sys.argv[1])
+texture = (source / "driver/Texture.mm").read_text()
+usage = texture.split("MTLTextureUsage usageOf(", 1)[1].split("}", 1)[0]
+for token in ("descriptor.usage != MTLTextureUsageUnknown", "MTLTextureUsageShaderRead",
+              "MTLTextureUsagePixelFormatView", "MTLTextureUsageShaderWrite", "MTLTextureUsageRenderTarget"):
+    if token not in usage:
+        sys.exit(f"TurnipMetal default texture usage missing {token}")
+if ".usage = usageOf(descriptor)" not in texture:
+    sys.exit("TurnipMetal does not apply default texture usage")
+hidpi = tomllib.loads(Path("boards/elden/board.toml").read_text())["display"]["hidpi"]
+sizes = [[(dim * 100 + pct // 2) // pct for dim in hidpi["native_active"]] for pct in hidpi["scales_percent"]]
+if sizes != hidpi["logical_sizes"]:
+    sys.exit("Elden HiDPI sizes do not match the installer")
+PYTM
 
 # Board headers generated directly from boards/elden/board.toml
 python3 drivers/common/touch/board-header.py boards/elden/board.toml "$OUT/gen-elden/TouchBoard.h"
@@ -513,7 +544,7 @@ run_cxx dpu_refresh_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/disp
 run_cxx dpu_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_host.cpp
 run_cxx dpu_panel_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_panel_host.cpp
 run_cxx dpu_pcc_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
-run_cxx gop_host -O2 -Idrivers/soc/gpu -Idrivers/common/include -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
+run_cxx gop_host -O2 -I"$TURNIPMETAL_SOURCE" -Idrivers/common/include -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 
 # --- Section C: Board / Touch / Backlight / Policy / Camera / Video ---
 run_cxx backlight -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp

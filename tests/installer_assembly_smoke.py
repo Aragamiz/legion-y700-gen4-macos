@@ -21,7 +21,7 @@ class InstallerAssemblyTest(unittest.TestCase):
             root = Path(tmp)
             builder["stage_assembly_sources"](root, upstream, ROOT)
             src = root / "opt/erhai/src"
-            (src.parent / "release.json").write_text(json.dumps({"revision": "8ba1bacd308c", "macos": "27.3 (26C62)"}))
+            (src.parent / "release.json").write_text(json.dumps({"revision": "4c19514fc784", "macos": "27.3 (26C62)"}))
             self.assertEqual(builder["audit_initramfs_compliance"](root), [])
             ops = engine.DeviceOps(engine.EngineConfig(upstream_repo=src, work_root=root))
             ops.check_assembly()

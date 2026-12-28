@@ -50,17 +50,23 @@ jobs:
 
       - name: Verify subsystem source patches are pure text and git-apply parseable
         run: |
-          if grep -rnE '^(Binary files |GIT binary patch)' patches/v0.17.0-elden/*.patch; then
+          if grep -rnE '^(Binary files |GIT binary patch)' patches/v*-elden/*.patch; then
             echo "ERROR: Binary diff placeholder found in subsystem patches (breaks plain git apply)"
             exit 1
           fi
-          for p in patches/v0.17.0-elden/*.patch; do
+          for p in patches/v*-elden/*.patch; do
             if git apply --stat "$p" | grep -E '\|[[:space:]]+Bin'; then
               echo "ERROR: git apply --stat reported binary hunk in $p"
               exit 1
             fi
           done
-          python3 -c "from pathlib import Path; import importlib.util; s=importlib.util.spec_from_file_location('sp','scripts/split_elden_patch.py'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); series, files = m.load_series_diffs(Path('patches/v0.17.0-elden')); print(f'PASS: {len(series)} subsystem patches, {len(files)} unique files, 100% pure text.')"
+          PYTHONPATH=scripts python3 - <<'PY'
+          from pathlib import Path
+          from split_elden_patch import load_series_diffs
+          for directory in sorted(Path('patches').glob('v*-elden')):
+              series, files = load_series_diffs(directory)
+              print(f'{directory}: {len(series)} subsystem patches, {len(files)} unique files')
+          PY
 
       - name: Run Docs-as-Code & Pitfall-to-Guard consistency gate
         run: python3 scripts/check_docs_and_pitfalls.py
@@ -86,7 +92,7 @@ jobs:
           clang++ --version
           python3 --version
 
-      - name: Apply patches to upstream v0.17.0 (8ba1bacd) & run C/C++ ASan+UBSan host tests
+      - name: Apply patches to upstream v1.0.0 (4c19514f) & run C/C++ ASan+UBSan host tests
         run: bash scripts/run_upstream_host_tests.sh
 
   macos-tools:

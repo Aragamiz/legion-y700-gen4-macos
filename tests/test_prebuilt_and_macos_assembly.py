@@ -202,6 +202,17 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            oneplus_files = (
+                "Library/LaunchAgents/org.erhai.pen.plist",
+                "Library/LaunchAgents/org.erhai.cover.plist",
+                "Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen",
+                "usr/local/bin/erhai-pen",
+                "usr/local/libexec/erhai-cover",
+            )
+            for rel in oneplus_files:
+                path = out / "utilities/install" / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"ONEPLUS")
             dist = root / "dist"
             man = PREBUILT.pack_prebuilt(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
             self.assertEqual(man["board"], "elden")
@@ -214,7 +225,10 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             self.assertTrue((hydrated / "builder/out/k27/kernel.macho").is_file())
             self.assertTrue((hydrated / "native-kexts/ErhaiAudio/Aw88461.o").is_file())
             self.assertFalse((hydrated / "wifi/install/Library/Firmware/WCN7860/amss20.bin").exists())
-            self.assertFalse((hydrated / "utilities/install/Library/LaunchAgents/org.erhai.osk.plist").exists())
+            utilities = hydrated / "utilities/install"
+            self.assertTrue((utilities / "usr/local/bin/gop-shot").is_file())
+            for rel in (*oneplus_files, "Library/LaunchAgents/org.erhai.osk.plist"):
+                self.assertFalse((utilities / rel).exists(), rel)
 
     def test_rejects_compile_time_acf_or_aw88261_in_audio_object(self) -> None:
         with tempfile.TemporaryDirectory() as td:

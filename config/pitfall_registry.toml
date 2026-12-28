@@ -1161,3 +1161,15 @@ guards = [
   "test_on_device_installer.py::test_on_device_engine_e2e_install_update_reinstall_and_redlines",
   "tests/installer_assembly_smoke.py::test_real_assembly_entry",
 ]
+
+[[pitfalls]]
+id = 88
+workspace_ids = []
+severity = "P2"
+subsystem = "elden_project_utilities"
+summary = "The desktop and installer Project images selected different utilities. Skip the OnePlus cover and pen charger services on Elden and omit the upstream status app and OSK from both images."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-pack-prebuilt.py::pack_prebuilt",
+  "test_prebuilt_and_macos_assembly.py::test_pack_verify_and_hydrate_clean_roundtrip",
+]
