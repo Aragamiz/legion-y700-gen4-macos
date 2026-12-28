@@ -1,9 +1,9 @@
 diff --git a/drivers/common/ramblock/EldenSdhc.h b/drivers/common/ramblock/EldenSdhc.h
 new file mode 100644
-index 00000000..7a856d18
+index 00000000..d5e882ab
 --- /dev/null
 +++ b/drivers/common/ramblock/EldenSdhc.h
-@@ -0,0 +1,1074 @@
+@@ -0,0 +1,1077 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Lenovo Legion Y700 Gen 4 (TB322FC / elden) SM8750 SDCC2 / SDHCI-MSM v5 microSD controller.
 +// Hardware specs verified from sm8750-lenovo-elden.dts (&sdhc_2: sdhci@8804000, cd-gpios GPIO 55
@@ -856,7 +856,10 @@ index 00000000..7a856d18
 +    }
 +
 +    if (blkCount > 1) {
-+      if (!sendCmd(12, 0, kCmdRespShortBusy | kCmdCrc | kCmdIndex | kCmdAbort, nullptr)) return false;
++      uint32_t r12[4] = {};
++      if (!sendCmd(12, 0, kCmdRespShortBusy | kCmdCrc | kCmdIndex | kCmdAbort, r12)) return false;
++      // CMD12 may report a write error that the next CMD13 no longer carries.
++      if (!isRead && classifyWriteStatus(r12[0]) == WriteStatus::kError) return false;
 +    }
 +
 +    if (!isRead) {

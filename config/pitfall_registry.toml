@@ -1222,7 +1222,7 @@ id = 92
 workspace_ids = []
 severity = "P1"
 subsystem = "sdcc2_write_completion_and_removal"
-summary = "CMD13 can report a write error even when the card is ready in TRAN. Check R1 errors before readiness, then use the existing bounded retry. On a failed transfer, record removal before powering down so clients receive one offline notification. Publish the error counter for failures with and without media present."
+summary = "A multi-block write can report an error only in CMD12. Check its R1b status before polling CMD13, reject an error even in ready/TRAN and use the bounded retry. On a failed transfer, record removal before powering down so clients receive one offline notification. Publish the error counter for failures with and without media present."
 enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:elden_sdhc_host",

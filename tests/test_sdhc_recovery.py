@@ -10,17 +10,21 @@ import unittest
 class SdhcRecoveryTest(unittest.TestCase):
     def test_write_completion_and_media_recovery(self):
         root = Path(__file__).resolve().parents[1]
-        patch = (root / "patches/v1.0.0-elden/07-haptics-camera-ota-ufs.patch").read_text()
+        for series in ("v1.0.0-elden", "v0.17.0-elden"):
+            with self.subTest(series=series):
+                patch = root / "patches" / series / "07-haptics-camera-ota-ufs.patch"
+                self.run_recovery_cases(patch.read_text())
 
+    def run_recovery_cases(self, patch):
         def additions(name):
             body = patch.split(f"+++ b/drivers/common/ramblock/{name}\n", 1)[1]
             return "\n".join(line[1:] for line in body.split("\ndiff --git ", 1)[0].splitlines()
                              if line.startswith("+")) + "\n"
 
         header = additions("EldenSdhc.h")
-        # Keep the real CMD13 loop and retry wrapper. Stub the register/data phase.
-        completion = header[header.index("    if (!isRead) {\n      const uint64_t wrDl"):
-                            header.index("  bool initCardLocked()")]
+        # Stub the data phase but keep CMD12, CMD13 and the retry wrapper.
+        stop = header.index("    if (blkCount > 1) {", header.index("  bool pioTransfer("))
+        completion = header[stop:header.index("  bool initCardLocked()")]
         disk = additions("NativeRamBlock.cpp")
         poll = disk[disk.index("  void pollLoop() {"):disk.index("\npublic:\n  bool configure(uint32_t mode)")]
         io = disk[disk.index("  IOReturn doAsyncReadWrite", disk.index("class EldenSdhcDisk :")):
@@ -53,8 +57,9 @@ static void IOSleep(unsigned ms) {
 }
 
 struct IOMemoryDescriptor {
+  UInt64 blocks;
   IODirection getDirection() const { return kIODirectionOut; }
-  size_t getLength() const { return kBlockSize; }
+  size_t getLength() const { return blocks * kBlockSize; }
   size_t readBytes(uint64_t, void *, size_t n) { assert(locked); return n; }
   size_t writeBytes(uint64_t, void *, size_t n) { assert(locked); return n; }
 };
@@ -84,13 +89,15 @@ constexpr uint32_t kError = 1u << 19;
 struct MockController {
   HotplugState hp;
   bool *lock = &locked;
-  uint8_t buffer[kBlockSize]{};
+  uint8_t buffer[2 * kBlockSize]{};
   uint8_t *ioBuf = buffer;
   bool present = true, sdhc = true, hwMapped = true, clocksOn = true;
   bool removeOnStatus = false;
   uint32_t mode = kModeReadWrite, suspending = 0, rca = 1;
   uint64_t ioReads = 0, ioWrites = 0, ioErrors = 0, totalSectors = 1024;
   unsigned attempts = 0, statusReads = 0, powerDowns = 0, probes = 0;
+  unsigned stops = 0;
+  uint32_t stopStatus = kBusy;
   std::vector<uint32_t> replies;
   bool readCardDetectRaw() const { return present; }
   bool initCardLocked() {
@@ -109,7 +116,14 @@ struct MockController {
     totalSectors = 0;
   }
   bool sendCmd(int cmd, uint32_t arg, uint16_t flags, uint32_t *r1) {
-    assert(locked && cmd == 13 && arg == rca);
+    assert(locked);
+    if (cmd == 12) {
+      assert(arg == 0 && flags == (kCmdRespShortBusy | kCmdCrc | kCmdIndex | kCmdAbort));
+      ++stops;
+      if (r1) r1[0] = stopStatus;
+      return true;
+    }
+    assert(cmd == 13 && arg == rca);
     assert(flags == (kCmdRespShort | kCmdCrc | kCmdIndex));
     if (removeOnStatus) present = false;
     if (!present) return false;
@@ -117,7 +131,8 @@ struct MockController {
     r1[0] = replies[statusReads++];
     return true;
   }
-  bool pioTransfer(uint8_t, uint32_t, bool isRead, uint32_t, uint16_t, uint8_t *) {
+  bool pioTransfer(uint8_t cmd, uint32_t, bool isRead, uint32_t, uint16_t blkCount, uint8_t *) {
+    assert(cmd == (blkCount > 1 ? 25 : 24));
     ++attempts;
 """ + completion + r"""
 };
@@ -144,23 +159,44 @@ struct MockDisk : BlockDevice {
       assert(!locked);
     }
   }
-  IOStorageCompletion write() {
-    IOMemoryDescriptor buffer;
+  IOStorageCompletion write(UInt64 blocks = 1) {
+    IOMemoryDescriptor buffer{blocks};
     IOStorageCompletion completion;
-    assert(doAsyncReadWrite(&buffer, 0, 1, nullptr, &completion) == kIOReturnSuccess);
+    assert(doAsyncReadWrite(&buffer, 0, blocks, nullptr, &completion) == kIOReturnSuccess);
     assert(completion.calls == 1);
     return completion;
   }
 };
 
+static void testMultiBlockStop() {
+  MockDisk disk;
+  auto &ctrl = disk.ctrl;
+  ctrl.hp.onProbeResult(true);
+  // A clean later CMD13 must not mask a write error returned only by CMD12.
+  ctrl.stopStatus = (6u << 9) | kError;
+  ctrl.replies = {kReady};
+  auto completed = disk.write(2);
+  assert(completed.result == kIOReturnIOError && completed.bytes == 0);
+  assert(ctrl.attempts == 3 && ctrl.stops == 3 && ctrl.statusReads == 0);
+  assert(ctrl.ioWrites == 0 && ctrl.ioErrors == 1 && disk.publishedErrors == 1);
+  assert(ctrl.hp.cardPresent && disk.notifications.empty());
+
+  ctrl.stopStatus = kBusy;
+  ctrl.replies = {kBusy, kReady};
+  completed = disk.write(2);
+  assert(completed.result == kIOReturnSuccess && completed.bytes == 2 * kBlockSize);
+  assert(ctrl.stops == 4 && ctrl.statusReads == 2 && ctrl.ioWrites == 2);
+}
+
 int main() {
+  testMultiBlockStop();
   MockDisk disk;
   auto &ctrl = disk.ctrl;
   ctrl.hp.onProbeResult(true);
   ctrl.replies = {kBusy, kReady};
   auto completed = disk.write();
   assert(completed.result == kIOReturnSuccess && completed.bytes == kBlockSize);
-  assert(ctrl.statusReads == 2 && ctrl.attempts == 1 && ctrl.ioWrites == 1);
+  assert(ctrl.stops == 0 && ctrl.statusReads == 2 && ctrl.attempts == 1 && ctrl.ioWrites == 1);
 
   ctrl.replies = {kBusy | kError, kReady | kError, kReady | kError};
   ctrl.statusReads = ctrl.attempts = 0;
