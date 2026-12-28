@@ -1105,6 +1105,177 @@ func cmdRollback(doReboot: Bool, forceBattery: Bool, keepScreenLock: Bool) throw
     if doReboot { _ = runCmd("/sbin/reboot", []) }
 }
 
+let kBannedOplusTouchFwSha256 = "3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b"
+
+func validateUefiBinary(_ url: URL, expectedSha: String?) throws -> String {
+    guard FileManager.default.fileExists(atPath: url.path) else {
+        throw OtaError.safetyCheckFailed("UniXNU.efi not found: \(url.path)")
+    }
+    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+    guard data.count >= 65536 && data.count <= 2 * 1024 * 1024 else {
+        throw OtaError.safetyCheckFailed("Implausible UniXNU.efi size: \(data.count) B (expected 64 KiB..2 MiB)")
+    }
+    guard data[0] == 0x4D && data[1] == 0x5A else {
+        throw OtaError.safetyCheckFailed("UniXNU.efi missing PE/COFF 'MZ' header")
+    }
+    let sha = try sha256Hex(file: url, noCache: false)
+    if let exp = expectedSha?.lowercased(), sha != exp {
+        throw OtaError.safetyCheckFailed("UniXNU.efi SHA-256 mismatch (got=\(sha) expected=\(exp))")
+    }
+    return sha
+}
+
+func validateTouchFwBinary(_ url: URL) throws -> String {
+    guard FileManager.default.fileExists(atPath: url.path) else {
+        throw OtaError.safetyCheckFailed("Touch firmware not found: \(url.path)")
+    }
+    let sz = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.uint64Value ?? 0
+    guard sz >= 253952 && sz <= 524288 else {
+        throw OtaError.safetyCheckFailed("Unexpected TB322FC touch FW size \(sz) B (expected 253952..524288 B)")
+    }
+    let sha = try sha256Hex(file: url, noCache: false)
+    if sha == kBannedOplusTouchFwSha256 {
+        throw OtaError.safetyCheckFailed("REFUSING banned OnePlus touch firmware (\(sha.prefix(12))...)")
+    }
+    return sha
+}
+
+func cmdApplyUefi(_ efiPath: String, expectedSha: String?, touchFwPath: String?, forceBattery: Bool) throws {
+    guard geteuid() == 0 else { throw OtaError.rootRequired }
+    try checkBatterySafe(forceBattery: forceBattery)
+    let efiUrl = URL(fileURLWithPath: efiPath).resolvingSymlinksInPath()
+    let efiSha = try validateUefiBinary(efiUrl, expectedSha: expectedSha)
+    var touchUrl: URL? = nil
+    var touchSha: String? = nil
+    if let tp = touchFwPath {
+        let u = URL(fileURLWithPath: tp).resolvingSymlinksInPath()
+        touchSha = try validateTouchFwBinary(u)
+        touchUrl = u
+    }
+    let dev = try findEldenEspDevice()
+    print("[1/3] Validated UniXNU.efi (sha256=\(efiSha.prefix(12))...)" + (touchSha.map { " + touch.bin (\($0.prefix(12))...)" } ?? ""))
+
+    try withMountedEsp(dev, writable: true) { mnt in
+        let fm = FileManager.default
+        let bootDir = mnt.appendingPathComponent("EFI/BOOT")
+        let uxDir = mnt.appendingPathComponent("EFI/UniXNU")
+        let idFile = mnt.appendingPathComponent("EFI/DARWIN/IDENTITY.BIN")
+        let idBefore = fm.fileExists(atPath: idFile.path) ? try sha256Hex(file: idFile, noCache: true) : nil
+
+        try fm.createDirectory(at: bootDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: uxDir, withIntermediateDirectories: true)
+
+        let bootaa64 = bootDir.appendingPathComponent("BOOTAA64.EFI")
+        let bootaa64Prev = bootDir.appendingPathComponent("BOOTAA64.PREV.EFI")
+        let unixnuDst = uxDir.appendingPathComponent("UniXNU.efi")
+
+        if fm.fileExists(atPath: bootaa64.path) {
+            try renewEspRwLease(seconds: 120)
+            let ptmp = bootDir.appendingPathComponent("BOOTAA64.PREV.TMP")
+            if fm.fileExists(atPath: ptmp.path) { try fm.removeItem(at: ptmp) }
+            try fm.copyItem(at: bootaa64, to: ptmp)
+            try fullSyncFile(ptmp)
+            try atomicReplaceFile(from: ptmp, to: bootaa64Prev)
+        }
+
+        for dst in [bootaa64, unixnuDst] {
+            try renewEspRwLease(seconds: 120)
+            let tmp = dst.appendingPathExtension("tmp")
+            if fm.fileExists(atPath: tmp.path) { try fm.removeItem(at: tmp) }
+            try fm.copyItem(at: efiUrl, to: tmp)
+            try fullSyncFile(tmp)
+            let rb = try sha256Hex(file: tmp, noCache: true)
+            guard rb == efiSha else {
+                try? fm.removeItem(at: tmp)
+                throw OtaError.verificationFailed("Uncached readback mismatch for \(dst.lastPathComponent)")
+            }
+            try atomicReplaceFile(from: tmp, to: dst)
+        }
+
+        if let tu = touchUrl, let tsha = touchSha {
+            try renewEspRwLease(seconds: 120)
+            let tdst = uxDir.appendingPathComponent("touch.bin")
+            let ttmp = uxDir.appendingPathComponent("touch.bin.tmp")
+            if fm.fileExists(atPath: ttmp.path) { try fm.removeItem(at: ttmp) }
+            try fm.copyItem(at: tu, to: ttmp)
+            try fullSyncFile(ttmp)
+            let rb = try sha256Hex(file: ttmp, noCache: true)
+            guard rb == tsha else {
+                try? fm.removeItem(at: ttmp)
+                throw OtaError.verificationFailed("Uncached readback mismatch for touch.bin")
+            }
+            try atomicReplaceFile(from: ttmp, to: tdst)
+        }
+
+        if let before = idBefore {
+            let after = try sha256Hex(file: idFile, noCache: true)
+            guard before == after else {
+                throw OtaError.verificationFailed("IDENTITY.BIN changed unexpectedly!")
+            }
+        }
+        print("[2/3] Atomically updated BOOTAA64.EFI + UniXNU.efi" + (touchUrl != nil ? " + touch.bin" : ""))
+    }
+    print("[3/3] PASS: fsck_msdos -n OK, RW lease revoked (RO).")
+}
+
+func cmdExportScan(_ outDirPath: String) throws {
+    guard geteuid() == 0 else { throw OtaError.rootRequired }
+    let outDir = URL(fileURLWithPath: outDirPath)
+    try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    let dev = try findEldenEspDevice()
+    var copied: [String] = []
+    try withMountedEsp(dev, writable: false) { mnt in
+        let fm = FileManager.default
+        let scanDir = mnt.appendingPathComponent("EFI/DARWIN/scan")
+        for name in ["disk.json", "root-inventory.json", "apple.trustcache"] {
+            let src = scanDir.appendingPathComponent(name)
+            if fm.fileExists(atPath: src.path) {
+                let dst = outDir.appendingPathComponent(name)
+                if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+                try fm.copyItem(at: src, to: dst)
+                copied.append(name)
+            }
+        }
+        let ver = mnt.appendingPathComponent("EFI/DARWIN/VERSION")
+        if fm.fileExists(atPath: ver.path) {
+            let dst = outDir.appendingPathComponent("VERSION")
+            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+            try fm.copyItem(at: ver, to: dst)
+            copied.append("VERSION")
+        }
+    }
+    print("PASS: exported \(copied.count) file(s) from macos_esp (RO) -> \(outDir.path): \(copied.joined(separator: ", "))")
+}
+
+func cmdSaveScan(_ srcDirPath: String, forceBattery: Bool) throws {
+    guard geteuid() == 0 else { throw OtaError.rootRequired }
+    try checkBatterySafe(forceBattery: forceBattery)
+    let srcDir = URL(fileURLWithPath: srcDirPath)
+    let fm = FileManager.default
+    let required = ["disk.json", "root-inventory.json", "apple.trustcache"]
+    for name in required {
+        guard fm.fileExists(atPath: srcDir.appendingPathComponent(name).path) else {
+            throw OtaError.safetyCheckFailed("Missing required scan file: \(srcDir.appendingPathComponent(name).path)")
+        }
+    }
+    let dev = try findEldenEspDevice()
+    try withMountedEsp(dev, writable: true) { mnt in
+        let scanDir = mnt.appendingPathComponent("EFI/DARWIN/scan")
+        try fm.createDirectory(at: scanDir, withIntermediateDirectories: true)
+        for name in required {
+            try renewEspRwLease(seconds: 120)
+            let src = srcDir.appendingPathComponent(name)
+            let dst = scanDir.appendingPathComponent(name)
+            let tmp = scanDir.appendingPathComponent(name + ".tmp")
+            if fm.fileExists(atPath: tmp.path) { try fm.removeItem(at: tmp) }
+            try fm.copyItem(at: src, to: tmp)
+            try fullSyncFile(tmp)
+            try atomicReplaceFile(from: tmp, to: dst)
+        }
+    }
+    print("PASS: saved EFI/DARWIN/scan/{disk.json,root-inventory.json,apple.trustcache} to macos_esp (fsck_msdos -n OK).")
+}
+
 func printUsage() {
     fputs("""
     Usage:
@@ -1112,6 +1283,9 @@ func printUsage() {
       elden-ota verify <BOOT.BIN> [--expected-sha256 <hex>]
       elden-ota clear-attempts
       sudo elden-ota apply <BOOT.BIN> [--expected-sha256 <hex>] [--reboot] [--allow-no-backup] [--force-battery] [--keep-screen-lock]
+      sudo elden-ota apply-uefi <UniXNU.efi> [--expected-sha256 <hex>] [--touch-fw <touch.bin>] [--force-battery]
+      sudo elden-ota export-scan <out-dir>
+      sudo elden-ota save-scan <scan-dir> [--force-battery]
       sudo elden-ota rollback [--reboot] [--force-battery] [--keep-screen-lock]
 
     Notes:
@@ -1159,6 +1333,26 @@ func main() {
                 keepScreenLock: rest.contains("--keep-screen-lock")
             )
             try cmdApply(path, opts: opts)
+        case "apply-uefi":
+            guard let path = rest.first, !path.hasPrefix("-") else {
+                throw OtaError.usage("apply-uefi requires <UniXNU.efi>")
+            }
+            try cmdApplyUefi(
+                path,
+                expectedSha: flag("--expected-sha256"),
+                touchFwPath: flag("--touch-fw"),
+                forceBattery: rest.contains("--force-battery")
+            )
+        case "export-scan":
+            guard let outDir = rest.first, !outDir.hasPrefix("-") else {
+                throw OtaError.usage("export-scan requires <out-dir>")
+            }
+            try cmdExportScan(outDir)
+        case "save-scan":
+            guard let srcDir = rest.first, !srcDir.hasPrefix("-") else {
+                throw OtaError.usage("save-scan requires <scan-dir>")
+            }
+            try cmdSaveScan(srcDir, forceBattery: rest.contains("--force-battery"))
         case "rollback":
             try cmdRollback(
                 doReboot: rest.contains("--reboot"),

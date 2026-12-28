@@ -294,8 +294,34 @@ install_tool() {
         return 1
       }
       plist_src="$SCRIPT_DIR/EldenOta/org.elden.boot-healthy.plist"
-      run_root install -d -m 755 /usr/local/bin
+      run_root install -d -m 755 /usr/local/bin /usr/local/libexec
       run_root install -o root -g wheel -m 755 "$ota_src" /usr/local/bin/elden-ota
+      local mi_src
+      mi_src="$(find_artifact "EldenOta/elden-macho-inventory" "EldenOta/build/elden-macho-inventory")" || true
+      if [ -n "${mi_src:-}" ] && [ -e "$mi_src" ]; then
+        run_root install -o root -g wheel -m 755 "$mi_src" /usr/local/libexec/elden-macho-inventory
+      fi
+      if [[ -f "$SCRIPT_DIR/EldenOta/elden-self-update.py" ]]; then
+        local _su_tmp
+        _su_tmp="$(mktemp)"
+        cat > "$_su_tmp" <<EOF
+#!/usr/bin/env bash
+export PATH="/opt/elden/bin:/opt/elden/python/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
+export ELDEN_REPO_ROOT="$REPO_ROOT"
+for _py in \
+  /opt/elden/python/bin/python3 \
+  "\$HOME/Library/Application Support/Elden/runtime/python/bin/python3" \
+  /opt/homebrew/bin/python3.14 \
+  /usr/bin/python3; do
+  if [ -x "\$_py" ]; then
+    exec "\$_py" "$SCRIPT_DIR/EldenOta/elden-self-update.py" "\$@"
+  fi
+done
+exec python3 "$SCRIPT_DIR/EldenOta/elden-self-update.py" "\$@"
+EOF
+        run_root install -o root -g wheel -m 755 "$_su_tmp" /usr/local/bin/elden-self-update
+        rm -f "$_su_tmp"
+      fi
       if [ "$AUTOSTART_MODE" = "off" ]; then
         echo "    [自启已跳过] 仅安装 /usr/local/bin/elden-ota，未安装 boot-healthy LaunchAgent"
       elif [ -f /System/Library/LaunchAgents/org.erhai.boot-healthy.plist ] || [ -f /Library/LaunchAgents/org.erhai.boot-healthy.plist ]; then
@@ -363,8 +389,20 @@ install_tool() {
       echo "    [安全提示] 已部署但未替换系统锁屏；需先通过 'sudo /usr/local/bin/elden-unlock-ctl backup-authdb' 备份后再按需启用。"
       ;;
 
+    runtime)
+      echo "==> [runtime] 安装系统级内置 Python 3.14 运行时（/opt/elden/python，免 Homebrew / 免 zstd）..."
+      if [ ! -f "$REPO_ROOT/scripts/elden_runtime.py" ]; then
+        echo "ERROR: 找不到 $REPO_ROOT/scripts/elden_runtime.py" >&2
+        return 1
+      fi
+      run_root /usr/bin/python3 "$REPO_ROOT/scripts/elden_runtime.py" ensure --system
+      run_root install -d -m 755 /opt/elden/bin /usr/local/bin
+      run_root ln -sfn /opt/elden/python/bin/python3 /opt/elden/bin/python3
+      run_root ln -sfn /opt/elden/python/bin/python3 /usr/local/bin/elden-python3
+      ;;
+
     *)
-      echo "ERROR: 未知工具代号 '$item'（合法值: ${ALL_TOOLS[*]}）" >&2
+      echo "ERROR: 未知工具代号 '$item'（合法值: ${ALL_TOOLS[*]} runtime）" >&2
       return 1
       ;;
   esac

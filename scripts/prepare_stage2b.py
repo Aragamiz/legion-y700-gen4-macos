@@ -430,6 +430,7 @@ def build_esp_fat(
     identity_file: Path,
     unixnu_toml_text: str = DEFAULT_UNIXNU_TOML,
     sensors_pack: Path | None = None,
+    scan_dir: Path | None = None,
     esp_mib: int = 1024,
 ) -> None:
     mmd = shutil.which("mmd")
@@ -458,6 +459,12 @@ def build_esp_fat(
         subprocess.run([mcopy, "-o", "-i", str(esp_path), str(boot_bin), "::/EFI/UNIXNU/BOOT.BIN"], check=True)
     if sensors_pack:
         subprocess.run([mcopy, "-o", "-i", str(esp_path), str(sensors_pack), "::/EFI/DARWIN/erhai-sensors.pack"], check=True)
+    if scan_dir is not None and (scan_dir / "disk.json").is_file() and (scan_dir / "root-inventory.json").is_file():
+        subprocess.run([mmd, "-i", str(esp_path), "::/EFI/DARWIN/scan"], check=True)
+        for fname in ("disk.json", "root-inventory.json", "apple.trustcache"):
+            fp = scan_dir / fname
+            if fp.is_file():
+                subprocess.run([mcopy, "-o", "-i", str(esp_path), str(fp), f"::/EFI/DARWIN/scan/{fname}"], check=True)
 
     subprocess.run(
         [sys.executable, str(_SCRIPT_DIR / "elden_identity.py"), "ensure", "--file", str(identity_file), "--esp-fat", str(esp_path)],
@@ -488,6 +495,7 @@ def main() -> int:
     ap.add_argument("--allow-unlisted-lenovo-mbn", action="store_true", help="Pass --allow-unlisted-lenovo-mbn to verify_release.py for unlisted TB322FC ZUXOS ZAP/VPU35 batches")
     ap.add_argument("--signed-boot-name", default="boot-elden-esp-signed.img", help="Output filename for 96 MiB boot_a/boot_b image")
     ap.add_argument("--sensors-pack", type=Path, default=None, help="Path to TB322FC erhai-sensors.pack for ::/EFI/DARWIN/ (required for auto-rotation & ALS)")
+    ap.add_argument("--scan-dir", type=Path, default=None, help="Optional directory with disk.json + root-inventory.json (+ apple.trustcache) to seed ::/EFI/DARWIN/scan/ for zero-PC on-tablet OTA")
     ap.add_argument("--vendor-dir", type=Path, default=None, help="Optional extracted TB322FC vendor_a root (or vendor_a/etc/sensors) to build erhai-sensors.pack on the fly")
     ap.add_argument("--persist-dir", type=Path, default=None, help="Optional extracted TB322FC persist (sda6) root for factory IMU calibration (used with --vendor-dir)")
     ap.add_argument("--esp-mib", type=int, default=1024, help="esp.fat size in MiB (default: 1024)")
@@ -555,6 +563,18 @@ def main() -> int:
     nvram_path = work / "macos_nvram.img"
     id_path = work / "IDENTITY.BIN"
 
+    resolved_scan_dir: Path | None = None
+    if args.scan_dir is not None:
+        if not ((args.scan_dir / "disk.json").is_file() and (args.scan_dir / "root-inventory.json").is_file()):
+            sys.exit(f"ERROR: --scan-dir must contain disk.json and root-inventory.json: {args.scan_dir}")
+        resolved_scan_dir = args.scan_dir.resolve()
+    else:
+        for cand_scan in (args.boot_bin.resolve().parent.parent / "volumes", args.boot_bin.resolve().parent / "scan"):
+            if (cand_scan / "disk.json").is_file() and (cand_scan / "root-inventory.json").is_file():
+                resolved_scan_dir = cand_scan
+                print(f"[ota-scan] Auto-detected diskless OTA scan anchor: {resolved_scan_dir}")
+                break
+
     print(f"[1/4] Building {args.esp_mib} MiB FAT32 esp.fat + {args.nvram_mib} MiB macos_nvram.img...")
     build_esp_fat(
         esp_path,
@@ -562,6 +582,7 @@ def main() -> int:
         unixnu_efi=args.unixnu_efi,
         identity_file=id_path,
         sensors_pack=resolved_sensors_pack,
+        scan_dir=resolved_scan_dir,
         esp_mib=args.esp_mib,
     )
     with nvram_path.open("wb") as nf:

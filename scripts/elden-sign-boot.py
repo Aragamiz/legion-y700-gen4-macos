@@ -25,8 +25,31 @@ from pathlib import Path
 import struct
 import sys
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+def _require_cryptography():
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+        return hashes, serialization, padding, rsa
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "Missing Python 'cryptography' package (needed for AVB RSA-4096 signing; "
+            "install via 'pip install cryptography' or 'apt install python3-cryptography')"
+        ) from exc
+
+
+def _verify_rsa4096_sha256_pkcs1v15(modulus_bytes: bytes, signature: bytes, payload: bytes) -> None:
+    """Pure-Python PKCS#1 v1.5 SHA-256 verification for AVB RSA-4096 (zero external deps)."""
+    if len(modulus_bytes) != 512 or len(signature) != 512:
+        raise ValueError("RSA-4096 modulus and signature must each be 512 bytes")
+    n = int.from_bytes(modulus_bytes, "big")
+    s = int.from_bytes(signature, "big")
+    em = pow(s, 65537, n).to_bytes(512, "big")
+    digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(payload).digest()
+    ps_len = 512 - 3 - len(digest_info)
+    expected = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + digest_info
+    if em != expected:
+        raise ValueError("RSA-4096 PKCS#1 v1.5 signature mismatch")
 
 EXPECTED_PUBKEY_SHA1 = "2597c218aae470a130f61162feaae70afd97f011"
 PARTITION_BYTES = 100663296  # 96 MiB (24576 * 4096)
@@ -196,7 +219,7 @@ def repack_v2_to_gki_v4(payload: bytes) -> tuple[bytes, bool]:
     return out_v4, True
 
 
-def encode_avb_pubkey(pub: rsa.RSAPublicKey) -> bytes:
+def encode_avb_pubkey(pub) -> bytes:
     nums = pub.public_numbers()
     n = nums.n
     e = nums.e
@@ -409,8 +432,7 @@ def inspect_avb_boot(
 
     if len(pk) == 1032 and struct.unpack_from(">I", pk, 0)[0] == 4096:
         try:
-            pub = rsa.RSAPublicNumbers(65537, int.from_bytes(pk[8:520], "big")).public_key()
-            pub.verify(signature, signed_payload, padding.PKCS1v15(), hashes.SHA256())
+            _verify_rsa4096_sha256_pkcs1v15(pk[8:520], signature, signed_payload)
             info["signature_valid"] = True
         except Exception as exc:
             issues.append(_issue(
@@ -545,6 +567,7 @@ def sign_boot(
         ref = parse_avb_boot(ref_path, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
         target_rb = EXPECTED_ROLLBACK_INDEX
 
+    hashes, serialization, padding, _rsa = _require_cryptography()
     priv = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
     pk_blob = encode_avb_pubkey(priv.public_key())
     if hashlib.sha1(pk_blob).hexdigest() != EXPECTED_PUBKEY_SHA1:

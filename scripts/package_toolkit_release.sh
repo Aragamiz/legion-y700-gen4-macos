@@ -99,6 +99,9 @@ fi
 echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnostics, board & subsystem patches..."
 cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
+cp "$REPO_ROOT/tools/EldenOta/elden-self-update.py" "$STAGE/tools/EldenOta/"
+cp "$REPO_ROOT/elden.py" "$STAGE/"
+cp "$REPO_ROOT/Elden一键向导.command" "$STAGE/"
 cp "$REPO_ROOT/tools/EldenStatus/org.elden.npud.plist" "$STAGE/tools/EldenStatus/"
 cp "$REPO_ROOT/tools/EldenStatus/org.elden.refreshd.plist" "$STAGE/tools/EldenStatus/"
 cp "$REPO_ROOT/tools/EldenUnlock/org.elden.unlockd.plist" "$STAGE/tools/EldenUnlock/"
@@ -119,6 +122,7 @@ for sc in \
   elden_multiboot.py \
   elden_powerkey_sleep.c \
   elden_resign_testkey_chain.py \
+  elden_runtime.py \
   elden_sensor_pack.py \
   prepare_stage2b.py \
   patch_invariants.py \

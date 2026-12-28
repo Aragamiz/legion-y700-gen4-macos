@@ -1109,10 +1109,29 @@ final class StatusPopoverController: NSViewController {
         let menu = NSMenu()
         menu.addItem(withTitle: "EldenStatus 设置…", action: #selector(preferences), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "显示与休眠…", action: #selector(showSleepSettings), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "检查并更新系统…", action: #selector(openSelfUpdate), keyEquivalent: "").target = self
         menu.addItem(withTitle: "系统设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 EldenStatus", action: #selector(quitApp), keyEquivalent: "").target = self
         menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.maxX - menu.size.width, y: sender.bounds.maxY), in: sender)
+    }
+
+    @objc private func openSelfUpdate() {
+        dismiss?()
+        let updater = "/usr/local/bin/elden-self-update"
+        guard FileManager.default.isExecutableFile(atPath: updater) else {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "尚未安装机内自更新工具"
+            alert.informativeText = "请先运行套件安装脚本安装 ota 组件（bash tools/install_elden_toolkit.sh），即可直接在此一键更新系统与 3K 启动选单。"
+            alert.runModal()
+            return
+        }
+        let script = "tell application \"Terminal\"\nactivate\ndo script \"\(updater) --update-uefi --reboot\"\nend tell"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        try? p.run()
     }
 
     private func makeOverview() -> PanelSection {

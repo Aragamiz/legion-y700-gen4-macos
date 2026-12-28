@@ -29,13 +29,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import tomllib
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -50,6 +51,9 @@ DEFAULT_RELEASE_TAG = "v1.0.0-elden"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 UPSTREAM_GIT_URL = "https://github.com/yzddmr6/onepluspad-2pro-macos.git"
 UPSTREAM_PINNED_COMMIT = "4c19514fc7847b5dd0d81e6828c0347e28923fb3"
+UPSTREAM_TARBALL_URL = (
+    f"https://github.com/yzddmr6/onepluspad-2pro-macos/archive/{UPSTREAM_PINNED_COMMIT}.tar.gz"
+)
 PATCH_SERIES_DIR = REPO_ROOT / "patches/v1.0.0-elden"
 
 AOSP_TESTKEY_PUB_SHA1 = "2597c218aae470a130f61162feaae70afd97f011"
@@ -457,6 +461,8 @@ def build_assemble_cmd(
     language: str = "zh-Hans",
     locale: str = "zh_CN",
     gpu_ws_reserve_mib: int | None = None,
+    bundle_runtime: bool = True,
+    runtime_mirror: str | None = None,
     use_sudo: bool = False,
     dry_run: bool = False,
 ) -> list[str]:
@@ -493,6 +499,10 @@ def build_assemble_cmd(
         cmd.extend(["--password", password])
     if existing_disk is None:
         cmd.extend(["--language", language, "--locale", locale])
+        if host_os == "Darwin" and bundle_runtime:
+            cmd.append("--bundle-runtime")
+            if runtime_mirror:
+                cmd.extend(["--runtime-mirror", runtime_mirror])
     if gpu_ws_reserve_mib is not None:
         cmd.extend(["--gpu-ws-reserve-mib", str(gpu_ws_reserve_mib)])
     if dry_run:
@@ -691,6 +701,8 @@ def _build_url_opener(state: WizardState | None) -> urllib.request.OpenerDirecto
 
 
 def _release_download_url(tag: str, filename: str) -> str:
+    if not tag or tag == "latest":
+        return f"https://github.com/{GITHUB_REPO}/releases/latest/download/{filename}"
     return f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{filename}"
 
 
@@ -698,7 +710,7 @@ def probe_mirrors(
     *,
     custom_prefix: str = "",
     proxy_url: str = "",
-    tag: str = DEFAULT_RELEASE_TAG,
+    tag: str = "latest",
     timeout_s: float = 6.0,
 ) -> list[dict[str, Any]]:
     """Concurrently measure latency & authenticity of GitHub direct + mirrors against PREBUILT-SHA256SUMS."""
@@ -844,7 +856,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
     if state.mirror_mode == "offline":
         raise RuntimeError("当前处于纯离线模式，请先在 [6] 网络与镜像源设置中指定本地预编译包目录或切换在线源。")
 
-    rel_tag = tag or DEFAULT_RELEASE_TAG
+    rel_tag = tag or "latest"
     print(f"  正在准备预编译包（版本 {rel_tag}，源：{mirror_status_label(state)}）...")
     if dry_run:
         mock_dir = Path(state.work_dir) / "prebuilt" / rel_tag
@@ -852,7 +864,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         print(c_cyan(f"  [DRY-RUN] 将拉取并校验 {sample_url} -> {mock_dir}"))
         return mock_dir
 
-    # When direct or proxy without explicit tag, try GitHub API latest first (with graceful fallback to DEFAULT_RELEASE_TAG)
+    # When direct or proxy without explicit tag, try GitHub API latest first (with graceful fallback to /releases/latest/download/)
     urls: dict[str, str] | None = None
     if tag is None and state.mirror_mode in ("direct", "proxy"):
         try:
@@ -863,10 +875,10 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
             )
             with opener.open(req, timeout=12) as resp:
                 rel = json.loads(resp.read().decode("utf-8"))
-            rel_tag = rel.get("tag_name") or DEFAULT_RELEASE_TAG
+            rel_tag = rel.get("tag_name") or "latest"
             urls = select_prebuilt_release_assets(rel)
         except Exception:
-            rel_tag = DEFAULT_RELEASE_TAG
+            rel_tag = "latest"
 
     if urls is None:
         urls = {
@@ -909,8 +921,65 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
     return dest_dir
 
 
-def ensure_patched_upstream(state: WizardState, *, dry_run: bool = False) -> Path:
-    """Clone pinned upstream repo (via active mirror/proxy) and apply patches/v1.0.0-elden/* + boards/elden/ idempotently."""
+def _has_working_git() -> bool:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False
+    try:
+        res = subprocess.run([git_bin, "--version"], capture_output=True, timeout=5)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _prepare_upstream_via_tarball(state: WizardState, target: Path, series: list[str]) -> None:
+    """Zero-git upstream fetcher + stock `/usr/bin/patch` applier (works without Xcode CLT)."""
+    patch_bin = shutil.which("patch") or "/usr/bin/patch"
+    if not Path(patch_bin).is_file():
+        raise RuntimeError("未找到 git 或 /usr/bin/patch，无法准备上游驱动补丁树。")
+    tar_url = rewrite_github_url(UPSTREAM_TARBALL_URL, state.mirror_mode, state.custom_mirror_prefix)
+    tar_cache = Path(state.work_dir) / "upstream" / f"onepluspad-2pro-macos-{UPSTREAM_PINNED_COMMIT[:12]}.tar.gz"
+    if not tar_cache.is_file():
+        print(f"  [免 git 模式] 正在通过 {mirror_status_label(state)} 下载上游源码压缩包...")
+        _download_with_progress(tar_url, tar_cache, state=state)
+
+    tmp_extract = Path(tempfile.mkdtemp(prefix=".upstream-extract-", dir=str(target.parent)))
+    try:
+        with tarfile.open(tar_cache, "r:gz") as tf:
+            for m in tf.getmembers():
+                rel = PurePosixPath(m.name)
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+                    raise ValueError(f"Unsafe upstream tarball member: {m.name!r}")
+                if m.isdev() or m.isfifo():
+                    raise ValueError(f"Unsupported upstream tarball entry: {m.name!r}")
+            tf.extractall(path=tmp_extract)
+        top_dirs = [p for p in tmp_extract.iterdir() if p.is_dir()]
+        if len(top_dirs) != 1:
+            raise RuntimeError(f"上游源码压缩包顶层目录异常: {top_dirs}")
+        unpacked = top_dirs[0]
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.move(str(unpacked), str(target))
+    finally:
+        shutil.rmtree(tmp_extract, ignore_errors=True)
+
+    for p in series:
+        pf = (PATCH_SERIES_DIR / p).resolve()
+        res = subprocess.run(
+            [patch_bin, "-p1", "--batch", "--forward", "-i", str(pf)],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"patch 应用 {p} 失败:\n{res.stdout[-400:]}\n{res.stderr[-400:]}")
+    rejs = list(target.rglob("*.rej"))
+    if rejs:
+        raise RuntimeError(f"patch 应用产生未合并冲突文件: {[str(r) for r in rejs[:5]]}")
+
+
+def ensure_patched_upstream(state: WizardState, *, dry_run: bool = False, prefer_tarball: bool = False) -> Path:
+    """Prepare pinned upstream repo (git or zero-git tarball+patch) and apply patches/v1.0.0-elden/* + boards/elden/."""
     target = Path(state.upstream_dir) if state.upstream_dir else (Path(state.work_dir) / "upstream/onepluspad-2pro-macos")
     series = [l.strip() for l in (PATCH_SERIES_DIR / "series").read_text(encoding="utf-8").splitlines() if l.strip()]
     h = hashlib.sha256(UPSTREAM_PINNED_COMMIT.encode())
@@ -926,35 +995,44 @@ def ensure_patched_upstream(state: WizardState, *, dry_run: bool = False) -> Pat
         state.save()
         return target
 
-    clone_url = rewrite_github_url(UPSTREAM_GIT_URL, state.mirror_mode, state.custom_mirror_prefix)
+    use_git = (not prefer_tarball) and _has_working_git()
+    clone_url = rewrite_github_url(
+        UPSTREAM_GIT_URL if use_git else UPSTREAM_TARBALL_URL,
+        state.mirror_mode,
+        state.custom_mirror_prefix,
+    )
     if dry_run:
-        print(c_cyan(f"  [DRY-RUN] 将准备上游仓库 {clone_url} @ {UPSTREAM_PINNED_COMMIT[:10]} 并应用 {len(series)} 个补丁 -> {target}"))
+        mode_s = "git" if use_git else "免 git tarball+patch"
+        print(c_cyan(f"  [DRY-RUN] 将以 [{mode_s}] 准备上游仓库 {clone_url} @ {UPSTREAM_PINNED_COMMIT[:10]} 并应用 {len(series)} 个补丁 -> {target}"))
         return target
     if state.mirror_mode == "offline" and not (target / ".git").exists():
         raise RuntimeError("当前处于纯离线模式且未配置本地上游仓库，请在 [6] 设置本地上游目录或切换在线镜像。")
 
     net_env = build_network_env(state)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if not (target / ".git").exists():
-        if target.exists():
-            shutil.rmtree(target)
-        run_cmd(["git", "clone", clone_url, str(target)], env=net_env)
-    else:
-        run_cmd(["git", "-C", str(target), "remote", "set-url", "origin", clone_url], env=net_env)
-    # Only hit network if pinned commit is not already present locally
-    has_commit = subprocess.run(
-        ["git", "-C", str(target), "cat-file", "-e", f"{UPSTREAM_PINNED_COMMIT}^{{commit}}"],
-        stderr=subprocess.DEVNULL,
-    ).returncode == 0
-    if not has_commit:
-        run_cmd(["git", "-C", str(target), "fetch", "--all", "--tags"], env=net_env)
-    run_cmd(["git", "-C", str(target), "checkout", "--force", UPSTREAM_PINNED_COMMIT])
-    run_cmd(["git", "-C", str(target), "reset", "--hard", UPSTREAM_PINNED_COMMIT])
-    run_cmd(["git", "-C", str(target), "clean", "-fd"])
+    if use_git:
+        if not (target / ".git").exists():
+            if target.exists():
+                shutil.rmtree(target)
+            run_cmd(["git", "clone", clone_url, str(target)], env=net_env)
+        else:
+            run_cmd(["git", "-C", str(target), "remote", "set-url", "origin", clone_url], env=net_env)
+        # Only hit network if pinned commit is not already present locally
+        has_commit = subprocess.run(
+            ["git", "-C", str(target), "cat-file", "-e", f"{UPSTREAM_PINNED_COMMIT}^{{commit}}"],
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if not has_commit:
+            run_cmd(["git", "-C", str(target), "fetch", "--all", "--tags"], env=net_env)
+        run_cmd(["git", "-C", str(target), "checkout", "--force", UPSTREAM_PINNED_COMMIT])
+        run_cmd(["git", "-C", str(target), "reset", "--hard", UPSTREAM_PINNED_COMMIT])
+        run_cmd(["git", "-C", str(target), "clean", "-fd"])
 
-    for p in series:
-        pf = (PATCH_SERIES_DIR / p).resolve()
-        run_cmd(["git", "-C", str(target), "apply", str(pf)])
+        for p in series:
+            pf = (PATCH_SERIES_DIR / p).resolve()
+            run_cmd(["git", "-C", str(target), "apply", str(pf)])
+    else:
+        _prepare_upstream_via_tarball(state, target, series)
 
     dst_board = target / "boards/elden"
     if dst_board.exists():

@@ -56,7 +56,10 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import urllib.parse
+import urllib.request
 import uuid
+import zlib
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -582,21 +585,255 @@ def sparse_copy_into(src_path: Path, dst_path: Path, dst_offset: int) -> None:
             pos += len(buf)
 
 
-def compile_native_macho_inventory(upstream: Path, work: Path) -> Path:
+def _is_usable_macho_binary(path: Path) -> bool:
+    if not path.is_file() or not os.access(str(path), os.X_OK):
+        return False
+    try:
+        head = path.read_bytes()[:4]
+    except OSError:
+        return False
+    return head in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+
+
+def compile_native_macho_inventory(
+    upstream: Path,
+    work: Path,
+    *,
+    prebuilt_hint: Path | None = None,
+) -> Path | None:
+    """Locate prebuilt arm64 macho-inventory or compile via clang; return None to use pure-Python fallback."""
+    candidates: list[Path] = []
+    if prebuilt_hint is not None:
+        candidates.append(Path(prebuilt_hint).expanduser().resolve())
+    candidates.extend([
+        Path("/opt/elden/bin/macho-inventory"),
+        Path("/usr/local/libexec/elden-macho-inventory"),
+        REPO_ROOT / "tools/EldenOta/elden-macho-inventory",
+        REPO_ROOT / "tools/EldenOta/build/elden-macho-inventory",
+    ])
+    for cand in candidates:
+        if _is_usable_macho_binary(cand):
+            return cand
+
     src = upstream / "image/macho_inventory.c"
     if not src.is_file():
-        raise FileNotFoundError(f"Missing macho_inventory.c: {src}")
+        return None
     out_bin = work / "macho-inventory-macos"
     stamp = work / "macho-inventory-macos.sha256"
     src_sha = sha256_file(src)
-    if out_bin.is_file() and stamp.is_file() and stamp.read_text().strip() == src_sha:
+    if _is_usable_macho_binary(out_bin) and stamp.is_file() and stamp.read_text().strip() == src_sha:
         return out_bin
     clang = shutil.which("clang")
-    if not clang:
-        raise RuntimeError("Missing 'clang' on macOS (install Command Line Tools via: xcode-select --install)")
-    subprocess.run([clang, "-O2", "-Wall", str(src), "-o", str(out_bin)], check=True)
-    stamp.write_text(src_sha + "\n")
-    return out_bin
+    if clang:
+        try:
+            probe = subprocess.run([clang, "--version"], capture_output=True, timeout=10)
+            if probe.returncode == 0:
+                subprocess.run([clang, "-O2", "-Wall", str(src), "-o", str(out_bin)], check=True)
+                stamp.write_text(src_sha + "\n")
+                return out_bin
+        except Exception:
+            pass
+    return None
+
+
+def _strip_code_signature_superblob(sig: bytes) -> bytes:
+    """Bit-exact equivalent of macho_inventory.c SuperBlob CodeDirectory compactor."""
+    sigsize = len(sig)
+    if sigsize >= 12 and struct.unpack_from(">I", sig, 0)[0] == 0xFADE0CC0:
+        total, count = struct.unpack_from(">II", sig, 4)
+        if total > sigsize or 12 + 8 * count > total:
+            raise ValueError("Invalid CS_SuperBlob header")
+        small = bytearray(sigsize)
+        end = 12 + 8 * count
+        kept = 0
+        for i in range(count):
+            pos = struct.unpack_from(">I", sig, 16 + 8 * i)[0]
+            if pos + 8 > total:
+                raise ValueError("Invalid CS_BlobIndex offset")
+            magic, n = struct.unpack_from(">II", sig, pos)
+            if n < 8 or pos + n > total:
+                raise ValueError("Invalid CS_Blob length")
+            if magic != 0xFADE0C02:
+                continue
+            if end + n > sigsize:
+                raise ValueError("Compacted CS_SuperBlob overflow")
+            small[12 + 8 * kept : 16 + 8 * kept] = sig[12 + 8 * i : 16 + 8 * i]
+            struct.pack_into(">I", small, 16 + 8 * kept, end)
+            small[end : end + n] = sig[pos : pos + n]
+            end += n
+            kept += 1
+        small[0:4] = sig[0:4]
+        struct.pack_into(">II", small, 4, end, kept)
+        return bytes(small[:end])
+    return sig
+
+
+def scan_macho_inventory_python(mountpoint: Path, out_bin: Path) -> None:
+    """Pure-Python bit-exact fallback for image/macho_inventory.c (zero clang / Xcode CLT required)."""
+    def _scan_thin(fd: int, path_bytes: bytes, off: int, size: int, out_f) -> None:
+        if size < 28:
+            return
+        h = os.pread(fd, 32 if size >= 32 else 28, off)
+        magic = struct.unpack_from("<I", h, 0)[0]
+        be = magic in (0xCEFAEDFE, 0xCFFAEDFE)
+        if magic not in (0xFEEDFACE, 0xFEEDFACF) and not be:
+            return
+        hdr = 32 if magic in (0xFEEDFACF, 0xCFFAEDFE) else 28
+        endian = ">" if be else "<"
+        cpu, sub, ftype, commands, length = struct.unpack_from(endian + "5I", h, 4)
+        if hdr + length > size:
+            raise ValueError(f"Invalid Mach-O load commands in {path_bytes!r}")
+        cmd_buf = os.pread(fd, length, off + hdr)
+        at = 0
+        sigoff = 0
+        sigsize = 0
+        for _ in range(commands):
+            if at + 8 > length:
+                raise ValueError(f"Truncated load command in {path_bytes!r}")
+            cmd, n = struct.unpack_from(endian + "II", cmd_buf, at)
+            if n < 8 or at + n > length:
+                raise ValueError(f"Malformed load command in {path_bytes!r}")
+            if cmd == 0x1D:  # LC_CODE_SIGNATURE
+                if n < 16:
+                    raise ValueError(f"Short LC_CODE_SIGNATURE in {path_bytes!r}")
+                sigoff, sigsize = struct.unpack_from(endian + "II", cmd_buf, at + 8)
+            at += n
+        if sigoff + sigsize > size:
+            raise ValueError(f"Out-of-bounds LC_CODE_SIGNATURE in {path_bytes!r}")
+        sig = _strip_code_signature_superblob(os.pread(fd, sigsize, off + sigoff)) if sigsize else b""
+        out_f.write(struct.pack("<5I", len(path_bytes), cpu, sub, ftype, len(sig)))
+        out_f.write(path_bytes)
+        if sig:
+            out_f.write(sig)
+
+    def _scan_file(p: str, size: int, out_f) -> None:
+        if size < 4:
+            return
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(p, flags)
+        try:
+            h = os.pread(fd, 8 if size >= 8 else 4, 0)
+            magic = struct.unpack_from(">I", h, 0)[0]
+            pb = os.fsencode(p)
+            if magic in (0xCAFEBABE, 0xCAFEBABF, 0xBEBAFECA, 0xBFBAFECA):
+                if size < 8:
+                    return
+                be = magic in (0xCAFEBABE, 0xCAFEBABF)
+                is64 = magic in (0xCAFEBABF, 0xBFBAFECA)
+                endian = ">" if be else "<"
+                count = struct.unpack_from(endian + "I", h, 4)[0]
+                step = 32 if is64 else 20
+                if count > 0 and count * step + 8 <= size:
+                    tbl = os.pread(fd, count * step, 8)
+                    for i in range(count):
+                        if is64:
+                            off, n = struct.unpack_from(endian + "QQ", tbl, i * step + 8)
+                        else:
+                            off, n = struct.unpack_from(endian + "II", tbl, i * step + 8)
+                        if off <= size and n <= size - off:
+                            _scan_thin(fd, pb, off, n, out_f)
+            elif magic in (0xFEEDFACE, 0xFEEDFACF, 0xCEFAEDFE, 0xCFFAEDFE):
+                _scan_thin(fd, pb, 0, size, out_f)
+        finally:
+            os.close(fd)
+
+    def _walk(d: str, out_f) -> None:
+        with os.scandir(d) as it:
+            for entry in it:
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    _walk(entry.path, out_f)
+                elif stat.S_ISREG(st.st_mode):
+                    _scan_file(entry.path, st.st_size, out_f)
+
+    with out_bin.open("wb") as out_f:
+        out_f.write(b"MACHINV1")
+        _walk(str(mountpoint), out_f)
+        out_f.write(struct.pack("<5I", 0, 0, 0, 0, 0))
+
+
+def _fetch_plain_apple_member_stdlib(source_url: str, member: dict, dst: Path) -> Path:
+    """Download a non-.aea Apple IPSW ZIP member using pure Python stdlib (zero cryptography pkg)."""
+    parsed = urllib.parse.urlsplit(source_url)
+    host = parsed.hostname or ""
+    if parsed.scheme != "https" or not (
+        host in ("apple.com", "cdn-apple.com") or host.endswith(".apple.com") or host.endswith(".cdn-apple.com")
+    ):
+        raise ValueError(f"Refusing non-Apple HTTPS URL: {source_url}")
+
+    hdr_off = int(member["header"])
+    comp_len = int(member["compressed"])
+    raw_len = int(member["bytes"])
+    method = int(member["method"])
+    want_crc = int(str(member["crc32"]), 16)
+    want_sha = str(member["sha256"]).lower()
+
+    def _range_get(start: int, end: int) -> bytes:
+        last_err: Exception | None = None
+        for attempt in range(1, 6):
+            try:
+                req = urllib.request.Request(
+                    source_url,
+                    headers={"Accept-Encoding": "identity", "User-Agent": "elden-assemble/1.0", "Range": f"bytes={start}-{end}"},
+                )
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    if resp.status != 206:
+                        raise OSError(f"HTTP {resp.status} for byte range {start}-{end}")
+                    data = resp.read()
+                if len(data) != end - start + 1:
+                    raise OSError(f"Short range read: got {len(data)}, expected {end - start + 1}")
+                return data
+            except Exception as exc:
+                last_err = exc
+                time.sleep(min(10, 1 + attempt))
+        raise RuntimeError(f"Apple CDN range fetch failed ({source_url}): {last_err}")
+
+    lhdr = _range_get(hdr_off, hdr_off + 29)
+    if lhdr[:4] != b"PK\x03\x04":
+        raise ValueError(f"Missing ZIP local header signature at offset {hdr_off}")
+    name_len, extra_len = struct.unpack_from("<HH", lhdr, 26)
+    data_start = hdr_off + 30 + name_len + extra_len
+
+    # Stream in 8 MiB range chunks so 30 MiB kernelcache downloads reliably over Wi-Fi
+    chunk_sz = 8 << 20
+    inflater = zlib.decompressobj(-15) if method == 8 else None
+    if method not in (0, 8):
+        raise ValueError(f"Unsupported ZIP compression method {method} for {member['file']}")
+    h = hashlib.sha256()
+    crc = 0
+    written = 0
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_name(dst.name + ".part")
+    with part.open("wb") as out:
+        pos = 0
+        while pos < comp_len:
+            take = min(chunk_sz, comp_len - pos)
+            raw_chunk = _range_get(data_start + pos, data_start + pos + take - 1)
+            pos += take
+            plain_chunk = inflater.decompress(raw_chunk) if inflater is not None else raw_chunk
+            if plain_chunk:
+                out.write(plain_chunk)
+                h.update(plain_chunk)
+                crc = zlib.crc32(plain_chunk, crc)
+                written += len(plain_chunk)
+        if inflater is not None:
+            tail = inflater.flush()
+            if tail:
+                out.write(tail)
+                h.update(tail)
+                crc = zlib.crc32(tail, crc)
+                written += len(tail)
+
+    got_sha = h.hexdigest()
+    got_crc = crc & 0xFFFFFFFF
+    if written != raw_len or got_crc != want_crc or got_sha != want_sha:
+        part.unlink(missing_ok=True)
+        raise ValueError(
+            f"Apple member {member['file']} integrity failed "
+            f"(bytes={written}/{raw_len}, crc={got_crc:08x}/{want_crc:08x}, sha256={got_sha[:12]}/{want_sha[:12]})"
+        )
+    os.replace(part, dst)
+    return dst
 
 
 def ensure_apple_inputs(
@@ -604,11 +841,12 @@ def ensure_apple_inputs(
     apple_cache: Path,
     needed_components: set[str],
 ) -> tuple[dict[str, Path], str]:
-    """Fetch & decrypt pinned Apple IPSW members natively on macOS using upstream fetch-inputs.py."""
+    """Fetch & decrypt pinned Apple IPSW members natively on macOS (pure stdlib for non-.aea members)."""
     apple_lock_src = upstream / "pins/apple.lock.toml"
     kbuild_pin = tomllib.loads((upstream / "pins/kernel-build.lock.toml").read_text())
     version = kbuild_pin["desktop_collection"]["build"]
     lock = tomllib.loads(apple_lock_src.read_text())
+    source_url = lock["source"][version]["url"]
     members = {m["component"]: m for m in lock["member"] if m["source"] == version}
 
     ver_dir = apple_cache / version
@@ -622,28 +860,32 @@ def ensure_apple_inputs(
         if comp not in members:
             raise KeyError(f"Component {comp!r} not found in {apple_lock_src} for build {version}")
         m = members[comp]
+        is_aea = "plain" in m
         name = m.get("plain", m["file"])
         target = ver_dir / name
         want_sha = m.get("plain_sha256", m["sha256"])
         if not target.is_file() or sha256_file(target) != want_sha:
             print(f"==> Fetching Apple {version} component {comp} ({m['file']})...")
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(upstream / "tools/fetch-inputs.py"),
-                    "fetch",
-                    "--lock",
-                    str(fetch_lock),
-                    "--cache",
-                    str(apple_cache),
-                    "--source",
-                    version,
-                    "--only",
-                    m["file"],
-                ],
-                check=True,
-                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
-            )
+            if not is_aea:
+                _fetch_plain_apple_member_stdlib(source_url, m, target)
+            else:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(upstream / "tools/fetch-inputs.py"),
+                        "fetch",
+                        "--lock",
+                        str(fetch_lock),
+                        "--cache",
+                        str(apple_cache),
+                        "--source",
+                        version,
+                        "--only",
+                        m["file"],
+                    ],
+                    check=True,
+                    env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                )
             if not target.is_file() or sha256_file(target) != want_sha:
                 raise ValueError(f"Apple component {comp} ({target}) digest mismatch after fetch")
         resolved[comp] = target
@@ -1066,6 +1308,90 @@ def collect_seed_originals(tmpl_root: Path, seed_mod) -> dict[str, bytes]:
     return originals
 
 
+def stage_builtin_runtime_into_data(
+    mnt_data: Path,
+    *,
+    work: Path,
+    runtime_archive: Path | None = None,
+    runtime_mirror: str = "ghproxy_org",
+    macho_inventory_bin: Path | None = None,
+) -> None:
+    """Bake built-in arm64 Python 3.14 (tomllib + compression.zstd), macho-inventory, and self-updater into APFS Data.
+
+    Lives entirely on the writable 447 GiB APFS Data volume (/opt/elden/) so BOOT.BIN and Project RAM disk
+    incur ZERO size or cold-boot latency penalty while fresh tablets work out-of-the-box without Homebrew or CLT.
+    """
+    rt_mod = load_module("elden_runtime", SCRIPT_DIR / "elden_runtime.py")
+    elden_root = mnt_data / "opt/elden"
+    py_dest = elden_root / "python"
+    bin_dir = elden_root / "bin"
+    repo_dir = elden_root / "repo"
+    usr_local_bin = mnt_data / "usr/local/bin"
+    for d in (bin_dir, repo_dir, usr_local_bin):
+        d.mkdir(parents=True, exist_ok=True)
+
+    print("==> [Built-In Runtime] Staging standalone arm64 Python 3.14 into Data:/opt/elden/python...")
+    rt_mod.install_builtin_python(
+        dest_dir=py_dest,
+        mirror_mode=runtime_mirror,
+        local_archive=runtime_archive,
+        cache_dir=work / "runtime-cache",
+    )
+
+    # Link /opt/elden/bin/python3 and /usr/local/bin/elden-python3 -> /opt/elden/python/bin/python3
+    for link_path in (bin_dir / "python3", usr_local_bin / "elden-python3"):
+        if link_path.is_symlink() or link_path.exists():
+            link_path.unlink()
+        link_path.symlink_to("/opt/elden/python/bin/python3")
+
+    if macho_inventory_bin is not None and _is_usable_macho_binary(macho_inventory_bin):
+        dst_mi = bin_dir / "macho-inventory"
+        shutil.copyfile(macho_inventory_bin, dst_mi)
+        os.chmod(dst_mi, 0o755)
+
+    # Copy minimal self-contained update scripts & configs into Data:/opt/elden/repo/
+    rel_files = (
+        "elden.py",
+        "scripts/elden_runtime.py",
+        "scripts/elden-assemble-macos.py",
+        "scripts/elden-sign-boot.py",
+        "scripts/elden_sensor_pack.py",
+        "scripts/verify_release.py",
+        "scripts/builder/elden-pack-prebuilt.py",
+        "tools/EldenOta/elden-self-update.py",
+        "config/elden_config.toml",
+    )
+    for rel in rel_files:
+        src = REPO_ROOT / rel
+        if src.is_file():
+            dst = repo_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            os.chmod(dst, src.stat().st_mode & 0o777)
+
+    for rel_dir in ("boards/elden", "patches/v1.0.0-elden"):
+        src_d = REPO_ROOT / rel_dir
+        if src_d.is_dir():
+            dst_d = repo_dir / rel_dir
+            if dst_d.exists():
+                shutil.rmtree(dst_d)
+            shutil.copytree(src_d, dst_d)
+
+    wrapper = usr_local_bin / "elden-self-update"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        "export ELDEN_REPO_ROOT=\"/opt/elden/repo\"\n"
+        "export PATH=\"/opt/elden/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n"
+        "if [ -x /opt/elden/python/bin/python3 ]; then\n"
+        "  exec /opt/elden/python/bin/python3 /opt/elden/repo/tools/EldenOta/elden-self-update.py \"$@\"\n"
+        "fi\n"
+        "exec /usr/bin/python3 /opt/elden/repo/tools/EldenOta/elden-self-update.py \"$@\"\n",
+        encoding="utf-8",
+    )
+    os.chmod(wrapper, 0o755)
+    subprocess.run(["chown", "-R", "0:0", str(elden_root)], check=False)
+
+
 def build_system_disk_macos(
     *,
     upstream: Path,
@@ -1076,6 +1402,10 @@ def build_system_disk_macos(
     files: list[dict],
     disk_size_mib: int,
     work: Path,
+    bundle_runtime: bool = False,
+    runtime_archive: Path | None = None,
+    runtime_mirror: str = "ghproxy_org",
+    macho_inventory_bin: Path | None = None,
 ) -> tuple[Path, Path, Path]:
     """Assemble full GPT + ISC + Main APFS disk.img, disk.json, and scratch-disk.img natively on macOS."""
     if os.geteuid() != 0:
@@ -1241,6 +1571,15 @@ def build_system_disk_macos(
             subprocess.run(["chown", "-R", "501:20", str(home)], check=True)
             os.chmod(home, 0o750)
 
+        if bundle_runtime:
+            stage_builtin_runtime_into_data(
+                mnt_data,
+                work=work,
+                runtime_archive=runtime_archive,
+                runtime_mirror=runtime_mirror,
+                macho_inventory_bin=macho_inventory_bin,
+            )
+
         # Populate Preboot Cryptexes/App and Cryptexes/OS natively
         for comp, target_sub, drop_x86 in (
             ("Cryptex1,AppOS", "Cryptexes/App", False),
@@ -1303,7 +1642,7 @@ def build_system_disk_macos(
 def scan_volumes_macos(
     *,
     trust_mod,
-    scanner: Path,
+    scanner: Path | None,
     disk_img: Path,
     data_seed: Path,
     project_img: Path,
@@ -1312,15 +1651,18 @@ def scan_volumes_macos(
     existing_root_inventory: Path | None = None,
     trust_external_root_inventory: bool = False,
 ) -> dict:
-    """Run native macOS macho-inventory over read-only mounted APFS volumes -> inventory.json."""
+    """Run native macOS macho-inventory (or pure-Python fallback) over read-only APFS volumes -> inventory.json."""
     mnt_root = work / "mnt-scan"
     mnt_root.mkdir(parents=True, exist_ok=True)
     records: list[dict] = []
 
     def run_scan_mount(label: str, mountpoint: Path) -> list[dict]:
         inv_bin = work / f"{label}.inventory"
-        with inv_bin.open("wb") as out_f:
-            subprocess.run([str(scanner), str(mountpoint)], check=True, stdout=out_f)
+        if scanner is not None:
+            with inv_bin.open("wb") as out_f:
+                subprocess.run([str(scanner), str(mountpoint)], check=True, stdout=out_f)
+        else:
+            scan_macho_inventory_python(mountpoint, inv_bin)
         prefix = str(mountpoint).rstrip("/")
         recs = trust_mod.inventory_records(inv_bin)
         for r in recs:
@@ -1547,10 +1889,15 @@ def main() -> int:
     )
     ap.add_argument("--apple-cache", type=Path, help="Cache directory for downloaded Apple IPSW members (default: <work>/apple-cache)")
     ap.add_argument("--existing-disk", type=Path, help="Reuse an existing disk.img (skips full APFS system disk creation)")
-    ap.add_argument("--existing-root-inventory", type=Path, help="Reuse root-inventory.json for --existing-disk")
+    ap.add_argument("--existing-disk-json", type=Path, help="Reuse a lightweight disk.json anchor without needing 21 GiB disk.img (requires --existing-root-inventory; ideal for on-tablet OTA)")
+    ap.add_argument("--existing-root-inventory", type=Path, help="Reuse root-inventory.json for --existing-disk or --existing-disk-json")
     ap.add_argument("--trust-external-root-inventory", action="store_true", help="Allow reusing a root-inventory.json generated on another host")
     ap.add_argument("--existing-apple-trustcache", type=Path, help="Reuse prebuilt apple.trustcache instead of fetching Apple trustcaches")
     ap.add_argument("--existing-desktop-collection", type=Path, help="Reuse decompressed desktop_collection.bin")
+    ap.add_argument("--macho-inventory", type=Path, default=None, help="Optional precompiled arm64 macho-inventory binary (skips clang)")
+    ap.add_argument("--bundle-runtime", action="store_true", help="Bake built-in arm64 Python 3.14 + elden-self-update into fresh APFS Data:/opt/elden (zero BOOT.BIN bloat)")
+    ap.add_argument("--runtime-archive", type=Path, default=None, help="Optional pre-downloaded python-build-standalone .tar.gz for --bundle-runtime")
+    ap.add_argument("--runtime-mirror", default="ghproxy_org", help="Mirror preset for --bundle-runtime download (default: ghproxy_org)")
     ap.add_argument("--wifi-country", default=None, help="Optional 2-letter Wi-Fi country code override (e.g. CN, US, JP)")
     ap.add_argument("--gpu-ws-reserve-mib", type=int, default=None, help="Optional GPU WindowServer reserve MiB (0..4096; e.g. 1024 on 12 GB RAM)")
     ap.add_argument("--audio-atten", type=int, default=None, help="Optional AW88461 hardware attenuation (107..255, higher = quieter)")
@@ -1569,6 +1916,13 @@ def main() -> int:
     work = args.work.resolve()
     release_dir = (args.out_release or (work / "release")).resolve()
     apple_cache = (args.apple_cache or (work / "apple-cache")).resolve()
+
+    if args.existing_disk and args.existing_disk_json:
+        print("FAIL: --existing-disk and --existing-disk-json are mutually exclusive.", file=sys.stderr)
+        return 1
+    if args.existing_disk_json and not args.existing_root_inventory:
+        print("FAIL: --existing-disk-json requires --existing-root-inventory.", file=sys.stderr)
+        return 1
 
     if not (upstream / "tools/build-support/collection.py").is_file():
         print(f"FAIL: --upstream does not look like onepluspad-2pro-macos: {upstream}", file=sys.stderr)
@@ -1709,13 +2063,28 @@ def main() -> int:
         initial_rotation=initial_rotation,
     )
 
-    if args.existing_disk:
+    scanner = compile_native_macho_inventory(upstream, work, prebuilt_hint=args.macho_inventory)
+    if args.existing_disk_json:
+        disk_json = vol_work / "disk.json"
+        scratch_disk = vol_work / "scratch-disk.img"
+        layout = json.loads(args.existing_disk_json.read_text(encoding="utf-8"))
+        disk_json.write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
+        logical_bytes = (
+            int(layout["size_mib"]) * MIB
+            if "size_mib" in layout
+            else int(layout["main"]["offset"]) + int(layout["main"]["size"])
+        )
+        sysdisk_mod.empty_seed(scratch_disk, logical_bytes)
+        disk_img = disk_json
+        trust_ext_root = True
+    elif args.existing_disk:
         disk_img = args.existing_disk.resolve()
         disk_json = vol_work / "disk.json"
         scratch_disk = vol_work / "scratch-disk.img"
         layout = inspect_disk_layout(apfs_mod, sysdisk_mod, disk_img)
         disk_json.write_text(json.dumps(layout, indent=2) + "\n")
         sysdisk_mod.empty_seed(scratch_disk, disk_img.stat().st_size)
+        trust_ext_root = args.trust_external_root_inventory
     else:
         os_files, _ = ensure_apple_inputs(upstream, apple_cache, {"OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"})
         disk_img, disk_json, scratch_disk = build_system_disk_macos(
@@ -1727,7 +2096,12 @@ def main() -> int:
             files=recipe_files,
             disk_size_mib=args.disk_size_mib,
             work=vol_work,
+            bundle_runtime=args.bundle_runtime,
+            runtime_archive=args.runtime_archive,
+            runtime_mirror=args.runtime_mirror,
+            macho_inventory_bin=scanner,
         )
+        trust_ext_root = args.trust_external_root_inventory
 
     proj_img, scratch_proj = build_project_image_macos(
         apfs_mod=apfs_mod,
@@ -1737,9 +2111,9 @@ def main() -> int:
         work=vol_work,
     )
 
-    # 5. Native macOS Mach-O inventory + graphics.trustcache
-    print("==> [5/7] Scanning APFS volumes with native macOS macho-inventory & building graphics.trustcache...")
-    scanner = compile_native_macho_inventory(upstream, work)
+    # 5. Native macOS Mach-O inventory (or pure-Python fallback) + graphics.trustcache
+    mode_lbl = str(scanner) if scanner is not None else "pure-Python fallback (zero clang)"
+    print(f"==> [5/7] Scanning APFS volumes ({mode_lbl}) & building graphics.trustcache...")
     inventory = scan_volumes_macos(
         trust_mod=trust_mod,
         scanner=scanner,
@@ -1749,7 +2123,7 @@ def main() -> int:
         scratch_project=scratch_proj,
         work=vol_work,
         existing_root_inventory=args.existing_root_inventory,
-        trust_external_root_inventory=args.trust_external_root_inventory,
+        trust_external_root_inventory=trust_ext_root,
     )
     graphics_tc = vol_work / "graphics.trustcache"
     graphics_tc.write_bytes(trust_mod.make_trust(inventory["records"], apple_tc_path.read_bytes()))

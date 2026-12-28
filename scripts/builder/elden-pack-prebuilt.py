@@ -156,19 +156,66 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _import_zstd_module():
+    """Return Python 3.14 stdlib `compression.zstd` (PEP 784) or third-party `zstandard`, else None."""
+    try:
+        from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+        return ("stdlib", stdlib_zstd)
+    except Exception:
+        pass
+    try:
+        import zstandard  # type: ignore[import-not-found]
+        return ("zstandard", zstandard)
+    except Exception:
+        return None
+
+
 def _zstd_cmd() -> str:
     zstd = shutil.which("zstd")
     if not zstd:
-        raise RuntimeError("Missing 'zstd' binary on PATH (macOS: brew install zstd; Ubuntu: apt install zstd)")
+        raise RuntimeError(
+            "Missing 'zstd' binary on PATH and current Python lacks stdlib compression.zstd "
+            "(use built-in Python 3.14 via scripts/elden_runtime.py, or install zstd)"
+        )
     return zstd
 
 
 def _zstd_compress(src_tar: Path, dst_zst: Path) -> None:
-    subprocess.run([_zstd_cmd(), "-q", "-15", "--threads=0", "-f", str(src_tar), "-o", str(dst_zst)], check=True)
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        subprocess.run([zstd_bin, "-q", "-15", "--threads=0", "-f", str(src_tar), "-o", str(dst_zst)], check=True)
+        return
+    mod_info = _import_zstd_module()
+    if mod_info is not None:
+        kind, mod = mod_info
+        if kind == "stdlib":
+            with src_tar.open("rb") as src, mod.open(dst_zst, "wb", level=15) as dst:
+                shutil.copyfileobj(src, dst, length=1 << 20)
+            return
+        cctx = mod.ZstdCompressor(level=15)
+        with src_tar.open("rb") as src, dst_zst.open("wb") as dst:
+            cctx.copy_stream(src, dst)
+        return
+    _zstd_cmd()
 
 
 def _zstd_decompress(src_zst: Path, dst_tar: Path) -> None:
-    subprocess.run([_zstd_cmd(), "-q", "-d", "-f", str(src_zst), "-o", str(dst_tar)], check=True)
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        subprocess.run([zstd_bin, "-q", "-d", "-f", str(src_zst), "-o", str(dst_tar)], check=True)
+        return
+    mod_info = _import_zstd_module()
+    if mod_info is not None:
+        kind, mod = mod_info
+        if kind == "stdlib":
+            with mod.open(src_zst, "rb") as src, dst_tar.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1 << 20)
+            return
+        dctx = mod.ZstdDecompressor()
+        with src_zst.open("rb") as src, dst_tar.open("wb") as dst:
+            dctx.copy_stream(src, dst)
+        return
+    _zstd_cmd()
 
 
 def _write_deterministic_tar(tar_path: Path, items: list[tuple[str, Path, int | None]]) -> None:

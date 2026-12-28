@@ -270,7 +270,13 @@ class TestEldenWizardCore(unittest.TestCase):
 
         import check_docs_and_pitfalls as cdp
 
-        for fpath in (REPO_ROOT / "elden.py", REPO_ROOT / "Elden一键向导.command", Path(__file__)):
+        for fpath in (
+            REPO_ROOT / "elden.py",
+            REPO_ROOT / "Elden一键向导.command",
+            REPO_ROOT / "scripts/elden_runtime.py",
+            REPO_ROOT / "tools/EldenOta/elden-self-update.py",
+            Path(__file__),
+        ):
             txt = fpath.read_text(encoding="utf-8")
             self.assertIn("SPDX-License-Identifier: BSD-2-Clause-Patent", txt, f"Missing SPDX in {fpath}")
             for pat, desc in cdp.PRIVACY_GENERIC_PATTERNS:
@@ -278,6 +284,164 @@ class TestEldenWizardCore(unittest.TestCase):
             for tok in set(re.findall(r"[A-Za-z0-9_./:-]{3,}", txt)):
                 h = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
                 self.assertNotIn(h, cdp.PRIVACY_TOKEN_SHA256_PREFIXES, f"Redlined token in {fpath}")
+
+    def test_tablet_self_updater_firmware_collection_and_diskless_cmd(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "elden_self_update", REPO_ROOT / "tools/EldenOta/elden-self-update.py"
+        )
+        assert spec and spec.loader
+        su = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(su)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            fw_root = tdir / "Library/Firmware"
+            for fname, rels in su.TABLET_FW_LAYOUT.items():
+                p = fw_root / rels[0]
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"FW-" + fname.encode())
+            out_fw = tdir / "staged"
+            got = su.collect_local_tablet_firmware(fw_root, out_fw)
+            self.assertEqual(len(got), 10)
+            self.assertTrue((out_fw / "novatek_ts_csot_3k_fw.bin").is_file())
+            self.assertTrue((out_fw / "aw882xx_acf.bin").is_file())
+
+            scan_dir = tdir / "scan"
+            scan_dir.mkdir()
+            (scan_dir / "disk.json").write_text("{}\n", encoding="utf-8")
+            (scan_dir / "root-inventory.json").write_text("{}\n", encoding="utf-8")
+            (scan_dir / "apple.trustcache").write_bytes(b"TC")
+            cmd = su.build_diskless_assemble_cmd(
+                prebuilt_dir=tdir / "pb",
+                upstream_dir=tdir / "up",
+                fw_dir=out_fw,
+                work_dir=tdir / "w",
+                scan_dir=scan_dir,
+                apple_cache=tdir / "ac",
+            )
+            self.assertIn("--existing-disk-json", cmd)
+            self.assertIn("--existing-root-inventory", cmd)
+            self.assertIn("--existing-apple-trustcache", cmd)
+            self.assertNotIn("--existing-disk", cmd)
+
+    def test_builtin_runtime_zstd_and_zero_clang_zero_git_fallbacks(self):
+        import importlib.util
+        import struct
+        import subprocess
+        import tarfile
+
+        def _load(name: str, rel: str):
+            spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        rt = _load("elden_runtime_test", "scripts/elden_runtime.py")
+        asm = _load("elden_asm_test", "scripts/elden-assemble-macos.py")
+        pb = _load("elden_pb_test", "scripts/builder/elden-pack-prebuilt.py")
+
+        # 1. Runtime mirror rewrite + pinned SHA-256 verification
+        arm_url = str(rt.PBS_SPECS["arm64"]["url"])
+        self.assertTrue(
+            rt.rewrite_url(arm_url, "ghproxy_org").startswith("https://gh-proxy.org/https://github.com/")
+        )
+        self.assertEqual(rt.rewrite_url(arm_url, "direct"), arm_url)
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "tampered.tar.gz"
+            bad.write_bytes(b"not-a-valid-python-archive")
+            with self.assertRaises(ValueError):
+                rt.ensure_runtime_archive(local_archive=bad, arch="arm64")
+
+            # Safe tar extraction blocks path traversal
+            evil_tar = Path(td) / "evil.tar.gz"
+            with tarfile.open(evil_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo("../escape.txt")
+                ti.size = 2
+                tf.addfile(ti, io.BytesIO(b"hi"))
+            with self.assertRaises(ValueError):
+                rt._safe_extract_runtime_tarball(evil_tar, Path(td) / "dest")
+
+            # 2. Pure-Python macho_inventory fallback parses minimal arm64 Mach-O cleanly
+            m_dir = Path(td) / "macho_scan"
+            m_dir.mkdir()
+            # Minimal valid 64-bit arm64 Mach-O header with 0 load commands
+            (m_dir / "tiny_bin").write_bytes(
+                struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0)
+            )
+            (m_dir / "readme.txt").write_text("not macho", encoding="utf-8")
+            inv_out = Path(td) / "tiny.inv"
+            asm.scan_macho_inventory_python(m_dir, inv_out)
+            blob = inv_out.read_bytes()
+            self.assertTrue(blob.startswith(b"MACHINV1"))
+            plen, cpu, sub, ftype, slen = struct.unpack_from("<5I", blob, 8)
+            self.assertEqual(cpu, 0x0100000C)
+            self.assertEqual(ftype, 2)
+            self.assertEqual(slen, 0)
+            self.assertTrue(blob[28 : 28 + plen].endswith(b"/tiny_bin"))
+
+            # 3. compile_native_macho_inventory prefers explicit prebuilt Mach-O over clang
+            fake_pre = Path(td) / "prebuilt-mi"
+            fake_pre.write_bytes(struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0))
+            fake_pre.chmod(0o755)
+            chosen = asm.compile_native_macho_inventory(Path(td), Path(td), prebuilt_hint=fake_pre)
+            self.assertEqual(chosen, fake_pre.resolve())
+
+            # 4. build_assemble_cmd includes --bundle-runtime on fresh macOS installs only
+            fresh_cmd = wiz.build_assemble_cmd(
+                host_os="Darwin",
+                prebuilt_dir=Path(td) / "pb",
+                upstream_dir=Path(td) / "up",
+                fw_dir=Path(td) / "fw",
+                work_dir=Path(td) / "w",
+                disk_size_mib=214415,
+                runtime_mirror="ghproxy_org",
+            )
+            self.assertIn("--bundle-runtime", fresh_cmd)
+            self.assertIn("--runtime-mirror", fresh_cmd)
+
+            # 5. Zero-git fallback dry-run uses tarball URL
+            st = wiz.WizardState(work_dir=str(Path(td) / "wiz"), mirror_mode="ghproxy_org")
+            buf = io.StringIO()
+            with mock.patch.object(wiz, "_has_working_git", return_value=False), redirect_stdout(buf):
+                wiz.ensure_patched_upstream(st, dry_run=True)
+            self.assertIn("免 git tarball+patch", buf.getvalue())
+            self.assertIn(".tar.gz", buf.getvalue())
+
+            # 6. Prebuilt zstd fallback helper uses stdlib/module when zstd binary is absent
+            fake_zstd_mod = mock.MagicMock()
+            with mock.patch.object(pb.shutil, "which", return_value=None):
+                with mock.patch.object(pb, "_import_zstd_module", return_value=("stdlib", fake_zstd_mod)):
+                    src_f = Path(td) / "a.tar"
+                    src_f.write_bytes(b"hello-zstd")
+                    dst_f = Path(td) / "a.tar.zst"
+                    cm = mock.MagicMock()
+                    cm.__enter__.return_value = io.BytesIO()
+                    cm.__exit__.return_value = False
+                    fake_zstd_mod.open.return_value = cm
+                    pb._zstd_compress(src_f, dst_f)
+                    fake_zstd_mod.open.assert_called_once()
+
+            # 7. elden-sign-boot.py imports & repack-v4 work with zero third-party 'cryptography'
+            res_sb = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import sys; sys.modules['cryptography'] = None; "
+                        "import importlib.util; "
+                        f"s = importlib.util.spec_from_file_location('sb', {str(REPO_ROOT / 'scripts/elden-sign-boot.py')!r}); "
+                        "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                        "assert hasattr(m, 'repack_v2_to_gki_v4') and hasattr(m, '_verify_rsa4096_sha256_pkcs1v15')"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_sb.returncode, 0, res_sb.stderr)
 
 
 if __name__ == "__main__":
