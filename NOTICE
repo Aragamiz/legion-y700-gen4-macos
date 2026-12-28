@@ -99,3 +99,11 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
 
 EldenKeyboard Pinyin.txt derives from jieba and pypinyin. See
 tools/EldenKeyboard/Lexicon-LICENSE.txt for attribution and MIT terms.
+
+The opt-in tools/EldenMetalNPU driver patches target TurnipMetal
+ccfdb6065efaf92800ea349ca9f4d16937202f92 (BSD-2-Clause-Patent).
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+https://github.com/yzddmr6/TurnipMetal
+The matrix argument layout and Q8_0 block format of ggml (MIT) are
+interoperability references. No ggml shaders or binaries are included.
+https://github.com/ggml-org/llama.cpp/tree/620d2225c/ggml/src/ggml-metal
