@@ -1480,3 +1480,30 @@ guards = [
   "run_upstream_host_tests.sh::suite:dp_d6_handoff",
   "test_verify_release.py::test_pitfall112_dp_external_mode_switch_rollback_and_size_guard",
 ]
+
+[[pitfalls]]
+id = 113
+workspace_ids = []
+severity = "P0"
+subsystem = "idle_wake_login_session_handoff"
+summary = "SACSwitchToLoginWindow can return before the desktop leaves the console. Keep one request in flight across both wake notifications and the power-key CLI fallback. Only verify a retry on a still locked, sole desktop."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenStatus/test_lock_manager.sh::token:testSlowLoginHandoff()",
+  "tools/EldenStatus/test_lock_manager.sh::token:testCrossProcessSwitchGate()",
+  "tools/EldenStatus/EldenStatus.swift::token:eldenTryLockSwitch()",
+  "tools/EldenUnlock/elden-unlock-ctl.mm::token:eldenTryLockSwitch()",
+]
+
+[[pitfalls]]
+id = 114
+workspace_ids = []
+severity = "P1"
+subsystem = "camera_front_live_wake"
+summary = "A front capture can time out after delivering frames. Keep pending DMA isolated if completion never arrives, request front sensor power-off and report the sticky fault to EldenUnlock. A cancelled calibration read before power-up must not latch a hardware failure."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:elden_camera_c2_host",
+  "test_verify_release.py::test_camera_wake_interlocks",
+  "tools/EldenUnlock/tests/test_display_state.mm::token:testLoginFaceStartup()",
+]

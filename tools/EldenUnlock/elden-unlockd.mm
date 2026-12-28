@@ -31,6 +31,7 @@
 
 #include "EldenAudioSpinGuard.h"
 #include "EldenDisplayState.h"
+#include "EldenFaceStartup.h"
 #include "EldenUnlockCore.h"
 #include "EldenUnlockSettings.h"
 #include "Authorization/SudoPolicy.h"
@@ -441,16 +442,23 @@ struct FaceSession {
 };
 static FaceSession faceSession;
 
+static bool cameraBlocked() {
+    auto camera=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("Sm8750Camera"));
+    if(!camera)return false;
+    id unsafe=CFBridgingRelease(IORegistryEntryCreateCFProperty(camera,CFSTR("EldenCamHardwareUnsafe"),nullptr,0));
+    IOObjectRelease(camera);
+    return [unsafe isEqual:@YES];
+}
+
 // Run the two CPU models in a separate process, with no socket descriptors,
 // bounded lifetime, and no login material. Cancel immediately on manual input.
 static bool captureActive(uid_t owner,int client) {
     if (!faceVisible(owner)) return false;
-    if (!owner) return true;
-    // Settings keeps the request socket open until the worker returns.
+    // The requesting UI keeps its socket open until the worker returns.
     char byte;
     return recv(client,&byte,1,MSG_PEEK|MSG_DONTWAIT)<0 && errno==EAGAIN;
 }
-static int faceWork(bool enroll,std::string &feature,unsigned token,uid_t owner=0,int client=-1,const void *reference=nullptr) {
+static int faceWork(bool enroll,std::string &feature,unsigned token,uid_t owner,int client,const void *reference=nullptr) {
     if(!captureActive(owner,client) || token!=faceCancel.load())return 26;
     int channel[2];
     if(socketpair(AF_UNIX,SOCK_STREAM,0,channel)!=0)return 20;
@@ -494,6 +502,7 @@ static int faceWork(bool enroll,std::string &feature,unsigned token,uid_t owner=
 }
 static std::string faceError(int rc){
     switch(rc){
+        case kCameraBlocked:return "face_camera_blocked";
         case 21:return "face_camera";
         case 22:return "face_missing";
         case 23:return "face_multiple";
@@ -1205,7 +1214,16 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         auto dec=evaluateLockout(lst,now);
         if(!dec.allowed || dec.forceNativePassword || !loadVault(env) || !faceSession.valid(env))return errJson("face_manual");
         std::string unused;
-        int rc=faceWork(false,unused,token);
+        int rc=loginFaceScan([&] {
+            const double start=NSProcessInfo.processInfo.systemUptime;
+            int result=faceWork(false,unused,token,0,peer.socketFd);
+            if(result==20 || result==21)
+                os_log(OS_LOG_DEFAULT,"[elden-unlockd] face worker failed rc=%{public}d elapsed_ms=%{public}d",
+                       result,int((NSProcessInfo.processInfo.systemUptime-start)*1000));
+            return result;
+        },[&] {
+            return token==faceCancel.load() && captureActive(0,peer.socketFd) && faceSession.valid(env);
+        },cameraBlocked,[]{return NSProcessInfo.processInfo.systemUptime;},[]{usleep(100000);});
         if(rc){
             if(rc==24 && ++faceSession.misses>=3){faceSession.clear();return errJson("face_manual");}
             return errJson(faceError(rc));

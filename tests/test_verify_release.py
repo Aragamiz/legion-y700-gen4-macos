@@ -1744,6 +1744,24 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertNotIn(bad, s5k_h)
             self.assertNotIn(bad, s5k_regs)
 
+    def test_camera_wake_interlocks(self) -> None:
+        """Pitfall #114. A rejected calibration read never powered the sensor."""
+        for series in ("v0.17.0-elden", "v1.0.0-elden"):
+            with self.subTest(series=series):
+                patch = vr.load_elden_patch_text(REPO_ROOT / "patches" / series)
+                camera = vr._extract_patch_section(patch, "drivers/soc/camera/EldenCamera.cpp") or ""
+                read = camera.split("Sm8750CameraUserClient::readEepromMethod(", 1)[1]
+                busy = read.split("if (busy2)", 1)[1].split("if (gBacklightService)", 1)[0]
+                self.assertIn("IOLockUnlock(gSequenceLock)", busy)
+                self.assertIn("IOFreeData(buf, wantBytes)", busy)
+                self.assertIn("return kIOReturnBusy", busy)
+                self.assertNotIn("markCameraUnsafe", busy)
+                self.assertEqual(read.count("markCameraUnsafe("), 1)
+                self.assertLess(read.index("dumpReadOnly("), read.index("if (!dr.zeroLeak) markCameraUnsafe("))
+                self.assertIn("gLiveStop || gSuspended || gHardwareUnsafe", camera)
+                self.assertIn('setProperty("EldenCamHardwareUnsafe", kOSBooleanTrue)', camera)
+                self.assertIn('setProperty("EldenCamLiveReady", kOSBooleanFalse)', camera)
+
     def test_board_asmb_sip_parity_with_csrutil_disabled(self) -> None:
         """Pitfall #41 guard: top-level boards/elden/board.toml must set lp-sip1/2/3 + lp-smb1 for csrutil parity (and not be duplicated in patch)."""
         bt = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
