@@ -581,6 +581,19 @@ run_cxx audio_speaker_route -I"$OUT/gen-elden" -Idrivers/soc/audio -Idrivers/com
 run_cxx audio_driver_host -Idrivers/soc/audio -Idrivers/soc/audio/tests/host drivers/soc/audio/tests/driver_host.cpp
 run_cxx audio_device_controls -Idrivers/soc/audio -Idrivers/common/privilege/tests/host drivers/soc/audio/tests/device_controls.cpp
 
+# Host substitutes for the allocation and logging macros used by BtFirmware.c.
+mkdir -p "$OUT/shim-bt/IOKit" "$OUT/shim-bt/sys"
+printf '#include <string.h>\n#include <errno.h>\n' > "$OUT/shim-bt/sys/systm.h"
+cat > "$OUT/shim-bt/IOKit/IOLib.h" <<'EOF'
+#include <stddef.h>
+extern void *bt_fw_alloc(size_t);
+extern void bt_fw_free(void *);
+#define IOMallocType(t) ((t *)bt_fw_alloc(sizeof(t)))
+#define IOFreeType(p,t) bt_fw_free(p)
+#define IOLog(...) ((void)0)
+EOF
+run_c bt_firmware -I"$OUT/shim-bt" -Idrivers/soc/bluetooth -Idrivers/common/fat \
+  drivers/soc/bluetooth/tests/firmware_host.c drivers/soc/bluetooth/BtFirmware.c drivers/common/fat/FatVolume.c
 run_cxx bt_hci_shim -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp
 run_cxx bt_h4_att_mtu -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/h4_att_mtu_replay.cpp
 run_cxx bt_h4_decoder -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/h4_decoder_replay.cpp

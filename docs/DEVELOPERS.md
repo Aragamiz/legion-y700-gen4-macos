@@ -15,7 +15,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 112 real-hardware pitfalls, enforcement policies and regression guards. |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
-| [`patches/v1.0.0-elden/`](../patches/v1.0.0-elden/series) · [`v0.17.0-elden/`](../patches/v0.17.0-elden/series) | Active `v1.0.0` (`4c19514f`, 8 patches / 222 files) + legacy `v0.17.0` (`8ba1bacd`, 8 patches, 218 files, 0-fuzz) |
+| [`patches/v1.0.0-elden/`](../patches/v1.0.0-elden/series) · [`v0.17.0-elden/`](../patches/v0.17.0-elden/series) | Active `v1.0.0` (`4c19514f`, 8 patches / 222 files at release) + legacy `v0.17.0` (`8ba1bacd`, 8 patches, 218 files, 0-fuzz) |
 | [`docs/PERFORMANCE_OPTIMIZATION_SPEC.md`](PERFORMANCE_OPTIMIZATION_SPEC.md) · [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md) · [`PREBUILT_AND_INSTALLER_SPEC.md`](PREBUILT_AND_INSTALLER_SPEC.md) | Perf ledger (Waves 1–16), USB-C debug spec, and Zero-Linux prebuilt/installer spec (Plans A & B) |
 | [`SECURITY.md`](../SECURITY.md) | Hardware safety redlines, banned modules, and lossless stock Android recovery |
 
