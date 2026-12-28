@@ -18,15 +18,72 @@ struct TypingTests {
             precondition(f.update(nil, visible: true) == .none)
             precondition(f.update(nil, visible: true) == .hide)
         }
+        for bus in ["Bluetooth", "Bluetooth Low Energy", "USB"] {
+            precondition(isExternalKeyboard(transport: bus, product: "Keyboard", vendor: 1, device: 2))
+        }
+        precondition(!isExternalKeyboard(transport: "USB", product: "", vendor: 0x1af4, device: 0x4b42))
+        precondition(!isExternalKeyboard(transport: "USB", product: "Elden Virtual Keyboard", vendor: 1, device: 2))
+        precondition(!isExternalKeyboard(transport: "SPMI", product: "Buttons", vendor: 0, device: 0))
+        precondition(isExternalKeyboard(transport: "Virtual", product: "", vendor: 0x22d9, device: 0x3869))
+
+        // Connecting an external keyboard hides an auto-opened panel, then restores auto-show on disconnect.
+        var external = FocusPolicy<Int>()
+        precondition(external.update(1, visible: false) == .show)
+        precondition(external.suspendAutomatic() == .hide)
+        precondition(external.update(1, visible: false) == .show)
+
+        // Connecting and disconnecting an external keyboard preserves a manual dismissal for the same editor.
+        var dismissed = FocusPolicy<Int>()
+        precondition(dismissed.update(1, visible: false) == .show)
+        dismissed.manualHide()
+        precondition(dismissed.suspendAutomatic() == .none)
+        precondition(dismissed.update(1, visible: false) == .none)
+        precondition(dismissed.update(2, visible: false) == .show)
+
         var pinned = FocusPolicy<Int>()
-        precondition(pinned.launch(auto: true, trusted: true, arguments: ["--show"]) == .show)
+        precondition(pinned.launch(auto: true, trusted: true, arguments: ["--show"], external: true) == .show)
         precondition(pinned.update(1, visible: true) == .none)
         precondition(pinned.update(nil, visible: true) == .none)
         precondition(pinned.update(nil, visible: true) == .none)
+        precondition(pinned.suspendAutomatic() == .none)
+        precondition(pinned.reset() == .none)
+
+        // Manual mode (!auto) still opens on launch even when an external keyboard is connected.
+        var manualLaunch = FocusPolicy<Int>()
+        precondition(manualLaunch.launch(auto: false, trusted: true, arguments: [], external: true) == .show)
+        precondition(manualLaunch.launch(auto: false, trusted: true, arguments: ["--background"], external: false) == .none)
+
+        // Automatic fallback before Accessibility trust is suppressed when an external keyboard is connected.
+        var suppressedFallback = FocusPolicy<Int>()
+        precondition(suppressedFallback.launch(auto: true, trusted: false, arguments: [], external: true) == .none)
+
         var fallback = FocusPolicy<Int>()
-        precondition(fallback.launch(auto: true, trusted: false, arguments: []) == .show)
+        precondition(fallback.launch(auto: true, trusted: false, arguments: [], external: false) == .show)
+        precondition(fallback.suspendAutomatic() == .hide)
+        precondition(fallback.launch(auto: true, trusted: false, arguments: [], external: false) == .show)
         precondition(fallback.update(nil, visible: true) == .none)
         precondition(fallback.update(nil, visible: true) == .hide)
+
+        // Lock-screen auto-open is hidden if an external keyboard connects while locked,
+        // while a panel opened manually via the lock pill stays visible.
+        var lockAuto = LockPanelPolicy()
+        precondition(!lockAuto.lock(external: true, visible: false))
+        precondition(lockAuto.lock(external: false, visible: false))
+        precondition(lockAuto.externalConnected(locked: true))
+        precondition(!lockAuto.externalConnected(locked: true))
+        precondition(lockAuto.unlock())
+
+        var lockManual = LockPanelPolicy()
+        precondition(!lockManual.lock(external: true, visible: false))
+        lockManual.manualTap()
+        precondition(!lockManual.externalConnected(locked: true))
+        precondition(lockManual.unlock())
+
+        var lockAutoThenDismiss = LockPanelPolicy()
+        precondition(lockAutoThenDismiss.lock(external: false, visible: false))
+        lockAutoThenDismiss.hide()
+        precondition(!lockAutoThenDismiss.externalConnected(locked: true))
+        precondition(lockAutoThenDismiss.unlock())
         print("PASS focus policy")
     }
 
