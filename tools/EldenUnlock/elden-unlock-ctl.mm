@@ -17,6 +17,7 @@
 
 #include "EldenUnlockCore.h"
 #include "EldenUnlockSystem.h"
+#include "../EldenLockSwitch.h"
 
 using namespace elden_unlock;
 using namespace elden_unlock_sys;
@@ -89,6 +90,20 @@ int main(int argc, char **argv) {
 
     if (cmd == "lock" || cmd == "switch" || cmd == "rescue-native-lock") {
         const bool rescueOnly = (cmd == "rescue-native-lock");
+        // The bridge invokes this as the desktop user. Recheck console ownership
+        // under the same lock used by EldenStatus, including the prelock fallback.
+        struct SwitchGate {
+            int fd = eldenTryLockSwitch();
+            ~SwitchGate() { if (fd >= 0) close(fd); }
+        } gate;
+        if (gate.fd < 0) {
+            if (errno == EWOULDBLOCK) {
+                printf("SKIP: login switch already in progress\n");
+                return 0;
+            }
+            perror("FAIL: login switch lock");
+            return 1;
+        }
         @autoreleasepool {
             NSDictionary *sess = CFBridgingRelease(CGSessionCopyCurrentDictionary());
             if (rescueOnly && !sess) {
@@ -96,7 +111,7 @@ int main(int argc, char **argv) {
                 return 0;
             }
             NSNumber *onConsole = sess ? sess[(__bridge NSString *)kCGSessionOnConsoleKey] : nil;
-            if (onConsole && !onConsole.boolValue) {
+            if (!onConsole.boolValue) {
                 printf("SKIP: already off-console (lock/login screen active)\n");
                 return 0;
             }
@@ -120,6 +135,16 @@ int main(int argc, char **argv) {
             return 1;
         }
         fn();
+        // Returning from SAC only confirms submission. Keep the lock through the
+        // asynchronous handoff, bounded by the same 3 s window as EldenStatus.
+        for (int i = 0; i < 60; ++i) {
+            @autoreleasepool {
+                NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+                NSNumber *active = session[(__bridge NSString *)kCGSessionOnConsoleKey];
+                if (active && !active.boolValue) break;
+            }
+            usleep(50000);
+        }
         printf("OK: %s\n", rescueOnly ? "rescued native screen lock via SACSwitchToLoginWindow"
                                       : "SACSwitchToLoginWindow invoked");
         return 0;

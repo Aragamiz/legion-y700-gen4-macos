@@ -1480,3 +1480,17 @@ guards = [
   "run_upstream_host_tests.sh::suite:dp_d6_handoff",
   "test_verify_release.py::test_pitfall112_dp_external_mode_switch_rollback_and_size_guard",
 ]
+
+[[pitfalls]]
+id = 113
+workspace_ids = []
+severity = "P0"
+subsystem = "idle_wake_login_session_handoff"
+summary = "SACSwitchToLoginWindow can return before the desktop leaves the console. Keep one request in flight across both wake notifications and the power-key CLI fallback. Only verify a retry on a still locked, sole desktop."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenStatus/test_lock_manager.sh::token:testSlowLoginHandoff()",
+  "tools/EldenStatus/test_lock_manager.sh::token:testCrossProcessSwitchGate()",
+  "tools/EldenStatus/EldenStatus.swift::token:eldenTryLockSwitch()",
+  "tools/EldenUnlock/elden-unlock-ctl.mm::token:eldenTryLockSwitch()",
+]

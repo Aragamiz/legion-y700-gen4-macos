@@ -12,6 +12,7 @@ sed -n '/^\/\/ MARK: - EldenLockWakeState$/,/^\/\/ MARK: - EldenLockManager$/p' 
   | sed '$d' > "$tmp/main.swift"
 
 cat >> "$tmp/main.swift" <<'TESTS'
+import Foundation
 
 // 1. Idle display sleep -> normal wake triggers lockscreen takeover.
 do {
@@ -74,47 +75,128 @@ do {
     assert(!st.shouldRescueAwakeNativeLock(onConsole: false, screenLocked: true))
 }
 
-// 5. Power-key cancel / HUD timeout resets stuck switchedForCurrentLock only when still on console.
+// 5. Cancelling power-key sleep cannot retract an already issued login request.
 do {
     var st = EldenLockWakeState()
     st.onPowerKeyPrelockStarted()
     assert(st.prelockInFlight)
     assert(!st.consumeWakeLockRequest(screenLocked: true))
     assert(st.beginSwitchAttempt(onConsole: true))
-    assert(st.switchedForCurrentLock)
-    // Double-press cancel while still on desktop must unlock future lock attempts.
-    st.onPowerKeyCancelOrTimeout(onConsole: true)
-    assert(!st.prelockInFlight && !st.switchedForCurrentLock)
+    st.onPowerKeyCancelOrTimeout()
+    assert(!st.prelockInFlight && st.switchInFlight)
+    assert(!st.beginSwitchAttempt(onConsole: true))
+    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: false, soleDesktop: true))
     assert(st.beginSwitchAttempt(onConsole: true))
-    // If already off-console, preserve switchedForCurrentLock for return cover.
-    st.onPowerKeyCancelOrTimeout(onConsole: false)
-    assert(!st.prelockInFlight && st.switchedForCurrentLock)
+    st.onSessionResignedConsole()
+    st.onPowerKeyCancelOrTimeout()
+    assert(!st.switchInFlight && st.switchedForCurrentLock)
 }
 
-// 6. Switch verify timeout recovers stuck switchedForCurrentLock and bounds retries on native lock.
+// 6. Once started, only a verified timeout on the original, sole, locked desktop may retry.
 do {
     var st = EldenLockWakeState()
-    assert(st.beginSwitchAttempt(onConsole: true))
-    // Unlocked desktop: resets flag without spurious retry.
-    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: false))
-    assert(!st.switchedForCurrentLock)
-
-    // Trapped on awake native lockscreen: retries up to maxNativeRescueRetries, then stops.
+    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
     for _ in 0..<EldenLockWakeState.maxNativeRescueRetries {
         assert(st.beginSwitchAttempt(onConsole: true))
-        assert(st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true))
+        assert(st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
         assert(!st.switchedForCurrentLock)
     }
     assert(st.beginSwitchAttempt(onConsole: true))
-    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true))
-    assert(!st.switchedForCurrentLock)
-    // Next real wake resets retry budget.
+    assert(!st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: true))
+    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
+    assert(st.nativeRescueRetries == EldenLockWakeState.maxNativeRescueRetries)
+    assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true))
+    st.onDisplaySleepBegan(onConsole: true)
     assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
     assert(st.nativeRescueRetries == 0)
 }
 
-print("PASS: EldenLockWakeState tests (idle sleep, dark wake, native-lock rescue, cancel/timeout recovery)")
+// 7. A second wake or queued rescue while the first loginwindow is starting used to
+// issue a second SAC request just before the first session signalled readiness.
+func testSlowLoginHandoff() {
+    for lateSystemWake in [false, true] {
+        var st = EldenLockWakeState()
+        st.onDisplaySleepBegan(onConsole: true)
+        st.onSystemSleepBegan(onConsole: true)
+        assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+        assert(st.consumeWakeLockRequest(screenLocked: true))
+        assert(st.beginSwitchAttempt(onConsole: true))
+        if lateSystemWake {
+            assert(!st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: true))
+        }
+        st.onNativeUnlock() // old lock shield teardown cannot retract the switch
+        assert(!st.consumeWakeLockRequest(screenLocked: true))
+        assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true))
+        assert(st.switchInFlight && st.nativeRescueRetries == 0)
+        assert(!st.beginSwitchAttempt(onConsole: true))
+        st.onSessionResignedConsole()
+        assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
+        assert(!st.switchInFlight && st.switchedForCurrentLock)
+        st.onSessionReturnedToConsole()
+        assert(st.beginSwitchAttempt(onConsole: true))
+    }
+}
+testSlowLoginHandoff()
+
+do {
+    var st = EldenLockWakeState()
+    assert(st.beginSwitchAttempt(onConsole: true))
+    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: false))
+    assert(st.nativeRescueRetries == 0)
+    assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(!st.beginSwitchAttempt(onConsole: true))
+    st.onNativeUnlock()
+    assert(st.beginSwitchAttempt(onConsole: true))
+    st.onDisplaySleepBegan(onConsole: true)
+    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
+    assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+}
+
+do {
+    var st = EldenLockWakeState()
+    st.onPowerKeyPrelockStarted()
+    assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(st.prelockInFlight)
+    st.onSystemSleepBegan(onConsole: true)
+    assert(st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: true))
+    assert(!st.prelockInFlight)
+}
+
+// 8. A different TMPDIR must not let the CLI overtake the Aqua process.
+func testCrossProcessSwitchGate() throws {
+    func probe() throws -> Int32 {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        child.environment = ["TMPDIR": "/tmp"]
+        try child.run()
+        child.waitUntilExit()
+        return child.terminationStatus
+    }
+    let fd = eldenTryLockSwitch()
+    precondition(fd >= 0)
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    let busy = try probe()
+    assert(busy == 1)
+    try handle.close()
+    let free = try probe()
+    assert(free == 0)
+    let reopened = eldenTryLockSwitch()
+    assert(reopened >= 0)
+    close(reopened)
+}
+try testCrossProcessSwitchGate()
+
+print("PASS: lock wake, slow handoff, bounded recovery and cross-process exclusion")
 TESTS
 
-swiftc "$tmp/main.swift" -o "$tmp/test_lock_manager"
-"$tmp/test_lock_manager"
+clang++ -std=c++17 -Wall -Wextra -Werror -I.. -x c++ - -o "$tmp/probe" <<'CPP'
+#include "EldenLockSwitch.h"
+int main() {
+    int fd = eldenTryLockSwitch();
+    if (fd < 0) return errno == EWOULDBLOCK ? 1 : 2;
+    return 0; // Process exit must release the lock.
+}
+CPP
+swiftc -import-objc-header ../EldenLockSwitch.h "$tmp/main.swift" -o "$tmp/test_lock_manager"
+"$tmp/test_lock_manager" "$tmp/probe"
