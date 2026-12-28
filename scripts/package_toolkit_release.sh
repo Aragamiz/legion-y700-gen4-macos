@@ -10,7 +10,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.17.0-elden-toolkit5.6"
+VERSION="v1.0.0-elden"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 NPU=0
@@ -29,8 +29,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-PATCH_BASE=v0.17.0
-UPSTREAM_REV=8ba1bacd
+PATCH_BASE=v1.0.0
+UPSTREAM_REV=4c19514fc7847b5dd0d81e6828c0347e28923fb3
 if [ "$NPU" -eq 1 ]; then
   if [ "$SKIP_BUILD" -eq 1 ]; then
     echo "NPU releases require a built Toolkit" >&2
@@ -45,12 +45,16 @@ if (manifest.get("upstream_commit") != "4c19514fc7847b5dd0d81e6828c0347e28923fb3
         manifest.get("npu") != {"abi": 1, "default_enabled": False}):
     raise SystemExit("Expected matching pack-npu archives in --out")
 PYTHON
-  if [ "$VERSION" = "v0.17.0-elden-toolkit5.6" ]; then VERSION=v1.0.0-elden-toolkit-npu; fi
+  if [ "$VERSION" = "v1.0.0-elden" ]; then VERSION=v1.0.0-elden-toolkit-npu; fi
 fi
-if [[ "$VERSION" == v1.* ]]; then
-  PATCH_BASE=v1.0.0
-  UPSTREAM_REV=4c19514fc7847b5dd0d81e6828c0347e28923fb3
-elif [ "$NPU" -eq 1 ]; then
+if [[ "$VERSION" == v0.17.* ]]; then
+  if [ "$NPU" -eq 1 ]; then
+    echo "NPU releases require a v1 version" >&2
+    exit 2
+  fi
+  PATCH_BASE=v0.17.0
+  UPSTREAM_REV=8ba1bacd
+elif [[ "$VERSION" != v1.* ]] && [ "$NPU" -eq 1 ]; then
   echo "NPU releases require a v1 version" >&2
   exit 2
 fi
@@ -298,21 +302,25 @@ EOF
   cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代（TB322FC）macOS 配套工具包 — \`${VERSION}\`
 
-**准备在平板上直接安装、重装或更新 macOS 的用户，请重新下载 5.6 机内安装镜像。** 已经正常进入 macOS 的用户无需重装。
+基于上游 v1.0.0 基线重新打包全套预编译组件与 6 款 Mac 端配套工具，适用于 macOS 27.3。现有用户可直接通过机内更新升级启动文件并更新配套工具，无需重装系统。
 
-- 修复安装器进入系统组装后缺少文件而中断，以及快完成时写入版本信息失败的问题。现在会在调整分区前检查组装所需的文件。
-- 修复部分自定义分区方案被刷前检查误拦的问题。
-- 加强启动包检查，拦截会导致从启动菜单选择 Android 后又回到 macOS 的旧引导文件。
-
-机内安装仍为测试版。三种安装方式已通过离线入口检查，更新流程已用缓存系统卷回放。平板上的完整安装流程待实机验证。
+- 息屏、锁屏与休眠分离：支持按电池/插电分别设置电源键动作、定时休眠、息屏后音频/文件传输后台保活、快速回亮及自动息屏后的触控密码解锁。
+- 外接显示器与双口体验修复：外接屏切换不支持的分辨率时自动回退防卡死；长边口接纯视频线时自动把短边口切换为外设通道；内屏触控绑定跳过外接屏。
+- 显示与输入体验提升：修复 250% 缩放显示对齐、固定刷新率持久同步、触控板防误触与权限提示；连接实体键盘时自动隐藏虚拟键盘，并改善浏览器与应用输入框焦点的自动唤起。
+- 隔空投送（AirDrop）打通双向收发，性能模式交由系统动态调频。
+- 风险提示：内置 TF / microSD 卡槽已默认开启写入，目前仅在单张 exFAT 卡上做过小文件测试，持续写入、重插持久性与睡眠唤醒场景尚未全面实测，请先备份数据并在拔卡前安全弹出。
 
 **实机验证版本编号**：**\`9ad51f6b\`**（沿用的 macOS 27.3 系统基线）。
 
 ### Plain-Language Summary
 
-Download the new 5.6 installer image for on-device installs, reinstalls and updates. Working installations need no reinstall. This release fixes missing files and errors when saving the installed version. It also corrects partition checks and rejects older boot files that could send Android users back to macOS.
+This release rebuilds the v1.0.0 prebuilt archives and all 6 macOS arm64 companion utilities for macOS 27.3. Existing installations can update in place without reinstalling.
 
-The on-device installer is a beta. All three modes passed offline startup checks, and the update ran against cached system data. A full installation on a tablet is pending.
+- Separated display-off, lock, and sleep policies per power source, timed sleep, background keep-running for audio/file transfers, quick-wake, and touch unlock after auto-sleep.
+- External display mode-switch rollback to prevent freezes, automatic short-edge USB host handoff on DP-only cables, and built-in touch isolation from external monitors.
+- 250% scaling alignment fix, persistent fixed refresh-rate sync, touchpad permission alerts, automatic on-screen keyboard suppression when a physical keyboard is connected, and improved focus tracking.
+- Native AirDrop verified in Everyone mode and kernel-managed dynamic frequency scaling in performance mode.
+- Warning: built-in microSD writes are enabled by default and only small-file checks on one exFAT card have been run so far; back up important data and always eject safely before removal.
 
 **Hardware-verified build**: **\`9ad51f6b\`** (existing macOS 27.3 baseline).
 

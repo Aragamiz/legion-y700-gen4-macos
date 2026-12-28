@@ -2,7 +2,7 @@
 
 # Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`) — Zero-Linux Prebuilt & Installer Architecture Spec
 
-- **Baseline Hardware & OS**: Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`, SM8750P, 16+512 & 12+256), macOS 27.3 (`26C62`), upstream `v0.17.0` (`8ba1bacd`), active profile `gpu_touch_wifi_usb_v017_dpuflip`, `KNOWN_GOOD 9ad51f6b`.
+- **Baseline Hardware & OS**: Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`, SM8750P, 16+512 & 12+256), macOS 27.3 (`26C62`), active release upstream `v1.0.0` (`4c19514f`, `v1.0.0-elden`; legacy `v0.17.0` `8ba1bacd`, `KNOWN_GOOD 9ad51f6b`), active profile `gpu_touch_wifi_usb_v017_dpuflip`.
 - **Tracked Roadmap IDs**: `prebuilt_macos_assembly` (Plan A, `T1_near` / `P0`) & `on_device_installer_img` (Plan B, `T2_mid` / `P1`) in [`config/roadmap.toml`](../config/roadmap.toml).
 - **Absolute Redlines Preserved**:
   - **Route 1 Locked-BL Green Boot**: Both Plan A and Plan B preserve locked Bootloader (`flash_locked=1`) on ZUXOS `1.5.10.096` (`rb=0`) and `1.1.11.073` (`rb=1738713600`, `--match-reference-rollback`) via AOSP `testkey` (`2597c218...`). Bootloader unlocking is optional, never mandatory.

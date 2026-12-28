@@ -92,7 +92,7 @@ python3 scripts/check_firmware_pins.py --fw-root <你整理的本地固件目录
 ```
 
 - 若为 **`1.5.10.096`、`1.5.10.063` 或 `1.5.10.096_ST_260201`**：全部 13 项直接精确命中 `PASS`。
-- 若为其他版本（如 **`1.1.11.073` / `1.5.10.138` / `1.5.10.259` / `1.5.10.358` 或未来新 ZUXOS OTA**）：**无需等仓库登记哈希**！最新版 `v0.17.0` 驱动与全部组装/校验脚本已默认支持**联想三层原厂证书链识别**（永久封杀一加固件，同时对合法联想 TB322FC `gen80000_zap.mbn` / `vpu35_4v.mbn` 自动核验 `Elden Attestation CA1` + `Elden Root CA1` 证书链并放行，开机时由高通硬件 QTEE 验签）；触控与 Wi-Fi 固件也会在确认不属于一加黑名单后自动放行。若遇到 `aw882xx_acf.bin` 等罕见差异，可在 Issue 贴出只读 SHA-256 协助核对。
+- 若为其他版本（如 **`1.1.11.073` / `1.5.10.138` / `1.5.10.259` / `1.5.10.358` 或未来新 ZUXOS OTA**）：**无需等仓库登记哈希**！`v1.0.0-elden`（及 `v0.17.0`）驱动与全部组装/校验脚本已默认支持**联想三层原厂证书链识别**（永久封杀一加固件，同时对合法联想 TB322FC `gen80000_zap.mbn` / `vpu35_4v.mbn` 自动核验 `Elden Attestation CA1` + `Elden Root CA1` 证书链并放行，开机时由高通硬件 QTEE 验签）；触控与 Wi-Fi 固件也会在确认不属于一加黑名单后自动放行。若遇到 `aw882xx_acf.bin` 等罕见差异，可在 Issue 贴出只读 SHA-256 协助核对。
 
 ### 2.1 生成传感器配置包 `erhai-sensors.pack`（首次装机必做：自动旋转与自动亮度依赖）
 
@@ -143,11 +143,11 @@ python3 scripts/elden_gpt_carve.py \
 如果你使用 **Apple Silicon 或 Intel Mac**，配合 GitHub Release 发布的合规预构建包（`elden-prebuilt-{boot,kernel,userland}.tar.zst` + `PREBUILT-SHA256SUMS`，约 13 MB，零苹果文件、零联想固件）以及第 2 步从自己平板提取的 10 个本地固件，可直接用 [`scripts/elden-assemble-macos.py`](../scripts/elden-assemble-macos.py) 在 macOS 本机原生组装（需安装 `zstd` 与 Xcode Command Line Tools 的 `clang`；无需 `dtc`、Docker 或 KVM）：
 
 ```bash
-# 1. 拉取上游 v0.17.0 源码并打入 elden 补丁（无需编译）
+# 1. 拉取上游 v1.0.0 源码并打入 elden 补丁（无需编译；若组装旧版 v0.17.0 预编译包则切 8ba1bacd 并用 patches/v0.17.0-elden/*.patch）
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
 cd onepluspad-2pro-macos
-git checkout 8ba1bacd308cd8c9f370867ffa0f331450a854c4
-git apply <legion-y700-gen4-macos>/patches/v0.17.0-elden/*.patch
+git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3
+git apply <legion-y700-gen4-macos>/patches/v1.0.0-elden/*.patch
 cp -r <legion-y700-gen4-macos>/boards/elden boards/
 
 # 2. 在 macOS 本机原生组装 disk.img、project.img 与 BOOT.BIN（完整建盘需 sudo 保留 APFS 属主；
@@ -181,11 +181,11 @@ sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
 sudo apt update && sudo apt install -y \
   qemu-system-x86 busybox-static build-essential git zstd liblzfse1 python3-cryptography
 
-# 2. 拉取上游 v0.17.0 源码并打入 elden 补丁（无需编译）
+# 2. 拉取上游 v1.0.0 源码并打入 elden 补丁（无需编译）
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
 cd onepluspad-2pro-macos
-git checkout 8ba1bacd308cd8c9f370867ffa0f331450a854c4
-git apply <legion-y700-gen4-macos>/patches/v0.17.0-elden/*.patch
+git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3
+git apply <legion-y700-gen4-macos>/patches/v1.0.0-elden/*.patch
 cp -r <legion-y700-gen4-macos>/boards/elden boards/
 
 # 3. 先跑 --dry-run 只读体检宿主机依赖、预编译包合规性与 10 个本地固件：
@@ -212,14 +212,14 @@ python3 <legion-y700-gen4-macos>/scripts/elden-assemble-linux.py \
 
 ### 路线 B：在 x86_64 Linux 主机上从零编译 `$OUT` 并打包 `BOOT.BIN`（仅二次开发内核/驱动时需要）
 
-> 构建环境要求与上游 **[yzddmr6/onepluspad-2pro-macos `v0.17.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/8ba1bacd308cd8c9f370867ffa0f331450a854c4)** 完全一致（Ubuntu/Debian `x86_64` + Docker + KVM + 本地 `$INPUTS` 目录准备好上游 `pins/apple.lock.toml` / `pins/kernel-build.lock.toml` 所需的 macOS 27.3 IPSW、KDK 与 Xcode SDK）。
+> 构建环境要求与上游 **[yzddmr6/onepluspad-2pro-macos `v1.0.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/4c19514fc7847b5dd0d81e6828c0347e28923fb3)** 完全一致（Ubuntu/Debian `x86_64` + Docker + KVM + 本地 `$INPUTS` 目录准备好上游 `pins/apple.lock.toml` / `pins/kernel-build.lock.toml` 所需的 macOS 27.3 IPSW、KDK 与 Xcode SDK）。
 
 ```bash
-# 1. 克隆上游 v0.17.0 并打入全部 8 个 elden 子系统补丁 + 板级描述（含 elden.dts、gop.toml 与 uefi.patch，确保 UEFI 帧缓冲为 1904×3040）
+# 1. 克隆上游 v1.0.0 并打入全部 8 个 elden 子系统补丁 + 板级描述（含 elden.dts、gop.toml 与 uefi.patch，确保 UEFI 帧缓冲为 1904×3040）
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
 cd onepluspad-2pro-macos
-git checkout 8ba1bacd308cd8c9f370867ffa0f331450a854c4
-git apply <legion-y700-gen4-macos>/patches/v0.17.0-elden/*.patch
+git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3
+git apply <legion-y700-gen4-macos>/patches/v1.0.0-elden/*.patch
 cp -r <legion-y700-gen4-macos>/boards/elden boards/
 
 # 2. 按第 2 步放入从本机提取的 10 个固件文件（放入 firmware/vendor/...）

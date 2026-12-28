@@ -293,7 +293,7 @@ def check_cross_doc_consistency(
         if latest_kg:
             if latest_kg not in rz:
                 errors.append(f"CROSS-DOC DRIFT in README.md: missing latest KNOWN_GOOD '{latest_kg}'")
-            m_rz_ai = re.search(r"v0\.1[57]\.0\s*/\s*([0-9a-f]{8})", rz)
+            m_rz_ai = re.search(r"(?:v1\.0\.0-elden|v0\.1[57]\.0)\s*/\s*([0-9a-f]{8})", rz)
             if m_rz_ai and m_rz_ai.group(1) != latest_kg:
                 errors.append(
                     f"CROSS-DOC DRIFT in README.md: AI-agent prompt KNOWN_GOOD '{m_rz_ai.group(1)}' != '{latest_kg}'"
@@ -307,7 +307,7 @@ def check_cross_doc_consistency(
         if latest_kg:
             if latest_kg not in re_txt:
                 errors.append(f"CROSS-DOC DRIFT in README.en.md: missing latest KNOWN_GOOD '{latest_kg}'")
-            m_re_ai = re.search(r"v0\.1[57]\.0\s*/\s*([0-9a-f]{8})", re_txt)
+            m_re_ai = re.search(r"(?:v1\.0\.0-elden|v0\.1[57]\.0)\s*/\s*([0-9a-f]{8})", re_txt)
             if m_re_ai and m_re_ai.group(1) != latest_kg:
                 errors.append(
                     f"CROSS-DOC DRIFT in README.en.md: AI-agent prompt KNOWN_GOOD '{m_re_ai.group(1)}' != '{latest_kg}'"

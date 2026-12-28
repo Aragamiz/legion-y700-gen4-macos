@@ -2217,8 +2217,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "scripts/package_toolkit_release.sh",
         )
         mutations = (
-            ("stale_readme_sha", "README.md", f"v0.17.0 / {latest_kg}", "v0.17.0 / 636d5575", "KNOWN_GOOD"),
-            ("stale_readme_en_sha", "README.en.md", f"v0.17.0 / {latest_kg}", "v0.17.0 / 636d5575", "KNOWN_GOOD"),
+            ("stale_readme_sha", "README.md", f"v1.0.0-elden / {latest_kg}", "v1.0.0-elden / 636d5575", "KNOWN_GOOD"),
+            ("stale_readme_en_sha", "README.en.md", f"v1.0.0-elden / {latest_kg}", "v1.0.0-elden / 636d5575", "KNOWN_GOOD"),
             ("stale_dev_zh_pitfalls", "docs/DEVELOPERS.zh.md", f"全部 {pitfall_count} 条实机踩坑", "全部 54 条实机踩坑", "pitfall count"),
             ("stale_perf_spec_sha", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", f"Current Promoted `KNOWN_GOOD`**: `{latest_kg}`", "Current Promoted `KNOWN_GOOD`**: `636d5575`", "header sha8"),
             ("stale_perf_spec_sec4_sha", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", f"Empirical Verification Ledger (Live `{latest_kg}`)", "Empirical Verification Ledger (Live `636d5575`)", "Section 4 sha8"),

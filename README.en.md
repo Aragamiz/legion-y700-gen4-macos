@@ -27,7 +27,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="macOS About This Mac screenshot on Lenovo Legion Y700 Gen 4" width="88%" /><br/>
-  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Stable build <code>9ad51f6b</code></sub>
+  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Latest release <code>v1.0.0-elden</code> (baseline <code>9ad51f6b</code>)</sub>
 </p>
 
 </div>
@@ -38,9 +38,9 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 - **True Native Performance**: macOS XNU runs directly on all 8 Snapdragon 8 Elite cores with Adreno 830 Metal 4 GPU acceleration — snappy for coding, browsing, and 4K media.
 - **Works Across ZUXOS Versions & Storage SKUs, Keeping Green Lock**: Automatically recognizes genuine Lenovo firmware across ZUXOS updates, supports **12+256 / 16+512 / 16+1TB**, **Slot A / B**, and both **Locked BL (Green Boot)** and **Unlocked BL** setups — and restores stock Android losslessly anytime.
-- **Handheld on the Go, Dual-Display at Your Desk**: 8.8-inch 3K 165Hz Retina touchscreen with native 5-step refresh switching, tear-free hardware scaling across all display scales, and ghost-free cursors — or plug one USB-C cable into the long-edge port for instant 2K 60Hz dual-display desktop mode.
-- **Great Without Any Peripherals**: Direct multi-touch, a 6-row liquid-glass on-screen keyboard, Bluetooth-free AP501U stylus support, touch PIN lockscreen, autofocus dual cameras, stereo speakers, dual mics, linear haptics, and a rear flashlight.
-- **16-Second Cold Boot & All-Night Deep Sleep**: Press power to sleep and wake instantly (~3% overnight drain, even while plugged into a regular PD charger), charge on either USB-C port at up to 68W, and toggle 80% / bypass charging from the menu bar.
+- **Handheld on the Go, Dual-Display at Your Desk**: 8.8-inch 3K 165Hz Retina touchscreen with native 5-step refresh switching, fixed-Hz sync, and tear-free scaling (including 250% HiDPI) — or plug one USB-C cable into the long-edge port for 2K 60Hz dual-display desktop mode with automatic mode-switch rollback protection.
+- **Great Without Any Peripherals**: Direct multi-touch, a 6-row liquid-glass on-screen keyboard (auto-hides with physical keyboards; Chromium/Electron/Spotlight focus ready), Bluetooth-free AP501U stylus support, touch PIN lockscreen, autofocus dual cameras, stereo speakers, dual mics, linear haptics, and a rear flashlight.
+- **16-Second Cold Boot, Screen-Off Background Work & Deep Sleep**: Independent display-off, lock, and sleep policies per power source (with audio/file-transfer keep-running holds, quick-wake, and touch-unlock after auto-sleep), 68W dual-port charging, and menu-bar 80% / bypass power control.
 - **Easy Setup & Cable-Free Updates**: Assemble locally on a Mac with zero Linux/Docker/KVM using our open-source prebuilt bundles, enjoy multi-OS coexistence, and update right on the tablet with automatic rollback protection.
 
 ---
@@ -66,12 +66,12 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 | Status | Module | Details |
 | :---: | --- | --- |
-| ✅ | **3K 165Hz Panel** | Native `3040×1904` 16:10 Retina display, **native System Settings 60 / 90 / 120 / 144 / 165Hz switching**, tear-free scaling across all HiDPI scales & ghost-free cursor |
-| ✅ | **Metal 4 Graphics** | Native Adreno 830 **Metal 4** GPU acceleration for smooth desktop animations and graphics apps |
-| ✅ | **Brightness, Night Shift & Rotation** | Brightness control, auto-brightness, synced wake backlight, hardware Night Shift, smart power-saving VRR & 4-way auto-rotation |
-| ✅ | **Touchscreen & On-Screen Keyboard** | Fast direct multi-touch with palm rejection & instant wake, paired with **EldenKeyboard `v3.4`** 6-row liquid-glass keyboard (zero Accessibility popups) |
+| ✅ | **3K 165Hz Panel** | Native `3040×1904` 16:10 Retina display, **native System Settings 60 / 90 / 120 / 144 / 165Hz switching**, persistent fixed-Hz sync, tear-free scaling (incl. 250% HiDPI) & ghost-free cursor |
+| ✅ | **Metal 4 Graphics** | Native Adreno 830 **Metal 4** GPU acceleration with crash-quarantined shader warmup for smooth desktop animations and graphics apps |
+| ✅ | **Brightness, Night Shift & Rotation** | Brightness control, auto-brightness, fail-open independent panel blanking, hardware Night Shift, smart power-saving VRR & 4-way auto-rotation |
+| ✅ | **Touchscreen & On-Screen Keyboard** | Fast direct multi-touch with palm rejection & instant wake, paired with **EldenKeyboard `v3.4`** 6-row liquid-glass keyboard (auto-hides with physical keyboards; Chromium/Electron/Spotlight ready; zero Accessibility popups) |
 | ✅ | **Active Stylus** | Lenovo **AP501U** stylus support (Bluetooth-free, with pressure and tilt) |
-| ✅ | **External 2K Display** | Single-cable USB-C monitor or dock on the long-edge port for 2K 60Hz dual-display desktop extension & external audio |
+| ✅ | **External 2K Display** | Single-cable USB-C monitor or dock on the long-edge port for 2K 60Hz dual-display extension & external audio, with automatic rollback on failed mode switches and built-in touch isolation |
 
 ### Network & Peripherals
 
@@ -79,7 +79,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 | :---: | --- | --- |
 | ✅ | **Wi-Fi 6** | System menu 5 GHz Open / WPA2 / WPA3 connections with automatic reconnect after sleep |
 | ✅ | **Bluetooth 6** | Classic & BLE audio, keyboards, and mice with persistent pairing across reboots |
-| ✅ | **USB-C Hubs & Debugging** | Long-edge supports hubs, drives, Ethernet & host debugging; short-edge supports USB 2.0 peripherals alongside long-edge PD charging (PC USB link uses long-edge) |
+| ✅ | **USB-C Hubs & Debugging** | Long-edge supports hubs, drives, Ethernet & host debugging; DP-only cables automatically yield USB host to the short-edge port, alongside USB 2.0 peripherals + long-edge PD charging |
 | 🟡 | **Built-in microSD Reader** | Both dpuflip profiles enable writes by default (`elden-sdhc=2`). Small files passed on one exFAT card under v0.17.0. Hardware validation on v1.0.0 is pending. [Writes may be lost](config/roadmap.toml). Back up your data and eject the card before removal. For read-only access, set `elden-sdhc=1` in your [build profile](config/elden_config.toml), rebuild, install and reboot. |
 
 ### Power & Sleep
@@ -88,7 +88,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 | :---: | --- | --- |
 | ✅ | **Battery & 68W Dual-Port Charging** | Live dual-port wattage & temperature; either port supports 68W PD/PPS (~50W into battery); note: long-edge PC + short-edge PD is ADSP long-edge-priority limited ([details](docs/TROUBLESHOOTING.md#dual-usbc-charging)) |
 | ✅ | **Battery Care & Bypass Power** | Menu bar toggle for **80% / 40–60% charge limits & bypass charging**, plus one-click firmware charge-limit unlock |
-| ✅ | **Deep Sleep & Wake** | Power-key instant deep sleep (~3% overnight), works cleanly on regular PD wall chargers, with dock & Bluetooth sleep-conflict protection |
+| ✅ | **Display Off, Lock & Deep Sleep** | Separate battery/AC power-key policies, timed sleep, quick-wake, and touch-unlock after auto-sleep; screen-off background keep-running for audio/transfers, ~3% overnight deep sleep |
 | ✅ | **Low Power Mode & Thermals** | Native Low Power Mode plus hardware thermal monitoring and automatic overheat protection |
 
 ### Audio, Video, Camera & Haptics
@@ -106,8 +106,8 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases):
 
-- **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for 60–165Hz refresh rate, 80%/bypass charging, firmware charge-limit unlock, 4-level flashlight, rotation lock, live dual-port wattage & temperature.
-- **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens with zero Accessibility popups.
+- **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for 60–165Hz refresh rate, separate battery/AC display & sleep policies, touchpad mode, 80%/bypass charging, firmware charge-limit unlock, 4-level flashlight, rotation lock, live dual-port wattage & temperature, and a default-off experimental NPU toggle.
+- **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens (auto-hides when a physical keyboard is attached; Chromium/Electron/Spotlight focus support; zero Accessibility popups).
 - **EldenOta** ([tools/EldenOta](tools/EldenOta)): Safe on-device updater & automatic rollback — no 9008 cable needed for daily updates.
 - **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)): Keeps physical power-button screen-off and instant lock working even while docked or with system sleep disabled.
 - **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)) & **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)): Touch-friendly PIN/pattern lockscreen and dual linear-motor haptics utility.
@@ -132,7 +132,7 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this prompt so it confirms your exact hardware/ZUXOS setup and runs read-only checks before guiding you step by step:
 
 ```text
-Help me install or update native macOS (v0.17.0 / 9ad51f6b) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
+Help me install or update native macOS (v1.0.0-elden / 9ad51f6b) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
 Read docs/FIRST_INSTALL.md, docs/TROUBLESHOOTING.md, docs/PREBUILT_AND_INSTALLER_SPEC.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, SECURITY.md, and config/elden_config.toml first, then confirm with me:
 1. Storage & RAM SKU (12+256 / 16+512 / 16+1TB), first install vs update, and single-OS vs multi-OS coexistence;
 2. Active A/B slot (Slot B needs backed-up gpt_main4.bin) and Bootloader mode (Locked BL green boot / .259-.358 zero-downgrade LUN4 re-sign / Unlocked BL);
@@ -157,15 +157,15 @@ Strictly protect LUN0 sda1..sda15, then walk me step by step through carving, as
    python3 scripts/check_firmware_pins.py --fw-root <local-fw-dir> --require-video --require-audio
    ```
 2. **Build / Assemble `BOOT.BIN` (choose one)**:
-   - **Path A1 (macOS · Zero-Linux native assembly using Releases prebuilt archives)**:
+   - **Path A1 (macOS · Zero-Linux native assembly using Releases `v1.0.0-elden` prebuilt archives)**:
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-     git checkout 8ba1bacd && git apply <this-repo>/patches/v0.17.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
+     git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3 && git apply <this-repo>/patches/v1.0.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
      # Use --disk-size-mib 946609 (1TB), 458472 (512GB), or 214415 (256GB), reserving store header+bitmap; 12GB RAM users may add --gpu-ws-reserve-mib 1024
      sudo python3 <this-repo>/scripts/elden-assemble-macos.py \
        --prebuilt <prebuilt-dir> --upstream . --fw-dir <local-fw-dir> --work /tmp/elden-work --disk-size-mib 458472
      ```
-   - **Path A2 (Linux / WSL2-KVM · Zero-Docker / Zero-Xcode / Zero-KDK prebuilt assembly)**:
+   - **Path A2 (Linux / WSL2-KVM · Zero-Docker / Zero-Xcode / Zero-KDK `v1.0.0-elden` prebuilt assembly)**:
      ```bash
      # Ubuntu/Debian deps: sudo apt install -y qemu-system-x86 busybox-static build-essential git zstd liblzfse1 python3-cryptography
      python3 <this-repo>/scripts/elden-assemble-linux.py \
@@ -174,7 +174,7 @@ Strictly protect LUN0 sda1..sda15, then walk me step by step through carving, as
    - **Path B (Linux / Docker full source build — only needed when editing kernel/drivers)**:
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-     git checkout 8ba1bacd && git apply <this-repo>/patches/v0.17.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
+     git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3 && git apply <this-repo>/patches/v1.0.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
      <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip --rebuild-project
      ```
 3. **Run pre-flash checks & write the boot partition** (add `--custom-gpt` to `flash_esp.sh` for 256GB/custom GPT; after initial install, use `ota_push.sh` without 9008):

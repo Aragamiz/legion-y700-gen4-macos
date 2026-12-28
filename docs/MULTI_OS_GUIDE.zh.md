@@ -82,7 +82,7 @@ print("MACOS_PART_SECTORS  =", m["num_sectors"])
 # Mac 用户（Linux/WSL2-KVM 用户把 elden-assemble-macos.py 换成 elden-assemble-linux.py 即可）：
 sudo python3 scripts/elden-assemble-macos.py \
   --prebuilt <下载的elden-prebuilt目录> \
-  --upstream <打完v0.17.0补丁的onepluspad-2pro-macos目录> \
+  --upstream <打完v1.0.0补丁的onepluspad-2pro-macos目录> \
   --fw-dir <本地10个TB322FC固件目录> \
   --work /tmp/elden-mb-macos \
   --disk-size-mib <第2步的MACOS_DISK_SIZE_MIB> \
