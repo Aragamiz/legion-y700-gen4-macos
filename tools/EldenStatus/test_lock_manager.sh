@@ -148,14 +148,27 @@ do {
     assert(!st.beginSwitchAttempt(onConsole: true))
     st.onNativeUnlock()
     assert(st.beginSwitchAttempt(onConsole: true))
+    // Verification expiring during sleep must keep phase == .switching (and switchGate held)
+    // and defer soleDesktop validation until wake.
     st.onDisplaySleepBegan(onConsole: true)
-    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
-    assert(st.switchInFlight && !st.beginSwitchAttempt(onConsole: true))
-    assert(!st.onSystemWakeCompleted(displayAsleep: true, onConsole: true, screenLocked: true))
+    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: false))
+    assert(st.switchInFlight && st.switchVerifyDeferred)
     assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
-    assert(!st.consumeWakeLockRequest(screenLocked: true))
+    assert(st.consumeDeferredSwitchVerify())
+    assert(!st.consumeDeferredSwitchVerify())
+    // Wake with another session already starting must NOT retry or release switchGate.
     assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: false))
     assert(st.waitingForUnlock && st.nativeRescueRetries == 0)
+    // The next sleep renews verification without allowing an unverified first request.
+    st.onDisplaySleepBegan(onConsole: true)
+    assert(st.switchInFlight && st.switchVerifyDeferred && !st.beginSwitchAttempt(onConsole: true))
+    assert(!st.onSystemWakeCompleted(displayAsleep: true, onConsole: true, screenLocked: true))
+    assert(!st.consumeDeferredSwitchVerify())
+    assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(!st.consumeWakeLockRequest(screenLocked: true))
+    assert(st.consumeDeferredSwitchVerify())
+    assert(st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
+    assert(st.switchInFlight && st.nativeRescueRetries == 1)
 }
 
 for sleep in [false, true] {
@@ -171,9 +184,13 @@ for sleep in [false, true] {
     } else {
         st.onPowerKeyCancelOrTimeout()
     }
-    assert(st.switchInFlight && !st.prelockInFlight)
+    assert(st.switchInFlight && !st.prelockInFlight && st.switchVerifyDeferred)
+    assert(st.consumeDeferredSwitchVerify())
+    assert(!st.consumeDeferredSwitchVerify())
     assert(st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
-    assert(st.nativeRescueRetries == 1)
+    assert(st.nativeRescueRetries == 1 && st.switchInFlight)
+    assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: false, soleDesktop: true))
+    assert(!st.switchedForCurrentLock)
 }
 
 do {
