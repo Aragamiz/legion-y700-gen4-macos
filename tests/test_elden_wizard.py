@@ -326,6 +326,47 @@ class TestEldenWizardCore(unittest.TestCase):
             self.assertIn("--existing-apple-trustcache", cmd)
             self.assertNotIn("--existing-disk", cmd)
 
+            # Live store-seed calibration: Linux-style disk.json (no size_mib, 142290 MiB -> d300e221)
+            # auto-calibrates to 512GB live tablet (458472 MiB -> 2cf08905) and rejects mismatched root UUID.
+            self.assertEqual(su.shngseed2_prefix(458472 << 20), "2cf08905")
+            self.assertEqual(su.shngseed2_prefix(142290 << 20), "d300e221")
+            (scan_dir / "disk.json").write_text(
+                json.dumps(
+                    {
+                        "main": {
+                            "offset": 1074790400,
+                            "size": (142290 << 20) - 1074790400,
+                            "volumes": [{"role": 1, "uuid": "A1F403C5-3F35-493E-9265-223E2549ECF9"}],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cal_dir = su.calibrate_scan_dir_for_live_tablet(
+                scan_dir,
+                tdir / "scan-cal",
+                {
+                    "total_bytes": 458472 << 20,
+                    "size_mib": 458472,
+                    "root_uuid": "A1F403C5-3F35-493E-9265-223E2549ECF9",
+                    "seed": "2cf08905",
+                },
+            )
+            cal_json = json.loads((cal_dir / "disk.json").read_text(encoding="utf-8"))
+            self.assertEqual(cal_json["size_mib"], 458472)
+            self.assertEqual(cal_json["main"]["offset"] + cal_json["main"]["size"], 458472 << 20)
+            with self.assertRaises(ValueError):
+                su.calibrate_scan_dir_for_live_tablet(
+                    scan_dir,
+                    tdir / "scan-bad-uuid",
+                    {
+                        "total_bytes": 458472 << 20,
+                        "size_mib": 458472,
+                        "root_uuid": "00000000-0000-0000-0000-000000000000",
+                        "seed": "2cf08905",
+                    },
+                )
+
     def test_builtin_runtime_zstd_and_zero_clang_zero_git_fallbacks(self):
         import importlib.util
         import struct

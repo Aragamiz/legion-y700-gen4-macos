@@ -227,6 +227,69 @@ func findEldenEspDevice() throws -> EspDeviceInfo {
     return EspDeviceInfo(bsdName: bsd, firstLba: firstLba, blocks: blocks)
 }
 
+func findLiveRootDiskTotalBytes() -> UInt64? {
+    guard let match = IOServiceMatching("NativeRamBlock") else { return nil }
+    var it: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) == KERN_SUCCESS else { return nil }
+    defer { IOObjectRelease(it) }
+    let svc = IOIteratorNext(it)
+    guard svc != 0 else { return nil }
+    defer { IOObjectRelease(svc) }
+
+    var queue: [io_registry_entry_t] = [svc]
+    IOObjectRetain(svc)
+    var foundSize: UInt64? = nil
+    while !queue.isEmpty && foundSize == nil {
+        let cur = queue.removeFirst()
+        defer { IOObjectRelease(cur) }
+        if IOObjectConformsTo(cur, "IOMedia") != 0 {
+            let whole = (IORegistryEntryCreateCFProperty(cur, "Whole" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool) ?? false
+            if whole,
+               let sz = (IORegistryEntryCreateCFProperty(cur, "Size" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber)?.uint64Value,
+               sz > 0 {
+                foundSize = sz
+                break
+            }
+        }
+        var childIt: io_iterator_t = 0
+        if IORegistryEntryGetChildIterator(cur, kIOServicePlane, &childIt) == KERN_SUCCESS {
+            defer { IOObjectRelease(childIt) }
+            while true {
+                let child = IOIteratorNext(childIt)
+                if child == 0 { break }
+                queue.append(child)
+            }
+        }
+    }
+    while !queue.isEmpty { IOObjectRelease(queue.removeFirst()) }
+    return foundSize
+}
+
+func shngSeed2Prefix(_ logicalBytes: UInt64) -> String {
+    var payload = Data("SHNGSEED2".utf8)
+    var le = logicalBytes.littleEndian
+    withUnsafeBytes(of: &le) { payload.append(contentsOf: $0) }
+    return SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined().prefix(8).description
+}
+
+func extractEmbeddedDataSeedLogicalBytes(_ data: Data) -> UInt64? {
+    guard data.count > 1040 else { return nil }
+    let kcLen = Int(readUInt32LE(data, at: 0))
+    let adtLen = Int(readUInt32LE(data, at: 4))
+    let seedProjLen = Int(readUInt32LE(data, at: 8))
+    let trustLen = Int(readUInt32LE(data, at: 12))
+    guard kcLen > 0, adtLen > 0, seedProjLen >= 32,
+          1040 + kcLen + adtLen + seedProjLen + trustLen == data.count else {
+        return nil
+    }
+    let base = 1040 + kcLen + adtLen
+    guard data[base..<(base + 8)] == Data("DBRDISK1".utf8) else { return nil }
+    let ver = readUInt32LE(data, at: base + 8)
+    let pageSz = readUInt32LE(data, at: base + 12)
+    guard ver == 1 && pageSz == 4096 else { return nil }
+    return readUInt64LE(data, at: base + 16)
+}
+
 func checkBatterySafe(forceBattery: Bool) throws {
     let minBatteryPct = 50
     let r = runCmd("/usr/bin/pmset", ["-g", "batt"])
@@ -906,6 +969,9 @@ func cmdStatus() throws {
     print("EldenEspDisk : \(dev.devPath) (LBA \(dev.firstLba)..\(dev.firstLba + dev.blocks - 1), \((dev.blocks * 4096) >> 20) MiB)")
     print("RW Lease     : \(lease) s (\(lease > 0 ? "RW ARMED" : "LOCKED RO"))")
     print("BootGuard    : ErhaiBootMailbox=\(hasMailbox ? "UP" : "MISSING") | healthy-agent=\(healthyAgent ? "INSTALLED" : "NOT INSTALLED")")
+    if let rootBytes = findLiveRootDiskTotalBytes() {
+        print("RootDisk     : \(rootBytes >> 20) MiB (\(rootBytes) B) | store-seed=\(shngSeed2Prefix(rootBytes))")
+    }
     if hasMailbox && !healthyAgent {
         fputs("[WARN] Neither org.erhai.boot-healthy.plist nor org.elden.boot-healthy.plist found in /Library/LaunchAgents — install one so successful boots clear macos_nvram counters!\n", stderr)
     }
@@ -961,6 +1027,19 @@ func cmdApply(_ bootPath: String, opts: ApplyOptions) throws {
     try checkBatterySafe(forceBattery: opts.forceBattery)
     let srcUrl = URL(fileURLWithPath: bootPath).resolvingSymlinksInPath()
     let newSha = try validateBootBin(srcUrl, expectedSha: opts.expectedSha)
+    if let liveBytes = findLiveRootDiskTotalBytes() {
+        let bootData = try Data(contentsOf: srcUrl, options: .mappedIfSafe)
+        if let seedBytes = extractEmbeddedDataSeedLogicalBytes(bootData), seedBytes != liveBytes {
+            let bootMib = seedBytes >> 20
+            let liveMib = liveBytes >> 20
+            throw OtaError.safetyCheckFailed(
+                "DATA-SEED MISMATCH: \(srcUrl.lastPathComponent) targets \(bootMib) MiB (seed \(shngSeed2Prefix(seedBytes))) "
+                + "but this tablet's live sda19 system disk is \(liveMib) MiB (seed \(shngSeed2Prefix(liveBytes)))! "
+                + "Refusing to flash (would trigger NativeRamBlock state 7 / volatile RAM root). "
+                + "Update scan/disk.json size_mib to \(liveMib) and re-assemble."
+            )
+        }
+    }
     let newSize = ((try? FileManager.default.attributesOfItem(atPath: srcUrl.path)[.size]) as? NSNumber)?.uint64Value ?? 0
     let dev = try findEldenEspDevice()
     print("[1/4] Validated \(srcUrl.lastPathComponent) (sha256=\(newSha.prefix(12))...)")
@@ -1256,6 +1335,31 @@ func cmdSaveScan(_ srcDirPath: String, forceBattery: Bool) throws {
     for name in required {
         guard fm.fileExists(atPath: srcDir.appendingPathComponent(name).path) else {
             throw OtaError.safetyCheckFailed("Missing required scan file: \(srcDir.appendingPathComponent(name).path)")
+        }
+    }
+    if let liveBytes = findLiveRootDiskTotalBytes() {
+        let djUrl = srcDir.appendingPathComponent("disk.json")
+        guard let djData = try? Data(contentsOf: djUrl),
+              let obj = (try? JSONSerialization.jsonObject(with: djData)) as? [String: Any] else {
+            throw OtaError.safetyCheckFailed("Invalid or unreadable JSON: \(djUrl.path)")
+        }
+        var jsonBytes: UInt64? = nil
+        if let mibNum = obj["size_mib"] as? NSNumber {
+            jsonBytes = mibNum.uint64Value * (1 << 20)
+        } else if let mainObj = obj["main"] as? [String: Any],
+                  let offNum = mainObj["offset"] as? NSNumber,
+                  let szNum = mainObj["size"] as? NSNumber {
+            jsonBytes = offNum.uint64Value + szNum.uint64Value
+        }
+        guard let parsedBytes = jsonBytes, parsedBytes > 0 else {
+            throw OtaError.safetyCheckFailed("Cannot determine logical disk size from \(djUrl.path)")
+        }
+        if parsedBytes != liveBytes {
+            throw OtaError.safetyCheckFailed(
+                "SCAN DISK-SIZE MISMATCH: \(djUrl.path) targets \(parsedBytes >> 20) MiB (seed \(shngSeed2Prefix(parsedBytes))) "
+                + "but this tablet's live sda19 system disk is \(liveBytes >> 20) MiB (seed \(shngSeed2Prefix(liveBytes)))! "
+                + "Set size_mib=\(liveBytes >> 20) in disk.json before saving."
+            )
         }
     }
     let dev = try findEldenEspDevice()

@@ -82,6 +82,8 @@ _bootstrap_builtin_python_if_needed()
 import argparse
 import hashlib
 import json
+import plistlib
+import struct
 import subprocess
 import urllib.request
 from typing import Any
@@ -119,6 +121,115 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def shngseed2_prefix(total_bytes: int) -> str:
+    return hashlib.sha256(b"SHNGSEED2" + struct.pack("<Q", total_bytes)).hexdigest()[:8]
+
+
+def probe_live_tablet_root_disk() -> dict[str, Any] | None:
+    """When running on a live TB322FC macOS tablet (NativeRamBlock), read exact sda19 size_mib, root UUID & store seed."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        io_chk = subprocess.run(
+            ["/usr/sbin/ioreg", "-r", "-c", "NativeRamBlock", "-d", "1"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if io_chk.returncode != 0 or "NativeRamBlock" not in io_chk.stdout:
+            return None
+        root = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", "/"], timeout=10))
+        cont = root["ParentWholeDisk"]
+        apfs = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "apfs", "list", "-plist"], timeout=10))
+        store_dev = next(
+            c["DesignatedPhysicalStore"] for c in apfs.get("Containers", []) if c.get("ContainerReference") == cont
+        )
+        store_info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", store_dev], timeout=10))
+        whole_dev = store_info["ParentWholeDisk"]
+        whole_info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", whole_dev], timeout=10))
+        total_bytes = int(whole_info["TotalSize"])
+        if total_bytes <= 0 or total_bytes % (1 << 20) != 0:
+            return None
+        size_mib = total_bytes // (1 << 20)
+        return {
+            "whole_disk": whole_dev,
+            "total_bytes": total_bytes,
+            "size_mib": size_mib,
+            "root_uuid": str(root["VolumeUUID"]).upper(),
+            "seed": shngseed2_prefix(total_bytes),
+        }
+    except Exception:
+        return None
+
+
+def calibrate_scan_dir_for_live_tablet(
+    scan_dir: Path,
+    out_dir: Path,
+    live_disk: dict[str, Any],
+) -> Path:
+    """Verify root VolumeUUID and auto-calibrate disk.json size_mib to match this tablet's live sda19 store seed."""
+    dj_src = scan_dir / "disk.json"
+    layout = json.loads(dj_src.read_text(encoding="utf-8"))
+    vols = layout.get("main", {}).get("volumes", [])
+    json_root_uuid = next((str(v.get("uuid", "")).upper() for v in vols if v.get("role") == 1), "")
+    live_uuid = str(live_disk["root_uuid"]).upper()
+    if json_root_uuid and live_uuid and json_root_uuid != live_uuid:
+        raise ValueError(
+            f"ROOT VOLUME UUID MISMATCH: scan/disk.json has System UUID {json_root_uuid}, "
+            f"but live tablet '/' has {live_uuid}. Refusing to assemble an unbootable BOOT.BIN."
+        )
+
+    want_bytes = int(live_disk["total_bytes"])
+    want_mib = int(live_disk["size_mib"])
+    if "size_mib" in layout:
+        got_bytes = int(layout["size_mib"]) << 20
+    else:
+        main_obj = layout.get("main", {})
+        got_bytes = int(main_obj.get("offset", 0)) + int(main_obj.get("size", 0))
+    got_mib = got_bytes >> 20
+    if got_bytes == want_bytes:
+        return scan_dir
+
+    print(
+        wiz.c_yellow(
+            f"  [自动校准] 检测到 scan/disk.json size_mib={got_mib} (seed={shngseed2_prefix(got_bytes)}) "
+            f"与本机实盘 {want_mib} MiB (seed={live_disk['seed']}) 不一致，已自动按本机实盘容量校准！"
+        )
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    layout["size_mib"] = want_mib
+    if isinstance(layout.get("main"), dict) and "offset" in layout["main"]:
+        layout["main"]["size"] = want_bytes - int(layout["main"]["offset"])
+    (out_dir / "disk.json").write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
+    for fname in ("root-inventory.json", "apple.trustcache"):
+        src_f = scan_dir / fname
+        if src_f.is_file():
+            dst_f = out_dir / fname
+            if not dst_f.is_file() or dst_f.stat().st_size != src_f.stat().st_size:
+                shutil.copy2(src_f, dst_f)
+    return out_dir
+
+
+def extract_boot_bin_data_seed_bytes(boot_bin: Path) -> int | None:
+    """Parse first DBRDISK1 stream logical byte size from an assembled BOOT.BIN."""
+    with boot_bin.open("rb") as f:
+        hdr = f.read(16)
+        if len(hdr) < 16:
+            return None
+        kc_len, adt_len, seed_proj_len, trust_len = struct.unpack("<4I", hdr)
+        total = boot_bin.stat().st_size
+        if kc_len == 0 or adt_len == 0 or seed_proj_len < 32 or 1040 + kc_len + adt_len + seed_proj_len + trust_len != total:
+            return None
+        f.seek(1040 + kc_len + adt_len)
+        d_hdr = f.read(32)
+        if len(d_hdr) < 32:
+            return None
+        magic, ver, page_sz, logical, _cnt = struct.unpack("<8sIIQQ", d_hdr)
+        if magic != b"DBRDISK1" or ver != 1 or page_sz != 4096:
+            return None
+        return int(logical)
 
 
 def collect_local_tablet_firmware(fw_root: Path, out_dir: Path) -> dict[str, Path]:
@@ -293,14 +404,24 @@ def run_self_update(args: argparse.Namespace) -> int:
         fw_files = collect_local_tablet_firmware(fw_src, fw_stage)
         print(wiz.c_green(f"  [1/5] 已自动收集本机 10 个专有固件（来源：{fw_src}）"))
 
-    # 2. Resolve scan anchor (disk.json + root-inventory.json + apple.trustcache)
+    # 2. Resolve scan anchor (disk.json + root-inventory.json + apple.trustcache) & calibrate to live sda19 seed
     cache_scan = work_root / "scan"
     scan_dir = resolve_scan_anchor_dir(
         explicit_scan_dir=args.scan_dir.expanduser().resolve() if args.scan_dir else None,
         cache_scan_dir=cache_scan,
         dry_run=args.dry_run,
     )
-    print(wiz.c_green(f"  [2/5] 已就绪无盘系统锚点：{scan_dir}"))
+    live_disk = probe_live_tablet_root_disk()
+    if live_disk is not None and not args.dry_run:
+        scan_dir = calibrate_scan_dir_for_live_tablet(scan_dir, work_root / "scan-calibrated", live_disk)
+        print(
+            wiz.c_green(
+                f"  [2/5] 已就绪无盘系统锚点：{scan_dir} "
+                f"(本机实盘 {live_disk['size_mib']} MiB, seed={live_disk['seed']})"
+            )
+        )
+    else:
+        print(wiz.c_green(f"  [2/5] 已就绪无盘系统锚点：{scan_dir}"))
 
     # 3. Prepare verified prebuilt archives & patched upstream (via active mirror/proxy or local offline dir)
     prebuilt_dir = wiz.ensure_prebuilt_archives(
@@ -348,7 +469,15 @@ def run_self_update(args: argparse.Namespace) -> int:
 
     boot_bin = asm_work / "release/BOOT.BIN"
     unixnu_efi = asm_work / "out/UniXNU.efi"
-    print(wiz.c_green(f"  [4/5] 无盘组装并通过 verify_release 硬门禁：{boot_bin}"))
+    if live_disk is not None and not args.dry_run and boot_bin.is_file():
+        got_seed_bytes = extract_boot_bin_data_seed_bytes(boot_bin)
+        if got_seed_bytes != live_disk["total_bytes"]:
+            raise RuntimeError(
+                f"DATA-SEED MISMATCH: 组装出的 BOOT.BIN data-seed={got_seed_bytes} B "
+                f"(seed={shngseed2_prefix(got_seed_bytes or 0)}) 与本机实盘 {live_disk['total_bytes']} B "
+                f"(seed={live_disk['seed']}) 不一致，已阻止写入！"
+            )
+    print(wiz.c_green(f"  [4/5] 无盘组装并通过 verify_release + store-seed 硬门禁：{boot_bin}"))
 
     if args.stage_only:
         print(wiz.c_green(f"PASS ✅ --stage-only 完成（未写入 ESP）：{boot_bin}"))
