@@ -25,6 +25,7 @@ ROTATION_ARG=""
 AUTOSTART_MODE="default"   # default | on | off
 DRY_RUN=0
 ASSUME_YES=0
+STATUS_INSTALLED_IN_RUN=0
 
 ALL_TOOLS=(status keyboard powerkey ota haptics unlock)
 
@@ -63,6 +64,7 @@ usage() {
             · 无后台进程，永不自启
   unlock    [强系统级] EldenUnlock.app + EldenUnlockPlugin.bundle (/Library/Security/SecurityAgentPlugins) + elden-unlockd (LaunchDaemon)
             · 部署设置应用、插件与守护进程，不自动修改 AuthorizationDB；卸载时自动先调用 restore_authdb.sh 还原原生锁屏
+            · 若系统已安装 EldenStatus.app 且未指定 --no-autostart，将联动开启 EldenStatus 登录自启，避免自动息屏后落入原生锁屏
 EOF
 }
 
@@ -198,7 +200,7 @@ install_system_daemon_btm_safe() {
   local plist_src="$2"
   local plist_dst="/Library/LaunchDaemons/${label}.plist"
   if [ "$AUTOSTART_MODE" = "off" ]; then
-    echo "    [自启已跳过] 未注册系统守护进程 $label（如需后续启用请运行 --autostart-on）"
+    echo "    [自启已跳过] 未注册系统守护进程 ${label}（如需后续启用请运行 --autostart-on）"
     return 0
   fi
   if [ ! -f "$plist_dst" ]; then
@@ -237,6 +239,7 @@ install_tool() {
 
       run_cmd mkdir -p /Applications/EldenStatus.app
       run_cmd rsync -a --delete "$app_src/" /Applications/EldenStatus.app/
+      STATUS_INSTALLED_IN_RUN=1
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
       install_system_daemon_btm_safe "org.elden.refreshd" "$plist_src"
@@ -245,6 +248,9 @@ install_tool() {
         write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
       elif [ "$AUTOSTART_MODE" = "off" ]; then
         echo "    [提示] EldenStatus.app 已装到 /Applications/EldenStatus.app（未设置登录自启）"
+      elif [ -d /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle ]; then
+        write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
+        echo "    [提示] 检测到已安装 EldenUnlock，已联动开启 EldenStatus.app 登录自启以接管自动息屏锁屏"
       else
         echo "    [提示] EldenStatus.app 已装到 /Applications/EldenStatus.app（默认不自启；如需开机自动显示菜单栏，请运行 --autostart-on status）"
       fi
@@ -352,6 +358,14 @@ install_tool() {
       run_root install -o root -g wheel -m 0700 "$restore_src" "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh"
       run_root install -o root -g wheel -m 0700 "$d_src" "/Library/Application Support/org.elden.EldenUnlock/elden-unlockd"
       install_system_daemon_btm_safe "org.elden.unlockd" "$plist_src"
+      if [ "$AUTOSTART_MODE" != "off" ]; then
+        if [ -d /Applications/EldenStatus.app ] || [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ]; then
+          write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
+          echo "    [联动守护] 已为 EldenStatus.app 开启登录自启，保障自动息屏唤醒后切回触控锁屏。"
+        else
+          echo "    [建议] 如需自动息屏锁屏也能接管回触控锁屏，请同时安装并自启 status（--install status --autostart）。"
+        fi
+      fi
       echo "    [安全提示] 已部署但未替换系统锁屏；需先通过 'sudo /usr/local/bin/elden-unlock-ctl backup-authdb' 备份后再按需启用。"
       ;;
 
@@ -575,7 +589,7 @@ apply_init_rotation() {
   esac
   local bin="/opt/erhai/libexec/sm8750-rotated"
   if [ "$DRY_RUN" -eq 0 ] && [ ! -x "$bin" ]; then
-    echo "ERROR: 未找到 $bin（请在 Y700 四代 macOS 实机上运行）" >&2
+    echo "ERROR: 未找到 ${bin}（请在 Y700 四代 macOS 实机上运行）" >&2
     exit 1
   fi
   echo "==> 初始化内置屏幕方向为 ${deg}°（不锁定自动旋转，BackBoard 原生触控坐标自动跟随）..."

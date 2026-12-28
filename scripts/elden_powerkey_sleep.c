@@ -24,10 +24,17 @@
 //            so Sm8750Policy invokes the exact kernel kIOPMSleepNow -> s2idle state=3 deep sleep path.
 //   2. sm8750-sleep=0 (legacy display-sleep fallback):
 //      - Watches sm8750-policy-display-sleep-seq and runs optional lock + pmset displaysleepnow.
+//   3. System-level native screen-lock wake rescue (independent of EldenStatus.app):
+//      - Watches IOPMrootDomain (kIOMessageSystemHasPoweredOn) and NativeGopDisplay/IODisplayWrangler
+//        (kIOMessageDeviceHasPoweredOn). After a 1.5 s debounced grace window (giving EldenStatus first
+//        turn), if the console is still on a desktop UID >= 500 with EldenUnlock AuthDB enabled, invokes
+//        `elden-unlock-ctl rescue-native-lock` inside the Aqua session, which switches to UID 0 ONLY when
+//        CGSSessionScreenIsLocked == true and CGDisplayIsAsleep == false (never during sleep fade).
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -62,6 +69,11 @@ extern char **environ;
 typedef struct {
   io_service_t svc;
   io_object_t interest;
+  io_service_t displaySvc;
+  io_object_t displayInterest;
+  io_connect_t rootPowerPort;
+  io_object_t rootPowerNotifier;
+  IONotificationPortRef rootPowerNotifyPort;
   IONotificationPortRef notifyPort;
   uint64_t lastDisplaySeq;
   bool haveDisplaySeq;
@@ -72,6 +84,7 @@ typedef struct {
 
 static volatile sig_atomic_t gStopping = 0;
 static volatile uint64_t gLatestPowerSeq = 0;
+static volatile uint64_t gWakeRescueGen = 0;
 // A new desktop prelock publishes the preference for subsequent presses at loginwindow.
 static bool gLoginQuick = false;
 static CFRunLoopRef gMainRunLoop = NULL;
@@ -199,20 +212,58 @@ static bool is_elden_unlock_authdb_enabled(void) {
   return strstr(buf, "\"authdbEnabled\":true") != NULL;
 }
 
-static void spawn_fallback_unlock_ctl_lock(uid_t desktopUid) {
-  if (desktopUid < 500) return;
+static void spawn_unlock_ctl_in_session(uid_t desktopUid, const char *subcmd) {
+  if (desktopUid < 500 || !subcmd) return;
   if (access("/usr/local/bin/elden-unlock-ctl", X_OK) != 0) return;
   char uidBuf[32];
   char userSpec[32];
   snprintf(uidBuf, sizeof(uidBuf), "%u", (unsigned)desktopUid);
   snprintf(userSpec, sizeof(userSpec), "#%u", (unsigned)desktopUid);
   char *const argv[] = {"/bin/launchctl", "asuser", uidBuf, "/usr/bin/sudo", "-u", userSpec,
-                        "/usr/local/bin/elden-unlock-ctl", "lock", NULL};
+                        "/usr/local/bin/elden-unlock-ctl", (char *)subcmd, NULL};
   pid_t pid = 0;
   if (posix_spawn(&pid, "/bin/launchctl", NULL, NULL, argv, environ) == 0 && pid > 0) {
     int status = 0;
     (void)waitpid(pid, &status, 0);
   }
+}
+
+static void spawn_fallback_unlock_ctl_lock(uid_t desktopUid) {
+  spawn_unlock_ctl_in_session(desktopUid, "lock");
+}
+
+static void cancel_pending_wake_rescue(void) {
+  __atomic_add_fetch(&gWakeRescueGen, 1ULL, __ATOMIC_ACQ_REL);
+}
+
+static void *wake_rescue_worker(void *arg) {
+  const uint64_t myGen = (uint64_t)(uintptr_t)arg;
+  // Give EldenStatus first turn (150 ms + 850 ms) and let WindowServer settle after wake.
+  const uint64_t t0 = now_ms();
+  while (now_ms() - t0 < 1500ULL) {
+    if (gStopping || __atomic_load_n(&gWakeRescueGen, __ATOMIC_ACQUIRE) != myGen) return NULL;
+    usleep(100000);
+  }
+  if (gStopping || __atomic_load_n(&gWakeRescueGen, __ATOMIC_ACQUIRE) != myGen) return NULL;
+
+  uid_t desktopUid = 0;
+  if (is_console_at_loginwindow(&desktopUid)) return NULL;
+  if (!is_elden_unlock_authdb_enabled()) return NULL;
+  if (gStopping || __atomic_load_n(&gWakeRescueGen, __ATOMIC_ACQUIRE) != myGen) return NULL;
+
+  spawn_unlock_ctl_in_session(desktopUid, "rescue-native-lock");
+  return NULL;
+}
+
+static void schedule_wake_native_lock_rescue(void) {
+  if (gStopping) return;
+  const uint64_t myGen = __atomic_add_fetch(&gWakeRescueGen, 1ULL, __ATOMIC_ACQ_REL);
+  pthread_t th;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  (void)pthread_create(&th, &attr, wake_rescue_worker, (void *)(uintptr_t)myGen);
+  pthread_attr_destroy(&attr);
 }
 
 typedef struct {
@@ -273,6 +324,7 @@ static void *power_sleep_worker(void *arg) {
   free(task);
 
   const uint64_t t0 = now_ms();
+  cancel_pending_wake_rescue();
   if (!is_seq_still_pending(svc, mySeq)) {
     IOObjectRelease(svc);
     return NULL;
@@ -461,7 +513,65 @@ static void on_service_interest(void *refcon, io_service_t service, uint32_t mes
   }
 }
 
+static void on_display_interest(void *refcon, io_service_t service, uint32_t messageType,
+                                void *messageArgument) {
+  (void)service;
+  (void)messageArgument;
+  BridgeState *st = (BridgeState *)refcon;
+  if (!st) return;
+  if (messageType == kIOMessageDeviceWillPowerOff) {
+    cancel_pending_wake_rescue();
+  } else if (messageType == kIOMessageDeviceHasPoweredOn) {
+    schedule_wake_native_lock_rescue();
+  } else if (messageType == kIOMessageServiceIsTerminated) {
+    if (st->displayInterest != IO_OBJECT_NULL) {
+      IOObjectRelease(st->displayInterest);
+      st->displayInterest = IO_OBJECT_NULL;
+    }
+    if (st->displaySvc != IO_OBJECT_NULL) {
+      IOObjectRelease(st->displaySvc);
+      st->displaySvc = IO_OBJECT_NULL;
+    }
+  }
+}
+
+static void on_root_power_callback(void *refcon, io_service_t service, natural_t messageType,
+                                   void *messageArgument) {
+  (void)service;
+  BridgeState *st = (BridgeState *)refcon;
+  if (!st) return;
+  switch (messageType) {
+    case kIOMessageCanSystemSleep:
+      if (st->rootPowerPort != IO_OBJECT_NULL) {
+        (void)IOAllowPowerChange(st->rootPowerPort, (intptr_t)messageArgument);
+      }
+      break;
+    case kIOMessageSystemWillSleep:
+      cancel_pending_wake_rescue();
+      if (st->rootPowerPort != IO_OBJECT_NULL) {
+        (void)IOAllowPowerChange(st->rootPowerPort, (intptr_t)messageArgument);
+      }
+      break;
+    case kIOMessageSystemHasPoweredOn:
+      schedule_wake_native_lock_rescue();
+      break;
+    default:
+      break;
+  }
+}
+
 static void attach_if_needed(BridgeState *st) {
+  if (st->displaySvc == IO_OBJECT_NULL) {
+    io_service_t dsvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"));
+    if (dsvc == IO_OBJECT_NULL) {
+      dsvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
+    }
+    if (dsvc != IO_OBJECT_NULL) {
+      st->displaySvc = dsvc;
+      (void)IOServiceAddInterestNotification(st->notifyPort, dsvc, kIOGeneralInterest,
+                                             on_display_interest, st, &st->displayInterest);
+    }
+  }
   if (st->svc != IO_OBJECT_NULL) return;
   io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Policy"));
   if (svc == IO_OBJECT_NULL) return;
@@ -504,6 +614,13 @@ int main(void) {
   CFRunLoopSourceRef src = IONotificationPortGetRunLoopSource(st.notifyPort);
   CFRunLoopAddSource(gMainRunLoop, src, kCFRunLoopDefaultMode);
 
+  st.rootPowerPort = IORegisterForSystemPower(&st, &st.rootPowerNotifyPort,
+                                              on_root_power_callback, &st.rootPowerNotifier);
+  if (st.rootPowerPort != IO_OBJECT_NULL && st.rootPowerNotifyPort != NULL) {
+    CFRunLoopAddSource(gMainRunLoop, IONotificationPortGetRunLoopSource(st.rootPowerNotifyPort),
+                       kCFRunLoopDefaultMode);
+  }
+
   attach_if_needed(&st);
 
   // Low-frequency fallback timer (500 ms) handles early boot attach & older kernels.
@@ -517,7 +634,19 @@ int main(void) {
 
   CFRunLoopRun();
 
+  cancel_pending_wake_rescue();
   set_kernel_defer_ms(0);
+  if (st.rootPowerNotifier != IO_OBJECT_NULL) {
+    (void)IODeregisterForSystemPower(&st.rootPowerNotifier);
+  }
+  if (st.rootPowerPort != IO_OBJECT_NULL) {
+    (void)IOServiceClose(st.rootPowerPort);
+  }
+  if (st.rootPowerNotifyPort != NULL) {
+    IONotificationPortDestroy(st.rootPowerNotifyPort);
+  }
+  if (st.displayInterest != IO_OBJECT_NULL) IOObjectRelease(st.displayInterest);
+  if (st.displaySvc != IO_OBJECT_NULL) IOObjectRelease(st.displaySvc);
   if (st.interest != IO_OBJECT_NULL) IOObjectRelease(st.interest);
   if (st.svc != IO_OBJECT_NULL) IOObjectRelease(st.svc);
   IONotificationPortDestroy(st.notifyPort);
