@@ -3406,6 +3406,28 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         for tok in ("compiler.identity", "attempted_key", "recoverCrashMarker", "QOS_CLASS_BACKGROUND", "setpriority(PRIO_PROCESS, 0, 10)"):
             self.assertIn(tok, warmup_src)
 
+    def test_pitfall112_dp_external_mode_switch_rollback_and_size_guard(self) -> None:
+        """Pitfall #112: external DP mode-switch rollback, plug_gated reconciliation, vsync handoff & bounded size-mismatch retries."""
+        p02 = (REPO_ROOT / "patches/v1.0.0-elden/02-display-dpu-backlight.patch").read_text(encoding="utf-8")
+        p06 = (REPO_ROOT / "patches/v1.0.0-elden/06-wifi-bt-usb-dp-gpu.patch").read_text(encoding="utf-8")
+        for tok in (
+            "enum class PlugSync",
+            "gopexternal::plugSync(fPlugged, fExternal, display)",
+            "PlugSync::ReconcileMode",
+            "struct FlipRetryGuard",
+            "fExternalFlipGuard.settled(",
+            "fHwVsyncLive = false;",
+            "if (externalSwitch)\n+        swap_begin_gated();",
+        ):
+            self.assertIn(tok, p02, f"02-display-dpu-backlight.patch missing Pitfall #112 guard: {tok}")
+        for tok in (
+            "previous = dpuTiming(modes_.modes[mode_])",
+            "chosen_ = previous;",
+            "lastDemandMode_",
+            "testModeSwitchRollbackAndFallback",
+        ):
+            self.assertIn(tok, p06, f"06-wifi-bt-usb-dp-gpu.patch missing Pitfall #112 guard: {tok}")
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

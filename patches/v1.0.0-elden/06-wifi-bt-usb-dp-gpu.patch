@@ -1,5 +1,5 @@
 diff --git a/drivers/board/erhai/gpu/ErhaiGpuInputs.h b/drivers/board/erhai/gpu/ErhaiGpuInputs.h
-index 888d2a27..94568be2 100644
+index 888d2a2..94568be 100644
 --- a/drivers/board/erhai/gpu/ErhaiGpuInputs.h
 +++ b/drivers/board/erhai/gpu/ErhaiGpuInputs.h
 @@ -35,7 +35,7 @@
@@ -12,7 +12,7 @@ index 888d2a27..94568be2 100644
  #define SM8750_GPU_WINDOW_AOSS_MSGRAM {0xc300000ULL, 0x400ULL}  // live DT aoss_qmp reg (message RAM)
  #define SM8750_GPU_WINDOW_IPCC {0x406000ULL, 0x1000ULL}  // live DT ipcc_mproc reg
 diff --git a/drivers/board/erhai/gpu/StockFirmware.h b/drivers/board/erhai/gpu/StockFirmware.h
-index d64d0395..56976149 100644
+index d64d039..5697614 100644
 --- a/drivers/board/erhai/gpu/StockFirmware.h
 +++ b/drivers/board/erhai/gpu/StockFirmware.h
 @@ -1,10 +1,77 @@
@@ -96,7 +96,7 @@ index d64d0395..56976149 100644
 +           stockFirmwareContainsAscii(bytes, length, "Elden Root CA1");
 +}
 diff --git a/drivers/soc/bluetooth/BtBringup.h b/drivers/soc/bluetooth/BtBringup.h
-index 737f342a..0e185830 100644
+index 737f342..0e18583 100644
 --- a/drivers/soc/bluetooth/BtBringup.h
 +++ b/drivers/soc/bluetooth/BtBringup.h
 @@ -179,10 +179,19 @@ struct Port {
@@ -329,7 +329,7 @@ index 737f342a..0e185830 100644
    return kBtOk;
  }
 diff --git a/drivers/soc/bluetooth/BtFirmware.c b/drivers/soc/bluetooth/BtFirmware.c
-index 96382837..3e013525 100644
+index 9638283..3e01352 100644
 --- a/drivers/soc/bluetooth/BtFirmware.c
 +++ b/drivers/soc/bluetooth/BtFirmware.c
 @@ -1,25 +1,24 @@
@@ -530,7 +530,7 @@ index 96382837..3e013525 100644
      if (gPart) IOFreeType(gPart, struct partition);
      gVolume = NULL;
 diff --git a/drivers/soc/bluetooth/BtHw.h b/drivers/soc/bluetooth/BtHw.h
-index b1c86dde..9470bfc3 100644
+index b1c86dd..9470bfc 100644
 --- a/drivers/soc/bluetooth/BtHw.h
 +++ b/drivers/soc/bluetooth/BtHw.h
 @@ -136,7 +136,11 @@ constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;
@@ -546,7 +546,7 @@ index b1c86dde..9470bfc3 100644
  // answers; no gap between the two enable pins (its gpio_enable_delay is 0 for this part). Ubuntu runs Bluetooth with no RF
  // clock vote on the PMU (K:f46f8386ed88).
 diff --git a/drivers/soc/bluetooth/ErhaiBtHciShim.h b/drivers/soc/bluetooth/ErhaiBtHciShim.h
-index 76b903d5..7f4426ee 100644
+index 76b903d..7f4426e 100644
 --- a/drivers/soc/bluetooth/ErhaiBtHciShim.h
 +++ b/drivers/soc/bluetooth/ErhaiBtHciShim.h
 @@ -109,6 +109,13 @@ struct ErhaiBtHciShim {
@@ -612,7 +612,7 @@ index 76b903d5..7f4426ee 100644
        return 1;
      }
 diff --git a/drivers/soc/bluetooth/HciH4.h b/drivers/soc/bluetooth/HciH4.h
-index d69a1cda..94fd237e 100644
+index d69a1cd..94fd237 100644
 --- a/drivers/soc/bluetooth/HciH4.h
 +++ b/drivers/soc/bluetooth/HciH4.h
 @@ -14,7 +14,7 @@
@@ -641,7 +641,7 @@ index d69a1cda..94fd237e 100644
      }
    }
 diff --git a/drivers/soc/bluetooth/QcaCodec.h b/drivers/soc/bluetooth/QcaCodec.h
-index 1d99dc50..5916f5fe 100644
+index 1d99dc5..5916f5f 100644
 --- a/drivers/soc/bluetooth/QcaCodec.h
 +++ b/drivers/soc/bluetooth/QcaCodec.h
 @@ -33,7 +33,7 @@ struct BaudCode {
@@ -1125,7 +1125,7 @@ index 1d99dc50..5916f5fe 100644
    r.nvmPlan = planDownload(nvmBuffer, bytes, bytes, true);
    e = s.download(r.nvm, bytes, r.nvmPlan, nvmBuffer);
 diff --git a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
-index 2f9cb246..e2e3296c 100644
+index 2f9cb24..e2e3296 100644
 --- a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
 +++ b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
 @@ -35,6 +35,7 @@ void *operator new(size_t, void *) noexcept;
@@ -1374,7 +1374,7 @@ index 2f9cb246..e2e3296c 100644
        const int rc = uartSuspend(gB, gHw);
        if (rc == kBtOk) {
 diff --git a/drivers/soc/bluetooth/tests/hci_shim.cpp b/drivers/soc/bluetooth/tests/hci_shim.cpp
-index 47336370..89ff581d 100644
+index 4733637..89ff581 100644
 --- a/drivers/soc/bluetooth/tests/hci_shim.cpp
 +++ b/drivers/soc/bluetooth/tests/hci_shim.cpp
 @@ -330,7 +330,7 @@ static void testHfpScoVscRoutingAndFraming()
@@ -1425,7 +1425,7 @@ index 47336370..89ff581d 100644
  
  static void testLeEventMaskAndLinkReadySynthesis()
 diff --git a/drivers/soc/bluetooth/tests/sleep_resume_host.cpp b/drivers/soc/bluetooth/tests/sleep_resume_host.cpp
-index 92076ae1..7bc44224 100644
+index 92076ae..7bc4422 100644
 --- a/drivers/soc/bluetooth/tests/sleep_resume_host.cpp
 +++ b/drivers/soc/bluetooth/tests/sleep_resume_host.cpp
 @@ -391,6 +391,8 @@ static void testTtyBlockingWriteAndSelect()
@@ -1488,7 +1488,7 @@ index 92076ae1..7bc44224 100644
      std::printf("sleep_resume_host: %d failure(s)\n", failures);
      return 1;
 diff --git a/drivers/soc/dp/DpExternalModes.h b/drivers/soc/dp/DpExternalModes.h
-index 97836c9a..092dba85 100644
+index 97836c9..092dba8 100644
 --- a/drivers/soc/dp/DpExternalModes.h
 +++ b/drivers/soc/dp/DpExternalModes.h
 @@ -79,7 +79,10 @@ constexpr bool dpNeedsDsc(const EdidMode &mode, DpLink link, DpExternalTiming &t
@@ -1513,10 +1513,43 @@ index 97836c9a..092dba85 100644
        while (index < table.count && table.modes[index] != timing) ++index;
        // A better descriptor may repeat an earlier timing or arrive after the table filled.
 diff --git a/drivers/soc/dp/DpHotplug.h b/drivers/soc/dp/DpHotplug.h
-index 3fafd365..5525c56e 100644
+index 3fafd36..e68dd4e 100644
 --- a/drivers/soc/dp/DpHotplug.h
 +++ b/drivers/soc/dp/DpHotplug.h
-@@ -189,11 +189,13 @@ class DpHotplug {
+@@ -103,12 +103,30 @@ class DpHotplug {
+   DpHotplugStatus restart(Io &io, unsigned pinLanes, bool sameSink)
+   {
+     EdidInfo edid;
+-    if (sameSink) edid = edid_;   // only the mode changes: a dock that is busy with its output may not answer for it now
++    Sm8750DpuTiming previous{};
++    const Sm8750DpuTiming requested = chosen_;
++    if (sameSink) {
++      edid = edid_;   // only the mode changes: a dock that is busy with its output may not answer for it now
++      if (mode_ < modes_.count) previous = dpuTiming(modes_.modes[mode_]);
++    }
+     disconnect(io);
+     pinLanes_ = pinLanes;
+     if (!validDpLaneCount(pinLanes)) return status_ = DpHotplugStatus::InvalidPinLanes;
+     status_ = activate(io, edid);
+-    if (status_ != DpHotplugStatus::Active) io.teardown();
++    if (status_ != DpHotplugStatus::Active) {
++      io.teardown();
++      // Live mode switch failed (unsupported timing/link/DPU start): roll back to the previous working mode once.
++      if (sameSink && io.wanted() && previous.width && !(previous == requested)) {
++        chosen_ = previous;
++        status_ = activate(io, edid);
++        if (status_ != DpHotplugStatus::Active) io.teardown();
++      }
++    }
++    // Keep chosen_ aligned with the active timing after a live fallback so later passes do not thrash.
++    if (sameSink && status_ == DpHotplugStatus::Active && mode_ < modes_.count &&
++        chosen_.width && !(dpuTiming(modes_.modes[mode_]) == chosen_)) {
++      chosen_ = dpuTiming(modes_.modes[mode_]);
++    }
+     return status_;
+   }
+ 
+@@ -189,11 +207,13 @@ class DpHotplug {
      }
      // Offered is what the best link carries; the link runs as fast as the mode needs.
      const DpLink best = dp_train_detail::bestDpLink(pinLanes_, caps);
@@ -1532,7 +1565,7 @@ index 3fafd365..5525c56e 100644
        if (!dpNeedsDsc(edid.modes[i], best, beyond)) continue;
        sink = readDsc(io);
        addCompressedModes(modes, edid, best, sink);
-@@ -210,7 +212,7 @@ class DpHotplug {
+@@ -210,7 +230,7 @@ class DpHotplug {
        const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, modes.modes[mode].pixelHz / 1000);
        if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
        if (!dpCarries(training.link, modes.modes[mode].pixelHz / 1000)) {
@@ -1541,9 +1574,49 @@ index 3fafd365..5525c56e 100644
          if (!modes.count) return DpHotplugStatus::NoMode;
          mode = pick(modes);
        }
+diff --git a/drivers/soc/dp/DpOutput.h b/drivers/soc/dp/DpOutput.h
+index f17abbe..20cf755 100644
+--- a/drivers/soc/dp/DpOutput.h
++++ b/drivers/soc/dp/DpOutput.h
+@@ -56,6 +56,7 @@ class DpOutput {
+       down();
+       hotplug_.hpd(*this, false, false, 0);
+       failed_ = false;
++      lastDemandMode_ = {};
+       on = true;
+       mode = {};
+     }
+@@ -83,7 +84,10 @@ class DpOutput {
+     if (test) {
+       if (status_ != DpHotplugStatus::Active) status_ = testStream() ? DpHotplugStatus::Active : DpHotplugStatus::StreamFailed;
+     } else {
+-      if (mode.width) hotplug_.choose(mode);
++      if (mode.width && !(mode == lastDemandMode_)) {
++        lastDemandMode_ = mode;
++        hotplug_.choose(mode);
++      }
+       status_ = hotplug_.hpd(*this, true, irq, lanes_);
+     }
+     if (status_ == DpHotplugStatus::Active) {
+@@ -140,6 +144,7 @@ class DpOutput {
+   bool up_ = false, failed_ = false, scanning_ = false, announced_ = false;
+   bool black_ = false;   // started, and the client does not know yet
+   Sm8750DpSound sound_ = kSm8750DpSoundNone;   // as its client knows it
++  Sm8750DpuTiming lastDemandMode_{};           // avoid re-requesting a rejected mode on later passes while up
+ 
+   // Everything AUX needs, and an answer on it.
+   bool up()
+@@ -173,6 +178,7 @@ class DpOutput {
+     source_.close();
+     host_.power(false);
+     host_.scanout(kSm8750DpuOutputRelease, nullptr);
++    lastDemandMode_ = {};
+     up_ = false;
+   }
+ 
 diff --git a/drivers/soc/dp/EldenDpS1.h b/drivers/soc/dp/EldenDpS1.h
 new file mode 100644
-index 00000000..5696b49c
+index 0000000..5696b49
 --- /dev/null
 +++ b/drivers/soc/dp/EldenDpS1.h
 @@ -0,0 +1,240 @@
@@ -1789,7 +1862,7 @@ index 00000000..5696b49c
 +}  // namespace sm8750dp
 diff --git a/drivers/soc/dp/EldenDpS2.h b/drivers/soc/dp/EldenDpS2.h
 new file mode 100644
-index 00000000..07bb3980
+index 0000000..07bb398
 --- /dev/null
 +++ b/drivers/soc/dp/EldenDpS2.h
 @@ -0,0 +1,576 @@
@@ -2371,7 +2444,7 @@ index 00000000..07bb3980
 +}  // namespace sm8750dp
 diff --git a/drivers/soc/dp/EldenFsa4480.h b/drivers/soc/dp/EldenFsa4480.h
 new file mode 100644
-index 00000000..f008f07a
+index 0000000..f008f07
 --- /dev/null
 +++ b/drivers/soc/dp/EldenFsa4480.h
 @@ -0,0 +1,86 @@
@@ -2462,7 +2535,7 @@ index 00000000..f008f07a
 +
 +}  // namespace sm8750dp
 diff --git a/drivers/soc/dp/Sm8750Dp.cpp b/drivers/soc/dp/Sm8750Dp.cpp
-index 9e11a255..0ead5740 100644
+index 9e11a25..0ead574 100644
 --- a/drivers/soc/dp/Sm8750Dp.cpp
 +++ b/drivers/soc/dp/Sm8750Dp.cpp
 @@ -283,6 +283,13 @@ void Sm8750Dp::publish()
@@ -2479,8 +2552,29 @@ index 9e11a255..0ead5740 100644
  }
  
  IOReturn Sm8750Dp::callPlatformFunction(const OSSymbol *function, bool wait, void *p1, void *p2, void *p3, void *p4)
+diff --git a/drivers/soc/dp/tests/DpHandoffModel.h b/drivers/soc/dp/tests/DpHandoffModel.h
+index 9de5d2f..d874d91 100644
+--- a/drivers/soc/dp/tests/DpHandoffModel.h
++++ b/drivers/soc/dp/tests/DpHandoffModel.h
+@@ -123,6 +123,7 @@ struct Model {
+   bool held = false, powered = false, scanning = false, announced = false;
+   Sm8750PortDisplay port{};   // what the port's owner made of the pins, AUX on the SBU pair with it
+   bool holdFails = false, startFails = false;
++  uint32_t failStartWidth = 0;
+   Sm8750DpuTiming scanned{};
+   Sm8750DpuDscConfig scannedDsc{};
+   Sm8750DpDisplay shown{};
+@@ -440,7 +441,7 @@ struct Model {
+       CHECK(!scanning && on(DpBlock::DispCc, kCcDpPixel0) && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo));
+       scanned = *timing;
+       scannedDsc = config;
+-      return scanning = !startFails;
++      return scanning = !(startFails || (failStartWidth && timing->width == failStartWidth));
+     }
+     if (op == kSm8750DpuOutputStop) {
+       log.push_back("stop");
 diff --git a/drivers/soc/dp/tests/dp_d0_host.cpp b/drivers/soc/dp/tests/dp_d0_host.cpp
-index 9d23d234..d8006856 100644
+index 9d23d23..d800685 100644
 --- a/drivers/soc/dp/tests/dp_d0_host.cpp
 +++ b/drivers/soc/dp/tests/dp_d0_host.cpp
 @@ -175,7 +175,26 @@ static void testEdidTimings()
@@ -2512,7 +2606,7 @@ index 9d23d234..d8006856 100644
  
  static void testMalformedEdid()
 diff --git a/drivers/soc/dp/tests/dp_d6_handoff_host.cpp b/drivers/soc/dp/tests/dp_d6_handoff_host.cpp
-index 821749de..5b104577 100644
+index 821749d..9640699 100644
 --- a/drivers/soc/dp/tests/dp_d6_handoff_host.cpp
 +++ b/drivers/soc/dp/tests/dp_d6_handoff_host.cpp
 @@ -351,7 +351,8 @@ void testIrq()
@@ -2535,9 +2629,65 @@ index 821749de..5b104577 100644
    }
  
    // The power tree's order, and the wake's either way.
+@@ -788,6 +790,47 @@ void testSound()
+   CHECK(r.run() == Log{"sound ready"});
+ }
+ 
++void testModeSwitchRollbackAndFallback()
++{
++  // 1. Live mode switch fails at scanout start: automatically roll back to previous working mode and stop thrashing.
++  Rig r;
++  r.m.edid = makeEdid(kUhd60, {kCta, displayId()});
++  r.port(true, false, 3);
++  CHECK(r.run() == kUp && r.out.status() == Hotplug::Active && r.m.scanned.width == 3840);
++  const auto orig = r.m.shown.modes[0].timing;
++  const auto qhd = r.m.shown.modes[1].timing;
++  const auto fhd = r.m.shown.modes[2].timing;
++  CHECK(orig.width == 3840 && qhd.width == 2560 && fhd.width == 1920);
++
++  r.m.failStartWidth = 2560;
++  r.d.mode = qhd;
++  CHECK((r.run() == Log{"stop", "start 2560", "start 3840", "plugged"}));
++  CHECK(r.out.status() == Hotplug::Active && r.m.announced && r.m.scanning);
++  CHECK(r.m.scanned == orig && r.m.shown.current == 0);
++  // Repeating reconcile with the unchanged rejected demand must not retry or thrash.
++  CHECK(r.run().empty());
++  r.port(true, true, 3);
++  CHECK(r.run().empty());
++
++  // Selecting another valid mode afterwards succeeds normally.
++  r.m.failStartWidth = 0;
++  r.d.mode = fhd;
++  CHECK((r.run() == Log{"stop", "start 1920", "plugged"}));
++  CHECK(r.out.status() == Hotplug::Active && r.m.scanned == fhd && r.m.shown.current == 2);
++  CHECK(r.run().empty());
++
++  // 2. Link degrades during a live mode switch: falls back to achievable timing and stays stable.
++  r.m.goodLanes = 2;
++  r.m.goodRate = kDpHbrKhz;
++  r.d.mode = orig;
++  CHECK((r.run() == Log{"stop", "start 1920", "unplugged", "plugged"}));
++  CHECK(r.out.status() == Hotplug::Active && r.m.scanned.width == 1920 && r.m.shown.count == 1 && !r.m.shown.current);
++  CHECK(r.run().empty());
++  r.port(false, false, 3);
++  CHECK(r.run() == kDown);
++  r.m.off();
++}
++
+ void testOpenLink()
+ {
+   for (const DpExternalTiming *timing : {&kTest1440p60, &kTest2160p60}) {
+@@ -821,6 +864,7 @@ int main()
+   testIrqStorm();
+   testTrainingUnplug();
+   testModeAdmission();
++  testModeSwitchRollbackAndFallback();
+   testSleepAndWake();
+   testPhyUnclocked();
+   testBesideUsb3();
 diff --git a/drivers/soc/dp/tests/elden_fsa4480_host.cpp b/drivers/soc/dp/tests/elden_fsa4480_host.cpp
 new file mode 100644
-index 00000000..61054a47
+index 0000000..61054a4
 --- /dev/null
 +++ b/drivers/soc/dp/tests/elden_fsa4480_host.cpp
 @@ -0,0 +1,224 @@
@@ -2766,7 +2916,7 @@ index 00000000..61054a47
 +    return 0;
 +}
 diff --git a/drivers/soc/gpu/VendorFirmware.cpp b/drivers/soc/gpu/VendorFirmware.cpp
-index 859db7a6..26e3c018 100644
+index 859db7a..26e3c01 100644
 --- a/drivers/soc/gpu/VendorFirmware.cpp
 +++ b/drivers/soc/gpu/VendorFirmware.cpp
 @@ -17,12 +17,14 @@ IOReturn retainVendorFirmware(OSDictionary *files)
@@ -2790,7 +2940,7 @@ index 859db7a6..26e3c018 100644
      files->retain();
 diff --git a/drivers/soc/gpu/tests/vendor_firmware_host.cpp b/drivers/soc/gpu/tests/vendor_firmware_host.cpp
 new file mode 100644
-index 00000000..ba697d20
+index 0000000..ba697d2
 --- /dev/null
 +++ b/drivers/soc/gpu/tests/vendor_firmware_host.cpp
 @@ -0,0 +1,101 @@
@@ -2896,7 +3046,7 @@ index 00000000..ba697d20
 +  return 0;
 +}
 diff --git a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
-index 9f7b54b6..9161e65c 100644
+index 9f7b54b..9161e65 100644
 --- a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
 +++ b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
 @@ -2143,6 +2143,10 @@ bool repeaterTuning(bool host)
@@ -2912,7 +3062,7 @@ index 9f7b54b6..9161e65c 100644
    int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
 new file mode 100644
-index 00000000..76a931c0
+index 0000000..76a931c
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
 @@ -0,0 +1,190 @@
@@ -3107,7 +3257,7 @@ index 00000000..76a931c0
 +
 +}  // namespace sm8750usbhost
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-index 60bdfbf2..129e132c 100644
+index 60bdfbf..129e132 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 @@ -20,12 +20,16 @@
@@ -3456,7 +3606,7 @@ index 60bdfbf2..129e132c 100644
                                              void *param3, void *param4)
  {
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Ucsi.h b/drivers/soc/usb/host/Sm8750UsbHost/Ucsi.h
-index d44107f3..02b5edf6 100644
+index d44107f..02b5edf 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Ucsi.h
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Ucsi.h
 @@ -18,9 +18,21 @@ struct ConnectorStatus {
@@ -3485,7 +3635,7 @@ index d44107f3..02b5edf6 100644
  // A bit field of the little-endian structure in m (bytes long).
  inline uint32_t bits(const uint8_t *m, unsigned bytes, unsigned offset, unsigned size)
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Usbss.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Usbss.cpp
-index eb2e6a5e..deff6ce7 100644
+index eb2e6a5..deff6ce 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Usbss.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Usbss.cpp
 @@ -1,5 +1,6 @@
@@ -3626,7 +3776,7 @@ index eb2e6a5e..deff6ce7 100644
  }
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
 new file mode 100644
-index 00000000..61f218d5
+index 0000000..61f218d
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
 @@ -0,0 +1,189 @@
@@ -3820,7 +3970,7 @@ index 00000000..61f218d5
 +  return 0;
 +}
 diff --git a/drivers/soc/usb/host/board-header.py b/drivers/soc/usb/host/board-header.py
-index 1452aa59..a129d93e 100644
+index 1452aa5..a129d93 100644
 --- a/drivers/soc/usb/host/board-header.py
 +++ b/drivers/soc/usb/host/board-header.py
 @@ -34,7 +34,9 @@ def main():
@@ -3834,7 +3984,7 @@ index 1452aa59..a129d93e 100644
          f"constexpr uint8_t traceSdamOffset = {trace:#x};",
          f"constexpr uint16_t ponLogPpids[] = {{{', '.join(f'{v:#x}' for v in host['pon_log_ppids'])}}};",
 diff --git a/drivers/soc/usb/host/data/usb-xhci/abi-26C91-mac17j.json b/drivers/soc/usb/host/data/usb-xhci/abi-26C91-mac17j.json
-index bdfb8bbe..28462553 100644
+index bdfb8bb..2846255 100644
 --- a/drivers/soc/usb/host/data/usb-xhci/abi-26C91-mac17j.json
 +++ b/drivers/soc/usb/host/data/usb-xhci/abi-26C91-mac17j.json
 @@ -5,7 +5,7 @@
@@ -3847,7 +3997,7 @@ index bdfb8bbe..28462553 100644
    "fixture_sha256": "c6d7ad3855b213b794b11f5a6efc4922cc957cf6285e000ad69dac7ab661946b",
    "fixture_licence": "BSD-2-Clause-Patent (UniXNU contributors)",
 diff --git a/drivers/soc/usb/host/tests/lpm_ucsi.cpp b/drivers/soc/usb/host/tests/lpm_ucsi.cpp
-index 3aba9b09..7f49b39e 100644
+index 3aba9b0..7f49b39 100644
 --- a/drivers/soc/usb/host/tests/lpm_ucsi.cpp
 +++ b/drivers/soc/usb/host/tests/lpm_ucsi.cpp
 @@ -138,11 +138,47 @@ static void testPresence()
@@ -3899,7 +4049,7 @@ index 3aba9b09..7f49b39e 100644
      std::printf("usb-host-lpm-ucsi: ok\n");
      return 0;
 diff --git a/drivers/soc/video/Sm8750Video.cpp b/drivers/soc/video/Sm8750Video.cpp
-index 37e3bb9a..93139007 100644
+index 37e3bb9..9313900 100644
 --- a/drivers/soc/video/Sm8750Video.cpp
 +++ b/drivers/soc/video/Sm8750Video.cpp
 @@ -456,6 +456,7 @@ struct KernelHw {
@@ -3992,7 +4142,7 @@ index 37e3bb9a..93139007 100644
    }
    void sha256(const uint8_t *p, uint64_t n, uint8_t out[32])
 diff --git a/drivers/soc/video/VideoBringup.h b/drivers/soc/video/VideoBringup.h
-index e8d87e01..f77324e8 100644
+index e8d87e0..f77324e 100644
 --- a/drivers/soc/video/VideoBringup.h
 +++ b/drivers/soc/video/VideoBringup.h
 @@ -579,8 +579,18 @@ class Bringup {
@@ -4016,7 +4166,7 @@ index e8d87e01..f77324e8 100644
              teardownRc, unsigned(dmaHeld));
      if (opt.level == 5)
 diff --git a/drivers/soc/video/VideoFirmware.h b/drivers/soc/video/VideoFirmware.h
-index daaa8573..fc8a2424 100644
+index daaa857..fc8a242 100644
 --- a/drivers/soc/video/VideoFirmware.h
 +++ b/drivers/soc/video/VideoFirmware.h
 @@ -57,6 +57,15 @@ inline int sm8750VideoMemRead(void *context, uint64_t offset, void *to, size_t l
@@ -4101,7 +4251,7 @@ index daaa8573..fc8a2424 100644
      if (stopAt == kStepFwPin) return fail(kStepFwPin, kErrStopped);
      hw.stage(kStepFwParse, "the image's headers");
 diff --git a/drivers/soc/video/tests/bringup_host.cpp b/drivers/soc/video/tests/bringup_host.cpp
-index 2734af14..2e2f3d19 100644
+index 2734af1..2e2f3d1 100644
 --- a/drivers/soc/video/tests/bringup_host.cpp
 +++ b/drivers/soc/video/tests/bringup_host.cpp
 @@ -1494,7 +1494,7 @@ static void testV2Refusals()
@@ -4139,7 +4289,7 @@ index 2734af14..2e2f3d19 100644
  
  static void testZeroCopyLifecycle()
 diff --git a/drivers/soc/video/video-pin.py b/drivers/soc/video/video-pin.py
-index 06b8efb6..0854a7b6 100644
+index 06b8efb..0854a7b 100644
 --- a/drivers/soc/video/video-pin.py
 +++ b/drivers/soc/video/video-pin.py
 @@ -10,10 +10,16 @@ board = tomllib.loads(Path(sys.argv[1]).read_text())["video"]
@@ -4185,7 +4335,7 @@ index 06b8efb6..0854a7b6 100644
  constexpr uint64_t kCarveoutBytes = {board["carveout_size"]:#x};
  }}
 diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-index 6fc7f5bd..21f1f134 100644
+index 6fc7f5b..21f1f13 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 +++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 @@ -99,6 +99,7 @@ using sm8750smmu::planSmmuStream;
@@ -4778,7 +4928,7 @@ index 6fc7f5bd..21f1f134 100644
    gDpPlanned = false;
    linkReset(gLink);
 diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
-index aa272ddb..89f77a89 100644
+index aa272dd..89f77a8 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
 @@ -105,6 +105,9 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
@@ -5142,7 +5292,7 @@ index aa272ddb..89f77a89 100644
    fSysctl = false;
    quiesceCalls();
 diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
-index 2e64a1fe..3f6c653e 100644
+index 2e64a1f..3f6c653 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
 +++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
 @@ -195,7 +195,11 @@ void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t leng
@@ -5159,7 +5309,7 @@ index 2e64a1fe..3f6c653e 100644
      ++self->fRxDrops;
      return;
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
-index d1989687..f7a4d8c7 100644
+index d198968..f7a4d8c 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
 @@ -1643,5 +1643,52 @@ struct Seen {
@@ -5216,7 +5366,7 @@ index d1989687..f7a4d8c7 100644
  }  // namespace a80211
  }  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
-index 444b2cca..17bce4c8 100644
+index 444b2cc..17bce4c 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
 @@ -435,7 +435,7 @@ struct VdevStart {
@@ -5272,7 +5422,7 @@ index 444b2cca..17bce4c8 100644
  }
  
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
-index 3f49666e..9d6f9817 100644
+index 3f49666..9d6f981 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
 @@ -148,7 +148,7 @@ struct DpStats {
@@ -5719,7 +5869,7 @@ index 3f49666e..9d6f9817 100644
  
  }  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
-index 1816f7ee..1524381d 100644
+index 1816f7e..1524381 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
 @@ -201,7 +201,8 @@ inline void httFill(HttRx &rx)
@@ -5733,7 +5883,7 @@ index 1816f7ee..1524381d 100644
    for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
    put32(at + 0, kHttMsgSrngSetup | (r.radio & 0xffu) << 8 | (r.htt & 0xffu) << 16 | (r.kind & 0xffu) << 24);
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
-index ff1463b7..aae6ccb6 100644
+index ff1463b..aae6ccb 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
 @@ -1102,7 +1102,8 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
@@ -5747,7 +5897,7 @@ index ff1463b7..aae6ccb6 100644
  // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
  // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiNet.h b/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
-index 376824ea..4a360aae 100644
+index 376824e..4a360aa 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
 @@ -346,6 +346,27 @@ inline NetInterfaceTx netInterfaceTx(bool enterprise, bool txData, bool txEapol,
@@ -5835,7 +5985,7 @@ index 376824ea..4a360aae 100644
  // The owner returns to RX, completions and station control between slices. A blocked head
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h b/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h
 new file mode 100644
-index 00000000..2680f2c5
+index 0000000..2680f2c
 --- /dev/null
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h
 @@ -0,0 +1,33 @@
@@ -5873,7 +6023,7 @@ index 00000000..2680f2c5
 +
 +}  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
-index 231b82b7..bfa172ec 100644
+index 231b82b..bfa172e 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
 @@ -342,7 +342,9 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask)
@@ -5897,7 +6047,7 @@ index 231b82b7..bfa172ec 100644
  }
  
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
-index c5d49eca..061e91e4 100644
+index c5d49ec..061e91e 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
 +++ b/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
 @@ -335,6 +335,12 @@ static void testVdev()
@@ -5915,7 +6065,7 @@ index c5d49eca..061e91e4 100644
    WmiWriter w8;
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
 new file mode 100644
-index 00000000..702e9f10
+index 0000000..702e9f1
 --- /dev/null
 +++ b/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
 @@ -0,0 +1,44 @@
@@ -5965,7 +6115,7 @@ index 00000000..702e9f10
 +}
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
 new file mode 100644
-index 00000000..a7a42b5d
+index 0000000..a7a42b5
 --- /dev/null
 +++ b/drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
 @@ -0,0 +1,130 @@
@@ -6101,7 +6251,7 @@ index 00000000..a7a42b5d
 +}
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
 new file mode 100644
-index 00000000..f41bd282
+index 0000000..f41bd28
 --- /dev/null
 +++ b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
 @@ -0,0 +1,523 @@
@@ -6629,7 +6779,7 @@ index 00000000..f41bd282
 +  return 0;
 +}
 diff --git a/drivers/soc/wifi/abi/26C91-mac17j.json b/drivers/soc/wifi/abi/26C91-mac17j.json
-index e6070021..4c50a820 100644
+index e607002..4c50a82 100644
 --- a/drivers/soc/wifi/abi/26C91-mac17j.json
 +++ b/drivers/soc/wifi/abi/26C91-mac17j.json
 @@ -3,7 +3,7 @@
@@ -6642,7 +6792,7 @@ index e6070021..4c50a820 100644
   "classes": {
    "IOEthernetController": {
 diff --git a/drivers/soc/wifi/board-header.py b/drivers/soc/wifi/board-header.py
-index 4113066a..75251915 100644
+index 4113066..7525191 100644
 --- a/drivers/soc/wifi/board-header.py
 +++ b/drivers/soc/wifi/board-header.py
 @@ -60,7 +60,7 @@ def generate(board):
