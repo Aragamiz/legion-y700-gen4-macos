@@ -466,6 +466,12 @@ class DeviceOps:
 
         import tablet
 
+        if self.cfg.mode != "update" and (
+            not callable(getattr(tablet, "clear_store_header", None))
+            or not callable(getattr(tablet.system_disk, "write_metadata", None))
+        ):
+            raise RuntimeError("Rebuild the installer with the Elden system disk metadata patches.")
+
         identity = runpy.run_path(str(upstream / "tools/project_identity.py"))
         with tempfile.TemporaryDirectory() as tmp:
             identity["stage"](Path(tmp) / "identity")
@@ -656,12 +662,7 @@ class DeviceOps:
                 )
             if partition.is_block_device():
                 subprocess.run(["blockdev", "--setrw", str(partition)], check=True)
-            fd = os.open(str(partition), os.O_RDWR | os.O_CLOEXEC)
-            try:
-                os.pwrite(fd, bytes(up_tablet.PAGE), 0)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            up_tablet.clear_store_header(partition)
             up_tablet.zero(partition, first * up_tablet.PAGE, workspace * up_tablet.PAGE)
             disk_loop = up_tablet.loop(partition, first * up_tablet.PAGE, logical)
             scratch_loop = up_tablet.loop(partition, (first + workspace) * up_tablet.PAGE, tail)
