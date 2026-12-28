@@ -20,6 +20,10 @@ do {
     assert(st.isDisplaySleeping && st.isSleeping && st.pendingLockAfterSleep)
     assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true))
     assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: false))
+    // A second wake notification and preheated shield teardown must not lose the sleep request.
+    assert(st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: true))
+    assert(st.consumeWakeLockRequest(screenLocked: false))
+    assert(!st.consumeWakeLockRequest(screenLocked: false))
     assert(!st.isSleeping && !st.pendingLockAfterSleep)
     assert(st.beginSwitchAttempt(onConsole: true))
     assert(st.switchedForCurrentLock)
@@ -38,9 +42,11 @@ do {
     st.onSystemSleepBegan(onConsole: true)
     assert(st.pendingLockAfterSleep)
     assert(!st.onSystemWakeCompleted(displayAsleep: true, onConsole: true, screenLocked: true))
+    assert(!st.consumeWakeLockRequest(screenLocked: true))
     assert(st.isDisplaySleeping && !st.isSystemSleeping && st.pendingLockAfterSleep)
     // Subsequent real display wake still triggers takeover.
     assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(st.consumeWakeLockRequest(screenLocked: true))
     assert(!st.isSleeping && !st.pendingLockAfterSleep)
 }
 
@@ -49,6 +55,7 @@ do {
     var st = EldenLockWakeState()
     st.onSystemSleepBegan(onConsole: true)
     assert(st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: false))
+    assert(st.consumeWakeLockRequest(screenLocked: false))
     assert(!st.isSleeping && !st.pendingLockAfterSleep)
 }
 
@@ -56,6 +63,12 @@ do {
 do {
     var st = EldenLockWakeState()
     assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(st.consumeWakeLockRequest(screenLocked: true))
+    // Native unlock completed during the primary wake delay.
+    assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(!st.consumeWakeLockRequest(screenLocked: false))
+    assert(!st.onDisplayWakeCompleted(onConsole: false, screenLocked: true))
+    assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: false))
     assert(st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true))
     assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: false))
     assert(!st.shouldRescueAwakeNativeLock(onConsole: false, screenLocked: true))
@@ -66,6 +79,7 @@ do {
     var st = EldenLockWakeState()
     st.onPowerKeyPrelockStarted()
     assert(st.prelockInFlight)
+    assert(!st.consumeWakeLockRequest(screenLocked: true))
     assert(st.beginSwitchAttempt(onConsole: true))
     assert(st.switchedForCurrentLock)
     // Double-press cancel while still on desktop must unlock future lock attempts.

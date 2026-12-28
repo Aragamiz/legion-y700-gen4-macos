@@ -1127,21 +1127,16 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             script_copy = tools_copy / "install_elden_toolkit.sh"
             script_copy.write_text(inst_sh.read_text(encoding="utf-8"), encoding="utf-8")
 
-            r_default = subprocess.run(
-                ["bash", str(script_copy), "--dry-run", "--yes", "--install", "status,unlock"],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(r_default.returncode, 0, msg=r_default.stderr + r_default.stdout)
-            self.assertIn("org.elden.EldenStatus.plist", r_default.stdout)
-
-            r_no_auto = subprocess.run(
-                ["bash", str(script_copy), "--dry-run", "--yes", "--no-autostart", "--install", "status,unlock"],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(r_no_auto.returncode, 0, msg=r_no_auto.stderr + r_no_auto.stdout)
-            self.assertNotIn("org.elden.EldenStatus.plist", r_no_auto.stdout)
+            for order in ("status,unlock", "unlock,status"):
+                for flags, expected in (([], 1), (["--autostart"], 1), (["--no-autostart"], 0)):
+                    with self.subTest(order=order, flags=flags):
+                        result = subprocess.run(
+                            ["bash", str(script_copy), "--dry-run", "--yes", *flags, "--install", order],
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(result.returncode, 0, msg=result.stderr + result.stdout)
+                        self.assertEqual(result.stdout.count("org.elden.EldenStatus.plist"), expected)
 
     def test_elden_charge_limit_gate(self) -> None:
         """Track pd_pps_battery_limit: verify elden-charge-ctrl=1 binary gate & safety invariants."""

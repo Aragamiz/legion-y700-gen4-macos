@@ -1253,9 +1253,9 @@ struct EldenLockWakeState: Equatable {
         isSystemSleeping = false
         prelockInFlight = false
         nativeRescueRetries = 0
-        let shouldSwitch = pendingLockAfterSleep || screenLocked
-        pendingLockAfterSleep = false
-        return onConsole && shouldSwitch
+        // Both wake notifications may arrive before the first delayed check.
+        if !onConsole { pendingLockAfterSleep = false }
+        return onConsole && (pendingLockAfterSleep || screenLocked)
     }
 
     mutating func onSystemWakeCompleted(displayAsleep: Bool, onConsole: Bool, screenLocked: Bool) -> Bool {
@@ -1265,6 +1265,12 @@ struct EldenLockWakeState: Equatable {
             return false
         }
         return onDisplayWakeCompleted(onConsole: onConsole, screenLocked: screenLocked)
+    }
+
+    mutating func consumeWakeLockRequest(screenLocked: Bool) -> Bool {
+        guard !isSleeping, !prelockInFlight else { return false }
+        defer { pendingLockAfterSleep = false }
+        return pendingLockAfterSleep || screenLocked
     }
 
     mutating func onPowerKeyPrelockStarted() {
@@ -1935,7 +1941,8 @@ final class EldenLockManager: NSObject {
         // Brief 150 ms settle guarantees WindowServer has removed its layer=2147483646 sleep shield.
         let primary = DispatchWorkItem { [weak self] in
             Task { @MainActor in
-                guard let self, !self.state.isSleeping, !Self.isMainDisplayAsleep() else { return }
+                guard let self, !Self.isMainDisplayAsleep(),
+                      self.state.consumeWakeLockRequest(screenLocked: Self.isSessionScreenLocked()) else { return }
                 _ = self.switchToLockScreen(allowNativeFallback: false)
             }
         }
