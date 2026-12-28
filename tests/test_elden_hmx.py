@@ -3,8 +3,13 @@
 from pathlib import Path
 import hashlib
 import struct
+import sys
 import tempfile
 import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from tools.EldenMetalNPU.native import stage as native
 from tools.EldenMetalNPU.native.check_hmx import check, check_loads

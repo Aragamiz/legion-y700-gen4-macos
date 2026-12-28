@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+import sys
 import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from tools.EldenMetalNPU.runtime.check_queue import check, clock_bounds, match_kernel
 
@@ -81,7 +87,6 @@ class MetalPort(unittest.TestCase):
                 driver.build(None, None, None, None, isolated, reference, True)
 
     def test_wrong_source_does_not_write_to_output(self):
-        from pathlib import Path
         from tempfile import TemporaryDirectory
         from tools.EldenMetalNPU.runtime import driver
 

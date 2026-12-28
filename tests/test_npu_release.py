@@ -3,16 +3,20 @@ import importlib.util
 import json
 import plistlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.EldenMetalNPU.runtime import air
 from tools.EldenMetalNPU.runtime.driver import build
 from tools.EldenMetalNPU.native.relink import install_objects
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def load(name):
@@ -33,6 +37,40 @@ class NPURelease(unittest.TestCase):
         for extra in (dict(reference=True), dict(simdgroup_trial=True)):
             with self.assertRaisesRegex(ValueError, 'trial capabilities'):
                 build(None, None, None, None, release_npu=True, **extra)
+
+    def test_reject_unknown_air_tree_before_patch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with self.assertRaisesRegex(ValueError, 'compiler sources'):
+                air.stage(root / 'turnip', root / 'work')
+            self.assertFalse((root / 'work').exists())
+
+    def test_compiler_requires_matching_llvm_and_turnip(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = root / 'build/include/llvm/Config/llvm-config.h'
+            config.parent.mkdir(parents=True)
+            values = '#define LLVM_VERSION_MAJOR 21\n#define LLVM_VERSION_MINOR 1\n#define LLVM_VERSION_PATCH '
+            config.write_text(values + '7\n')
+            with self.assertRaisesRegex(ValueError, 'LLVM'):
+                air.toolchain(root, root)
+            config.write_text(values + '8\n')
+            (root / 'flags').write_text('-load\n')
+            with self.assertRaisesRegex(ValueError, 'flags'):
+                air.toolchain(root, root)
+            (root / 'flags').write_text('-isystem/include\n-DNDEBUG\n')
+            with self.assertRaisesRegex(ValueError, 'libturnip'):
+                air.toolchain(root, root)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Toolkit packaging runs on macOS')
+    def test_plain_v1_release_does_not_use_npu_notes(self):
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(['bash', ROOT / 'scripts/package_toolkit_release.sh',
+                            '--version', 'v1.0.0-elden-toolkit', '--out', d, '--skip-build'],
+                           capture_output=True, check=True)
+            notes = (Path(d) / 'RELEASE_NOTES.md').read_text()
+            self.assertIn('v1.0.0-elden-toolkit', notes)
+            self.assertNotIn('NPU', notes)
 
     def test_release_needs_verified_prebuilt(self):
         with tempfile.TemporaryDirectory() as d:
