@@ -127,24 +127,21 @@
 
 ## 怎么上手？
 
-### 方式一（推荐）：交给 AI 助手一步步带你完成
+### 方式一（推荐 · 免 AI 零记命令）：一键交互向导
 
-在用 **Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI**？直接把下面这段话发给它，它会先逐项确认你的机型配置并做只读体检，再带你安全走完整个流程：
+Mac 直接双击 **[`Elden一键向导.command`](Elden一键向导.command)**，Linux / WSL2 / Mac 终端运行 `python3 elden.py`：
+全程中文选单 + 拖拽文件 + 断点续传，覆盖**首次单/双/三系统安装**（自动拉预编译包、打补丁、算容量、配 3K 触控选单并强制干跑校验）、**免 9008 一键无损更新**、**配套工具同步**、**1 分钟还原安卓**与**黑匣子体检**。
+
+### 方式二：交给 AI 助手带你完成
+
+在用 **Claude Code / Cursor / Codex / Antigravity / Gemini CLI**？直接把下面这段话发给它：
 
 ```text
-请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.0.0-elden / b80c3c3f）。
-先阅读 docs/FIRST_INSTALL.md、docs/TROUBLESHOOTING.md、docs/PREBUILT_AND_INSTALLER_SPEC.md、docs/MULTI_OS_COEXISTENCE_SPEC.md、SECURITY.md 和 config/elden_config.toml，再向我逐项确认：
-1. 容量与内存（12+256 / 16+512 / 16+1TB）、首次安装还是无损升级、单 macOS 还是多系统共存；
-2. 当前激活槽位（A 槽 / B 槽，B 槽需备份 gpt_main4.bin）与 Bootloader 状态（原厂绿锁 / .259-.358 免降级 LUN4 重签 / 已解锁 BL）；
-3. 构建方式：优先使用预编译套装免源码组装——Mac 用 scripts/elden-assemble-macos.py，Linux / WSL2(KVM) 用 scripts/elden-assemble-linux.py（均免 Docker/Xcode/KDK）；仅二次开发内核/驱动时走 Linux 源码构建（scripts/builder/elden-pack-boot.sh）。
-动手前先对我的备份做只读体检（不同 ZUXOS 版本的联想正版固件会自动按证书链放行）：
-- python3 scripts/elden-sign-boot.py inspect <原厂boot_a或boot_b.img>
-- python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
-- python3 scripts/check_firmware_pins.py --fw-root <fw-dir> --require-video --require-audio
-确认无误后，严格遵守保护分区 sda1..sda15 禁写红线，一步步带我完成切分、组装、校验与刷写。
+请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.0.0-elden / b80c3c3f）。
+先阅读 docs/FIRST_INSTALL.md、docs/MULTI_OS_GUIDE.zh.md、docs/TROUBLESHOOTING.md 与 SECURITY.md，确认我的容量/内存、A/B 槽、BL 状态（绿锁/.259-.358重签/已解锁）和单/多系统需求，优先引导我使用根目录 python3 elden.py 一键向导完成体检、组装、干跑校验与安全刷写（严守 sda1..sda15 禁写红线）。
 ```
 
-### 方式二：自己动手（预编译组装 / 源码构建命令行）
+### 方式三：自己动手（预编译组装 / 源码构建命令行）
 
 > **首次从原厂安卓装机必读**：原厂 LUN0 只有 `sda1..sda16`，**切勿在未切分分区前直接跑 `scripts/flash_esp.sh`**！首次分区雕刻（`scripts/elden_gpt_carve.py`）与 Stage 2B 打包（`scripts/prepare_stage2b.py`）请按 **[首次安装完整指南 `docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** 操作；下方第 3 步适用于已完成首次分区后的更新。
 

@@ -1047,6 +1047,13 @@ final class StatusPopoverController: NSViewController {
     private let displayTile = ShortcutButton("立即息屏", symbol: "moon.fill")
     private let timerTile = ShortcutButton("定时休眠", symbol: "timer")
     private let sleepTile = ShortcutButton("显示与休眠", symbol: "display")
+    private let bootSwitchAndroidTile = ShortcutButton("Android", symbol: "candybarphone", toggle: true)
+    private let bootSwitchLinuxTile = ShortcutButton("Linux", symbol: "terminal", toggle: true)
+    private let bootSwitchMenuTile = ShortcutButton("启动菜单", symbol: "square.grid.2x2", toggle: true)
+    private let bootSwitchNote = Theme.label("", size: 11, color: .secondaryLabelColor)
+    private let bootSwitchCancelBtn = NSButton(title: "取消切换", target: nil, action: nil)
+    private lazy var bootSwitchSection = makeBootSwitchSection()
+    private var bootSwitchState = BootSwitchState.unavailable
     private var caffeinateProc: Process?
 
     override func loadView() {
@@ -1066,7 +1073,7 @@ final class StatusPopoverController: NSViewController {
         root.addSubview(scroll)
         stack.widthAnchor.constraint(equalToConstant: 390).isActive = true
         scroll.documentView = stack
-        for section in [makeHeader(), overview, makeRefreshSection(), controls, makeShortcuts(), makeSleepShortcuts()] {
+        for section in [makeHeader(), overview, makeRefreshSection(), controls, makeShortcuts(), makeSleepShortcuts(), bootSwitchSection] {
             stack.addArrangedSubview(section)
             section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
         }
@@ -1221,6 +1228,105 @@ final class StatusPopoverController: NSViewController {
         let row = Theme.row(buttons, spacing: 7)
         row.distribution = .fillEqually
         return row
+    }
+
+    private func makeBootSwitchSection() -> PanelSection {
+        let title = Theme.label("多系统切换", size: 13, weight: .semibold)
+        bootSwitchCancelBtn.target = self
+        bootSwitchCancelBtn.action = #selector(cancelPendingBootSwitch)
+        bootSwitchCancelBtn.bezelStyle = .rounded
+        bootSwitchCancelBtn.controlSize = .small
+        bootSwitchCancelBtn.font = .systemFont(ofSize: 11, weight: .medium)
+        bootSwitchCancelBtn.isHidden = true
+        let header = Theme.row([Theme.icon("arrow.triangle.2.circlepath", size: 14), title, Theme.spacer(), bootSwitchCancelBtn], spacing: 7)
+
+        bootSwitchAndroidTile.target = self
+        bootSwitchAndroidTile.action = #selector(switchBootTarget(_:))
+        bootSwitchAndroidTile.tag = 1
+        bootSwitchAndroidTile.toolTip = "设置下次重启直接进入原厂 Android (ZUXOS)"
+
+        bootSwitchLinuxTile.target = self
+        bootSwitchLinuxTile.action = #selector(switchBootTarget(_:))
+        bootSwitchLinuxTile.tag = 2
+        bootSwitchLinuxTile.toolTip = "设置下次重启进入 Linux (elden-linux)"
+
+        bootSwitchMenuTile.target = self
+        bootSwitchMenuTile.action = #selector(switchBootTarget(_:))
+        bootSwitchMenuTile.tag = 3
+        bootSwitchMenuTile.toolTip = "设置下次重启停留 UniXNU 图形启动菜单（可选择其他系统或诊断）"
+
+        let row = Theme.row([bootSwitchAndroidTile, bootSwitchLinuxTile, bootSwitchMenuTile], spacing: 7)
+        row.distribution = .fillEqually
+        bootSwitchNote.lineBreakMode = .byTruncatingTail
+        let section = PanelSection(rows: [header, row, bootSwitchNote])
+        section.isHidden = true
+        return section
+    }
+
+    private func updateBootSwitchSection() {
+        let state = BootSwitchBackend.readState()
+        bootSwitchState = state
+        bootSwitchSection.isHidden = !state.available
+        guard state.available else { return }
+        bootSwitchAndroidTile.isHidden = !state.haveAndroid
+        bootSwitchLinuxTile.isHidden = !state.haveLinux
+        bootSwitchMenuTile.isHidden = false
+        bootSwitchAndroidTile.isToggled = (state.pendingNext == .android)
+        bootSwitchLinuxTile.isToggled = (state.pendingNext == .linux)
+        bootSwitchMenuTile.isToggled = (state.pendingNext == .menu)
+        bootSwitchCancelBtn.isHidden = (state.pendingNext == nil)
+        bootSwitchNote.stringValue = state.summaryNote
+        bootSwitchNote.textColor = (state.pendingNext != nil) ? .systemOrange : .secondaryLabelColor
+    }
+
+    @objc private func switchBootTarget(_ sender: NSButton) {
+        let target: BootSwitchTarget
+        switch sender.tag {
+        case 1: target = .android
+        case 2: target = .linux
+        case 3: target = .menu
+        default: return
+        }
+        guard bootSwitchState.canRequest(target) else { return }
+        let ok = BootSwitchBackend.requestNext(target)
+        updateBootSwitchSection()
+        resizePanel()
+        guard ok else {
+            let err = NSAlert()
+            err.alertStyle = .warning
+            err.messageText = "无法写入多系统切换请求"
+            err.informativeText = "ErhaiBootMailbox 拒绝了本次请求，请确认系统已通过 Stage 0 多系统引导启动。"
+            err.runModal()
+            return
+        }
+        dismiss?()
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "下次重启将进入 \(target.descriptionText)"
+        alert.informativeText = "已写入一次性的启动切换标记。立即重启将打开系统重启确认窗口，未保存的工作不会被强行关闭。"
+        alert.addButton(withTitle: "立即重启")
+        alert.addButton(withTitle: "稍后重启")
+        alert.addButton(withTitle: "取消切换")
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            do {
+                try PowerHold.dialog(kAEShowRestartDialog).sendEvent(options: [.noReply], timeout: 2)
+            } catch {
+                let fallback = NSAlert(error: error)
+                fallback.messageText = "无法打开系统重启窗口"
+                fallback.informativeText = "切换标记已保留，请通过左上角苹果菜单点击“重新启动”。"
+                fallback.runModal()
+            }
+        } else if resp == .alertThirdButtonReturn {
+            BootSwitchBackend.requestNext(.none)
+            updateBootSwitchSection()
+        }
+    }
+
+    @objc private func cancelPendingBootSwitch() {
+        BootSwitchBackend.requestNext(.none)
+        updateBootSwitchSection()
+        resizePanel()
     }
 
     @objc private func toggleRunning() {
@@ -1515,6 +1621,7 @@ final class StatusPopoverController: NSViewController {
         rotLockTile.isToggled = isRotationLocked()
         caffeinateTile.isToggled = (caffeinateProc?.isRunning == true)
         updateSleepShortcuts()
+        updateBootSwitchSection()
         resizePanel()
     }
 

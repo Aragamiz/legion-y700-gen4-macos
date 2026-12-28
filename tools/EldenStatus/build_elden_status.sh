@@ -63,7 +63,7 @@ PLIST
 swiftc -O -target arm64-apple-macos15.0 \
   -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration \
   -import-objc-header "$DIR/../EldenLockSwitch.h" \
-  "$DIR/../EldenLockBackdrop.swift" "$DIR/NPU.swift" "$DIR/SleepPolicy.swift" \
+  "$DIR/../EldenLockBackdrop.swift" "$DIR/NPU.swift" "$DIR/SleepPolicy.swift" "$DIR/BootSwitch.swift" \
   "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
 
 ICON_DIR="$(mktemp -d)"

@@ -127,24 +127,21 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 
 ## How to Get Started
 
-### Option 1 (Recommended): Let an AI Assistant Guide You
+### Option 1 (Recommended · Zero CLI / Zero AI Needed): One-Click Wizard
 
-Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this prompt so it confirms your exact hardware/ZUXOS setup and runs read-only checks before guiding you step by step:
+On macOS double-click **[`Elden一键向导.command`](Elden一键向导.command)**, or on macOS / Linux / WSL2 run `python3 elden.py`:
+Drag-and-drop paths + resumable checkpoints covering **first-time single/dual/triple-OS install** (auto-fetches prebuilt archives, patches upstream, computes exact `MACOS_DISK_SIZE_MIB`, stages the 3K touch boot picker, and enforces `qdl -n` dry-runs), **zero-9008 lossless OTA updates**, **toolkit sync**, **1-minute stock Android restore**, and **read-only doctor / blackbox logs**.
+
+### Option 2: Let an AI Assistant Guide You
+
+Using **Claude Code / Cursor / Codex / Antigravity / Gemini CLI**? Paste this prompt:
 
 ```text
 Help me install or update native macOS (v1.0.0-elden / b80c3c3f) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
-Read docs/FIRST_INSTALL.md, docs/TROUBLESHOOTING.md, docs/PREBUILT_AND_INSTALLER_SPEC.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, SECURITY.md, and config/elden_config.toml first, then confirm with me:
-1. Storage & RAM SKU (12+256 / 16+512 / 16+1TB), first install vs update, and single-OS vs multi-OS coexistence;
-2. Active A/B slot (Slot B needs backed-up gpt_main4.bin) and Bootloader mode (Locked BL green boot / .259-.358 zero-downgrade LUN4 re-sign / Unlocked BL);
-3. Build path: prefer prebuilt assembly without kernel/Xcode/KDK compilation — macOS via scripts/elden-assemble-macos.py or Linux/WSL2(KVM) via scripts/elden-assemble-linux.py; use full Linux source build (scripts/builder/elden-pack-boot.sh) only if modifying kernel/drivers.
-Run read-only pre-flight checks first (unlisted Lenovo ZUXOS batches auto-verify via the Lenovo cert chain):
-- python3 scripts/elden-sign-boot.py inspect <stock-boot_a-or-boot_b.img>
-- python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
-- python3 scripts/check_firmware_pins.py --fw-root <fw-dir> --require-video --require-audio
-Strictly protect LUN0 sda1..sda15, then walk me step by step through carving, assembly, verification, and flashing.
+Read docs/FIRST_INSTALL.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, docs/TROUBLESHOOTING.md, and SECURITY.md first; confirm my SKU, A/B slot, Bootloader state (Locked BL / .259-.358 LUN4 re-sign / Unlocked BL), and single vs multi-OS choice, then guide me through `python3 elden.py` while strictly protecting LUN0 sda1..sda15.
 ```
 
-### Option 2: DIY Prebuilt Assembly / Source Build CLI
+### Option 3: DIY Prebuilt Assembly / Source Build CLI
 
 > **First-Time Installers Read First**: Stock LUN0 only has `sda1..sda16` — **never run `scripts/flash_esp.sh` before carving `sda17..sda19`**. Follow **[`docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** (`scripts/elden_gpt_carve.py` + `scripts/prepare_stage2b.py`) for initial install; Step 3 below is for updates on an already-partitioned tablet.
 
