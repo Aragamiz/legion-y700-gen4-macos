@@ -273,7 +273,7 @@ COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
     fi
   done
   (cd "$OUT_DIR" && shasum -a 256 -c "${sums[@]}")
-  if [[ "$PATCH_BASE" == v1.* ]]; then
+  if [ "$NPU" -eq 1 ]; then
     cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代 macOS 配套工具包 ${VERSION}
 
