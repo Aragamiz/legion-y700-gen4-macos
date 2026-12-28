@@ -53,16 +53,21 @@
          _buffers[index].stride = uint32_t(stride);
          _version++;
      }
-@@ -68,6 +73,15 @@
+@@ -68,6 +73,20 @@
      }
 
      const BoundBuffer &buffer(unsigned index) const { return _buffers[index]; }
++    uint32_t extents[3]{};
++    bool compact=false;
 +    uint32_t vectorArgs[28]{};
 +    uint64_t vectorAddress=0;
 +    void constants(const void *bytes,NSUInteger n) {
 +        vectorAddress=(n==sizeof vectorArgs || n==16 || n==8) ? buffer(0).address() : 0;
 +        if (vectorAddress) memcpy(vectorArgs,bytes,n);
-+        if ((hasLayout=n==sizeof layout)) memcpy(&layout,bytes,n);
++        compact=n==sizeof extents;
++        hasLayout=compact || n==sizeof layout;
++        if (compact) memcpy(extents,bytes,n);
++        else if (hasLayout) memcpy(&layout,bytes,n);
 +    }
 +    bool hasLayout=false;
 +    elden::compute::Layout layout{};
@@ -116,7 +121,7 @@
  #include <initializer_list>
  #include <memory>
  #include <os/lock.h>
-@@ -22,12 +23,34 @@
+@@ -22,12 +23,36 @@
      QueueCall _Nullable call;                          // before all of it
      VkCommandBuffer _Nullable commands;
      std::vector<adreno::EventPoint> waits, signals;
@@ -127,6 +132,8 @@
 +    bool adjacent = false;
 +#ifdef ELDEN_SIMDGROUP_TRIAL
 +    elden::compute::Comparison comparison{};
++#endif
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    unsigned packets=0, geometry[4]={};
 +    bool batchReady=false;
 +    elden::compute::Planes planes{};
@@ -176,7 +183,7 @@
      const bool _serial;
 --- a/driver/Dispatches.mm
 +++ b/driver/Dispatches.mm
-@@ -4,6 +4,21 @@
+@@ -4,6 +4,23 @@
 
  #include <algorithm>
 
@@ -191,14 +198,16 @@
 +}
 +}
 +
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +#include "elden/runtime/PanelGPU.inc"
++#endif
++#ifdef ELDEN_SIMDGROUP_TRIAL
 +#include "elden/runtime/Vector.inc"
 +#endif
  Dispatches::Dispatches(Recording &recording, Copies &copies, bool serial) : _recording(recording), _copies(copies), _serial(serial) {}
 
  void Dispatches::setPipeline(AdrenoComputePipeline *pipeline) {
-@@ -34,6 +49,7 @@
+@@ -34,6 +51,7 @@
 
  // Brings a copy up to date, once: nothing but a dispatch of this encoder that has the rows as a buffer could change them after that.
  void Dispatches::refresh(AdrenoTexture *texture, bool written) {
@@ -206,7 +215,7 @@
      if (!_copies.add(texture, written)) return;
      [texture refreshIn:_recording];
      _recording.hazards.beginScope();
-@@ -83,6 +99,10 @@
+@@ -83,6 +101,10 @@
  }
 
  void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect) {
@@ -217,7 +226,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      const uint32_t *size = asked.threadsPerThreadgroup;
-@@ -118,6 +138,91 @@
+@@ -118,6 +140,95 @@
          push(shader::recordAddressOffset(shader::Stage::Compute), written);
          _arguments.written();
      }
@@ -225,8 +234,13 @@
 +    using namespace elden::compute;
 +    // An indirect region may be filled by another command. Imageblocks,
 +    // dynamic strides and tile data must keep their original dispatch.
++    // The table holds unsafe unretained pointers. Do not inspect any
++    // stale bindings outside the pipeline's active resource mask.
++    const bool matrix=_arguments->hasLayout && used.buffers==15 && used.writtenBuffers==8 &&
++        !used.textures[0] && !used.textures[1] && !used.samplers && !used.buffersApart &&
++        used.threadgroupBuffers<=1 && !indirect && !dispatch.indirect && !dispatch.threadsPerGrid[0];
 +    const auto profile=(_region || hasImageblock || used.strides || used.readsTiles || used.readsPositions ||
-+                        !_serial || !profileEligible(_arguments->hasLayout)) ? Mode::Default : mode();
++                        !_indirect.entries().empty() || !profileEligible(matrix)) ? Mode::Default : mode();
 +#ifdef ELDEN_SIMDGROUP_TRIAL
 +    if (profile!=Mode::Default && !indirect && !dispatch.indirect && _indirect.entries().empty() &&
 +        vectorProduct(_recording,_bound,*_arguments,dispatch)) {
@@ -235,25 +249,24 @@
 +        return;
 +    }
 +#endif
++    // Concurrent encoders need no assumed ordering. Each accepted split
++    // joins before its result is exposed. Aliased spans are ineligible.
++    const bool inspect=matrix && profile!=Mode::Default && profile!=Mode::GPU;
++    auto view=[&](unsigned i){return inspect ? sharedSpan(_arguments->buffer(i)) : Span{};};
++    auto w=view(1),x=view(2),y=view(3);
++    Layout layout=_arguments->layout;
++    NativeGrid grid{};
 +    Planes planes{};
 +    Product product{};
-+    if (profile!=Mode::Default && profile!=Mode::GPU && _arguments->hasLayout &&
-+        !indirect && !dispatch.indirect && !dispatch.threadsPerGrid[0] &&
-+        used.buffers==15 && used.writtenBuffers==8 && !used.textures[0] && !used.textures[1] &&
-+        !used.samplers && !used.buffersApart && used.threadgroupBuffers==1 &&
++    if (inspect &&
++        (!_arguments->compact || denseLayout(_arguments->extents,w,x,y,layout)) &&
++        nativeGrid(layout,dispatch.threadgroups[0],dispatch.threadgroups[1],grid) &&
 +        ((dispatch.threadgroups[2]==1 && _bound->_qualification.load()>=0 &&
-+        plan(_arguments->layout,sharedSpan(_arguments->buffer(1)),sharedSpan(_arguments->buffer(2)),
-+             sharedSpan(_arguments->buffer(3)),dispatch.threadgroups[0],dispatch.threadgroups[1],product,prior>=3
-+#ifdef ELDEN_SIMDGROUP_TRIAL
-+             ,elden::ringRequested()
-+#endif
-+             ))
-+#ifdef ELDEN_SIMDGROUP_TRIAL
-+         || (elden::ringRequested() && !std::getenv("ELDEN_NO_BATCH") && _indirect.entries().empty() &&
-+             planeLayout(_arguments->layout,sharedSpan(_arguments->buffer(1)),sharedSpan(_arguments->buffer(2)),
-+                         sharedSpan(_arguments->buffer(3)),dispatch.threadgroups[0],dispatch.threadgroups[1],
++        plan(layout,w,x,y,(unsigned(layout.rows)+31)/32,(unsigned(layout.columns)+group-1)/group,
++             product,prior>=3 && !elden::ringRequested(),elden::ringRequested()))
++         || (!grid.compact && elden::ringRequested() && elden::batchAllowed() && _indirect.entries().empty() &&
++             planeLayout(layout,w,x,y,dispatch.threadgroups[0],dispatch.threadgroups[1],
 +                         dispatch.threadgroups[2],planes) && _bound->_planeCosts[planes.kind()].assign(planes))
-+#endif
 +         )) {
 +        // Only pair consecutive dispatches on one encoder, with no
 +        // intervening commands, event, indirect resources or copy.
@@ -282,7 +295,7 @@
 +            adreno::dispatch(cb,job);
 +            adreno::writeTimestamp(cb,s.stamps.address+8,true);
 +        };
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +        if (planes.batches) {
 +            s.planes=planes;
 +            s.planeCosts=&_bound->_planeCosts[planes.kind()];
@@ -295,7 +308,7 @@
 +        encode(_recording.commands(),dispatch);
 +        if (s.prefix) {
 +            if (planes.batches) dispatch.threadgroups[2]=planes.prefix();
-+            else dispatch.threadgroups[1]=product.gpuColumns/group;
++            else dispatch.threadgroups[grid.axis]=grid.prefix(product.gpuColumns);
 +            encode(s.prefix,dispatch);
 +        }
 +        _recording.nextSegment();
@@ -309,7 +322,7 @@
      adreno::dispatch(commands, dispatch);
  }
 
-@@ -153,6 +258,7 @@
+@@ -153,6 +264,7 @@
 
  // The command processor cannot divide a grid into threadgroups, so the GPU first writes a command from the arguments.
  void Dispatches::dispatchThreadsIndirect(uint64_t arguments) {
@@ -317,7 +330,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      AdrenoComputePipeline *fitting = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      if (!(fitting = [fitting pipelineForCommandsIn:_recording])) return;
-@@ -209,6 +315,7 @@
+@@ -209,6 +321,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, NSRange range) {
@@ -325,7 +338,7 @@
      if (![commands dispatches:range] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const adreno::CommandRange some = {commands->_buffer->_address, commands->_layout.stride, uint32_t(range.location), uint32_t(range.length)};
      const shader::KernelPipeline *pipeline;
-@@ -216,6 +323,7 @@
+@@ -216,6 +329,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, uint64_t range, AdrenoMemory *memory) {
@@ -333,7 +346,7 @@
      const NSRange all = NSMakeRange(0, commands.size);
      if (![commands dispatches:all] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const shader::KernelPipeline *pipeline;
-@@ -227,11 +335,13 @@
+@@ -227,11 +341,13 @@
  // ---- order
 
  void Dispatches::use(AdrenoMemory *memory, bool written) {
@@ -363,20 +376,18 @@
              }
              named = nullptr;
          };
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +        elden::compute::ReuseScope reuse{};
 +#endif
          for (size_t p = 0; p < parts.size(); p++) {
              const auto &[recording, segment] = parts[p];
              // What came before a wait does not wait, not even to be called done.
-@@ -192,6 +198,90 @@
+@@ -192,6 +198,88 @@
              if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
              if (named != recording) nameSurfaces(*recording, batch.surfaces);
              named = recording;
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
-+#ifdef ELDEN_SIMDGROUP_TRIAL
 +            if (segment->call || !segment->waits.empty() || !segment->signals.empty()) reuse={};
-+#endif
 +            if (segment->prefix && elden::compute::mode()!=elden::compute::Mode::Default && !segment->call && segment->waits.empty() && segment->signals.empty() &&
 +                batch.surfaces.empty() && !failure && p+1<parts.size()) {
 +                using namespace elden::compute;
@@ -398,7 +409,7 @@
 +                    span+=2;
 +                    following+=other->product.columns;
 +                }
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +                if (elden::ringRequested()) {
 +                    if (segment->batchReady && !failure && executePlanes(*segment,_state->device->_gpu,_state->queue,
 +                        [&](VkCommandBuffer commands) -> uint64_t {

@@ -15,6 +15,11 @@
 #endif
 
 namespace elden::compute {
+#if defined(ELDEN_NPU_RELEASE) && !ELDEN_UNIFIED_TRACE
+inline constexpr bool traceQueue=false;
+#else
+inline constexpr bool traceQueue=true;
+#endif
 inline bool profileEligible(bool matrix) {
 #ifdef ELDEN_NPU_RELEASE
     return matrix;
@@ -439,3 +444,4 @@ struct Comparison {
 #endif
 } // namespace elden::compute
 #include "Planes.h"
+#include "NativeGrid.h"

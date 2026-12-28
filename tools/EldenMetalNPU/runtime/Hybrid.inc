@@ -165,6 +165,6 @@ bool split(const Segment &s,unsigned following,adreno::Device *gpu,adreno::Queue
 }
 } // namespace elden::compute
 
-#ifdef ELDEN_SIMDGROUP_TRIAL
+#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 #include "Queue.inc"
 #endif

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Dma.h"
 
-// This is one allocation in the two IOMMUs. Conversion shaders operate on
-// the application's original buffers and on the HMX descriptor, never on a
-// staged copy. The command queue and the DMA lease serialize reuse.
+// A process-local Metal arena in the system driver. The isolated direct
+// test can instead map the kernel lease into both IOMMUs.
 namespace elden::compute {
 static NSString *panelSource=@R"msl(
 #include <metal_stdlib>
@@ -41,6 +40,7 @@ kernel void prepare_panel(constant Limits &s [[buffer(0)]],
 // The output stays inside this submission until the guard passes.
 kernel void store_panel(constant Limits &s [[buffer(0)]],device const half *panel [[buffer(1)]],
                         device float *y [[buffer(2)]],device float4 *rowStats [[buffer(3)]],
+                        device const half *x [[buffer(4)]],device const half *w [[buffer(5)]],
                         uint r [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
     if (r>=s.n) return;
     float error=0,norm=0,peak=0;
@@ -63,6 +63,31 @@ kernel void store_panel(constant Limits &s [[buffer(0)]],device const half *pane
             peak=max(peak,delta);
         } else y[ix]=value;
     }
+    // A second check outside the common prefix, including later panels
+    // which have no overlap at all. Load the original dense operands
+    // directly, independently of the packing and DSP tile addresses.
+    threadgroup float reference[64];
+    uint c0=max(s.first,s.gpu);
+    if (!r && s.kind && s.scalar==2 && s.n>=8 && c0+8<=s.m) {
+        simdgroup_float8x8 check=make_filled_simdgroup_matrix<float,8,8>(0);
+        for (uint k=0;k<s.k;k+=8) {
+            simdgroup_half8x8 a,b;
+            simdgroup_load(a,x+(s.n-8)*s.k+k,s.k);
+            simdgroup_load(b,w+c0*s.k+k,s.k,ulong2(0),true);
+            simdgroup_multiply_accumulate(check,a,b,check);
+        }
+        simdgroup_store(check,reference,8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint index=lane;index<64;index+=32) {
+            uint row=s.n-8+index/8,col=c0-s.first+index%8;
+            uint slot=(row/32*s.nt+col/32)*1024+(row&30)*32+(col&31)*2+(row&1);
+            float v=0;
+            for (uint part=0;part<s.parts;part++) v+=float(panel[part*2097152+1572864+slot]);
+            float ref=reference[index],delta=abs(ref-v);
+            bad|=uint((as_type<uint>(ref)&0x7f800000)==0x7f800000);
+            norm+=ref*ref; error+=delta*delta; peak=max(peak,delta);
+        }
+    }
     float4 stats=float4(simd_sum(norm),simd_sum(error),simd_max(peak),simd_sum(float(bad)));
     if (!lane) rowStats[r]=stats;
 }
@@ -73,11 +98,28 @@ struct Conversion {
     id<MTLBuffer> packet=nil;
     AdrenoComputePipeline *pack=nil,*store=nil;
     explicit Conversion(AdrenoDevice *d):device(d) {
-        auto &io=elden::dmaSession();
+        auto &io=elden::queueSession();
+#ifdef ELDEN_NPU_RELEASE
+        if (io.arena.create()) {
+            packet=[d newBufferWithBytesNoCopy:io.arena.bytes length:ELDEN_QBYTES
+                    options:MTLResourceStorageModeShared deallocator:nil];
+            io.shared=packet && packet.contents==io.arena.bytes;
+        }
+        if (!io.shared) {
+            packet=nil;
+            io.arena.clear();
+            packet=[d newBufferWithLength:ELDEN_QBYTES options:MTLResourceStorageModeShared];
+        }
+        if (!packet || !packet.contents) return;
+        io.base=static_cast<uint8_t *>(packet.contents);
+        io.owner=getpid();
+        io.queued=true;
+#else
         if (!io.open()) return;
         auto data=reinterpret_cast<void *>(io.address);
         packet=[d newBufferWithBytesNoCopy:data length:io.length options:MTLResourceStorageModeShared deallocator:nil];
         if (!packet || packet.contents!=data) return;
+#endif
         NSError *error=nil;
         auto lib=[d newLibraryWithSource:panelSource options:nil error:&error];
         auto build=[&](NSString *name) -> AdrenoComputePipeline * {
@@ -86,7 +128,7 @@ struct Conversion {
         };
         pack=build(@"prepare_panel");
         store=build(@"store_panel");
-        fprintf(stderr,"DMA Metal alias=%u pack=%u store=%u %.200s\n",packet.contents==data,!!pack,!!store,error.localizedDescription.UTF8String?:"");
+        if constexpr (traceQueue) fprintf(stderr,"DMA Metal ready=%u pack=%u store=%u %.200s\n",!!packet,!!pack,!!store,error.localizedDescription.UTF8String?:"");
     }
 };
 static Conversion &conversion(AdrenoDevice *device) {
@@ -98,7 +140,7 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
     auto &transfer=conversion(rec.device);
     if (rec.device!=transfer.device || !transfer.pack || !transfer.store || transfer.store.threadExecutionWidth<32) return;
     auto &p=s.product;
-    const bool queue=elden::dmaSession().queued;
+    const bool queue=elden::queueSession().queued;
     unsigned count=1;
     if (queue) {
         count=vectorTest ? (p.columns+tile-1)/tile : s.balance->partition(p);
@@ -114,7 +156,7 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
         unsigned kt=queue ? std::min(tile,p.depth-offset)/32 : 32;
         unsigned nt=queue ? (std::min(tile,p.columns-first)+31)/32 : 32;
         unsigned mt=queue ? (p.rows+31)/32 : 16;
-        const bool repeat=queue && parts==1 && slot!=0 && !std::getenv("ELDEN_REPACK");
+        const bool repeat=queue && parts==1 && slot!=0 && !elden::repack();
         s.geometry[slot]=eldenTilePlan(mt,nt,kt) | (repeat ? ELDEN_QREUSE : 0);
         auto gpu=rec.device->_gpu;
         auto encode=[&](bool write,bool skipX=false,bool skipW=false) {
@@ -134,6 +176,8 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
             if (write) {
                 args.setAddress(original.buffer(3).address(),original.buffer(3).bytes(),2);
                 args.setAddress(stats+slot*p.rows*16,p.rows*16,3);
+                args.setAddress(original.buffer(2).address(),original.buffer(2).bytes(),4);
+                args.setAddress(original.buffer(1).address(),original.buffer(1).bytes(),5);
             }
             shader::Grid grid{};
             uint32_t shared[shader::imageblockMemory+1]={};
@@ -146,6 +190,7 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
             d.threadgroups[1]=d.threadgroups[2]=1;
             d.threadsPerThreadgroup[0]=write ? 32 : 128;
             d.threadsPerThreadgroup[1]=d.threadsPerThreadgroup[2]=1;
+            d.threadgroupBytes=(pipe->_threadgroupBytes+15)&~15u;
             uint64_t addr=s.conversion.address+32*slot+(write ? 16 : 0);
             adreno::writeTimestamp(cb,addr,false);
             adreno::dispatch(cb,d);
@@ -158,7 +203,7 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
         };
         if (queue) {
             s.prepares[slot]=encode(false,repeat);
-            if (!slot && parts==1 && s.adjacent && !std::getenv("ELDEN_REPACK")) {
+            if (!slot && parts==1 && s.adjacent && !elden::repack()) {
                 s.reuseX=encode(false,true);
                 if (count==1) s.reuseW=encode(false,false,true);
             }

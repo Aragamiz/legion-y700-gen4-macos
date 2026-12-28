@@ -7,7 +7,7 @@ bool executePlanes(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Sub
     if (busy.test_and_set(std::memory_order_acquire)) return false;
     Guard guard;
     ++generation;
-    auto &dma=elden::dmaSession();
+    auto &dma=elden::queueSession();
     const auto &p=s.planes;
     int state=s.planeCosts->qualified.load();
     if (disabled || !dma.queued || state<0) return false;
@@ -19,13 +19,18 @@ bool executePlanes(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Sub
         return f && adreno::wait(gpu,queue,f,UINT64_MAX) && !adreno::lost(gpu) && !adreno::newestFault(queue);
     };
     auto abort=[&] {
+#ifndef ELDEN_NPU_RELEASE
         disabled=true;
+#endif
         if (last) (void)join(last);
         (void)dma.drain();
-        fprintf(stderr,"QUEUE fallback at %llu\n",(unsigned long long)dma.serial);
+        if constexpr (traceQueue) fprintf(stderr,"QUEUE fallback at %llu\n",(unsigned long long)dma.serial);
         return false;
     };
     for (unsigned w=0;w<p.waves();w++) {
+#ifdef ELDEN_NPU_RELEASE
+        if (!dma.begin(p.width(w))) return abort();
+#endif
         auto pack=last=submit(s.prepares[w]);
         if (!pack) return abort();
         if (!w) {
@@ -38,7 +43,7 @@ bool executePlanes(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Sub
             uint64_t v[ELDEN_QFIELDS]={};
             if (!dma.pop(v) || v[0]!=first+4*w+j) return abort();
             service+=v[5]+v[6]+v[7];
-            fprintf(stderr,"BJOB %llu %u %llu %llu %llu %llu %llu %llu\n",v[0],j,v[1],v[2],v[4],v[5],v[6],v[7]);
+            if constexpr (traceQueue) fprintf(stderr,"BJOB %llu %u %llu %llu %llu %llu %llu %llu\n",v[0],j,v[1],v[2],v[4],v[5],v[6],v[7]);
         }
         last=submit(audit?s.checks[w]:s.stores[w]);
         if (!last) return abort();
@@ -70,7 +75,7 @@ bool executePlanes(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Sub
     auto gpuUs=b>a ? micros(b-a) : 0ull;
     if (valid && gpuUs && b<=finish && mode()==Mode::Parallel)
         s.planeCosts->observe(p,audit,gpuUs,service,elapsed);
-    fprintf(stderr,"BATCH_RUN %llu %u %u %u %u %u %u %u %llu %llu %llu %.8g %.8g\n",
+    if constexpr (traceQueue) fprintf(stderr,"BATCH_RUN %llu %u %u %u %u %u %u %u %llu %llu %llu %.8g %.8g\n",
             first,p.rows,p.cols,p.depth,p.batches,p.remote,unsigned(audit),unsigned(valid),
             gpuUs,service,elapsed,rms,peak);
     return audit || valid;

@@ -48,7 +48,7 @@ def stage(root, out, isolated=True, reference=False, trial=False):
         subprocess.run(["git", "apply", "--no-index", "--whitespace=error", HERE / name],
                        cwd=metal, check=True, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(out)})
     if trial:
-        for path in ["runtime/Hybrid.inc", "runtime/Transport.h", "runtime/BatchGPU.inc", "runtime/BatchQueue.inc", "runtime/Planes.h", "runtime/Queue.inc", "runtime/Vector.inc", "runtime/PanelGPU.inc",
+        for path in ["runtime/SharedArena.h", "runtime/NativeGrid.h", "runtime/Wave.h", "runtime/Hybrid.inc", "runtime/Transport.h", "runtime/BatchGPU.inc", "runtime/BatchQueue.inc", "runtime/Planes.h", "runtime/Queue.inc", "runtime/Vector.inc", "runtime/PanelGPU.inc",
                      "runtime/Dma.h", "runtime/Unified.h", "native/ProbeABI.h"]:
             dest = driver / "elden" / path
             dest.parent.mkdir(parents=True, exist_ok=True)

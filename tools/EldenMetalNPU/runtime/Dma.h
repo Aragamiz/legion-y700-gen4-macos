@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "../native/ProbeABI.h"
+#ifdef ELDEN_NPU_RELEASE
+#include "Wave.h"
+#endif
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
 #include <cstdint>
@@ -104,9 +107,15 @@ struct Dma {
 };
 inline Dma &dmaSession() {static Dma dma;return dma;}
 #ifdef ELDEN_NPU_RELEASE
-inline bool dmaRequested() {return false;}
-inline bool ringRequested() {return false;}
+inline Relay &queueSession() {static Relay q;return q;}
+inline bool dmaRequested() {return true;}
+inline bool ringRequested() {return true;}
+inline bool repack() {return false;}
+inline bool batchAllowed() {return true;}
 #else
+inline Dma &queueSession() {return dmaSession();}
+inline bool repack() {return std::getenv("ELDEN_REPACK");}
+inline bool batchAllowed() {return !std::getenv("ELDEN_NO_BATCH");}
 inline bool dmaRequested() {
     static const bool requested=[]{
         const char *v=getenv("ELDEN_SHARED_DMA");

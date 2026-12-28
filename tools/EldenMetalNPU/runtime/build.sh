@@ -11,6 +11,7 @@ xcrun clang++ "${flags[@]}" -DELDEN_SYSTEM_ONLY -fobjc-arc MatrixProbe.mm -o ../
 xcrun clang++ "${flags[@]}" -fobjc-arc Rectangular.mm -o ../build/rectangular -framework Metal -framework Foundation
 xcrun clang++ "${flags[@]}" -dynamiclib -fobjc-arc TrialDevice.mm -o ../build/select.dylib -framework IOKit -framework Foundation -framework Metal
 xcrun clang++ "${flags[@]}" -fobjc-arc GridProbe.mm -o ../build/gridprobe -framework Metal -framework Foundation
+xcrun clang++ "${flags[@]}" -fobjc-arc SimdProbe.mm -o ../build/simdprobe -framework Metal -framework Foundation
 xcrun clang++ "${flags[@]}" -fobjc-arc PlaneProbe.mm -o ../build/planeprobe -framework Metal -framework Foundation
 xcrun clang++ "${flags[@]}" -fobjc-arc ConvProbe.mm -o ../build/convprobe -framework Metal -framework Foundation
 xcrun clang++ "${flags[@]}" -fobjc-arc DmaProbe.mm -o ../build/dmaprobe -framework Metal -framework Foundation -framework IOKit

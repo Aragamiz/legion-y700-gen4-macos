@@ -4,6 +4,7 @@
 #define ELDEN_NPU_RELEASE 1
 #include "Transport.h"
 #include "System.h"
+#include "Wave.h"
 #include "Dma.h"
 #include <sys/poll.h>
 #include <sys/file.h>
@@ -69,6 +70,16 @@ int acceptPeer(int listener) {
 
 struct Service {
     Dma dma;
+    Retained retained{};
+    struct Mapping {int peer=-1; Arena arena;};
+    std::array<Mapping,8> mappings{};
+    void forget(int fd) {
+        if (retained.peer==fd) retained={};
+        for (auto &m:mappings) if (m.peer==fd) {
+            m.peer=-1;
+            m.arena.clear();
+        }
+    }
     int listener=-1;
     // Persistent connections, one bounded operation per poll iteration.
     std::array<pollfd,10> sockets{};
@@ -95,6 +106,7 @@ struct Service {
         return *p==0x4600 && std::all_of(p+1,p+512*1024,[](uint16_t x){return !(x&0x7fff);});
     }
     void release() {
+        retained={};
         if (dma.address && !dma.drain()) failed=true;
         // IOServiceClose idles the resident PD, zeroes the DMA arena and
         // drops the lease. DMA_STOP would consume the once-per-boot session.
@@ -103,7 +115,7 @@ struct Service {
     void disable() {
         if (listener>=0) unlink(socketPath);
         for (size_t i=1;i<sockets.size();++i) {
-            if (sockets[i].fd>=0) close(sockets[i].fd);
+            if (sockets[i].fd>=0) {forget(sockets[i].fd);close(sockets[i].fd);}
             sockets[i]={-1,POLLIN,0};
         }
         listener=-1;
@@ -133,9 +145,30 @@ struct Service {
     bool calculate(int fd) {
         Request req{};
         if (!authorized(fd) || !transfer(fd,&req,sizeof req,false) ||
-            req.magic!=signature || req.method!=method) return false;
+            (req.magic!=arenaMagic && req.magic!=waveMagic && (req.magic!=signature || req.method!=method))) return false;
+        uint8_t *shared=nullptr;
+        for (auto &m:mappings) if (m.peer==fd) shared=m.arena.bytes;
+        if (req.magic==arenaMagic) {
+            uid_t uid;
+            gid_t gid;
+            if (shared || req.method || getpeereid(fd,&uid,&gid)) return false;
+            for (auto &m:mappings) if (m.peer<0) {
+                if (!m.arena.receive(fd,uid)) return false;
+                m.peer=fd;
+                return transfer(fd,&req.magic,sizeof req.magic,true);
+            }
+            return false;
+        }
         if (!dma.address && !dma.open(true)) { failed=true; return false; }
         idle=Clock::now()+std::chrono::seconds(2);
+        if (req.magic==waveMagic) {
+            bool ok=receiveWave(fd,req.method,dma,retained,completed,shared);
+            // A disconnect after the first tile must not strand the other
+            // slots, even if it happens during an OFF transition.
+            if (!ok && dma.pending && !dma.drain()) failed=true;
+            return ok;
+        }
+        retained={};
         if (!transfer(fd,dma.payload(),ELDEN_DMA_INPUT,false)) return false;
         const auto start=Clock::now();
         if (!execute()) { failed=true; return false; }
@@ -169,6 +202,7 @@ struct Service {
                 auto &p=sockets[i];
                 if (p.fd<0 || !p.revents) continue;
                 if (!(p.revents&POLLIN) || !calculate(p.fd)) {
+                    forget(p.fd);
                     close(p.fd);
                     p={-1,POLLIN,0};
                 }

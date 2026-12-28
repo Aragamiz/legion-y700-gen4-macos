@@ -52,12 +52,12 @@ struct BatchKernels {
             return f ? (AdrenoComputePipeline *)[d newComputePipelineStateWithFunction:f error:nil] : nil;
         };
         pack=build(@"prepare_batch");store=build(@"store_batch");
-        fprintf(stderr,"BATCH kernels=%u,%u %.150s\n",!!pack,!!store,error.localizedDescription.UTF8String?:"");
+        if constexpr (traceQueue) fprintf(stderr,"BATCH kernels=%u,%u %.150s\n",!!pack,!!store,error.localizedDescription.UTF8String?:"");
     }
 };
 static void recordPlanes(Recording &rec,Segment &s,const StageArguments &original) {
     auto &transfer=conversion(rec.device);
-    if (!transfer.pack || rec.device!=transfer.device || !elden::dmaSession().queued) return;
+    if (!transfer.pack || rec.device!=transfer.device || !elden::queueSession().queued) return;
     static BatchKernels kernels(rec.device);
     if (!kernels.pack || !kernels.store || kernels.store.threadExecutionWidth<32) return;
     auto &p=s.planes;

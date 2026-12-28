@@ -57,6 +57,7 @@ class Client {
     int fd=-1;
 public:
     Client()=default;
+    int stream() const {return fd;}
     Client(const Client &)=delete;
     Client &operator=(const Client &)=delete;
     ~Client(){reset();}

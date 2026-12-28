@@ -11,12 +11,13 @@ struct ReuseScope {
     size_t next=0;
     uint64_t stamp=0;
 };
+#ifdef ELDEN_SIMDGROUP_TRIAL
 template<class Submit>
 void vectorTrial(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Submit submit) {
     if (busy.test_and_set(std::memory_order_acquire)) return;
     Guard guard;
     ++generation;
-    auto &dma=elden::dmaSession();
+    auto &dma=elden::queueSession();
     if (disabled || s.comparison.state->load()!=1 || !dma.queued) return;
     const auto &p=s.product;
     uint64_t t[3], stats[ELDEN_QFIELDS]{};
@@ -43,7 +44,7 @@ void vectorTrial(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Submi
         }
         auto us=micros(mach_absolute_time()-start);
         if (pass) {
-            fprintf(stderr,"GEMV_WARM first=%llu slots=%u gpu_us=%llu queue_us=%llu compute_us=%llu cache_us=%llu\n",
+            if constexpr (traceQueue) fprintf(stderr,"GEMV_WARM first=%llu slots=%u gpu_us=%llu queue_us=%llu compute_us=%llu cache_us=%llu\n",
                     first,s.packets,ref,us,compute,cache);
             continue;
         }
@@ -57,20 +58,24 @@ void vectorTrial(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Submi
             diff+=delta*delta; norm+=refValue*refValue;
             maxError=std::max(maxError,delta);
         }
-        fprintf(stderr,"GEMV_CHECK first=%llu slots=%u k=%u outputs=%u gpu_us=%llu queue_us=%llu compute_us=%llu cache_us=%llu rms=%.8g peak=%.8g\n",
+        if constexpr (traceQueue) fprintf(stderr,"GEMV_CHECK first=%llu slots=%u k=%u outputs=%u gpu_us=%llu queue_us=%llu compute_us=%llu cache_us=%llu rms=%.8g peak=%.8g\n",
                 first,s.packets,p.depth,p.columns,ref,us,compute,cache,std::sqrt(diff/std::max(1e-30,norm)),maxError);
     }
 }
+#endif
 template<class Submit>
 bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,ReuseScope &reuse,size_t pos,Submit submit) {
     if (busy.test_and_set(std::memory_order_acquire)) return false;
     Guard guard;
     const auto stamp=++generation;
-    auto &dma=elden::dmaSession();
+    auto &dma=elden::queueSession();
     const Product &p=s.product;
     const int state=p.qualification->load();
     unsigned n=s.packets;
     if (!n || n>ELDEN_QSLOTS || state<0 || !dma.queued || disabled) return false;
+#ifdef ELDEN_NPU_RELEASE
+    if (!dma.begin(n)) return false;
+#endif
     const bool audit=!state || mode()==Mode::Audit;
     const bool serial=mode()==Mode::Serial;
     auto join=[&](uint64_t f) {
@@ -79,14 +84,16 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     uint64_t start[4]={},stop[4]={},v[4][ELDEN_QFIELDS]={};
     uint64_t prefix=0,last=0,ready=0,done=0;
     auto abort=[&] {
+#ifndef ELDEN_NPU_RELEASE
         disabled=true;
+#endif
         if (last) (void)join(last);
         (void)dma.drain();
-        fprintf(stderr,"QUEUE fallback at %llu\n",(unsigned long long)dma.serial);
+        if constexpr (traceQueue) fprintf(stderr,"QUEUE fallback at %llu\n",(unsigned long long)dma.serial);
         return false;
     };
     const auto cost=s.balance->readCosts();
-    fprintf(stderr,"LOAD %u %u %u %u %u %u %u %u %u %u\n",p.rows,p.columns,p.depth,
+    if constexpr (traceQueue) fprintf(stderr,"LOAD %u %u %u %u %u %u %u %u %u %u\n",p.rows,p.columns,p.depth,
             unsigned(cost.gpu),unsigned(cost.packet),s.balance->occupancy.load(),
             s.balance->conversionUs.load(),s.balance->fenceUs.load(),p.gpuColumns,n);
     uint64_t first=dma.serial+1;
@@ -113,6 +120,7 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
         if (j && !serial && (!join(fences[j-1]) || !post(j-1))) return abort();
     }
     prefix=last=submit(audit?s.commands:s.prefix);
+    if (!prefix) return abort();
     if (!serial && (!join(fences[n-1]) || !post(n-1))) return abort();
     if (serial) {
         if (!join(prefix)) return abort();
@@ -161,10 +169,10 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
             valid=std::isfinite(rel) && norm>0 && rel<=0.001 && peak<=0.002*std::sqrt(norm)+0.0001;
             rms=std::max(rms,rel);
         }
-        if (!audit && !serial && valid) {last=submit(s.stores[j]);stores|=1u<<j;}
+        if (!audit && !serial && valid) {if (!(last=submit(s.stores[j]))) return abort();stores|=1u<<j;}
     }
     if (serial && !audit && valid) {
-        for (unsigned j=parts-1;j<n;j+=parts) {last=submit(s.stores[j]);stores|=1u<<j;}
+        for (unsigned j=parts-1;j<n;j+=parts) {if (!(last=submit(s.stores[j]))) return abort();stores|=1u<<j;}
     }
     if (!join(last)) return abort();
     if (!audit) {
@@ -199,8 +207,8 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
         auto pack=dur(t[0],t[1]),store=dur(t[2],t[3]);
         convert+=pack+store;
         auto ts=[&](uint64_t tick){return tick ? micros(adreno::hostTime(gpu,tick)) : 0ull;};
-        fprintf(stderr,"PHASE %llu %llu %llu %llu %llu\n",v[j][0],ts(t[0]),ts(t[1]),ts(t[2]),ts(t[3]));
-        fprintf(stderr,"SLOT %llu %u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+        if constexpr (traceQueue) fprintf(stderr,"PHASE %llu %llu %llu %llu %llu\n",v[j][0],ts(t[0]),ts(t[1]),ts(t[2]),ts(t[3]));
+        if constexpr (traceQueue) fprintf(stderr,"SLOT %llu %u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
             v[j][0],j,pack,store,micros(start[j]),micros(stop[j]),v[j][1],v[j][2],v[j][3],
             v[j][4],v[j][5],v[j][6],v[j][7],v[j][8],v[j][9],micros(adreno::hostTime(gpu,t[0])));
     }
@@ -220,13 +228,13 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
         }
         s.balance->account(unsigned(convert/n),unsigned(sync),unsigned(1000*backlog/std::max(service,uint64_t(1))));
     }
-    fprintf(stderr,"RING %llu %u %u %u %u %u %u %u %llu %llu %llu %llu %llu %llu %llu %.8g %.8g\n",
+    if constexpr (traceQueue) fprintf(stderr,"RING %llu %u %u %u %u %u %u %u %llu %llu %llu %llu %llu %llu %llu %.8g %.8g\n",
         first,n,p.rows,p.columns,p.depth,p.gpuColumns,unsigned(audit),unsigned(valid),micros(a),micros(z),
         micros(ready),micros(done),micros(end),sync,queued,rms,peak);
     if (valid && parts==1) reuse={&s,pos+2,stamp};
-    fprintf(stderr,"TILES %llu %u",first,retained);
-    for (unsigned j=0;j<n;j++) fprintf(stderr," %u",s.geometry[j] | (j ? 0 : retained));
-    fprintf(stderr,"\n");
+    if constexpr (traceQueue) fprintf(stderr,"TILES %llu %u",first,retained);
+    for (unsigned j=0;j<n;j++) if constexpr (traceQueue) fprintf(stderr," %u",s.geometry[j] | (j ? 0 : retained));
+    if constexpr (traceQueue) fprintf(stderr,"\n");
     return valid || audit;
 }
 } // namespace elden::compute
