@@ -660,7 +660,9 @@ int main(int argc, char **argv) {
             std::printf("\n");
         }
 
-        // Memory pressure drain test on BOTH workloads (lazy IOVA vs backed givePages physical RAM!).
+        // Manual harness drain measurement on BOTH workloads (lazy IOVA vs backed givePages physical RAM):
+        // invokes gPool.drainNow(true) directly to time synchronous HarnessPool eviction + AdrenoMemory release;
+        // does NOT measure OS DISPATCH_SOURCE_TYPE_MEMORYPRESSURE signal delivery or dispatch callback latency.
         for (const auto &drainWl : workloads) {
             gPool.configure(bIdleMs, bKept, true, true);
             if (runOneFrame(device, queue, pipes, dstColor, drainWl, width, height) < 0.0) return 4;
@@ -672,7 +674,7 @@ int main(int argc, char **argv) {
             const double drainMs = std::chrono::duration<double, std::milli>(SteadyClock::now() - td0).count();
             const size_t afterCnt = gPool.pooledCount();
             const double footAfter = physFootprintMiB();
-            std::printf("[PRESSURE DRAIN %s] pooled %zu -> %zu (%.1f MiB -> 0.0 MiB) in %.3f ms | phys_footprint %.1f -> %.1f MiB\n",
+            std::printf("[MANUAL HARNESS DRAIN %s] pooled %zu -> %zu (%.1f MiB -> 0.0 MiB) in %.3f ms | phys_footprint %.1f -> %.1f MiB\n",
                         drainWl.c_str(), beforeCnt, afterCnt, double(beforeBytes) / (1024.0 * 1024.0), drainMs, footBefore, footAfter);
         }
     }
