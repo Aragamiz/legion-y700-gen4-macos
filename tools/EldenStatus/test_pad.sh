@@ -46,7 +46,41 @@ assert(go(10,0,4.30)==[.button(true,1),.button(false,1)])
 let displays = [CGRect(x:0,y:0,width:1000,height:600), CGRect(x:1000,y:0,width:1920,height:1080)]
 assert(PadGesture.clampPointer(CGPoint(x:1500,y:500), displays: displays) == CGPoint(x:1500,y:500))
 assert(PadGesture.clampPointer(CGPoint(x:3200,y:500), displays: displays) == CGPoint(x:2919,y:500))
-print("gestures passed")
+// System Settings trackpad & scroll speed curve (iDroid #4665 adaptation).
+assert(abs(PadSpeedCurve.pointerMultiplier(for: nil) - 1.0) < 0.001)
+assert(abs(PadSpeedCurve.pointerMultiplier(for: .nan) - 1.0) < 0.001)
+assert(abs(PadSpeedCurve.pointerMultiplier(for: PadSpeedCurve.defaultPointerScaling) - 1.0) < 0.001)
+assert(abs(PadSpeedCurve.pointerMultiplier(for: 0.0) - 0.55) < 0.001)
+assert(abs(PadSpeedCurve.pointerMultiplier(for: 3.0) - 2.0) < 0.001)
+assert(PadSpeedCurve.pointerMultiplier(for: 2.0) > PadSpeedCurve.pointerMultiplier(for: 1.0))
+assert(abs(PadSpeedCurve.scrollMultiplier(for: nil) - 1.0) < 0.001)
+assert(abs(PadSpeedCurve.scrollMultiplier(for: PadSpeedCurve.defaultScrollScaling) - 1.0) < 0.001)
+assert(abs(PadSpeedCurve.scrollMultiplier(for: 0.0) - 0.55) < 0.001)
+assert(abs(PadSpeedCurve.scrollMultiplier(for: 1.0) - 1.85) < 0.001)
+// Pointer & scroll scaling multipliers scale emitted gesture deltas proportionally.
+var gFast = PadGesture()
+_ = gFast.frame(CGPoint(x: 0, y: 0), ids: 1, now: 10.0, pointerScale: 2.0)
+let fastMove = gFast.frame(CGPoint(x: 10, y: 0), ids: 1, now: 10.1, pointerScale: 2.0)
+var gNorm = PadGesture()
+_ = gNorm.frame(CGPoint(x: 0, y: 0), ids: 1, now: 10.0, pointerScale: 1.0)
+let normMove = gNorm.frame(CGPoint(x: 10, y: 0), ids: 1, now: 10.1, pointerScale: 1.0)
+if case let (.move(fastPt), .move(normPt)) = (fastMove.first, normMove.first) {
+    assert(abs(fastPt.x - normPt.x * 2.0) < 0.01)
+} else {
+    assertionFailure("expected move events")
+}
+var gsFast = PadGesture()
+_ = gsFast.frame(CGPoint(x: 0, y: 0), ids: 3, now: 11.0, scrollScale: 1.5)
+let fastScroll = gsFast.frame(CGPoint(x: 0, y: 12), ids: 3, now: 11.1, scrollScale: 1.5)
+var gsNorm = PadGesture()
+_ = gsNorm.frame(CGPoint(x: 0, y: 0), ids: 3, now: 11.0, scrollScale: 1.0)
+let normScroll = gsNorm.frame(CGPoint(x: 0, y: 12), ids: 3, now: 11.1, scrollScale: 1.0)
+if case let (.scroll(fs), .scroll(ns)) = (fastScroll.first, normScroll.first) {
+    assert(abs(fs.y - ns.y * 1.5) < 0.01)
+} else {
+    assertionFailure("expected scroll events")
+}
+print("gestures and speed scaling passed")
 TESTS
 swiftc "$tmp/main.swift" -o "$tmp/test"
 "$tmp/test"

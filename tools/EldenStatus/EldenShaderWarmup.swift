@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// elden-shader-warmup — Clean-room, low-priority, crash-quarantined Metal/CoreImage/WindowServer
-// pipeline cache warmup for Legion Y700 Gen 4 (TB322FC / elden / TurnipMetal).
+// elden-shader-warmup — Clean-room, low-priority, 2-strike crash-quarantined Metal/CoreImage/WindowServer
+// pipeline cache warmup & wake cache preloader for Legion Y700 Gen 4 (TB322FC / elden / TurnipMetal).
 //
-// Design adapted from tiann/iDroid docs/gpu/pipeline-precompile.md for Apple's native
-// TurnipMetal + MTLCompilerService stack:
+// Design adapted from tiann/iDroid (docs/gpu/pipeline-precompile.md, #3853, #5366, #5145/#5402)
+// for Apple's native TurnipMetal + MTLCompilerService stack:
 //   1. Narrow cache key: hashes only TurnipMetal.bundle/Contents/Resources/compiler.identity
 //      + macOS build version (kernel-only BOOT.BIN OTA updates never trigger a re-warm).
-//   2. Crash quarantine: writes `current` before each warmup stage and removes it after;
-//      if interrupted or crashed inside a stage, the next run records it in `quarantine`
-//      and skips it permanently until `--reset-quarantine` or a compiler identity change.
-//   3. Throttled execution: runs at nice 10 + QOS_CLASS_BACKGROUND so foreground frames
+//   2. 2-strike crash quarantine (#3853): writes `current` before each warmup stage and removes it
+//      after; a single interrupted/crashed run records strike 1 and allows one retry, while a
+//      second crash on the same stage writes it to `quarantine` permanently until
+//      `--reset-quarantine` or a compiler identity change.
+//   3. Topology & wide-color coverage (#5366): pre-warms triangle, line, point topologies and
+//      BGRA10_XR/RGBA16F wide-color pipelines in addition to framebuffer-fetch, compute, CoreImage,
+//      and WindowServer glass materials.
+//   4. Wake cache preload (#5145/#5402): `--preload-caches` issues bounded F_RDADVISE +
+//      MADV_WILLNEED hints on the user's hottest Metal shader cache files after wake.
+//   5. Throttled execution: runs at nice 10 + QOS_CLASS_BACKGROUND so foreground frames
 //      and user compiles always take precedence.
-//   4. Zero proprietary blobs: exercises only public Metal, CoreImage, and AppKit APIs.
+//   6. Zero proprietary blobs: exercises only public Metal, CoreImage, and AppKit APIs.
 
 import AppKit
 import CoreImage
@@ -38,12 +44,27 @@ struct WarmupProgress: Equatable {
     var line: String { "\(state) \(done) \(total) \(skipped)\n" }
 }
 
+struct CrashRecoveryResult: Equatable {
+    var stage: String
+    var strikes: Int
+    var quarantined: Bool
+}
+
 struct ShaderWarmupLedger {
+    static let defaultMaxCrashStrikes = 2
+
     let dir: URL
+    let maxCrashStrikes: Int
+
+    init(dir: URL, maxCrashStrikes: Int = defaultMaxCrashStrikes) {
+        self.dir = dir
+        self.maxCrashStrikes = max(1, maxCrashStrikes)
+    }
 
     var stateURL: URL { dir.appendingPathComponent("state.json") }
     var attemptedKeyURL: URL { dir.appendingPathComponent("attempted_key") }
     var currentURL: URL { dir.appendingPathComponent("current") }
+    var strikesURL: URL { dir.appendingPathComponent("crash_strikes.json") }
     var quarantineURL: URL { dir.appendingPathComponent("quarantine") }
     var progressURL: URL { dir.appendingPathComponent("progress") }
     var forceURL: URL { dir.appendingPathComponent("force") }
@@ -51,7 +72,7 @@ struct ShaderWarmupLedger {
 
     static func computeCacheKey(compilerIdentityData: Data?, osBuild: String) -> String {
         var hasher = SHA256()
-        hasher.update(data: Data("elden-shader-warmup-v1\n".utf8))
+        hasher.update(data: Data("elden-shader-warmup-v2\n".utf8))
         if let id = compilerIdentityData, !id.isEmpty {
             hasher.update(data: id)
         } else {
@@ -107,8 +128,35 @@ struct ShaderWarmupLedger {
         try (key + "\n").write(to: attemptedKeyURL, atomically: true, encoding: .utf8)
     }
 
+    func loadCrashStrikes() -> [String: Int] {
+        guard let data = try? Data(contentsOf: strikesURL),
+              let decoded = try? JSONDecoder().decode([String: Int].self, from: data) else {
+            return [:]
+        }
+        return decoded.filter { !$0.key.isEmpty && $0.value > 0 }
+    }
+
+    func saveCrashStrikes(_ strikes: [String: Int]) throws {
+        try ensureDir()
+        if strikes.isEmpty {
+            try? FileManager.default.removeItem(at: strikesURL)
+            return
+        }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try enc.encode(strikes)
+        try data.write(to: strikesURL, options: .atomic)
+    }
+
+    func clearCrashStrike(for stage: String) {
+        var strikes = loadCrashStrikes()
+        guard strikes.removeValue(forKey: stage) != nil else { return }
+        try? saveCrashStrikes(strikes)
+    }
+
     func clearQuarantine() {
         try? FileManager.default.removeItem(at: quarantineURL)
+        try? FileManager.default.removeItem(at: strikesURL)
         try? FileManager.default.removeItem(at: currentURL)
     }
 
@@ -147,17 +195,30 @@ struct ShaderWarmupLedger {
         return true
     }
 
-    /// Crash recovery (iDroid pipeline-precompile.md): if a previous process ended while executing
-    /// a stage, `current` remains on disk. Write it to `quarantine` BEFORE removing `current`.
+    /// 2-strike crash recovery (iDroid #3853): if a previous process ended while executing
+    /// a stage, `current` remains on disk. Increment its strike count BEFORE removing `current`;
+    /// allow one retry on strike 1 (protects against an unrelated reboot/SIGTERM), and permanently
+    /// quarantine on strike >= `maxCrashStrikes`.
     @discardableResult
-    func recoverCrashMarker() throws -> String? {
+    func recoverCrashMarker() throws -> CrashRecoveryResult? {
         guard let raw = try? String(contentsOf: currentURL, encoding: .utf8) else { return nil }
         let stage = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !stage.isEmpty {
-            try appendQuarantine(stage)
+        guard !stage.isEmpty else {
+            try? FileManager.default.removeItem(at: currentURL)
+            return nil
         }
+        var strikes = loadCrashStrikes()
+        let count = (strikes[stage] ?? 0) + 1
+        let quarantined = count >= maxCrashStrikes
+        if quarantined {
+            try appendQuarantine(stage)
+            strikes.removeValue(forKey: stage)
+        } else {
+            strikes[stage] = count
+        }
+        try saveCrashStrikes(strikes)
         try? FileManager.default.removeItem(at: currentURL)
-        return stage.isEmpty ? nil : stage
+        return CrashRecoveryResult(stage: stage, strikes: count, quarantined: quarantined)
     }
 
     func beginStage(_ stage: String) throws {
@@ -192,10 +253,10 @@ struct ShaderWarmupLedger {
         force: Bool,
         now: () -> Double = { Date().timeIntervalSince1970 },
         execute: (String) throws -> Bool
-    ) throws -> (ran: Bool, completed: [String], skipped: [String], quarantined: String?) {
+    ) throws -> (ran: Bool, completed: [String], skipped: [String], quarantined: String?, recovery: CrashRecoveryResult?) {
         guard let lockFD = try tryAcquireRunLock() else {
             let prev = loadState()
-            return (false, prev?.completedStages ?? [], prev?.skippedStages ?? [], nil)
+            return (false, prev?.completedStages ?? [], prev?.skippedStages ?? [], nil, nil)
         }
         defer { releaseRunLock(lockFD) }
 
@@ -205,16 +266,17 @@ struct ShaderWarmupLedger {
             // Compiler identity changed since the last attempt: clear old quarantine once so
             // the updated compiler retries previously failing stages. Persist `attempted_key`
             // BEFORE recoverCrashMarker() and stage execution so a crash on the first run
-            // after an upgrade is quarantined on the second run instead of retrying forever.
+            // after an upgrade is tracked on the second run instead of retrying forever.
             clearQuarantine()
         }
         if lastAttemptedKey != cacheKey {
             try saveAttemptedKey(cacheKey)
         }
-        let newlyQuarantined = try recoverCrashMarker()
+        let recovery = try recoverCrashMarker()
+        let newlyQuarantined = recovery?.quarantined == true ? recovery?.stage : nil
         guard shouldRun(cacheKey: cacheKey, forceFlag: force) else {
             writeProgress(WarmupProgress(state: "idle", done: stages.count, total: stages.count, skipped: 0))
-            return (false, prev?.completedStages ?? [], prev?.skippedStages ?? [], newlyQuarantined)
+            return (false, prev?.completedStages ?? [], prev?.skippedStages ?? [], newlyQuarantined, recovery)
         }
 
         let quarantinedSet = loadQuarantine()
@@ -237,6 +299,7 @@ struct ShaderWarmupLedger {
             }
             endStage()
             if ok {
+                clearCrashStrike(for: stage)
                 completed.append(stage)
             } else {
                 skipped.append(stage)
@@ -252,7 +315,138 @@ struct ShaderWarmupLedger {
             skippedStages: skipped
         ))
         writeProgress(WarmupProgress(state: "done", done: completed.count, total: stages.count, skipped: skipped.count))
-        return (true, completed, skipped, newlyQuarantined)
+        return (true, completed, skipped, newlyQuarantined, recovery)
+    }
+}
+
+struct ShaderCachePreloader {
+    struct PreloadStats: Equatable {
+        var files: Int = 0
+        var bytes: Int64 = 0
+    }
+
+    static let defaultMaxTotalBytes: Int64 = 32 * 1024 * 1024
+    static let defaultMaxFileBytes: Int64 = 16 * 1024 * 1024
+    static let defaultMaxFiles = 64
+    static let mmapThresholdBytes: Int64 = 4 * 1024 * 1024
+
+    static func defaultMetalCacheRoots() -> [URL] {
+        var roots: [URL] = []
+        let len = confstr(_CS_DARWIN_USER_CACHE_DIR, nil, 0)
+        if len > 0 {
+            var buf = [CChar](repeating: 0, count: len)
+            if confstr(_CS_DARWIN_USER_CACHE_DIR, &buf, len) > 0 {
+                let userCache = URL(fileURLWithPath: String(cString: buf), isDirectory: true)
+                roots.append(userCache.appendingPathComponent("com.apple.metal", isDirectory: true))
+                roots.append(userCache.appendingPathComponent("com.apple.metalfe", isDirectory: true))
+            }
+        }
+        let homeCaches = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches", isDirectory: true)
+        roots.append(homeCaches.appendingPathComponent("com.apple.metal", isDirectory: true))
+        roots.append(homeCaches.appendingPathComponent("org.elden.shader-warmup", isDirectory: true))
+        return roots
+    }
+
+    /// Enumerate regular, non-symlink cache files sorted newest-modified first, bounded by
+    /// file size, total byte budget, and file count (iDroid #5145/#5402 wake preload).
+    static func candidateFiles(
+        in roots: [URL],
+        maxTotalBytes: Int64 = defaultMaxTotalBytes,
+        maxFileBytes: Int64 = defaultMaxFileBytes,
+        maxFiles: Int = defaultMaxFiles
+    ) -> [(url: URL, size: Int64)] {
+        guard maxTotalBytes > 0, maxFileBytes > 0, maxFiles > 0 else { return [] }
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        var seen = Set<String>()
+        var found: [(url: URL, size: Int64, mtime: Double)] = []
+
+        for root in roots {
+            let resolvedRoot = root.standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: resolvedRoot.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            // Reject symlink root directories.
+            var rootStat = stat()
+            guard lstat(resolvedRoot.path, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+                continue
+            }
+            guard let en = fm.enumerator(
+                at: resolvedRoot,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+            for case let fileURL as URL in en {
+                let path = fileURL.path
+                guard seen.insert(path).inserted else { continue }
+                guard let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
+                      vals.isSymbolicLink != true,
+                      vals.isRegularFile == true,
+                      let sz = vals.fileSize, sz > 0 else { continue }
+                let size64 = Int64(sz)
+                guard size64 <= maxFileBytes else { continue }
+                let mtime = vals.contentModificationDate?.timeIntervalSince1970 ?? 0
+                found.append((url: fileURL, size: size64, mtime: mtime))
+            }
+        }
+
+        found.sort { a, b in
+            if a.mtime != b.mtime { return a.mtime > b.mtime }
+            return a.url.path < b.url.path
+        }
+
+        var selected: [(url: URL, size: Int64)] = []
+        var totalBytes: Int64 = 0
+        for item in found {
+            if selected.count >= maxFiles { break }
+            if totalBytes + item.size > maxTotalBytes { continue }
+            selected.append((url: item.url, size: item.size))
+            totalBytes += item.size
+        }
+        return selected
+    }
+
+    @discardableResult
+    static func preload(
+        roots: [URL] = defaultMetalCacheRoots(),
+        maxTotalBytes: Int64 = defaultMaxTotalBytes,
+        maxFileBytes: Int64 = defaultMaxFileBytes,
+        maxFiles: Int = defaultMaxFiles
+    ) -> PreloadStats {
+        let items = candidateFiles(
+            in: roots,
+            maxTotalBytes: maxTotalBytes,
+            maxFileBytes: maxFileBytes,
+            maxFiles: maxFiles
+        )
+        var stats = PreloadStats()
+        for item in items {
+            let remaining = maxTotalBytes - stats.bytes
+            guard remaining > 0 else { break }
+            let fd = open(item.url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { continue }
+            defer { close(fd) }
+            var st = stat()
+            guard fstat(fd, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_size > 0,
+                  Int64(st.st_size) <= maxFileBytes else { continue }
+            let size = Int64(st.st_size)
+            guard size <= remaining else { continue }
+            var rad = radvisory(ra_offset: 0, ra_count: Int32(min(size, Int64(Int32.max))))
+            _ = fcntl(fd, F_RDADVISE, &rad)
+            if size <= mmapThresholdBytes {
+                if let ptr = mmap(nil, Int(size), PROT_READ, MAP_PRIVATE, fd, 0), ptr != MAP_FAILED {
+                    _ = madvise(ptr, Int(size), MADV_WILLNEED)
+                    _ = munmap(ptr, Int(size))
+                }
+            }
+            stats.files += 1
+            stats.bytes += size
+        }
+        return stats
     }
 }
 
@@ -335,6 +529,134 @@ private func warmMetalRender(device: MTLDevice, includeFramebufferFetch: Bool) -
     cb.commit()
     cb.waitUntilCompleted()
     return cb.status == .completed
+}
+
+private func warmMetalPrimitiveTopologies(device: MTLDevice) -> Bool {
+    // Pre-warm LINE and POINT primitive topologies (iDroid #5366) to avoid synchronous
+    // encode-time pipeline creation stalls on first UI vector/particle draw.
+    let source = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct VLine {
+        float4 pos [[position]];
+        half4 color;
+    };
+    struct VPoint {
+        float4 pos [[position]];
+        float pointSize [[point_size]];
+        half4 color;
+    };
+    vertex VLine vs_line(uint vid [[vertex_id]]) {
+        float2 p[4] = { float2(-0.5,-0.5), float2(0.5,-0.5), float2(-0.5,0.5), float2(0.5,0.5) };
+        VLine o;
+        o.pos = float4(p[vid & 3], 0, 1);
+        o.color = half4(0.8h, 0.6h, 0.4h, 0.75h);
+        return o;
+    }
+    vertex VPoint vs_point(uint vid [[vertex_id]]) {
+        float2 p[4] = { float2(-0.5,-0.5), float2(0.5,-0.5), float2(-0.5,0.5), float2(0.5,0.5) };
+        VPoint o;
+        o.pos = float4(p[vid & 3], 0, 1);
+        o.pointSize = 2.0;
+        o.color = half4(0.4h, 0.7h, 0.9h, 0.75h);
+        return o;
+    }
+    fragment half4 fs_prim(VLine in [[stage_in]]) {
+        return in.color;
+    }
+    """
+    guard let lib = try? device.makeLibrary(source: source, options: nil),
+          let vsLine = lib.makeFunction(name: "vs_line"),
+          let vsPoint = lib.makeFunction(name: "vs_point"),
+          let fs = lib.makeFunction(name: "fs_prim"),
+          let queue = device.makeCommandQueue() else { return false }
+
+    let tdesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 64, height: 64, mipmapped: false)
+    tdesc.usage = [.renderTarget, .shaderRead]
+    tdesc.storageMode = .private
+    guard let tex = device.makeTexture(descriptor: tdesc) else { return false }
+
+    var psos: [(MTLRenderPipelineState, MTLPrimitiveType, Int)] = []
+    for (vs, primType, count) in [
+        (vsLine, MTLPrimitiveType.line, 4),
+        (vsPoint, MTLPrimitiveType.point, 4),
+    ] {
+        for blend in [false, true] {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vs
+            desc.fragmentFunction = fs
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            desc.colorAttachments[0].isBlendingEnabled = blend
+            desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            guard let pso = try? device.makeRenderPipelineState(descriptor: desc) else { return false }
+            psos.append((pso, primType, count))
+        }
+    }
+
+    guard let cb = queue.makeCommandBuffer() else { return false }
+    let rp = MTLRenderPassDescriptor()
+    rp.colorAttachments[0].texture = tex
+    rp.colorAttachments[0].loadAction = .clear
+    rp.colorAttachments[0].storeAction = .store
+    guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return false }
+    for (pso, primType, count) in psos {
+        enc.setRenderPipelineState(pso)
+        enc.drawPrimitives(type: primType, vertexStart: 0, vertexCount: count)
+    }
+    enc.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    return cb.status == .completed
+}
+
+private func warmMetalWideColor(device: MTLDevice) -> Bool {
+    // Pre-warm wide-color XR10 / RGBA16F render pipelines used by CoreAnimation glass & EDR layers.
+    let source = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct VOut { float4 pos [[position]]; float2 uv; };
+    vertex VOut vs_xr(uint vid [[vertex_id]]) {
+        float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };
+        VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;
+    }
+    fragment half4 fs_xr(VOut in [[stage_in]]) {
+        return half4(half(in.uv.x), half(in.uv.y), 0.5h, 0.85h);
+    }
+    """
+    guard let lib = try? device.makeLibrary(source: source, options: nil),
+          let vs = lib.makeFunction(name: "vs_xr"),
+          let fs = lib.makeFunction(name: "fs_xr"),
+          let queue = device.makeCommandQueue() else { return false }
+
+    var anySucceeded = false
+    for fmt in [MTLPixelFormat.bgra10_xr, MTLPixelFormat.rgba16Float] {
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vs
+        desc.fragmentFunction = fs
+        desc.colorAttachments[0].pixelFormat = fmt
+        desc.colorAttachments[0].isBlendingEnabled = true
+        desc.colorAttachments[0].sourceRGBBlendFactor = .one
+        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        guard let pso = try? device.makeRenderPipelineState(descriptor: desc) else { continue }
+        let tdesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: 64, height: 64, mipmapped: false)
+        tdesc.usage = [.renderTarget, .shaderRead]
+        tdesc.storageMode = .private
+        guard let tex = device.makeTexture(descriptor: tdesc),
+              let cb = queue.makeCommandBuffer() else { continue }
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = tex
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].storeAction = .store
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { continue }
+        enc.setRenderPipelineState(pso)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if cb.status == .completed { anySucceeded = true }
+    }
+    return anySucceeded
 }
 
 private func warmMetalCompute(device: MTLDevice) -> Bool {
@@ -427,10 +749,10 @@ private func defaultCacheDir() -> URL {
 
 private func printUsage() {
     print("""
-    elden-shader-warmup — Low-priority, crash-quarantined Metal/CoreImage/WindowServer cache warmup
+    elden-shader-warmup — Low-priority, 2-strike crash-quarantined Metal/CoreImage/WindowServer cache warmup
 
     Usage:
-      elden-shader-warmup [--force] [--status] [--reset-quarantine] [--dry-run] [--cache-dir <dir>]
+      elden-shader-warmup [--force] [--status] [--reset-quarantine] [--dry-run] [--preload-caches [--max-bytes <N>]] [--cache-dir <dir>]
     """)
 }
 
@@ -442,6 +764,8 @@ struct EldenShaderWarmupMain {
         var statusOnly = false
         var resetQuarantine = false
         var dryRun = false
+        var preloadOnly = false
+        var preloadMaxBytes = ShaderCachePreloader.defaultMaxTotalBytes
         var cacheDir = defaultCacheDir()
 
         let args = Array(CommandLine.arguments.dropFirst())
@@ -452,6 +776,13 @@ struct EldenShaderWarmupMain {
             case "--status": statusOnly = true
             case "--reset-quarantine": resetQuarantine = true
             case "--dry-run": dryRun = true
+            case "--preload-caches": preloadOnly = true
+            case "--max-bytes":
+                guard i + 1 < args.count, let parsed = Int64(args[i + 1]), parsed > 0 else {
+                    fputs("ERROR: --max-bytes requires a positive integer\n", stderr); exit(2)
+                }
+                i += 1
+                preloadMaxBytes = parsed
             case "--cache-dir":
                 guard i + 1 < args.count else { fputs("ERROR: --cache-dir requires a path\n", stderr); exit(2) }
                 i += 1
@@ -468,7 +799,16 @@ struct EldenShaderWarmupMain {
 
         // Throttle priority like iDroid precompile thread (nice 10 + background QoS).
         _ = setpriority(PRIO_PROCESS, 0, 10)
-        pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0)
+        pthread_set_qos_class_self_np(preloadOnly ? QOS_CLASS_UTILITY : QOS_CLASS_BACKGROUND, 0)
+
+        if preloadOnly {
+            let t0 = Date().timeIntervalSince1970
+            let stats = ShaderCachePreloader.preload(maxTotalBytes: preloadMaxBytes)
+            let ms = (Date().timeIntervalSince1970 - t0) * 1000.0
+            print(String(format: "preload-caches: %d files (%.2f MiB) advised in %.1f ms",
+                         stats.files, Double(stats.bytes) / (1024.0 * 1024.0), ms))
+            exit(0)
+        }
 
         let idData = try? Data(contentsOf: URL(fileURLWithPath: kCompilerIdentityPath))
         let osBuild = readOsBuildVersion()
@@ -485,10 +825,13 @@ struct EldenShaderWarmupMain {
         if statusOnly {
             let st = ledger.loadState()
             let q = ledger.loadQuarantine().sorted()
+            let strikes = ledger.loadCrashStrikes()
+            let strikeDesc = strikes.keys.sorted().map { "\($0):\(strikes[$0] ?? 0)" }.joined(separator: ",")
             let prog = (try? String(contentsOf: ledger.progressURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "none"
             print("cache_key=\(cacheKey)")
             print("warm=\(st?.cacheKey == cacheKey ? "yes" : "no")")
             print("progress=\(prog)")
+            print("strikes=\(strikeDesc.isEmpty ? "none" : strikeDesc)")
             print("quarantine=\(q.isEmpty ? "none" : q.joined(separator: ","))")
             exit(0)
         }
@@ -496,6 +839,8 @@ struct EldenShaderWarmupMain {
         let stages = [
             "metal.default-render",
             "metal.framebuffer-fetch",
+            "metal.primitive-topologies",
+            "metal.wide-color-xr10",
             "metal.compute-blur",
             "coreimage.blur-chain",
             "windowserver.glass-materials",
@@ -519,6 +864,8 @@ struct EldenShaderWarmupMain {
                 switch stage {
                 case "metal.default-render": return warmMetalRender(device: device, includeFramebufferFetch: false)
                 case "metal.framebuffer-fetch": return warmMetalRender(device: device, includeFramebufferFetch: true)
+                case "metal.primitive-topologies": return warmMetalPrimitiveTopologies(device: device)
+                case "metal.wide-color-xr10": return warmMetalWideColor(device: device)
                 case "metal.compute-blur": return warmMetalCompute(device: device)
                 case "coreimage.blur-chain": return warmCoreImage(device: device)
                 case "windowserver.glass-materials": return warmWindowServerMaterials()
@@ -526,8 +873,14 @@ struct EldenShaderWarmupMain {
                 }
             }
             let elapsed = Date().timeIntervalSince1970 - t0
-            if let q = res.quarantined {
-                print("quarantined prior crashed stage: \(q)")
+            if let rec = res.recovery {
+                if rec.quarantined {
+                    print("quarantined prior crashed stage (strike \(rec.strikes)): \(rec.stage)")
+                } else if res.ran {
+                    print("retrying prior interrupted stage (strike \(rec.strikes)): \(rec.stage)")
+                } else {
+                    print("recorded prior interrupted stage (strike \(rec.strikes), already warm): \(rec.stage)")
+                }
             }
             if !res.ran {
                 print(String(format: "shader-warmup: already warm (key %@), 0 compiled in %.3fs", String(cacheKey.prefix(12)), elapsed))

@@ -172,6 +172,32 @@ struct TypingTests {
         let data = try JSONEncoder().encode(prefs)
         let copy = try JSONDecoder().decode(Preferences.self, from: data)
         precondition(copy == prefs && copy.shortcuts.first?.flags == [.maskCommand, .maskShift])
-        print("PASS: composition, fuzzy input, script, glide, layout and preferences")
+
+        // CapsLockTracker (iDroid #5458): drop held/repeated downs, sync system Caps Lock, avoid double-Shift.
+        var caps = CapsLockTracker()
+        precondition(!caps.effectiveOn)
+        precondition(caps.pressDown(isRepeat: false) && caps.virtualOn && caps.effectiveOn)
+        precondition(!caps.pressDown(isRepeat: true) && caps.virtualOn)   // held repeat dropped
+        precondition(!caps.pressDown(isRepeat: false) && caps.virtualOn)  // duplicate down before release dropped
+        caps.release()
+        precondition(caps.shouldInsertShiftForLetter(explicitShift: false, hasShortcutModifier: false))
+        precondition(!caps.shouldInsertShiftForLetter(explicitShift: true, hasShortcutModifier: false))
+        precondition(!caps.shouldInsertShiftForLetter(explicitShift: false, hasShortcutModifier: true))
+        // Physical keyboard turns system Caps Lock ON: do NOT double-insert Shift.
+        _ = caps.syncSystemCapsLock(true)
+        precondition(caps.effectiveOn && !caps.shouldInsertShiftForLetter(explicitShift: false, hasShortcutModifier: false))
+        // Physical keyboard turns system Caps Lock OFF: clears latch cleanly so LED turns off.
+        precondition(caps.syncSystemCapsLock(false) && !caps.effectiveOn && !caps.virtualOn)
+
+        // UnicodeTextChunker (iDroid #2850/#5291): CRLF normalization, 16-unit chunking, surrogate pair safety.
+        precondition(UnicodeTextChunker.chunks(of: "").isEmpty)
+        let crlf = UnicodeTextChunker.chunks(of: "a\r\nb\r\n")
+        precondition(crlf.count == 1 && String(utf16CodeUnits: crlf[0], count: crlf[0].count) == "a\nb\n")
+        let emojiRun = String(repeating: "😀", count: 10) // 20 UTF-16 code units (10 surrogate pairs)
+        let emojiChunks = UnicodeTextChunker.chunks(of: emojiRun, maxUnits: 5) // odd limit must not split pair!
+        precondition(emojiChunks.allSatisfy { $0.count == 4 }) // 2 emojis = 4 units per chunk
+        let rebuilt = emojiChunks.map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
+        precondition(rebuilt == emojiRun)
+        print("PASS: composition, fuzzy input, script, glide, layout, preferences, CapsLockTracker, and UnicodeTextChunker")
     }
 }

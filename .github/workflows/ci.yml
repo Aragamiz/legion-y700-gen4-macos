@@ -118,6 +118,12 @@ jobs:
           bash tools/EldenStatus/test_lock_manager.sh
           bash tools/EldenStatus/test_sleep_policy.sh
           bash tools/EldenStatus/test_pad.sh
+          bash tools/EldenStatus/test_refresh_and_warmup.sh
+          bash tools/EldenStatus/test_power_profiles.sh
+          bash tools/EldenKeyboard/tests/run.sh
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+            -framework Foundation -framework Metal -framework QuartzCore \
+            tools/EldenBench/turnip_memoryless_ab.mm -o "$OUT/turnip_memoryless_ab"
           SDK_MAJOR="$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)"
           echo "Detected macOS SDK major version: $SDK_MAJOR"
           if [ "${SDK_MAJOR:-0}" -ge 26 ]; then
