@@ -13,7 +13,7 @@
      uint64_t _origin;
      VkPipeline _pipeline;
      StageInterface _kernel;
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    AdrenoComputePipeline *_Nullable _dots[4];
 +    std::atomic<int> _dotState[4];
 +#endif
@@ -94,18 +94,20 @@
  #include <algorithm>
  #include <stdlib.h>
 
-@@ -60,7 +61,15 @@
+@@ -60,7 +61,17 @@
  - (NSUInteger)featureProfile { return macFeatureProfile; }
  - (void)initLimits { *const_cast<MTLDeviceLimits *>(self.limits) = limitsFor(_gpu); }
 
 -- (BOOL)supportsFamily:(MTLGPUFamily)family { return std::ranges::find(families, family) != std::end(families); }
 +- (BOOL)supportsFamily:(MTLGPUFamily)family {
 +#ifdef ELDEN_SIMDGROUP_TRIAL
-+    // Never put the compute capability experiment in a system driver:
-+    // MPS can select async-copy instructions unavailable on this device.
-+    if (elden::compute::mode()!=elden::compute::Mode::Default &&
-+        family>=MTLGPUFamilyApple4 && family<=MTLGPUFamilyApple7) return YES;
++    const bool experimental=elden::compute::mode()!=elden::compute::Mode::Default;
++#elif defined(ELDEN_NPU_RELEASE)
++    const bool experimental=_experimentalCompute;
++#else
++    const bool experimental=false;
 +#endif
++    if (experimental && family>=MTLGPUFamilyApple4 && family<=MTLGPUFamilyApple7) return YES;
 +    return std::ranges::find(families, family) != std::end(families);
 +}
 
@@ -130,7 +132,7 @@
 +    Slice stamps{};
 +    elden::compute::Balance *_Nullable balance = nullptr;
 +    bool adjacent = false;
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    elden::compute::Comparison comparison{};
 +#endif
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
@@ -150,7 +152,7 @@
  public:
      explicit Recording(AdrenoDevice *device);
      ~Recording();
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    Segment &currentSegment() { return _segments.back(); }
 +    elden::compute::Comparison &vectorCheck() { return _segments.back().comparison; }
 +#endif
@@ -201,7 +203,7 @@
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +#include "elden/runtime/PanelGPU.inc"
 +#endif
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +#include "elden/runtime/Vector.inc"
 +#endif
  Dispatches::Dispatches(Recording &recording, Copies &copies, bool serial) : _recording(recording), _copies(copies), _serial(serial) {}
@@ -226,7 +228,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      const uint32_t *size = asked.threadsPerThreadgroup;
-@@ -118,6 +140,95 @@
+@@ -118,6 +140,103 @@
          push(shader::recordAddressOffset(shader::Stage::Compute), written);
          _arguments.written();
      }
@@ -239,10 +241,18 @@
 +    const bool matrix=_arguments->hasLayout && used.buffers==15 && used.writtenBuffers==8 &&
 +        !used.textures[0] && !used.textures[1] && !used.samplers && !used.buffersApart &&
 +        used.threadgroupBuffers<=1 && !indirect && !dispatch.indirect && !dispatch.threadsPerGrid[0];
-+    const auto profile=(_region || hasImageblock || used.strides || used.readsTiles || used.readsPositions ||
-+                        !_indirect.entries().empty() || !profileEligible(matrix)) ? Mode::Default : mode();
-+#ifdef ELDEN_SIMDGROUP_TRIAL
-+    if (profile!=Mode::Default && !indirect && !dispatch.indirect && _indirect.entries().empty() &&
++    const bool eligible=!_region && !hasImageblock && !used.strides && !used.readsTiles && !used.readsPositions &&
++                        _indirect.entries().empty() && !indirect && !dispatch.indirect;
++    const auto profile=eligible && profileEligible(matrix) ? mode() : Mode::Default;
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
++#ifdef ELDEN_NPU_RELEASE
++    // A process which already chose the experimental kernels retains
++    // their GPU vector lowering if NPU routing is switched off mid-run.
++    const bool vectors=_recording.device->_experimentalCompute;
++#else
++    const bool vectors=profile!=Mode::Default;
++#endif
++    if (vectors && eligible && _arguments->vectorAddress &&
 +        vectorProduct(_recording,_bound,*_arguments,dispatch)) {
 +        _bound=nil;
 +        _arguments.rewrite();
@@ -382,7 +392,7 @@
          for (size_t p = 0; p < parts.size(); p++) {
              const auto &[recording, segment] = parts[p];
              // What came before a wait does not wait, not even to be called done.
-@@ -192,6 +198,88 @@
+@@ -192,6 +198,90 @@
              if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
              if (named != recording) nameSurfaces(*recording, batch.surfaces);
              named = recording;
@@ -447,7 +457,7 @@
 +                        })) continue;
 +                }
 +            }
-+#ifdef ELDEN_SIMDGROUP_TRIAL
++#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +            if (segment->comparison.state && !segment->call && !failure && p+1<parts.size()) {
 +                batch.commands.push_back(segment->commands);
 +                batch.signals.insert(batch.signals.end(), segment->signals.begin(), segment->signals.end());
@@ -457,12 +467,14 @@
 +                if (!failure && adreno::wait(gpu,_state->queue,_state->submitted,UINT64_MAX) &&
 +                    !adreno::lost(gpu) && !adreno::newestFault(_state->queue)) {
 +                    segment->comparison.finish();
++#ifdef ELDEN_SIMDGROUP_TRIAL
 +                    if (segment->packets && segment->signals.empty() && segment->waits.empty() && batch.surfaces.empty())
 +                        elden::compute::vectorTrial(*segment,gpu,_state->queue,[&](VkCommandBuffer cb) -> uint64_t {
 +                            batch.commands.push_back(cb);
 +                            submitPart();
 +                            return failure ? 0 : _state->submitted;
 +                        });
++#endif
 +                }
 +                continue;
 +            }
@@ -471,3 +483,43 @@
              if (segment->commands && !failure) batch.commands.push_back(segment->commands);
              batch.waits.insert(batch.waits.end(), segment->waits.begin(), segment->waits.end());
              batch.signals.insert(batch.signals.end(), segment->signals.begin(), segment->signals.end());
+--- a/driver/Device.h
++++ b/driver/Device.h
+@@ -17,6 +17,9 @@
+ @interface AdrenoDevice : _MTLDevice <MTLDeviceSPI> {
+ @public
+     adreno::Device *_gpu;
++#ifdef ELDEN_NPU_RELEASE
++    bool _experimentalCompute;
++#endif
+     std::atomic<uint64_t> _allocatedBytes;
+     std::mutex _sparseLock;                            // of where the tiles of all sparse resources are, in the order of their changes
+ }
+--- a/driver/Device.mm
++++ b/driver/Device.mm
+@@ -1,5 +1,8 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #import "Device.h"
++#ifdef ELDEN_NPU_RELEASE
++#include "elden/runtime/Unified.h"
++#endif
+ #import "ArgumentBuffer.h"
+ #import "Buffer.h"
+ #import "CounterSamples.h"
+@@ -98,7 +101,16 @@
+
+ - (instancetype)initWithAccelerator:(io_service_t)accelerator {
+     if (!(self = [super init]) || !(_gpu = adreno::open(accelerator)) || !(_queue = adreno::makeQueue(_gpu))) return nil;
++    // macOS 27 can leave the base limits zero for non-Apple accelerators.
++    if (!self.limits->maxTotalComputeThreadsPerThreadgroup) [self initLimits];
+     if (!(_compiler = [self newCompilerWithFlags:shader::serviceFlags])) return nil;
++#ifdef ELDEN_NPU_RELEASE
++    // Keep capabilities stable across the device lifetime. Only devices
++    // opened during an opt-in session can select the experimental kernels.
++    // Routing itself still checks the live switch at each candidate grid.
++    _experimentalCompute=elden::compute::mode()==elden::compute::Mode::Parallel &&
++                         self.limits->maxTotalComputeThreadsPerThreadgroup>=1024;
++#endif
+     _surfaces = [NSMapTable strongToWeakObjectsMapTable];
+     _specialTextures = [NSMapTable strongToWeakObjectsMapTable];
+     _noMemory = [AdrenoMemory noneYetOn:self];

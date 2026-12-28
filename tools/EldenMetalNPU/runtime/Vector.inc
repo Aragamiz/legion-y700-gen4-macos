@@ -131,6 +131,7 @@ static bool vectorProduct(Recording &rec,AdrenoComputePipeline *pipeline,const S
     adreno::dispatch(cmd,d);
     if (clocks.contents) {
         adreno::writeTimestamp(cmd,clocks.address+16,true);
+#ifdef ELDEN_SIMDGROUP_TRIAL
         // Explicit one-off timing audit. Keep the original GPU result.
         if (fmt<=1 && depth%32==0 && depth<=tile && rows<=4*tile &&
             (mode()==Mode::Parallel || mode()==Mode::Audit) && elden::ringRequested() &&
@@ -141,6 +142,7 @@ static bool vectorProduct(Recording &rec,AdrenoComputePipeline *pipeline,const S
                        static_cast<uint8_t *>(y.base),nullptr};
             prepareConversion(rec,s,args,true);
         }
+#endif
         rec.nextSegment();
         rec.commands();
     }

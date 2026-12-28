@@ -25,5 +25,7 @@ for app in ordinary rectangular standardprobe; do
 done
 xcrun clang++ "${flags[@]}" BatchProbe.cpp -o ../build/batchprobe
 xcrun clang++ "${flags[@]}" -fobjc-arc MPSProbe.mm -o ../build/mpsprobe -framework MetalPerformanceShaders -framework Metal -framework Foundation
+xcrun clang++ "${flags[@]}" -fobjc-arc MPSLayouts.mm -o ../build/mpslayouts -framework MetalPerformanceShaders -framework Metal -framework Foundation
+codesign -fs - ../build/mpslayouts
 xcrun clang++ -arch arm64e -mmacosx-version-min=27.0 -std=c++17 -O3 -Wall -Wextra -Werror -DELDEN_ISOLATED_DRIVER -fobjc-arc MatrixProbe.mm -o ../build/routeprobe -framework IOKit -framework Foundation -framework Metal
 xcrun clang++ -arch arm64e -mmacosx-version-min=27.0 -std=c++17 -O3 -Wall -Wextra -Werror -fobjc-arc GPUProbe.mm -o ../build/gpucompare -framework Metal -framework Foundation -framework IOKit

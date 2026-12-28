@@ -579,7 +579,7 @@ def pack_npu(args, cfg):
     """Rebuild only the paired kernel/Metal components of a verified v1 release."""
     sys.path.insert(0, str(REPO_ROOT / "tools/EldenMetalNPU"))
     from native import stage, relink
-    from runtime import driver
+    from runtime import air, driver
 
     dest = args.dist.resolve()
     if dest.exists():
@@ -604,12 +604,13 @@ def pack_npu(args, cfg):
         binary = bundle / "Contents/MacOS/TurnipMetal"
         subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)
         shutil.copyfile(build / "TurnipMetal", binary)
+        air.install(args.turnip.resolve(), work / "air", args.compiler_backend.resolve(),
+                    args.llvm.resolve(), bundle / "Contents/Resources")
         (out / NPU_MARKER).write_text("1\n")
         subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
         subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)
         if NPU_SOCKET not in binary.read_bytes():
             raise ValueError("missing system Metal routing gate")
-        # Keep the original signed compiler and shader cache identity together.
         if subprocess.check_output(["nm", "-gU", binary], text=True).split()[-1] != "_OBJC_CLASS_$_TurnipMetalDevice":
             raise ValueError("unexpected Metal principal")
         result = pack_prebuilt(repo=args.repo, out=out, dist=work / "dist",
@@ -1104,6 +1105,8 @@ def main() -> int:
         ("base", "clean verified v1 prebuilt directory"), ("repo", "pinned upstream checkout"),
         ("turnip", "pinned TurnipMetal checkout"), ("hid", "IOHIDFamily checkout"),
         ("vulkan", "matching Mesa include directory"), ("backend", "matching arm64e libadreno.a"),
+        ("compiler-backend", "Turnip compiler directory containing flags and arm64e libturnip.a"),
+        ("llvm", "pinned LLVM 21.1.8 directory containing llvm/include and arm64e build/"),
         ("dist", "new destination for the signed and verified prebuilt set"),
     ):
         p_npu.add_argument("--" + name, type=Path, required=True, help=help_text)

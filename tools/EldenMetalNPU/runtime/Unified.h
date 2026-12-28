@@ -408,7 +408,7 @@ struct Scratch : Packet {
     }
 };
 
-#ifdef ELDEN_SIMDGROUP_TRIAL
+#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 // Benchmark the original grid and a candidate on the same real inputs.
 // Keep the original destination for qualification and never publish a
 // losing or non-finite candidate. No function names or compiled hashes.
@@ -437,7 +437,7 @@ struct Comparison {
             peak<=0.0002*std::sqrt(norm/rows)+0.00002;
         bool use=valid && t[0]<t[1] && t[1]<t[2] && (t[2]-t[1])*10 < (t[1]-t[0])*9;
         state->store(use ? 1 : -1);
-        fprintf(stderr,"VECTOR fmt=%u rows=%u k=%u ok=%u use=%u rms=%.8g peak=%.8g ticks=%llu,%llu\n",
+        if constexpr (traceQueue) fprintf(stderr,"VECTOR fmt=%u rows=%u k=%u ok=%u use=%u rms=%.8g peak=%.8g ticks=%llu,%llu\n",
                 format,rows,depth,valid,use,rms,peak,t[1]-t[0],t[2]-t[1]);
     }
 };

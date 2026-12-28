@@ -8,12 +8,25 @@ unset DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH
 [[ "$("$app" --npu-status)" == "NPU=0 "* ]]
 trap '"$app" --npu-off' EXIT
 boot=$(sysctl -n kern.boottime)
+window_counts() {
+    local report
+    report=$(printf D | /usr/bin/nc -U -w 2 /var/run/elden-npu-control-v1.sock)
+    [[ "$report" =~ ^wired=([0-9]+)\ staged=([0-9]+)\ switches=([0-9]+)\ refused=([0-9]+)\ active=[01]$ ]]
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[4]}"
+}
+counts=$(window_counts)
+read -r wired staged refused <<< "$counts"
 check_steps() {
-    local expected="$1" before after
+    local expected="$1" before after direct copies failures
     shift
     before=$("$app" --npu-status | awk -F'[= ]' '{print $4}')
     "$@"
     after=$("$app" --npu-status | awk -F'[= ]' '{print $4}')
+    counts=$(window_counts)
+    read -r direct copies failures <<< "$counts"
+    [[ "$copies" == "$staged" && "$failures" == "$refused" ]]
+    (( direct - wired == after - before ))
+    wired=$direct
     printf '%s requests before=%s after=%s\n' "$*" "$before" "$after"
     [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]
     if (( expected )); then (( after > before )); else (( after == before )); fi
@@ -28,6 +41,7 @@ for mode in off on off; do
     check_steps "$expected" ./gridprobe
     check_steps "$expected" ./convprobe
     check_steps 0 ./standardprobe mps 1024 3 --changing
+    check_steps 0 ./mpslayouts "$expected"
     check_steps 0 ./ordinary metal
     check_steps 0 ./vectorprobe
 done
