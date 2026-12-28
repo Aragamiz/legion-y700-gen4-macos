@@ -58,7 +58,8 @@ struct PadGesture {
         if hadContact { canceled = true }
     }
 
-    mutating func frame(_ p: CGPoint, ids mask:Int, now:Double, cancel:Bool=false) -> [Output] {
+    mutating func frame(_ p: CGPoint, ids mask:Int, now:Double, cancel:Bool=false,
+                        pointerScale: CGFloat = 1.0, scrollScale: CGFloat = 1.0) -> [Output] {
         let count = mask.nonzeroBitCount
         var out:[Output] = []
         if cancel { canceled = true }
@@ -102,17 +103,73 @@ struct PadGesture {
         let oldTravel=travel
         travel=max(travel,hypot(ax,ay))
         guard travel >= 3, dx != 0 || dy != 0 else {return []}
+        let pScale = max(0.25, min(3.0, pointerScale))
+        let sScale = max(0.25, min(3.0, scrollScale))
         if count == 1 {
             let v=hypot(dx,dy)/max(0.004,now-lastFrame)
-            let gain=0.85+min(1.85,v/470)
+            let gain=(0.85+min(1.85,v/470))*pScale
             out.append(.move(CGPoint(x:dx*gain,y:dy*gain)))
         } else if count == 2 && travel >= 7 {
-            out.append(.scroll(CGPoint(x:(oldTravel < 7 ? ax : dx)*1.6,y:(oldTravel < 7 ? ay : dy)*1.6)))
+            let k = 1.6 * sScale
+            out.append(.scroll(CGPoint(x:(oldTravel < 7 ? ax : dx)*k,y:(oldTravel < 7 ? ay : dy)*k)))
         } else if count == 3 && !swiped && travel > 95 {
             swiped=true
             out.append(.swipe(abs(ax)>abs(ay) ? (ax<0 ? 124:123) : (ay<0 ? 126:125)))
         }
         return out
+    }
+}
+
+/// Maps macOS System Settings -> Trackpad tracking/scroll preferences & IOHIDSystem HIDParameters
+/// onto EldenPad pointer and two-finger scroll gains (adapted from iDroid #4665).
+struct PadSpeedCurve {
+    static let defaultPointerScaling: Double = 0.875   // macOS default com.apple.trackpad.scaling
+    static let defaultScrollScaling: Double = 0.3125   // macOS default HIDScrollAcceleration (20480 / 65536)
+
+    static func pointerMultiplier(for scaling: Double?) -> CGFloat {
+        guard let raw = scaling, raw.isFinite else { return 1.0 }
+        let clamped = max(0.0, min(3.0, raw))
+        if clamped <= defaultPointerScaling {
+            let t = clamped / defaultPointerScaling
+            return CGFloat(0.55 + 0.45 * t)
+        } else {
+            let t = (clamped - defaultPointerScaling) / (3.0 - defaultPointerScaling)
+            return CGFloat(1.0 + 1.0 * t)
+        }
+    }
+
+    static func scrollMultiplier(for scaling: Double?) -> CGFloat {
+        guard let raw = scaling, raw.isFinite else { return 1.0 }
+        let clamped = max(0.0, min(1.0, raw))
+        if clamped <= defaultScrollScaling {
+            let t = clamped / defaultScrollScaling
+            return CGFloat(0.55 + 0.45 * t)
+        } else {
+            let t = (clamped - defaultScrollScaling) / (1.0 - defaultScrollScaling)
+            return CGFloat(1.0 + 0.85 * t)
+        }
+    }
+
+    private static func readHIDParameterFixed16(_ key: String) -> Double? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let params = IORegistryEntryCreateCFProperty(service, "HIDParameters" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? [String: Any],
+              let num = params[key] as? NSNumber else { return nil }
+        return num.doubleValue / 65536.0
+    }
+
+    static func currentMultipliers() -> (pointer: CGFloat, scroll: CGFloat) {
+        let global = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)
+        let pointerPref = (global?["com.apple.trackpad.scaling"] as? NSNumber)?.doubleValue
+            ?? readHIDParameterFixed16("HIDTrackpadAcceleration")
+            ?? (global?["com.apple.mouse.scaling"] as? NSNumber)?.doubleValue
+            ?? readHIDParameterFixed16("HIDPointerAcceleration")
+        let scrollPref = (global?["com.apple.scrollwheel.scaling"] as? NSNumber)?.doubleValue
+            ?? readHIDParameterFixed16("HIDTrackpadScrollAcceleration")
+            ?? readHIDParameterFixed16("HIDScrollAcceleration")
+        return (pointerMultiplier(for: pointerPref), scrollMultiplier(for: scrollPref))
     }
 }
 
@@ -211,6 +268,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     private var down=false
     private var rotation=0
     private var bounds=CGRect.zero
+    private var pointerScale: CGFloat = 1.0
+    private var scrollScale: CGFloat = 1.0
     private let source=CGEventSource(stateID:.hidSystemState)
     private var pos:CGPoint { CGEvent(source:nil)?.location ?? CGPoint(x:bounds.midX,y:bounds.midY) }
 
@@ -237,6 +296,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
               IOHIDDeviceOpen(d,IOOptionBits(kIOHIDOptionsTypeSeizeDevice))==0 else { stop();return }
         device=d
         if desktop && !startDesktop() { stop(); return }
+        refreshSpeedScales()
         rotate()
         IOHIDDeviceRegisterRemovalCallback(d, { context, _, _ in
             guard let context else { return }
@@ -257,6 +317,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self,selector:#selector(rotate),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
             guard let self else {return}
+            self.refreshSpeedScales()
             guard self.allowed(),
                   !NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenStatus").isEmpty,
                   !self.desktop || self.refreshDesktop() else {
@@ -306,6 +367,11 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         }
     }
     @objc func stop() { releaseDevice(); NSApp.terminate(nil) }
+    private func refreshSpeedScales() {
+        let m = PadSpeedCurve.currentMultipliers()
+        pointerScale = m.pointer
+        scrollScale = m.scroll
+    }
     @objc func rotate() {
         if down {click(.leftMouseUp,.left,1); down=false}
         gesture.cancelActive()
@@ -349,7 +415,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         let div=CGFloat(max(1,mask.nonzeroBitCount)*32767)
         let a=PadGesture.contact(CGFloat(x)/div,CGFloat(y)/div,rotation)
         let point=CGPoint(x:a.x*bounds.width,y:a.y*bounds.height)
-        for action in gesture.frame(point,ids:mask,now:ProcessInfo.processInfo.systemUptime,cancel:cancel) {
+        for action in gesture.frame(point,ids:mask,now:ProcessInfo.processInfo.systemUptime,cancel:cancel,
+                                    pointerScale:pointerScale,scrollScale:scrollScale) {
             switch action {
             case .button(let held,let count): down=held; click(held ? .leftMouseDown : .leftMouseUp,.left,count)
             case .secondary: click(.rightMouseDown,.right,1);click(.rightMouseUp,.right,1)

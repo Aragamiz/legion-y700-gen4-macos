@@ -532,14 +532,17 @@ private final class KeyInjector {
     }
 
     func text(_ value: String) {
+        let chunks = UnicodeTextChunker.chunks(of: value)
+        guard !chunks.isEmpty else { return }
         queue.async {
             let source = CGEventSource(stateID: .privateState)
-            let units = Array(value.utf16)
-            for down in [true, false] {
-                guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { return }
-                event.flags = []
-                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                event.post(tap: .cghidEventTap)
+            for units in chunks {
+                for down in [true, false] {
+                    guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { return }
+                    event.flags = []
+                    event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                    event.post(tap: .cghidEventTap)
+                }
             }
         }
     }
@@ -902,7 +905,8 @@ private final class FullKeyboardCanvasView: NSView {
         .shift: .off, .ctrl: .off, .opt: .off, .cmd: .off
     ]
     private var lastModTapTime: [ModKind: TimeInterval] = [:]
-    private var capsOn: Bool = false
+    private var capsTracker = CapsLockTracker()
+    private var flagsMonitor: Any?
     var fnMode: Bool = false {
         didSet { needsDisplay = true }
     }
@@ -934,6 +938,18 @@ private final class FullKeyboardCanvasView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         allowedTouchTypes = [.direct]
+        _ = capsTracker.syncSystemCapsLock(
+            CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        )
+        flagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            let sysCaps = event.modifierFlags.contains(.capsLock)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.capsTracker.syncSystemCapsLock(sysCaps) {
+                    self.needsDisplay = true
+                }
+            }
+        }
 
         trail.frame = bounds
         trail.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
@@ -985,6 +1001,10 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
+
+    deinit {
+        if let m = flagsMonitor { NSEvent.removeMonitor(m) }
+    }
 
     @objc func inputSourceChanged() {
         guard let model else { return }
@@ -1090,7 +1110,7 @@ private final class FullKeyboardCanvasView: NSView {
     private func displayText(for key: KeyDef) -> String {
         if let sl = key.shiftLabel {
             let isLetter = key.label.count == 1 && key.label.first!.isLetter
-            let useShift = isLetter ? (isShiftEffective() || capsOn) : isShiftEffective()
+            let useShift = isLetter ? (isShiftEffective() || capsTracker.effectiveOn) : isShiftEffective()
             return useShift ? sl : key.label
         }
         return key.label
@@ -1136,7 +1156,11 @@ private final class FullKeyboardCanvasView: NSView {
         case .vk(let vk):
             if intercept(key,flags:flags) { clearOneShotStickyModifiers(); return }
             var finalFlags = flags
-            if capsOn && !finalFlags.contains(.maskShift) && !finalFlags.contains(.maskCommand) && !finalFlags.contains(.maskControl) {
+            let hasShortcutMod = finalFlags.contains(.maskCommand) || finalFlags.contains(.maskControl)
+            if capsTracker.shouldInsertShiftForLetter(
+                explicitShift: finalFlags.contains(.maskShift),
+                hasShortcutModifier: hasShortcutMod
+            ) {
                 if key.label.count == 1 && key.label.first!.isLetter {
                     finalFlags.insert(.maskShift)
                 }
@@ -1152,8 +1176,10 @@ private final class FullKeyboardCanvasView: NSView {
             injector.tapMediaKey(m)
 
         case .capsLock:
-            capsOn.toggle()
-            needsDisplay = true
+            if capsTracker.pressDown(isRepeat: false) {
+                needsDisplay = true
+            }
+            capsTracker.release()
 
         case .globe:
             cycleSource()
@@ -1351,7 +1377,7 @@ private final class FullKeyboardCanvasView: NSView {
                 modHeld = heldMods.contains(m)
                 sticky = stickyMods[m] ?? .off
             }
-            if case .capsLock = key.action { sticky = capsOn ? .locked : .off }
+            if case .capsLock = key.action { sticky = capsTracker.effectiveOn ? .locked : .off }
 
             if case .tool = key.action,key.style == .accent { sticky = .locked }
             let drawRect = pressed ? rect.insetBy(dx: 1.0, dy: 1.0) : rect
@@ -1572,7 +1598,7 @@ private extension FullKeyboardCanvasView {
         activeSlots.removeAll()
         contacts.removeAll()
         stickyMods.removeAll()
-        capsOn = false
+        capsTracker.resetVirtual()
         selecting = false
         callout.hideNow()
         clearTrail()
@@ -1750,7 +1776,7 @@ private extension FullKeyboardCanvasView {
         }
         guard slot.origin.count == 1, slot.origin.first!.isLowercase, model.panel.isEmpty,
             model.canGlide, model.prefs.glide, !model.secure, model.raw.isEmpty,
-            !capsOn, effectiveFlags().isEmpty, activeSlots.count == 1, lexicon != nil
+            !capsTracker.effectiveOn, effectiveFlags().isEmpty, activeSlots.count == 1, lexicon != nil
         else { return false }
         let last = slot.path.last!
         if hypot(point.x - last.x, point.y - last.y) > 3 && slot.path.count < 512 { slot.path.append(point) }
