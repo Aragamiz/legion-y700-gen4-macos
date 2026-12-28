@@ -2912,10 +2912,10 @@ index 9f7b54b6..9161e65c 100644
    int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
 new file mode 100644
-index 00000000..c005b26a
+index 00000000..76a931c0
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,190 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Dual USB-C High-Speed D+/D- mux (TLMM GPIO 29) control & arbitration for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 +// Hardware contract (verified in elden-linux dwc3-v18 host-role tests + DP-0 FSA4480 @0x42 live probe):
@@ -2979,6 +2979,7 @@ index 00000000..c005b26a
 +  uint8_t partnerType = 0;
 +  uint8_t partnerFlags = 0;
 +  uint8_t powerMode = 0;
++  bool usbEnumerated = false;  // Live controller evidence, never latched across a cable change.
 +};
 +
 +// Latches the last committed UCSI view across transient in-flight command reads (status == nullptr),
@@ -3034,6 +3035,13 @@ index 00000000..c005b26a
 +  uint8_t port = 1;      // 1 = long-edge (GPIO 29 LOW), 2 = short-edge (GPIO 29 HIGH)
 +  bool wantHost = false; // true = xHCI Host on `port`; false = Device mode armed on port 1 (GPIO 29 LOW)
 +  const char *why = "";
++
++  // A peripheral waiting on the other port cannot start until the route changes.
++  uint64_t deadline(const PortSession &first, const PortSession &second) const
++  {
++    if (!wantHost) return 0;
++    return port == 2 ? second.deadline() : first.deadline();
++  }
 +};
 +
 +inline bool hasHostDataPartner(const MuxPortSnapshot &p)
@@ -3042,7 +3050,7 @@ index 00000000..c005b26a
 +}
 +
 +inline MuxDecision decideMuxTarget(MuxPolicy policy, bool muxSupported,
-+                                   const MuxPortSnapshot &p1, const MuxPortSnapshot &p2)
++                                   const MuxPortSnapshot &p1, const MuxPortSnapshot &p2, bool dpActive = false)
 +{
 +  const bool p1Host = hasHostDataPartner(p1);
 +  const bool p2Host = hasHostDataPartner(p2);
@@ -3058,8 +3066,11 @@ index 00000000..c005b26a
 +      return {1, false, "long-edge device (power-only PD charger)"};
 +    return {1, false, "long-edge device (no host partner)"};
 +  }
-+  // MuxPolicy::Auto: long-edge USB data/hub/dock wins; a pure power-only PD wall charger never
-+  // claims xHCI Host (neither blocks s2idle deep sleep nor starves a short-edge USB 2.0 peripheral).
++  // DP uses separate lanes. Keep USB on a monitor with a hub or touch return.
++  if (dpActive && p1Host && p2Host && p1.partnerFlags == sm8750ucsi::kPartnerFlagAltMode) {
++    if (p1.usbEnumerated) return {1, true, "long-edge DP with active USB"};
++    return {2, true, "short-edge UFP (long-edge DP only)"};
++  }
 +  if (p1Host) return {1, true, "long-edge UFP (long priority)"};
 +  if (!longEdgeHasDataClaim(p1) && p2Host)
 +    return {2, true, p1.connected ? "short-edge UFP (long-edge power-only PD)" : "short-edge UFP (long-edge idle)"};
@@ -3096,7 +3107,7 @@ index 00000000..c005b26a
 +
 +}  // namespace sm8750usbhost
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-index 60bdfbf2..19f12ce2 100644
+index 60bdfbf2..129e132c 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 @@ -20,12 +20,16 @@
@@ -3293,7 +3304,7 @@ index 60bdfbf2..19f12ce2 100644
    for (;;) {
      const uint32_t seen = gPort.wake.now();
      __atomic_store_n(&gPort.stale, false, __ATOMIC_RELEASE);
-@@ -1002,28 +1112,90 @@ void portThread(IOService *self)
+@@ -1002,28 +1112,93 @@ void portThread(IOService *self)
      if (const auto display = __atomic_load_n(&gPort.display, __ATOMIC_ACQUIRE)) display(gPort.displayContext, &shown);
      if (sleeping) {
        session.barred = false;   // a start that failed on the way to sleep says nothing about the connection
@@ -3352,15 +3363,19 @@ index 60bdfbf2..19f12ce2 100644
 +      } else {
 +        const PortSession::Step step1 = hostable ? session.step(status, usbc ? &presence : nullptr, now) : PortSession::Step::none;
 +        const PortSession::Step step2 = hostable ? session2.step(status2, presence2 ? &presence2 : nullptr, now) : PortSession::Step::none;
-+        const MuxPortSnapshot snap1 = latch1.follow(status, session);
++        MuxPortSnapshot snap1 = latch1.follow(status, session);
 +        const MuxPortSnapshot snap2 = latch2.follow(status2, session2);
-+        const MuxDecision newMux = decideMuxTarget(policy, true, snap1, snap2);
++        // Keep a working dock if UCSI reports only Alt Mode. Only inspect the live long-edge session.
++        if (policy == MuxPolicy::Auto && shown.lanes && session.hosting && !session.ended &&
++            snap1.partnerFlags == sm8750ucsi::kPartnerFlagAltMode && snap2.hostEligible) {
++          uint32_t vidPid = 0;
++          snap1.usbEnumerated = usbDevices(&vidPid) != 0;
++        }
++        const MuxDecision newMux = decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0);
 +        if (newMux.port != muxDec.port || newMux.wantHost != muxDec.wantHost) {
 +          note("hs-mux: target port %u %s (%s)", newMux.port, newMux.wantHost ? "host" : "device", newMux.why);
-+          muxDec = newMux;
-+        } else if (!muxDec.why[0] && newMux.why[0]) {
-+          muxDec = newMux;
 +        }
++        muxDec = newMux;
 +        if (session.hosting) {
 +          if (step1 == PortSession::Step::stop || !muxDec.wantHost || muxDec.port != 1) {
 +            session.done(PortSession::Step::stop, hostStop(self, session.ended ? "unplug" : "mux/role"));
@@ -3383,8 +3398,7 @@ index 60bdfbf2..19f12ce2 100644
 +            note("the controller asked back again: %s", giveBack() ? "device" : "no role");
 +          }
 +        }
-+        const uint64_t d1 = session.deadline(), d2 = session2.deadline();
-+        nextDeadline = (d1 && d2) ? (d1 < d2 ? d1 : d2) : (d1 ? d1 : d2);
++        nextDeadline = muxDec.deadline(session, session2);
        }
 -      portLine(self, status, pins, session.hosting);
 +
@@ -3394,7 +3408,7 @@ index 60bdfbf2..19f12ce2 100644
      }
  
      // The start of an attached device, sampled for the trace.
-@@ -1031,7 +1203,7 @@ void portThread(IOService *self)
+@@ -1031,7 +1206,7 @@ void portThread(IOService *self)
        traceSample(gLive.x);
        gPort.wake.wait(seen, 20);
      }
@@ -3403,7 +3417,7 @@ index 60bdfbf2..19f12ce2 100644
    }
  }
  
-@@ -1047,6 +1219,7 @@ class Sm8750UsbHost : public IOService {
+@@ -1047,6 +1222,7 @@ class Sm8750UsbHost : public IOService {
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
    IOReturn setPowerState(unsigned long state, IOService *device) override;
@@ -3411,7 +3425,7 @@ index 60bdfbf2..19f12ce2 100644
    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                  void *param4) override;
  };
-@@ -1074,6 +1247,29 @@ bool sm8750_port_phy(bool on, uint8_t lanes, uint8_t orientation)
+@@ -1074,6 +1250,29 @@ bool sm8750_port_phy(bool on, uint8_t lanes, uint8_t orientation)
  // macOS runs the halt/restart actions at the shutdown's paging-off stage and again at the restart (IOPMrootDomain.cpp,
  // handlePlatformHaltRestart); the panic actions only from the panic flow (IOPlatformExpert.cpp, PEHaltRestartInternal's panic
  // types), and a restart that a panic began skips the halt actions, so both bits set is a panic after an orderly restart began.
@@ -3612,10 +3626,10 @@ index eb2e6a5e..deff6ce7 100644
  }
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
 new file mode 100644
-index 00000000..ea7b3f94
+index 00000000..61f218d5
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,189 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for EldenUsbMux.h (TLMM GPIO 29 glitch-free select + dual-port UCSI arbitration + Pitfall #69).
 +#include "EldenUsbMux.h"
@@ -3704,7 +3718,7 @@ index 00000000..ea7b3f94
 +  { auto d = decideMuxTarget(MuxPolicy::LongOnly, true, pdChargerUfpNoUsb, ufp); assert(d.port == 1 && !d.wantHost); }
 +  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, empty, pdChargerUfpNoUsb); assert(d.port == 1 && !d.wantHost); }
 +
-+  // Real PD dock with USB or AltMode claims long-edge in Auto.
++  // Without a negotiated DP route keep the long-edge dock on USB.
 +  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdDockUsb, ufp); assert(d.port == 1 && d.wantHost); }
 +  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdDockAlt, ufp); assert(d.port == 1 && d.wantHost); }
 +  // Mac DFP on long-edge claims long-edge in Auto (preserves DBG1/DBG3/en1).
@@ -3712,6 +3726,39 @@ index 00000000..ea7b3f94
 +  // ShortPrefer overrides Mac DFP / long-edge UFP when short-edge has UFP.
 +  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, macDfp, ufp); assert(d.port == 2 && d.wantHost); }
 +  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, ufp, ufp); assert(d.port == 2 && d.wantHost); }
++}
++
++void testDisplayPortAndMouse()
++{
++  MuxPortSnapshot display{true, true, false, kPartnerUfp, kPartnerFlagAltMode, kModePd};
++  const MuxPortSnapshot mouse{true, true, true, kPartnerUfp, kPartnerFlagUsb, kModeDefault};
++  PortSession first, second;
++  first.due = 1000;
++  second.due = 2000;
++  const auto route = decideMuxTarget(MuxPolicy::Auto, true, display, mouse, true);
++  assert(route.port == 2 && route.wantHost && route.deadline(first, second) == 2000);
++  second.hosting = true;
++  assert(route.deadline(first, second) == 0);
++  assert(decideMuxTarget(MuxPolicy::LongOnly, true, display, mouse, true).port == 1);
++  assert(decideMuxTarget(MuxPolicy::Auto, true, display, {}, true).port == 1);
++  display.provider = true;
++  assert(decideMuxTarget(MuxPolicy::Auto, true, display, mouse, true).port == 2);
++
++  // A working dock can underreport its USB function. Keep it even if another mouse arrives.
++  auto dock = display;
++  dock.usbEnumerated = true;
++  const auto active = decideMuxTarget(MuxPolicy::Auto, true, dock, mouse, true);
++  assert(active.port == 1 && active.wantHost);
++  assert(decideMuxTarget(MuxPolicy::ShortPrefer, true, dock, mouse, true).port == 2);
++
++  // The display now advertises upstream USB for its hub or digitizer.
++  display.partnerFlags |= kPartnerFlagUsb;
++  const MuxPortSnapshot charger{true, false, false, kPartnerUfp, 0, kModePd};
++  assert(decideMuxTarget(MuxPolicy::Auto, true, display, {}, true).port == 1);
++  assert(decideMuxTarget(MuxPolicy::Auto, true, display, charger, true).port == 1);
++  const auto hub = decideMuxTarget(MuxPolicy::Auto, true, display, mouse, true);
++  assert(hub.port == 1 && hub.wantHost && hub.deadline(first, second) == 1000);
++  assert(decideMuxTarget(MuxPolicy::ShortPrefer, true, display, mouse, true).port == 2);
 +}
 +
 +void testPitfall69UcsiDecode()
@@ -3766,6 +3813,7 @@ index 00000000..ea7b3f94
 +{
 +  testTlmmGpio29Sequence();
 +  testArbitrationPolicies();
++  testDisplayPortAndMouse();
 +  testPitfall69UcsiDecode();
 +  testLatchAcrossInFlight();
 +  std::puts("usb-host-mux: PASS");

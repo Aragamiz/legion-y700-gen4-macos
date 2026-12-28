@@ -1900,6 +1900,19 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         ufs_sec = vr._extract_patch_section(patch_text, "drivers/soc/ufs/NativeUfs.cpp") or ""
         self.assertIn("native_ufs_esp_rw_active", ufs_sec, "v0.15.0 NativeUfs.cpp missing OTA lease export")
 
+    def test_display_input_routing(self) -> None:
+        self._assert_host_suites_wired("usb_host_mux", "touch_display_sync")
+        patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
+        usb = vr._extract_patch_section(patch, "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
+        self.assertIn("decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0)", usb)
+        self.assertIn("snap1.usbEnumerated = usbDevices(&vidPid) != 0", usb)
+        self.assertIn("muxDec.deadline(session, session2)", usb)
+        self.assertIn("testDisplayPortAndMouse();", patch)
+        self.assertIn("testExternalDisplayPublishesFirst();", patch)
+        check = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
+        self.assertIn("ioreg -rk sm8750-display-power-messages", check)
+        self.assertNotIn("grep IOMFBUUID | head", check)
+
     def test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants(self) -> None:
         """Pitfall #49 & #50 guards: DP Alt-Mode external display, FSA4480 guard, AltMode notify, and Sm8750Policy docked kIOPMSleepNow guard."""
         patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")

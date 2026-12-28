@@ -1228,3 +1228,29 @@ guards = [
   "run_upstream_host_tests.sh::suite:elden_sdhc_host",
   "test_sdhc_recovery.py::test_write_completion_and_media_recovery",
 ]
+
+[[pitfalls]]
+id = 93
+workspace_ids = []
+severity = "P1"
+subsystem = "dp_only_short_edge_usb"
+summary = "A negotiated long-edge DP route with only the Alt Mode flag can starve a short-edge mouse. In auto mode give the mouse the controller while preserving long-edge USB for a hub or touch return. Only the selected host session can schedule a start."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:usb_host_mux",
+  "test_verify_release.py::test_display_input_routing",
+]
+
+[[pitfalls]]
+id = 94
+workspace_ids = []
+severity = "P1"
+subsystem = "panel_digitizer_display_binding"
+summary = "An external NativeGopDisplay can publish first. Ignore its UUID when binding the panel digitizer and select the panel by its power message marker in the live check."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:touch_display_sync",
+  "test_verify_release.py::test_display_input_routing",
+  "tablet_selfcheck.py::chunk:DISP_PWR",
+  "tablet_selfcheck.py::chunk:TOUCH_BB",
+]
