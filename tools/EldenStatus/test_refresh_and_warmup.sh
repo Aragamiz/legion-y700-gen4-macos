@@ -41,11 +41,16 @@ assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 90, currentWsH
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 90, currentWsHz: 90) == nil)
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 0) == nil)
 
-// Auto mode (explicit user switch, userInitiated=true): Fixed 60 Hz -> Auto (120/90) MUST restore ceiling.
+// Auto mode (explicit user switch, userInitiated=true): Fixed 60 Hz -> Auto (120/90) MUST restore ceiling,
+// and user-initiated Fixed 165 Hz while already at session-only 165 Hz MUST still return 165 to persist permanently.
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 60, userInitiated: true) == 120)
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 90, currentWsHz: 60, userInitiated: true) == 90)
-assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 120, userInitiated: true) == nil)
+assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 120, currentWsHz: 120, userInitiated: true) == 120)
 assert(DisplayRefreshSync.targetWsHz(configMode: "auto", dailyHz: 90, currentWsHz: 120, userInitiated: true) == 90)
+assert(DisplayRefreshSync.targetWsHz(configMode: "165", dailyHz: 120, currentWsHz: 165, userInitiated: true) == 165)
+assert(DisplayRefreshSync.targetWsHz(configMode: "165", dailyHz: 120, currentWsHz: 165, userInitiated: false) == nil)
+assert(DisplayRefreshSync.targetWsHz(configMode: "120", dailyHz: 120, currentWsHz: 120, userInitiated: true) == 120)
+assert(DisplayRefreshSync.targetWsHz(configMode: "120", dailyHz: 120, currentWsHz: 120, userInitiated: false) == nil)
 
 // Full daemon-follow transition matrix:
 // auto 120 -> Steam 165 -> exit Steam 120 -> idle drop 60 (ignored!) -> thermal cap 90 -> fixed 60 -> auto 120 -> Steam 165
@@ -229,7 +234,41 @@ let rBump4 = try! crashLedger.runAll(cacheKey: keyC, stages: stages, force: fals
     executed.append(st); return true
 }
 assert(rBump4.ran && rBump4.completed == stages && rBump4.skipped.isEmpty && crashLedger.loadQuarantine().isEmpty)
-print("PASS ShaderWarmupLedger narrow-key, warm-skip, crash-quarantine, and compiler-bump crash recovery")
+
+// Regression (concurrent run lock): while run A holds run.lock and has an active `current` marker,
+// a concurrent run B MUST exit cleanly without quarantining run A's in-flight stage!
+let rootLock = FileManager.default.temporaryDirectory.appendingPathComponent("elden-warmup-lock-\(UUID().uuidString)", isDirectory: true)
+defer { try? FileManager.default.removeItem(at: rootLock) }
+let lockLedger = ShaderWarmupLedger(dir: rootLock)
+let heldFD = try! lockLedger.tryAcquireRunLock()!
+try! lockLedger.beginStage("s2")
+executed.removeAll()
+let rConcurrent = try! lockLedger.runAll(cacheKey: keyA, stages: stages, force: true) { st in
+    executed.append(st); return true
+}
+assert(!rConcurrent.ran && rConcurrent.quarantined == nil && executed.isEmpty)
+assert(lockLedger.loadQuarantine().isEmpty)
+assert(FileManager.default.fileExists(atPath: lockLedger.currentURL.path))
+assert(!lockLedger.resetQuarantine()) // resetQuarantine also refuses to race with an active run
+lockLedger.endStage()
+lockLedger.releaseRunLock(heldFD)
+
+// Regression (--reset-quarantine): after a stage is quarantined and state.json is saved with keyA,
+// resetQuarantine() MUST clear quarantine AND invalidate state.json so the next normal run (force=false)
+// re-warms all stages without requiring --force.
+try! lockLedger.beginStage("s2")
+let rQ1 = try! lockLedger.runAll(cacheKey: keyA, stages: stages, force: false) { _ in true }
+assert(rQ1.ran && rQ1.quarantined == "s2" && rQ1.skipped == ["s2"])
+assert(!lockLedger.shouldRun(cacheKey: keyA, forceFlag: false))
+assert(lockLedger.resetQuarantine())
+assert(lockLedger.loadQuarantine().isEmpty)
+assert(lockLedger.shouldRun(cacheKey: keyA, forceFlag: false))
+executed.removeAll()
+let rQ2 = try! lockLedger.runAll(cacheKey: keyA, stages: stages, force: false) { st in
+    executed.append(st); return true
+}
+assert(rQ2.ran && rQ2.completed == stages && rQ2.skipped.isEmpty && executed == stages)
+print("PASS ShaderWarmupLedger narrow-key, warm-skip, crash-quarantine, compiler-bump, flock, and reset-quarantine")
 TEST
 swiftc "$tmp/warmup_core.swift" -framework AppKit -framework CoreImage -framework Foundation -framework Metal -o "$tmp/test_warmup"
 "$tmp/test_warmup"

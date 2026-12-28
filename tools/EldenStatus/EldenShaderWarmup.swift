@@ -47,6 +47,7 @@ struct ShaderWarmupLedger {
     var quarantineURL: URL { dir.appendingPathComponent("quarantine") }
     var progressURL: URL { dir.appendingPathComponent("progress") }
     var forceURL: URL { dir.appendingPathComponent("force") }
+    var lockURL: URL { dir.appendingPathComponent("run.lock") }
 
     static func computeCacheKey(compilerIdentityData: Data?, osBuild: String) -> String {
         var hasher = SHA256()
@@ -111,6 +112,41 @@ struct ShaderWarmupLedger {
         try? FileManager.default.removeItem(at: currentURL)
     }
 
+    /// Acquire a non-blocking exclusive advisory lock on `run.lock` so a concurrent invocation
+    /// never treats another active warmup process's `current` marker as a crash.
+    func tryAcquireRunLock() throws -> Int32? {
+        try ensureDir()
+        let fd = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let err = errno
+            close(fd)
+            if err == EWOULDBLOCK || err == EAGAIN {
+                return nil
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        return fd
+    }
+
+    func releaseRunLock(_ fd: Int32) {
+        _ = flock(fd, LOCK_UN)
+        close(fd)
+    }
+
+    /// Explicit `--reset-quarantine`: clear quarantine/crash markers AND remove `state.json`
+    /// so subsequent normal runs re-warm previously skipped stages without needing `--force`.
+    @discardableResult
+    func resetQuarantine() -> Bool {
+        guard let lockFD = (try? tryAcquireRunLock()) ?? nil else { return false }
+        defer { releaseRunLock(lockFD) }
+        clearQuarantine()
+        try? FileManager.default.removeItem(at: stateURL)
+        return true
+    }
+
     /// Crash recovery (iDroid pipeline-precompile.md): if a previous process ended while executing
     /// a stage, `current` remains on disk. Write it to `quarantine` BEFORE removing `current`.
     @discardableResult
@@ -157,6 +193,12 @@ struct ShaderWarmupLedger {
         now: () -> Double = { Date().timeIntervalSince1970 },
         execute: (String) throws -> Bool
     ) throws -> (ran: Bool, completed: [String], skipped: [String], quarantined: String?) {
+        guard let lockFD = try tryAcquireRunLock() else {
+            let prev = loadState()
+            return (false, prev?.completedStages ?? [], prev?.skippedStages ?? [], nil)
+        }
+        defer { releaseRunLock(lockFD) }
+
         let prev = loadState()
         let lastAttemptedKey = loadAttemptedKey() ?? prev?.cacheKey
         if let lastAttemptedKey, lastAttemptedKey != cacheKey {
@@ -434,8 +476,11 @@ struct EldenShaderWarmupMain {
         let ledger = ShaderWarmupLedger(dir: cacheDir)
 
         if resetQuarantine {
-            ledger.clearQuarantine()
-            print("quarantine cleared in \(cacheDir.path)")
+            if ledger.resetQuarantine() {
+                print("quarantine cleared in \(cacheDir.path)")
+            } else {
+                fputs("WARN: shader warmup already running; skipped --reset-quarantine\n", stderr)
+            }
         }
         if statusOnly {
             let st = ledger.loadState()

@@ -3205,8 +3205,21 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 90', '{"mode":"auto","daily_hz":90}')[0], "ok")
         self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 120', '{"mode":"120"}')[0], "ok")
         self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 165', '{"mode":"auto"}')[0], "ok")
+        # Fixed mode strictly enforces the selected Hz (165 Hz must FAIL when fixed 120 Hz is configured).
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 165', '{"mode":"120"}')[0], "fail")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 90', '{"mode":"120"}')[0], "fail")
         self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 60', '{"mode":"120"}')[0], "fail")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 165', '{"mode":"165"}')[0], "ok")
         self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n  "Hz" => 60', '{"mode":"60"}')[0], "ok")
+        # External-only DisplaySets (missing internal panel UUID) must WARN rather than false-passing.
+        ext_only = (
+            'REFRESHD_UP\n'
+            '  "CurrentInfo" => {\n    "Hz" => 60\n'
+            '  "UnmirrorInfo" => {\n    "Hz" => 60\n'
+            '  "UUID" => "A1B2C3D4-0000-0000-0000-000000001234"\n'
+        )
+        self.assertEqual(sc_mod.evaluate_refreshd_state(ext_only, '{"mode":"120"}')[0], "warn")
+        self.assertEqual(sc_mod.evaluate_refreshd_state('REFRESHD_UP\n', '{"mode":"auto"}')[0], "warn")
         # Multi-display topology in real macOS plutil -p case-insensitive key order ("CurrentInfo" -> "UnmirrorInfo" -> "UUID")
         dual_plutil_ok = (
             'REFRESHD_UP\n'

@@ -503,8 +503,9 @@ enum DisplayRefreshSync {
     @MainActor private static var cachedDailyHz: Int = 120
 
     /// Pure decision helper: returns the WindowServer CGDisplayMode Hz to switch to, or nil if no change is needed.
-    /// - Fixed mode ("60".."165"): sync whenever WindowServer Hz differs from target.
-    /// - Auto mode (`userInitiated == true`): always restore dailyHz (90/120), including fixed 60 Hz -> auto 120 Hz.
+    /// - Fixed mode ("60".."165"): always return target when `userInitiated` (so selecting Fixed 165 Hz during a
+    ///   session-only Auto 165 Hz boost still commits permanently), or on passive checks when Hz differs.
+    /// - Auto mode (`userInitiated == true`): always restore & persist dailyHz (90/120), including fixed 60 Hz -> auto 120 Hz.
     /// - Auto mode (`userInitiated == false`): passive launch guard that fixes non-integer beat-frequency
     ///   mismatches (e.g. 144/165 Hz vs 120 Hz) while leaving exact integer divisors (60 divides 120) untouched.
     static func targetWsHz(
@@ -516,12 +517,12 @@ enum DisplayRefreshSync {
         guard currentWsHz > 0 else { return nil }
         switch configMode {
         case "60", "90", "120", "144", "165":
-            guard let fixed = Int(configMode), currentWsHz != fixed else { return nil }
+            guard let fixed = Int(configMode), (userInitiated || currentWsHz != fixed) else { return nil }
             return fixed
         default: // "auto"
             let ceiling = (dailyHz == 90) ? 90 : 120
-            if currentWsHz == ceiling { return nil }
             if userInitiated { return ceiling }
+            if currentWsHz == ceiling { return nil }
             // Avoid non-integer beat frequencies (e.g. 144/165 Hz WindowServer vs 120 Hz DPU).
             if currentWsHz > ceiling || (ceiling % currentWsHz != 0) {
                 return ceiling
@@ -591,7 +592,9 @@ enum DisplayRefreshSync {
         guard targetHz > 0,
               let id = internalPanelDisplayID(),
               let current = CGDisplayCopyDisplayMode(id) else { return false }
-        if Int(llround(current.refreshRate)) == targetHz { return true }
+        // Only skip equal-rate commits for non-persistent (.forSession) requests; persistent
+        // commits must still run so a manual fixed mode overwrites a prior permanent DisplaySets rate.
+        if !persist, Int(llround(current.refreshRate)) == targetHz { return true }
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
         guard let modes = CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode] else { return false }
         let w = current.width, h = current.height, pw = current.pixelWidth, ph = current.pixelHeight

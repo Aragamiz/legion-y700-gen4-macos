@@ -280,7 +280,8 @@ def evaluate_refreshd_state(
     if m_daily and m_daily.group(1) in valid_rates:
         daily_hz = m_daily.group(1)
     if mode in valid_rates:
-        allowed_hz = {mode, "165"}
+        # Fixed mode: WindowServer DisplaySets must match the exact user-selected refresh rate.
+        allowed_hz = {mode}
     else:
         # 'auto' or unset: allow configured daily_hz (default 120 Hz) and 165 Hz (max native mode).
         allowed_hz = {daily_hz or "120", "165"}
@@ -320,13 +321,15 @@ def evaluate_refreshd_state(
         hz_vals = re.findall(r'"Hz"\s*=>\s*(\d+)', ref_d)
 
     stale_hz = [h for h in hz_vals if h not in allowed_hz]
-    if "REFRESHD_UP" in ref_d and not stale_hz:
-        hz_str = f"DisplaySets Hz={','.join(sorted(set(hz_vals), key=int))}" if hz_vals else "DisplaySets ok"
-        mode_str = f" (mode={mode}" + (f", daily={daily_hz}" if daily_hz and mode not in valid_rates else "") + ")" if mode else ""
-        return "ok", f"elden-refreshd UP, {hz_str}{mode_str}"
     if stale_hz:
         exp = "/".join(sorted(allowed_hz, key=int))
         return "fail", f"stale DisplaySets Hz={stale_hz} (expected {exp}; check elden-refreshd!)"
+    if "REFRESHD_UP" in ref_d:
+        if not hz_vals:
+            return "warn", f"elden-refreshd UP, but no internal panel ({uuid_upper}) DisplaySets Hz found"
+        hz_str = f"DisplaySets Hz={','.join(sorted(set(hz_vals), key=int))}"
+        mode_str = f" (mode={mode}" + (f", daily={daily_hz}" if daily_hz and mode not in valid_rates else "") + ")" if mode else ""
+        return "ok", f"elden-refreshd UP, {hz_str}{mode_str}"
     return "warn", ref_d.replace("\n", " | ")[:120]
 
 
@@ -405,7 +408,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("OTA_GUARD", "ls /Library/LaunchAgents/org.*.boot-healthy.plist 2>/dev/null | head -n 2; ioreg -rc ErhaiBootMailbox -d 1 | grep -c ErhaiBootMailbox"),
         ("GPU_PERF", "sysctl -n machdep.sm8750_gpu_recovery 2>/dev/null; ioreg -rc Sm8750Gpu -d 1 | grep -E 'llcc-island|gpu-suspend' | head -n 4"),
         ("REFRESHD", "pgrep -x elden-refreshd >/dev/null&&echo REFRESHD_UP||echo REFRESHD_DOWN;cat /Users/Shared/elden-refresh.json 2>/dev/null||true"),
-        ("REFRESHD_WS", "plutil -p /Library/Preferences/com.apple.windowserver.displays.plist|grep -m32 -E '(Current|Unmirror)Info|\"(Hz|UUID)\"'"),
+        ("REFRESHD_WS", "plutil -p /Library/Preferences/com.apple.windowserver.displays.plist|grep -E '(Current|Unmirror)Info|\"(Hz|UUID)\"'"),
         ("EN0", "ifconfig en0 2>&1 | grep -E 'inet |status:'"),
         ("EN1", "ifconfig en1 2>&1 | grep -E 'status:|ether '"),
         ("PING", f"ping -c 2 -W 2000 {ping_target} 2>&1 | tail -n 2"),
