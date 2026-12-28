@@ -4,7 +4,8 @@
 # self-check bundle for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 #
 # Usage:
-#   bash scripts/package_toolkit_release.sh [--version <tag>] [--out <dir>] [--skip-build]
+#   bash scripts/package_toolkit_release.sh [--version <tag>] [--out <dir>] [--skip-build] [--npu]
+# --npu requires verified pack-npu archives already in --out.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -12,19 +13,47 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VERSION="v0.17.0-elden-toolkit5.6"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
+NPU=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
+    --npu) NPU=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     -h|--help)
-      sed -n '2,7p' "$0"
+      sed -n '2,8p' "$0"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+PATCH_BASE=v0.17.0
+UPSTREAM_REV=8ba1bacd
+if [ "$NPU" -eq 1 ]; then
+  if [ "$SKIP_BUILD" -eq 1 ]; then
+    echo "NPU releases require a built Toolkit" >&2
+    exit 2
+  fi
+  python3 -B "$REPO_ROOT/scripts/builder/elden-pack-prebuilt.py" verify --dist "$OUT_DIR"
+  python3 - "$OUT_DIR/prebuilt-manifest.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    manifest = json.load(f)
+if (manifest.get("upstream_commit") != "4c19514fc7847b5dd0d81e6828c0347e28923fb3" or
+        manifest.get("npu") != {"abi": 1, "default_enabled": False}):
+    raise SystemExit("Expected matching pack-npu archives in --out")
+PYTHON
+  if [ "$VERSION" = "v0.17.0-elden-toolkit5.6" ]; then VERSION=v1.0.0-elden-toolkit-npu; fi
+fi
+if [[ "$VERSION" == v1.* ]]; then
+  PATCH_BASE=v1.0.0
+  UPSTREAM_REV=4c19514fc7847b5dd0d81e6828c0347e28923fb3
+elif [ "$NPU" -eq 1 ]; then
+  echo "NPU releases require a v1 version" >&2
+  exit 2
+fi
 
 PKG_NAME="legion-y700-gen4-macos-toolkit-${VERSION}-macos-arm64"
 STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/elden-release-XXXXXX")"
@@ -62,6 +91,7 @@ fi
 echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnostics, board & subsystem patches..."
 cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
+cp "$REPO_ROOT/tools/EldenStatus/org.elden.npud.plist" "$STAGE/tools/EldenStatus/"
 cp "$REPO_ROOT/tools/EldenStatus/org.elden.refreshd.plist" "$STAGE/tools/EldenStatus/"
 cp "$REPO_ROOT/tools/EldenUnlock/org.elden.unlockd.plist" "$STAGE/tools/EldenUnlock/"
 cp "$REPO_ROOT/tools/EldenUnlock/restore_authdb.sh" "$STAGE/tools/EldenUnlock/"
@@ -99,7 +129,7 @@ cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"
 
 cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
 cp -R "$REPO_ROOT/boards/elden/"* "$STAGE/boards/elden/"
-cp -R "$REPO_ROOT/patches/v0.17.0-elden" "$STAGE/patches/"
+cp -R "$REPO_ROOT/patches/${PATCH_BASE}-elden" "$STAGE/patches/"
 cp "$REPO_ROOT/docs/FIRST_INSTALL.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/MULTI_OS_GUIDE.zh.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/MULTI_OS_COEXISTENCE_SPEC.md" "$STAGE/docs/"
@@ -112,9 +142,9 @@ cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/SECURITY.md" "$STAGE/"
 cat > "$STAGE/README-TOOLKIT.md" <<EOF
 # Legion Y700 Gen 4 (TB322FC / elden) 配套工具包 / Companion Toolkit (${VERSION})
 
-> **零专有文件声明 / Zero Proprietary Binaries**：本压缩包仅包含 \`BSD-2-Clause-Patent\` 开源协议的 macOS arm64 配套工具、只读刷前体检脚本、板级配置与基于上游 \`onepluspad-2pro-macos\` \`v0.17.0\` (\`8ba1bacd\`) 的纯文本补丁集；**不含**任何苹果 macOS 系统镜像或联想/高通专有固件。
+> **零专有文件声明 / Zero Proprietary Binaries**：本压缩包仅包含 \`BSD-2-Clause-Patent\` 开源协议的 macOS arm64 配套工具、只读刷前体检脚本、板级配置与基于上游 \`onepluspad-2pro-macos\` \`${PATCH_BASE}\` (\`${UPSTREAM_REV}\`) 的纯文本补丁集；**不含**任何苹果 macOS 系统镜像或联想/高通专有固件。
 >
-> This archive ships **ONLY** open-source (\`BSD-2-Clause-Patent\`) macOS arm64 utilities, read-only pre-flight scripts, board metadata, and pure-text patches on top of upstream \`v0.17.0\` (\`8ba1bacd\`). It contains **NO** Apple macOS binaries, **NO** Lenovo/Qualcomm firmware blobs, and **NO** Firehose programmers.
+> This archive ships **ONLY** open-source (\`BSD-2-Clause-Patent\`) macOS arm64 utilities, read-only pre-flight scripts, board metadata, and pure-text patches on top of upstream \`${PATCH_BASE}\` (\`${UPSTREAM_REV}\`). It contains **NO** Apple macOS binaries, **NO** Lenovo/Qualcomm firmware blobs, and **NO** Firehose programmers.
 
 ---
 
@@ -127,7 +157,7 @@ bash tools/install_elden_toolkit.sh                  # 中文交互式菜单
 bash tools/install_elden_toolkit.sh --status         # 查看安装层级与自启状态
 bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota
 \`\`\`
-- \`tools/EldenStatus/EldenStatus.app\`（应用级，默认不自启）+ \`elden-refreshd\`（系统级 LaunchDaemon，默认自启）：菜单栏控制中心（60–165Hz 自适应刷新率、80%/40–60%/旁路充放保护、固件限充检测与一键解除、四档手电筒、旋转锁、PD/PPS 双口功率与温控实时显示）
+- \`tools/EldenStatus/EldenStatus.app\`（应用级，默认不自启）+ elden-npud（实验性 NPU 加速默认关闭，需要配套内核和 Metal 驱动）+ \`elden-refreshd\`（系统级 LaunchDaemon，默认自启）：菜单栏控制中心（60–165Hz 自适应刷新率、80%/40–60%/旁路充放保护、固件限充检测与一键解除、四档手电筒、旋转锁、PD/PPS 双口功率与温控实时显示）
 - \`tools/EldenKeyboard/EldenKeyboard.app\`（应用级，默认不自启）：8.8 寸屏专用 6 行液态玻璃浮动软键盘（内核虚拟 HID，免辅助功能弹窗）
 - \`tools/EldenOta/elden-ota\`（系统级 CLI）+ \`org.elden.boot-healthy.plist\`（登录一次性打卡，非常驻）：免 9008 机内 \`BOOT.BIN\` 原子级更新与 \`BOOT.PREV.BIN\` 自动回滚工具
 - \`tools/EldenHaptics/elden-haptic\`（系统级 CLI，无自启）：免 sudo 双线性马达震动反馈命令行工具
@@ -150,11 +180,11 @@ python3 scripts/elden-sign-boot.py verify <原厂boot镜像>
 python3 scripts/check_firmware_pins.py --fw-root <本机提取的固件目录> --require-video --require-audio
 \`\`\`
 
-### 3. 应用 \`v0.17.0-elden\` 子系统补丁集
+### 3. 应用 \`${PATCH_BASE}-elden\` 子系统补丁集
 \`\`\`bash
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-git checkout 8ba1bacd
-git apply <本工具包目录>/patches/v0.17.0-elden/*.patch
+git checkout ${UPSTREAM_REV}
+git apply <本工具包目录>/patches/${PATCH_BASE}-elden/*.patch
 cp -r <本工具包目录>/boards/elden boards/
 \`\`\`
 
@@ -163,7 +193,7 @@ cp -r <本工具包目录>/boards/elden boards/
 ## English Quick Guide
 
 ### 1. Included Pre-Built macOS arm64 Utilities (\`tools/\`)
-- \`tools/EldenStatus/EldenStatus.app\` + \`elden-refreshd\`: Menu bar control center (60–165 Hz adaptive refresh, 80%/40–60%/bypass charge limits, firmware charge-limit detection & one-click unlock, 4-level rear torch, rotation lock, live PD/PPS dual-port power & thermal telemetry)
+- \`tools/EldenStatus/EldenStatus.app\` + \`elden-refreshd\`: Menu bar control center with elden-npud (experimental NPU off by default, requires matching kernel and Metal driver) (60–165 Hz adaptive refresh, 80%/40–60%/bypass charge limits, firmware charge-limit detection & one-click unlock, 4-level rear torch, rotation lock, live PD/PPS dual-port power & thermal telemetry)
 - \`tools/EldenKeyboard/EldenKeyboard.app\`: 6-row Liquid Glass floating keyboard via Kernel Virtual HID (zero TCC prompts)
 - \`tools/EldenOta/elden-ota\` + \`org.elden.boot-healthy.plist\`: Atomic on-device \`BOOT.BIN\` updater & UEFI \`BOOT.PREV.BIN\` auto-rollback helper
 - \`tools/EldenHaptics/elden-haptic\`: Zero-sudo dual AW86937 linear haptics CLI
@@ -183,11 +213,11 @@ python3 scripts/elden-sign-boot.py verify <your-stock-boot-img>
 python3 scripts/check_firmware_pins.py --fw-root <your-extracted-fw-dir> --require-video --require-audio
 \`\`\`
 
-### 3. Apply the \`v0.17.0-elden\` Patch Series
+### 3. Apply the \`${PATCH_BASE}-elden\` Patch Series
 \`\`\`bash
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-git checkout 8ba1bacd
-git apply <this-bundle>/patches/v0.17.0-elden/*.patch
+git checkout ${UPSTREAM_REV}
+git apply <this-bundle>/patches/${PATCH_BASE}-elden/*.patch
 cp -r <this-bundle>/boards/elden boards/
 \`\`\`
 EOF
@@ -243,6 +273,24 @@ COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
     fi
   done
   (cd "$OUT_DIR" && shasum -a 256 -c "${sums[@]}")
+  if [ "$NPU" -eq 1 ]; then
+    cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
+## 联想拯救者 Y700 四代 macOS 配套工具包 ${VERSION}
+
+状态中心新增实验性 NPU 加速。安装配套的 v1 内核、Metal 驱动和状态中心后，可以在功耗模式下方反复开关，无需重启。每次启动默认关闭。只有部分矩阵计算适用，实际速度取决于工作负载。旧系统或服务未就绪时开关不可用。
+
+### Plain-Language Summary
+
+The optional NPU switch in EldenStatus requires matching v1 kernel and Metal components. It starts off, applies to eligible matrix operations, and can be toggled without rebooting. Use the matching verified prebuilt archives for local assembly.
+
+### SHA-256
+
+\`\`\`text
+$(cd "$OUT_DIR" && cat "${sums[@]}")
+\`\`\`
+EOF
+    exit 0
+  fi
   cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代（TB322FC）macOS 配套工具包 — \`${VERSION}\`
 
