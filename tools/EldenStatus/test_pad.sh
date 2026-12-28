@@ -6,6 +6,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sed '/^final class PadDriver/,$d' EldenPad.swift > "$tmp/main.swift"
 cat >> "$tmp/main.swift" <<'TESTS'
+// Initial grant, denial after an update, and revocation while running.
+assert(padCanPostEvents(requestIfNeeded:true, check:{true}, request:{fatalError()}))
+assert(padCanPostEvents(requestIfNeeded:true, check:{false}, request:{true}))
+assert(!padCanPostEvents(requestIfNeeded:true, check:{false}, request:{false}))
+assert(!padCanPostEvents(requestIfNeeded:false, check:{false}, request:{fatalError()}))
+assert(padCanPostEvents(requestIfNeeded:false, check:{true}, request:{fatalError()}))
+print("pad permission checks passed")
 var g=PadGesture()
 func go(_ x:Int,_ count:Int,_ t:Double) -> [PadGesture.Output] {
     g.frame(CGPoint(x:x,y:10),ids:(1<<count)-1,now:t)
