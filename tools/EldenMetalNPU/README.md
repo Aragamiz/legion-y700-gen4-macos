@@ -104,7 +104,7 @@ python3 -B runtime/driver.py "$TURNIP" "$OUT/reference" "$MESA_INCLUDE" "$ADRENO
 python3 -B runtime/driver.py "$TURNIP" "$OUT/normal" "$MESA_INCLUDE" "$ADRENO" --candidate
 ```
 
-三个 arm64e 驱动已离线编译链接，主机侧 ASan、UBSan 和测试探针编译通过。v1 GPU 接口版本为 2，旧版为 1。请勿把两版驱动、编译器或内核混用。需要使用上文的诊断构建提供 `ELDEN_QTILES`。硬件档案 #165 的成绩来自旧 GPU ABI。
+三个 arm64e 驱动已离线编译链接，主机侧 ASan、UBSan 和测试探针编译通过。v1 GPU 接口版本为 2，旧版为 1。请勿把两版驱动、编译器或内核混用。需要使用上文的诊断构建提供 `ELDEN_QTILES`。硬件档案 #166 的成绩来自旧 GPU ABI。
 
 ## 匹配诊断系统上的复测
 

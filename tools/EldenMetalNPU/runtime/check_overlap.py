@@ -58,7 +58,7 @@ def schedule(lines, rows, mode):
     choices = [list(map(int, line.split()[1:])) for line in lines if line.startswith('SCHED ')]
     spans = [list(map(int, line.split()[1:])) for line in lines if line.startswith('RANGE ')]
     if not choices and not spans:
-        return  # #158 has only per-dispatch records
+        return  # #159 has only per-dispatch records
     selected = []
     for n, m, k, following, total, cost, assigned, use in choices:
         if (min(n, m, k) <= 0 or min(following, total, cost, assigned) < 0 or use not in (0, 1)

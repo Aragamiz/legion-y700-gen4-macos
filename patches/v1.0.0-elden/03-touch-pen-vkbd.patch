@@ -7692,10 +7692,19 @@ index 6a0d2155..0fa9787e 100644
      return 0;
  }
 diff --git a/drivers/common/touch/TouchDisplaySync.h b/drivers/common/touch/TouchDisplaySync.h
-index ff551997..7a2b689d 100644
+index ff551997..56243330 100644
 --- a/drivers/common/touch/TouchDisplaySync.h
 +++ b/drivers/common/touch/TouchDisplaySync.h
-@@ -57,6 +57,14 @@ struct DisplayUuidLatch {
+@@ -14,6 +14,8 @@ namespace sm8750touch {
+
+ inline bool readDisplayUuid(IOService *display, char *out, size_t size) {
+     if (!display || !out || !size) return false;
++    // NativeGopDisplay marks its external instance before either display publishes.
++    if (display->getProperty("NativeGopDisplayRole")) return false;
+     OSObject *obj = display->copyProperty("IOMFBUUID");
+     const OSString *u = OSDynamicCast(OSString, obj);
+     const bool ok = u && screenUuidValid(u->getCStringNoCopy());
+@@ -57,6 +59,14 @@ struct DisplayUuidLatch {
  
      bool hasPending() const { return __atomic_load_n(&pending, __ATOMIC_ACQUIRE) != 0; }
  
@@ -7750,6 +7759,57 @@ index 0739ff86..1157b7d6 100644
              ++wakes;
          }
  
+diff --git a/drivers/common/touch/tests/display-sync.cpp b/drivers/common/touch/tests/display-sync.cpp
+index 01a57727..f075cdcb 100644
+--- a/drivers/common/touch/tests/display-sync.cpp
++++ b/drivers/common/touch/tests/display-sync.cpp
+@@ -106,6 +106,38 @@ testLatePublishAndInvalidUuidRejection()
+     assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
+ }
+
++void
++testExternalDisplayPublishesFirst()
++{
++    host_iokit::reset();
++    TouchHarness th;
++    th.lock = IOLockAlloc();
++    assert(th.follow.start(&TouchHarness::onPower, &th, &TouchHarness::onDisplayPublished));
++
++    auto *external = new IOService("NativeGopDisplay");
++    external->setProperty("NativeGopDisplayRole", "external");
++    external->setProperty("IOMFBUUID", "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA");
++    host_iokit::publishService(external);
++    th.sync();
++    assert(!th.screen && !th.eventService && th.kicks == 0);
++
++    const char *uuid = "4E474F50-4449-5350-0000-000000008750";
++    auto *panel = new IOService("NativeGopDisplay");
++    panel->setProp(sm8750display::kMessagesKey, new OSBoolean(true));
++    panel->setProperty("IOMFBUUID", uuid);
++    host_iokit::publishService(panel);
++    th.sync();
++    assert(readPropString(th.screen, "displayUUID") == uuid);
++    assert(readPropString(th.eventService, "displayUUID") == uuid);
++    assert(!th.latch.record(external, th.lock, &th.screen));
++    assert(!th.latch.hasPending() && th.kicks == 1);
++
++    th.teardown();
++    external->release();
++    panel->release();
++    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++}
++
+ void
+ testPanelReplacementUpdatesScreenAndEventService()
+ {
+@@ -149,6 +181,7 @@ int
+ main()
+ {
+     testLatePublishAndInvalidUuidRejection();
++    testExternalDisplayPublishesFirst();
+     testPanelReplacementUpdatesScreenAndEventService();
+     std::printf("PASS touch display-sync host\n");
+     return 0;
 diff --git a/drivers/common/touch/tests/spi-timing.cpp b/drivers/common/touch/tests/spi-timing.cpp
 index da87854f..0d208663 100644
 --- a/drivers/common/touch/tests/spi-timing.cpp

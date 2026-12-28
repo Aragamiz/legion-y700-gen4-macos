@@ -171,6 +171,31 @@ class TestEldenSafetyGates(unittest.TestCase):
             self.assertEqual(warns, [], f"Unexpected warnings: {warns}")
             self.assertGreater(len(info["drivers"]), 5)
 
+    def test_dpuflip_sdhc_rw_default(self) -> None:
+        for profile in ("gpu_touch_wifi_usb_s4b6b_dpuflip", "gpu_touch_wifi_usb_v017_dpuflip"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as td:
+                blob = build_synthetic_boot_bin(
+                    self.cfg, profile, extra_blobs=[b"EldenDpFsa4480:\x00sm8750-backlight\x00sm8750-touch\x00"]
+                )
+                p = Path(td) / "BOOT.BIN"
+                p.write_bytes(blob)
+                errs, _, info = vr.check_boot_bin(p, self.cfg, profile)
+                self.assertEqual(errs, [])
+                modes = [arg for arg in info["boot_args_tokens"] if arg.startswith("elden-sdhc=")]
+                self.assertEqual(modes, ["elden-sdhc=2"])
+
+                for mode in (b"elden-sdhc=1", b"elden-sdhc=0"):
+                    p.write_bytes(blob.replace(b"elden-sdhc=2", mode))
+                    self.assertEqual(vr.check_boot_bin(p, self.cfg, profile)[0], [])
+                for invalid, reason in (
+                    (blob.replace(b"elden-sdhc=2", b"elden-sdhc=2 elden-sdhc=1"), "duplicate elden-sdhc"),
+                    (blob.replace(b"elden-sdhc=2", b"elden-sdhc=3"), "unsupported elden-sdhc=3"),
+                    (blob.replace(b"EldenSdhc:", b"NoSdhc:"), "elden-sdhc=2 requires 'EldenSdhc:'"),
+                ):
+                    p.write_bytes(invalid)
+                    errs, _, _ = vr.check_boot_bin(p, self.cfg, profile)
+                    self.assertTrue(any(reason in e for e in errs), errs)
+
     def test_blocks_banned_hardware_hazard_module(self) -> None:
         blob = build_synthetic_boot_bin(
             self.cfg, "gpu_touch_wifi_usb_safe", extra_blobs=[b"org.erhai.driver.ErhaiPump\x00"]
@@ -1632,7 +1657,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertTrue(any("EldenHaptics:" in e for e in errs), f"Missing EldenHaptics marker not blocked: {errs}")
 
     def test_elden_torch_and_sdhc_invariants(self) -> None:
-        """Verify TB322FC 2-ch 0x09 500mA rear torch & RO-first SDCC2 microSD via board contract, C++ behavioral suites, and BOOT.BIN binary gates."""
+        """Verify TB322FC 2-ch 0x09 500mA rear torch & SDCC2 microSD via board contract, C++ behavioral suites, and BOOT.BIN binary gates."""
         bt = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
         torch_cfg = bt["adt"]["chosen"]["erhai-torch"]["u64"]
         self.assertEqual(torch_cfg["channel-mask"], 0x09, "TB322FC rear_flash must use led-sources <1 4> mask 0x09")
@@ -1890,6 +1915,19 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertIn(tok, wf_sec, f"v0.15.0 WifiDp.h missing WCN7851 invariant: {tok}")
         ufs_sec = vr._extract_patch_section(patch_text, "drivers/soc/ufs/NativeUfs.cpp") or ""
         self.assertIn("native_ufs_esp_rw_active", ufs_sec, "v0.15.0 NativeUfs.cpp missing OTA lease export")
+
+    def test_display_input_routing(self) -> None:
+        self._assert_host_suites_wired("usb_host_mux", "touch_display_sync")
+        patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
+        usb = vr._extract_patch_section(patch, "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
+        self.assertIn("decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0)", usb)
+        self.assertIn("snap1.usbEnumerated = usbDevices(&vidPid) != 0", usb)
+        self.assertIn("muxDec.deadline(session, session2)", usb)
+        self.assertIn("testDisplayPortAndMouse();", patch)
+        self.assertIn("testExternalDisplayPublishesFirst();", patch)
+        check = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
+        self.assertIn("ioreg -rk sm8750-display-power-messages", check)
+        self.assertNotIn("grep IOMFBUUID | head", check)
 
     def test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants(self) -> None:
         """Pitfall #49 & #50 guards: DP Alt-Mode external display, FSA4480 guard, AltMode notify, and Sm8750Policy docked kIOPMSleepNow guard."""
@@ -2869,7 +2907,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 .replace(b"elden-audio-atten=110", b"elden-audio-atten=115")
                 .replace(b"sm8750-gpu-mem-ws-reserve-mib=1536", b"sm8750-gpu-mem-ws-reserve-mib=1024")
                 .replace(b"sm8750-dp=1", b"sm8750-dp=2")
-                .replace(b"elden-sdhc=1", b"elden-sdhc=2")
+                .replace(b"elden-sdhc=2", b"elden-sdhc=1")
                 .replace(b"sm8750-dpu-mode=1", b"sm8750-dpu-mode=0")
                 .replace(b"sm8750-dpu-still=0", b"sm8750-dpu-still=1")
             )

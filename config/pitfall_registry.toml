@@ -1207,6 +1207,57 @@ guards = [
 [[pitfalls]]
 id = 91
 workspace_ids = []
+severity = "P1"
+subsystem = "sdcc2_microsd_profile_mode"
+summary = "With elden-sdhc=1 the driver reports write protection for the entire microSD card, even on a writable exFAT filesystem. Both dpuflip profiles should select elden-sdhc=2 exactly once. Preserve explicit read-only builds and reject unsupported modes or a missing driver."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_dpuflip_sdhc_rw_default",
+  "test_elden_ota.py::test_valid_adt_split_image_passes_and_redlines_block",
+  "verify_release.py::check_boot_bin",
+]
+
+[[pitfalls]]
+id = 92
+workspace_ids = []
+severity = "P1"
+subsystem = "sdcc2_write_completion_and_removal"
+summary = "A multi-block write can report an error only in CMD12. Check its R1b status before polling CMD13, reject an error even in ready/TRAN and use the bounded retry. On a failed transfer, record removal before powering down so clients receive one offline notification. Publish the error counter for failures with and without media present."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:elden_sdhc_host",
+  "test_sdhc_recovery.py::test_write_completion_and_media_recovery",
+]
+
+[[pitfalls]]
+id = 93
+workspace_ids = []
+severity = "P1"
+subsystem = "dp_only_short_edge_usb"
+summary = "A negotiated long-edge DP route with only the Alt Mode flag can starve a short-edge mouse. In auto mode give the mouse the controller while preserving long-edge USB for a hub or touch return. Only the selected host session can schedule a start."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:usb_host_mux",
+  "test_verify_release.py::test_display_input_routing",
+]
+
+[[pitfalls]]
+id = 94
+workspace_ids = []
+severity = "P1"
+subsystem = "panel_digitizer_display_binding"
+summary = "An external NativeGopDisplay can publish first. Ignore its UUID when binding the panel digitizer and select the panel by its power message marker in the live check."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:touch_display_sync",
+  "test_verify_release.py::test_display_input_routing",
+  "tablet_selfcheck.py::chunk:DISP_PWR",
+  "tablet_selfcheck.py::chunk:TOUCH_BB",
+]
+
+[[pitfalls]]
+id = 95
+workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_memory_ownership"
 summary = "The stock TB322FC CDSP load segments overlap the live sensor arena and the legacy header's audio reservation. PcmDma uses its own mapped buffers. Check p_memsz including zero-fill before considering a CDSP loader. This offline diagnostic does not authorize a boot."
@@ -1218,7 +1269,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 92
+id = 96
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_sensor_bind"
@@ -1231,7 +1282,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 93
+id = 97
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_smem"
@@ -1243,7 +1294,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 94
+id = 98
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_dma"
@@ -1255,7 +1306,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 95
+id = 99
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_process"
@@ -1268,7 +1319,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 96
+id = 100
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_listener"
@@ -1280,7 +1331,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 97
+id = 101
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_module"
@@ -1292,7 +1343,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 98
+id = 102
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_filter"
@@ -1305,7 +1356,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 99
+id = 103
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_loader"
@@ -1317,7 +1368,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 100
+id = 104
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_hmx"
@@ -1330,7 +1381,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 101
+id = 105
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_hmx"
@@ -1344,7 +1395,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 102
+id = 106
 workspace_ids = []
 severity = "P1"
 subsystem = "live_selfcheck"
@@ -1356,7 +1407,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 103
+id = 107
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_hmx"
@@ -1369,7 +1420,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 104
+id = 108
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_hmx"
