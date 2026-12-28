@@ -691,6 +691,52 @@ enum DisplayRefreshSync {
     }
 }
 
+/// Wake-time Metal shader cache page preloader (iDroid #5145/#5402):
+/// asynchronously advises the kernel to page in hot shader caches after display/system wake,
+/// with cooldown and power/thermal guards so it never adds contention under load.
+enum ShaderCacheWakePreloader {
+    struct Gate {
+        let cooldownSec: TimeInterval
+        private(set) var lastTriggeredAt: TimeInterval = -.infinity
+
+        init(cooldownSec: TimeInterval = 20.0) {
+            self.cooldownSec = cooldownSec
+        }
+
+        mutating func shouldTrigger(
+            now: TimeInterval,
+            lowPowerMode: Bool,
+            thermalState: ProcessInfo.ThermalState
+        ) -> Bool {
+            guard !lowPowerMode else { return false }
+            guard thermalState == .nominal || thermalState == .fair else { return false }
+            guard now - lastTriggeredAt >= cooldownSec else { return false }
+            lastTriggeredAt = now
+            return true
+        }
+    }
+
+    private static let binaryPath = "/usr/local/bin/elden-shader-warmup"
+    @MainActor private static var gate = Gate()
+
+    @MainActor
+    static func triggerIfEligible(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let pi = ProcessInfo.processInfo
+        guard gate.shouldTrigger(now: now, lowPowerMode: pi.isLowPowerModeEnabled, thermalState: pi.thermalState) else {
+            return
+        }
+        guard FileManager.default.isExecutableFile(atPath: binaryPath) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: binaryPath)
+            task.arguments = ["--preload-caches"]
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            try? task.run()
+        }
+    }
+}
+
 // MARK: - Panel components
 
 @MainActor
@@ -3468,20 +3514,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             closePanel()
             cancelDaemonRefreshSync()
         }
+        let wasSleeping = displaySleeping
         displaySleeping = displaySleep
         if displaySleep { DesktopController.shared.restore() }
         else if sessionActive { DesktopController.shared.resume() }
         rescheduleTimer()
-        if !displaySleeping && sessionActive { refresh() }
+        if !displaySleeping && sessionActive {
+            refresh()
+            if wasSleeping { ShaderCacheWakePreloader.triggerIfEligible() }
+        }
     }
 
     private func setSessionActive(_ active: Bool) {
+        let wasActive = sessionActive
         if !active { powerHold.reset(); closePanel(); cancelDaemonRefreshSync() }
         sessionActive = active
         if !active { DesktopController.shared.restore() }
         else if !displaySleeping { DesktopController.shared.resume() }
         rescheduleTimer()
-        if !displaySleeping && sessionActive { refresh() }
+        if !displaySleeping && sessionActive {
+            refresh()
+            if !wasActive { ShaderCacheWakePreloader.triggerIfEligible() }
+        }
     }
 
     private func cancelDaemonRefreshSync() {

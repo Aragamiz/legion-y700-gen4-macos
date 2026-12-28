@@ -115,7 +115,17 @@ db.recordExternalCommit(at: 30.0)
 assert(db.evaluate(desiredHz: 60, now: 30.2) == nil)
 assert(db.evaluate(desiredHz: 60, now: 31.3) == nil) // cooldown 1.3 < 1.5
 assert(db.evaluate(desiredHz: 60, now: 31.6) == 60)
-print("PASS DisplayRefreshSync targetWsHz, daemonTargetWsHz, and Debouncer")
+
+// ShaderCacheWakePreloader.Gate: respects cooldown, low-power mode, and serious/critical thermals.
+var wakeGate = ShaderCacheWakePreloader.Gate(cooldownSec: 20.0)
+assert(!wakeGate.shouldTrigger(now: 100.0, lowPowerMode: true, thermalState: .nominal))
+assert(!wakeGate.shouldTrigger(now: 100.0, lowPowerMode: false, thermalState: .serious))
+assert(!wakeGate.shouldTrigger(now: 100.0, lowPowerMode: false, thermalState: .critical))
+assert(wakeGate.shouldTrigger(now: 100.0, lowPowerMode: false, thermalState: .nominal))
+assert(!wakeGate.shouldTrigger(now: 110.0, lowPowerMode: false, thermalState: .nominal))
+assert(!wakeGate.shouldTrigger(now: 119.9, lowPowerMode: false, thermalState: .fair))
+assert(wakeGate.shouldTrigger(now: 120.0, lowPowerMode: false, thermalState: .fair))
+print("PASS DisplayRefreshSync targetWsHz, daemonTargetWsHz, Debouncer, and ShaderCacheWakePreloader.Gate")
 TEST
 swiftc "$tmp/sync_core.swift" -framework CoreGraphics -framework Foundation -o "$tmp/test_sync"
 "$tmp/test_sync"
@@ -150,42 +160,47 @@ let r2 = try! ledger.runAll(cacheKey: keyA, stages: stages, force: false) { st i
 assert(!r2.ran && executed.isEmpty)
 assert((try! String(contentsOf: ledger.progressURL, encoding: .utf8)) == "idle 3 3 0\n")
 
-// Simulate crash inside s2 (`current` left behind) + force replay -> s2 must be quarantined & skipped.
+// 2-strike crash recovery (iDroid #3853):
+// Strike 1 inside s2 (`current` left behind) + force replay -> records strike 1, retries s2;
+// if s2 succeeds on retry, its strike is cleared!
+try! ledger.beginStage("s2")
+executed.removeAll()
+let r3a = try! ledger.runAll(cacheKey: keyA, stages: stages, force: true) { st in
+    executed.append(st); return true
+}
+assert(r3a.ran && r3a.quarantined == nil && r3a.recovery == CrashRecoveryResult(stage: "s2", strikes: 1, quarantined: false))
+assert(r3a.completed == stages && r3a.skipped.isEmpty && executed == stages)
+assert(ledger.loadQuarantine().isEmpty && ledger.loadCrashStrikes().isEmpty)
+assert(!FileManager.default.fileExists(atPath: ledger.currentURL.path))
+
+// Repeated crash (2 consecutive strikes on s2 without intervening success) -> permanently quarantined!
+try! ledger.beginStage("s2")
+let rec1 = try! ledger.recoverCrashMarker()
+assert(rec1 == CrashRecoveryResult(stage: "s2", strikes: 1, quarantined: false))
+assert(ledger.loadCrashStrikes()["s2"] == 1 && ledger.loadQuarantine().isEmpty)
 try! ledger.beginStage("s2")
 executed.removeAll()
 let r3 = try! ledger.runAll(cacheKey: keyA, stages: stages, force: true) { st in
     executed.append(st); return true
 }
-assert(r3.ran && r3.quarantined == "s2" && r3.completed == ["s1", "s3"] && r3.skipped == ["s2"] && executed == ["s1", "s3"])
-assert(ledger.loadQuarantine().contains("s2"))
+assert(r3.ran && r3.quarantined == "s2" && r3.recovery == CrashRecoveryResult(stage: "s2", strikes: 2, quarantined: true))
+assert(r3.completed == ["s1", "s3"] && r3.skipped == ["s2"] && executed == ["s1", "s3"])
+assert(ledger.loadQuarantine().contains("s2") && ledger.loadCrashStrikes()["s2"] == nil)
 assert(!FileManager.default.fileExists(atPath: ledger.currentURL.path))
 
-// Compiler identity update (keyB): clears old quarantine and re-runs all stages cleanly.
+// Compiler identity update (keyB): clears old quarantine and strikes, re-runs all stages cleanly.
 executed.removeAll()
 let r4 = try! ledger.runAll(cacheKey: keyB, stages: stages, force: false) { st in
     executed.append(st); return true
 }
-assert(r4.ran && r4.completed == stages && r4.skipped.isEmpty && executed == stages && ledger.loadQuarantine().isEmpty)
+assert(r4.ran && r4.completed == stages && r4.skipped.isEmpty && executed == stages && ledger.loadQuarantine().isEmpty && ledger.loadCrashStrikes().isEmpty)
 
-// Regression (compiler upgrade 1st-run crash): keyB is warm in state.json -> bump to keyC ->
-// run 1 crashes inside s2 (leaving `current` on disk without updating state.json) ->
-// run 2 with keyC MUST quarantine s2 and complete s1, s3 instead of clearing `current` forever.
+// Regression (compiler upgrade 1st/2nd-run crash): keyA is warm in state.json -> bump to keyB ->
+// run 1 crashes inside s2 (strike 1, leaving `current` on disk without updating state.json) ->
+// run 2 with keyB MUST NOT wipe `current` (records strike 1 and retries s2) ->
+// if run 2 ALSO crashes inside s2 (strike 2), run 3 MUST quarantine s2 and complete s1, s3!
 let keyC = ShaderWarmupLedger.computeCacheKey(compilerIdentityData: Data([7, 7, 7, 7]), osBuild: "26C62")
 assert(keyC != keyB)
-// Simulate run 1 after bump to keyC: clearQuarantine + saveAttemptedKey(keyC) + beginStage("s2") then crash!
-// We reproduce it naturally via runAll throwing/abruptly exiting by simulating the exact process-death boundary:
-// First pre-seed an old quarantine under keyB so we also confirm run 1 clears keyB's old quarantine.
-try! ledger.appendQuarantine("s1")
-assert(ledger.loadQuarantine().contains("s1"))
-enum SimCrash: Error { case boom }
-// Drive run 1 through a helper that clears/records attempted_key and writes current="s2" then leaves without endStage:
-// (In real life SIGSEGV/SIGKILL stops right inside execute("s2") before endStage() / saveState().)
-let preState = ledger.loadState()
-assert(preState?.cacheKey == keyB)
-// Mimic process death right after runAll begins s2 on keyC:
-var crashedInS2 = false
-// Verify runAll clears old keyB quarantine, writes attempted_key=keyC, and we re-create the crash marker `current="s2"`
-// without saving state.json (keeping state.json at keyB just like a SIGSEGV in s2!).
 let rootCrash = FileManager.default.temporaryDirectory.appendingPathComponent("elden-warmup-bump-crash-\(UUID().uuidString)", isDirectory: true)
 defer { try? FileManager.default.removeItem(at: rootCrash) }
 let crashLedger = ShaderWarmupLedger(dir: rootCrash)
@@ -194,8 +209,8 @@ _ = try! crashLedger.runAll(cacheKey: keyA, stages: stages, force: false) { _ in
 try! crashLedger.appendQuarantine("s1")
 assert(crashLedger.loadState()?.cacheKey == keyA)
 assert(crashLedger.loadQuarantine().contains("s1"))
-// Step 2: Upgrade to keyB; run 1 clears keyA quarantine, persists attempted_key=keyB, starts s2, and "crashes" (no saveState).
-// Test the exact state left behind if SIGKILL hits inside execute("s2") by checking ledger state inside execute("s2"):
+// Step 2: Upgrade to keyB; run 1 clears keyA quarantine, persists attempted_key=keyB, starts s2, and "crashes".
+var crashedInS2 = false
 var sawAttemptedKeyInRun1: String? = nil
 var sawClearedQuarantineInRun1 = false
 let snapStateBefore = try! Data(contentsOf: crashLedger.stateURL)
@@ -208,21 +223,25 @@ _ = try! crashLedger.runAll(cacheKey: keyB, stages: stages, force: false) { st i
     return true
 }
 assert(crashedInS2 && sawAttemptedKeyInRun1 == keyB && sawClearedQuarantineInRun1)
-// Rewind state.json back to keyA and leave current="s2" (exact disk state after SIGSEGV inside s2 on run 1 of keyB!).
+// Rewind state.json back to keyA and leave current="s2" (exact disk state after SIGSEGV inside s2 on run 1 of keyB).
 try! snapStateBefore.write(to: crashLedger.stateURL, options: .atomic)
 try! crashLedger.beginStage("s2")
 assert(crashLedger.loadState()?.cacheKey == keyA)
 assert(crashLedger.loadAttemptedKey() == keyB)
-// Step 3: Run 2 with keyB MUST NOT wipe `current` — it must quarantine s2 and complete s1, s3!
+// Step 3a: Run 2 records strike 1, does NOT wipe attempted_key, and simulates crashing inside s2 a 2nd time.
+let recBump1 = try! crashLedger.recoverCrashMarker()
+assert(recBump1 == CrashRecoveryResult(stage: "s2", strikes: 1, quarantined: false))
+try! crashLedger.beginStage("s2")
+// Step 3b: Run 3 with keyB hits strike 2 -> MUST quarantine s2 and complete s1, s3!
 executed.removeAll()
 let rBump2 = try! crashLedger.runAll(cacheKey: keyB, stages: stages, force: false) { st in
     executed.append(st); return true
 }
-assert(rBump2.ran && rBump2.quarantined == "s2")
+assert(rBump2.ran && rBump2.quarantined == "s2" && rBump2.recovery == CrashRecoveryResult(stage: "s2", strikes: 2, quarantined: true))
 assert(rBump2.completed == ["s1", "s3"] && rBump2.skipped == ["s2"] && executed == ["s1", "s3"])
 assert(crashLedger.loadQuarantine() == ["s2"])
 assert(crashLedger.loadState()?.cacheKey == keyB)
-// Step 4: Run 3 with keyB is now warm (0 executions).
+// Step 4: Run 4 with keyB is now warm (0 executions).
 executed.removeAll()
 let rBump3 = try! crashLedger.runAll(cacheKey: keyB, stages: stages, force: false) { st in
     executed.append(st); return true
@@ -236,7 +255,7 @@ let rBump4 = try! crashLedger.runAll(cacheKey: keyC, stages: stages, force: fals
 assert(rBump4.ran && rBump4.completed == stages && rBump4.skipped.isEmpty && crashLedger.loadQuarantine().isEmpty)
 
 // Regression (concurrent run lock): while run A holds run.lock and has an active `current` marker,
-// a concurrent run B MUST exit cleanly without quarantining run A's in-flight stage!
+// a concurrent run B MUST exit cleanly without incrementing strikes or quarantining run A's in-flight stage!
 let rootLock = FileManager.default.temporaryDirectory.appendingPathComponent("elden-warmup-lock-\(UUID().uuidString)", isDirectory: true)
 defer { try? FileManager.default.removeItem(at: rootLock) }
 let lockLedger = ShaderWarmupLedger(dir: rootLock)
@@ -246,29 +265,64 @@ executed.removeAll()
 let rConcurrent = try! lockLedger.runAll(cacheKey: keyA, stages: stages, force: true) { st in
     executed.append(st); return true
 }
-assert(!rConcurrent.ran && rConcurrent.quarantined == nil && executed.isEmpty)
-assert(lockLedger.loadQuarantine().isEmpty)
+assert(!rConcurrent.ran && rConcurrent.quarantined == nil && rConcurrent.recovery == nil && executed.isEmpty)
+assert(lockLedger.loadQuarantine().isEmpty && lockLedger.loadCrashStrikes().isEmpty)
 assert(FileManager.default.fileExists(atPath: lockLedger.currentURL.path))
 assert(!lockLedger.resetQuarantine()) // resetQuarantine also refuses to race with an active run
 lockLedger.endStage()
 lockLedger.releaseRunLock(heldFD)
 
-// Regression (--reset-quarantine): after a stage is quarantined and state.json is saved with keyA,
-// resetQuarantine() MUST clear quarantine AND invalidate state.json so the next normal run (force=false)
+// Regression (--reset-quarantine): after a stage is quarantined (2 strikes) and state.json is saved with keyA,
+// resetQuarantine() MUST clear quarantine + strikes AND invalidate state.json so the next normal run (force=false)
 // re-warms all stages without requiring --force.
+try! lockLedger.beginStage("s2")
+_ = try! lockLedger.recoverCrashMarker()
 try! lockLedger.beginStage("s2")
 let rQ1 = try! lockLedger.runAll(cacheKey: keyA, stages: stages, force: false) { _ in true }
 assert(rQ1.ran && rQ1.quarantined == "s2" && rQ1.skipped == ["s2"])
 assert(!lockLedger.shouldRun(cacheKey: keyA, forceFlag: false))
 assert(lockLedger.resetQuarantine())
-assert(lockLedger.loadQuarantine().isEmpty)
+assert(lockLedger.loadQuarantine().isEmpty && lockLedger.loadCrashStrikes().isEmpty)
 assert(lockLedger.shouldRun(cacheKey: keyA, forceFlag: false))
 executed.removeAll()
 let rQ2 = try! lockLedger.runAll(cacheKey: keyA, stages: stages, force: false) { st in
     executed.append(st); return true
 }
 assert(rQ2.ran && rQ2.completed == stages && rQ2.skipped.isEmpty && executed == stages)
-print("PASS ShaderWarmupLedger narrow-key, warm-skip, crash-quarantine, compiler-bump, flock, and reset-quarantine")
+
+// ShaderCachePreloader: newest-first selection, byte budget cap, max-file cap, symlink rejection, missing root.
+let preloadRoot = FileManager.default.temporaryDirectory.appendingPathComponent("elden-preload-test-\(UUID().uuidString)", isDirectory: true)
+defer { try? FileManager.default.removeItem(at: preloadRoot) }
+try! FileManager.default.createDirectory(at: preloadRoot, withIntermediateDirectories: true)
+let fOld = preloadRoot.appendingPathComponent("old.bin")
+let fNew = preloadRoot.appendingPathComponent("new.bin")
+let fHuge = preloadRoot.appendingPathComponent("huge.bin")
+let fLink = preloadRoot.appendingPathComponent("link.bin")
+try! Data(repeating: 0x11, count: 4096).write(to: fOld)
+try! Data(repeating: 0x22, count: 8192).write(to: fNew)
+try! Data(repeating: 0x33, count: 20480).write(to: fHuge)
+try! FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: fOld.path)
+try! FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2000)], ofItemAtPath: fNew.path)
+try! FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 3000)], ofItemAtPath: fHuge.path)
+try! FileManager.default.createSymbolicLink(at: fLink, withDestinationURL: fNew)
+let missingRoot = preloadRoot.appendingPathComponent("does-not-exist")
+
+let cands = ShaderCachePreloader.candidateFiles(
+    in: [missingRoot, preloadRoot],
+    maxTotalBytes: 10_000,
+    maxFileBytes: 16_384,
+    maxFiles: 8
+)
+// fHuge exceeds maxFileBytes (16384), fLink is symlink, fNew (8192) is newest and fits; fOld (4096) would exceed 10000.
+assert(cands.count == 1 && cands[0].url.lastPathComponent == "new.bin" && cands[0].size == 8192)
+let stats = ShaderCachePreloader.preload(
+    roots: [missingRoot, preloadRoot],
+    maxTotalBytes: 16_384,
+    maxFileBytes: 16_384,
+    maxFiles: 8
+)
+assert(stats.files == 2 && stats.bytes == 12_288)
+print("PASS ShaderWarmupLedger 2-strike quarantine, compiler-bump, flock, reset-quarantine, and ShaderCachePreloader")
 TEST
 swiftc "$tmp/warmup_core.swift" -framework AppKit -framework CoreImage -framework Foundation -framework Metal -o "$tmp/test_warmup"
 "$tmp/test_warmup"
