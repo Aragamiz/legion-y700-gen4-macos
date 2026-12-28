@@ -12,7 +12,7 @@
 * 发布版不扩展 GPU 家族声明，不加载注入库，不接受环境变量强开。它只处理符合条件的单平面矩阵网格。普通进程通过本地套接字把数据传入特权服务映射的 DMA 区，存在进程间复制。直接共享、批量平面、向量和扩展能力实验仍只供下文的隔离测试。不同程序的吞吐量可能下降。
 * 关闭时已录制的候选任务仍能提交原始 GPU 网格。切换不会撤销已经执行完的计算。用户切换、睡眠唤醒、不同固件布局及长时间混合负载需要各自验证。
 
-[v1 实机记录](HARDWARE.md#v1-默认关闭及在线切换--155)包含开关计数、回退检查及原版 llama.cpp 对照结果。可在装有 Swift 工具链的前台用户桌面运行 `bash tools/EldenStatus/test_npu_switch.sh`，通过 AppKit 操作开关两轮。测试要求初始状态为关闭，退出时请求关闭。
+[v1 实机记录](HARDWARE.md#v1-默认关闭及在线切换--166)包含开关计数、回退检查及原版 llama.cpp 对照结果。可在装有 Swift 工具链的前台用户桌面运行 `bash tools/EldenStatus/test_npu_switch.sh`，通过 AppKit 操作开关两轮。测试要求初始状态为关闭，退出时请求关闭。
 
 ### 出包与回归
 
@@ -95,7 +95,7 @@ python3 -B runtime/driver.py "$TURNIP" "$OUT/reference" "$MESA_INCLUDE" "$ADRENO
 python3 -B runtime/driver.py "$TURNIP" "$OUT/normal" "$MESA_INCLUDE" "$ADRENO" --candidate
 ```
 
-三个 arm64e 驱动已离线编译链接，主机侧 ASan、UBSan 和测试探针编译通过。v1 GPU 接口版本为 2，旧版为 1。请勿把两版驱动、编译器或内核混用。需要使用上文的诊断构建提供 `ELDEN_QTILES`。硬件档案 #154 的成绩来自旧 GPU ABI。
+三个 arm64e 驱动已离线编译链接，主机侧 ASan、UBSan 和测试探针编译通过。v1 GPU 接口版本为 2，旧版为 1。请勿把两版驱动、编译器或内核混用。需要使用上文的诊断构建提供 `ELDEN_QTILES`。硬件档案 #165 的成绩来自旧 GPU ABI。
 
 ## 匹配诊断系统上的复测
 

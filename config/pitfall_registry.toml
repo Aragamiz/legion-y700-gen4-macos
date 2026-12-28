@@ -1193,6 +1193,20 @@ guards = [
 [[pitfalls]]
 id = 90
 workspace_ids = []
+severity = "P1"
+subsystem = "airdrop_discovery"
+summary = "The tablet can answer a Mac's AirDrop discovery while its own BLE advertising is down. Keep both Bluetooth transport options visible to bluetoothd and verify advertising and discovery in both directions."
+enforcement = "script_and_live"
+guards = [
+  "tests/test_prebuilt_and_macos_assembly.py::test_compute_boot_args_active_profile",
+  "tests/airdrop_discovery_smoke.py::test_tablet_advertising",
+  "tests/airdrop_discovery_smoke.py::test_mac_discovers_tablet",
+  "tests/airdrop_discovery_smoke.py::test_tablet_discovers_mac",
+]
+
+[[pitfalls]]
+id = 91
+workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_memory_ownership"
 summary = "The stock TB322FC CDSP load segments overlap the live sensor arena and the legacy header's audio reservation. PcmDma uses its own mapped buffers. Check p_memsz including zero-fill before considering a CDSP loader. This offline diagnostic does not authorize a boot."
@@ -1204,7 +1218,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 91
+id = 92
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_sensor_bind"
@@ -1217,7 +1231,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 92
+id = 93
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_smem"
@@ -1229,7 +1243,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 93
+id = 94
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_dma"
@@ -1241,7 +1255,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 94
+id = 95
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_process"
@@ -1254,7 +1268,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 95
+id = 96
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_listener"
@@ -1266,7 +1280,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 96
+id = 97
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_module"
@@ -1278,7 +1292,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 97
+id = 98
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_filter"
@@ -1291,7 +1305,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 98
+id = 99
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_loader"
@@ -1303,7 +1317,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 99
+id = 100
 workspace_ids = []
 severity = "P0"
 subsystem = "cdsp_hmx"
@@ -1316,7 +1330,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 100
+id = 101
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_hmx"
@@ -1330,7 +1344,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 101
+id = 102
 workspace_ids = []
 severity = "P1"
 subsystem = "live_selfcheck"
@@ -1342,7 +1356,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 102
+id = 103
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_hmx"
@@ -1355,7 +1369,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 103
+id = 104
 workspace_ids = []
 severity = "P1"
 subsystem = "cdsp_hmx"
