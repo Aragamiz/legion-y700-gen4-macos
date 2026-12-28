@@ -126,6 +126,17 @@ class TestEldenSafetyGates(unittest.TestCase):
                         self.assertEqual(len(val), 64, f"{section}.{key} length {len(val)} != 64")
                         bytes.fromhex(val)
 
+    def test_cdsp_tensor_shell_pin(self) -> None:
+        fw = self.cfg["firmware"]
+        pin = bytes.fromhex(fw["cdsp_user_shell_sha256"])
+        self.assertEqual(vr.check_cdsp_shell_pin(b"ordinary build", {}), [])
+        for marker in (b"libelden_mix_skel.so", b"verified local V79 factory shell"):
+            self.assertEqual(vr.check_cdsp_shell_pin(marker+pin, fw), [])
+            self.assertEqual(vr.check_cdsp_shell_pin(marker+pin, {}), [])
+            self.assertTrue(vr.check_cdsp_shell_pin(marker+pin[:-1], fw))
+            wrong = dict(fw, cdsp_user_shell_sha256="00"*32)
+            self.assertTrue(vr.check_cdsp_shell_pin(marker+pin, wrong))
+
     def test_qdl_xml_templates_pass(self) -> None:
         errs, progs = vr.check_qdl_xml(REPO_ROOT / "templates/qdl/flash_esp.xml", self.cfg, allow_boot_a=False)
         self.assertEqual(errs, [])
@@ -2439,6 +2450,12 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             )[0],
             "ok",
         )
+        self.assertEqual(
+            sc.evaluate_unlock_hygiene(
+                '  "authdbEnabled": true,\n  "autoLoginEnabled": true,\n  "vaultPresent": true,\nlock=1'
+            ),
+            ("warn", "EldenUnlock active with autoLoginEnabled=true"),
+        )
         # Left paused after unattended testing -> MUST WARN
         self.assertEqual(
             sc.evaluate_unlock_hygiene(
@@ -2446,6 +2463,16 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             )[0],
             "warn",
         )
+
+    def test_tablet_ping_requires_zero_packet_loss(self) -> None:
+        spec = importlib.util.spec_from_file_location("pub_sc_ping", REPO_ROOT / "scripts/tablet_selfcheck.py")
+        assert spec and spec.loader
+        sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sc)
+        for loss in ("0", "0.0", "0.00", "10.0", "50.0", "100.0", "0.01"):
+            with self.subTest(loss=loss):
+                self.assertEqual(sc.ping_no_loss(f"ping statistics, {loss}% packet loss\n"), float(loss) == 0)
+        self.assertFalse(sc.ping_no_loss("No route to host"))
 
     def test_dual_usbc_hs_mux_short_port_host_invariants(self) -> None:
         """Issue #2 (Wave 17): enforce dual-port UCSI observation, TLMM GPIO 29 HS mux, and safe DWC3 reclaim invariants."""

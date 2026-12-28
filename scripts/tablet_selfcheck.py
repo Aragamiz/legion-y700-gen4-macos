@@ -234,6 +234,11 @@ def parse_and_assert_pre_sleep_safety(boot_args: str, sleep_sysctl: str) -> tupl
     return _vr.check_pre_sleep_safety(boot_args, sleep_sysctl)
 
 
+def ping_no_loss(raw: str) -> bool:
+    """Match a complete zero-loss field. A failed ping reports 100.0%."""
+    return bool(re.search(r"(?:^|[,\s])0(?:\.0+)?% packet loss\b", raw))
+
+
 def evaluate_unlock_hygiene(raw: str) -> tuple[str, str]:
     """Audit live EldenUnlock restore state so lockscreen is not accidentally left paused after unattended tests (Pitfall #60)."""
     txt = raw.strip()
@@ -249,6 +254,8 @@ def evaluate_unlock_hygiene(raw: str) -> tuple[str, str]:
         lock_off = bool(re.search(r"(?:^|\s)lock=0(?:\s|$)", txt))
         if auth_ok and auto_off and not lock_off:
             return "ok", "EldenUnlock active (authdbEnabled=true, autoLoginEnabled=false)"
+        if auth_ok and not lock_off and '"autoLoginEnabled": true' in txt:
+            return "warn", "EldenUnlock active with autoLoginEnabled=true"
         return (
             "warn",
             "EldenUnlock vault present but left paused/disabled after testing "
@@ -603,7 +610,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         rep.warn("Wi-Fi en0 link & DHCP", en0.replace("\n", " | ") or "inactive")
 
     ping_out = section("PING")
-    if "0.0% packet loss" in ping_out:
+    if ping_no_loss(ping_out):
         rtt = re.search(r"min/avg/max/stddev = ([^\r\n]+)", ping_out)
         rep.ok(f"Internet ping ({ping_target})", f"0% loss ({rtt.group(1) if rtt else 'ok'})")
     else:

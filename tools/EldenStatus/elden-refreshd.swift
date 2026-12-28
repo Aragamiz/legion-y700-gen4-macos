@@ -498,6 +498,7 @@ struct ThermalReading {
     var gpuC: Double?
     var validState = false
     var thermalState: Int = 0
+    var rawState: Int?
     var xoC: Double = 0
     var skinC: Double = 0
 }
@@ -577,12 +578,34 @@ struct PowerCurve {
     private(set) var stage = 0
     private var cooledAt: Double?
     private var previous: PowerPreset?
+    private var recoveredSamples = 0
+    private var lastRecoverySample: Double?
+
+    // A short CPU burst can otherwise hold *both* clusters and the GPU in
+    // the warm band indefinitely while skin settles between 43 and 44 C.
+    // Only shorten the last step back to nominal. Do not skip the hot stage,
+    // change the entry trips or count the time the monitor was asleep.
+    private mutating func recovered(_ r: ThermalReading, chip: Double, now: Double) -> Bool {
+        guard r.thermalState == 0, r.rawState == 0, chip <= 64,
+              r.xoC > 0, r.xoC <= 43, r.skinC <= 44 else {
+            recoveredSamples = 0
+            return false
+        }
+        if let last = lastRecoverySample, (2.0...3.5).contains(now - last) {
+            recoveredSamples += 1
+        } else {
+            recoveredSamples = 1
+        }
+        lastRecoverySample = now
+        return recoveredSamples >= 3
+    }
 
     mutating func evaluate(_ request:PowerPreset, _ r:ThermalReading, low:Bool, now:Double) -> (ClockLimits,String) {
         guard let cpu = r.cpuC, let gpu = r.gpuC, r.validState,
               [cpu,gpu,r.skinC].allSatisfy({ $0.isFinite && $0 > 0 && $0 < 150 }) else {
             stage = 2
             cooledAt = nil
+            recoveredSamples = 0
             return (PowerPreset.eco.limits(2),"测温异常")
         }
         let chip = max(cpu,gpu)
@@ -595,6 +618,11 @@ struct PowerCurve {
         if demand >= stage || previous != preset {
             stage = demand
             cooledAt = nil
+            recoveredSamples = 0
+        } else if preset == .performance && stage == 1 && recovered(r,chip:chip,now:now) {
+            stage = 0
+            cooledAt = nil
+            recoveredSamples = 0
         } else {
             let t = curve[stage-1]
             if chip <= t.chip - 4 && r.skinC <= t.skin - 2 {
@@ -788,6 +816,7 @@ private func readThermalReading() -> ThermalReading {
         out.thermalState = ts.intValue
         out.validState = true
     }
+    out.rawState = (data["thermal-raw-state"] as? NSNumber)?.intValue
     out.xoC = (number("xo-mC") ?? 0) / 1000
     out.skinC = (number("skin-mC") ?? 0) / 1000
     return out

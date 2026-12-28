@@ -107,3 +107,35 @@ https://github.com/yzddmr6/TurnipMetal
 The matrix argument layout and Q8_0 block format of ggml (MIT) are
 interoperability references. No ggml shaders or binaries are included.
 https://github.com/ggml-org/llama.cpp/tree/620d2225c/ggml/src/ggml-metal
+
+EldenMetalNPU uses the TB322FC port of the upstream sensor, SMMU and
+Qualcomm firmware helpers noted above. Its optional isolated build selects
+hardware routines and wire helpers from snwct's experimental CDSP work,
+BSD-2-Clause-Patent, revision 53c686a6b673e1479d9b1296edbf9a1bf57986ce.
+https://github.com/yzddmr6/onepluspad-2pro-macos/pull/510
+The buffer layout and remote_handle64 entry points follow Qualcomm FastRPC.
+https://github.com/qualcomm/fastrpc/blob/development/inc/remote.h
+The implementation also references the listener protocol and Hexagon
+linker options used in tinygrad's MIT-licensed DSP backend.
+https://github.com/tinygrad/tinygrad/blob/master/tinygrad/runtime/ops_dsp.py
+No Qualcomm runtime, firmware, third-party model or kernel binary is bundled.
+
+The EldenMetalNPU HMX experiment uses instruction encodings documented in
+the LLVM Hexagon backend work and compares the resource API, layout and
+scale format with the following publications and open-source implementations.
+https://github.com/llvm/llvm-project/pull/240595
+https://github.com/qualcomm/hexagon-mlir/blob/main/qcom_hexagon_backend/bin/runtime/HMXMicroDaemon/HMXMicroDaemon.cc
+https://docs.qualcomm.com/doc/80-N2040-62/80-N2040-62_REV_AA_Qualcomm_Hexagon_V81_HMX_Programmers_Reference_Manual.pdf
+https://github.com/xwhzz/mini-htp/blob/main/hmx_matmul_dsp.c
+https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-hexagon/htp/main.c
+The system integration question is tracked at
+https://github.com/yzddmr6/onepluspad-2pro-macos/issues/499
+
+The optional Adreno 830 workgroup scheduling patch targets Mesa Turnip
+410402205e4a54f6b596f30afbfa48903b2a574b with Darwin changes.
+https://gitlab.freedesktop.org/mesa/mesa/-/tree/410402205e4a54f6b596f30afbfa48903b2a574b/src/freedreno
+The tests use independent kernels. Workgroup selection and reference
+checks were informed by Qualcomm's optimization guide and sample code.
+https://docs.qualcomm.com/doc/80-NB295-11/80-NB295-11_REV_C_Qualcomm_Snapdragon_Mobile_Platform_Opencl_General_Programming_and_Optimization.pdf
+https://github.com/SnapdragonGameStudios/adreno-gpu-vulkan-code-sample-framework/blob/main/samples/cooperative_matrix/README.md
+https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/OPENCL.md

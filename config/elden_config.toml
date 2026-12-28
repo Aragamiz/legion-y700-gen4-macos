@@ -63,6 +63,8 @@ start_sector = 113318
 num_sectors = 24576
 
 [firmware]
+# Off by default. Native tensor experiment only, from TB322FC dsp_a.
+cdsp_user_shell_sha256 = "5874f7cc7b7764f0b4200db5e517050709f47ea81647a4b5e8ffa57ddd206cf5"
 # Verified Lenovo TB322FC / elden stock firmware SHA-256 digests
 # Extract these locally from your own device's vendor_a and modem_a partitions; NEVER distribute binaries.
 zap_mbn_sha256 = "fe464b2249e03fbe9a60e14e5cc7f3747cabcec34d166bda22972678c7c2db47"

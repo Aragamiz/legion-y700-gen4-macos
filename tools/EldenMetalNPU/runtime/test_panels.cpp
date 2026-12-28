@@ -1,13 +1,66 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#define ELDEN_SOCKET_PAIR_TEST
 #define ELDEN_SIMDGROUP_TRIAL
 #include "Unified.h"
+#include "Transport.h"
 #include <memory>
 #include <cstdio>
 #include <thread>
-#include "../native/ProbeABI.h"
+#include "../native/PanelPlan.h"
 #include <cassert>
 #include <vector>
 #include <cmath>
+
+// Model the three VTCM ranges and every tile transfer, including the
+// short final stripe. The indices in B are transposed at tile granularity.
+static void checkStripe(unsigned n) {
+    const auto s=eldenStripe(n);
+    const unsigned k=s.depth, rows=k/2;
+    assert(k==n/32 && s.rows && s.columns && !(rows%s.rows));
+    assert(eldenStripeBytes(s)<=eldenPanelBytes);
+    assert(((eldenStripeBytes(s)-eldenScaleBytes)&255)==0);
+    std::vector<unsigned> reads(rows*k),weights(k*k),writes(rows*k);
+    unsigned passes=0;
+    for(unsigned j=0;j<k;j+=s.columns) {
+        unsigned width=std::min(s.columns,k-j);
+        ++passes;
+        for(unsigned t=0;t<width*k;t++) ++weights.at(j*k+t);
+        for(unsigned i=0;i<rows;i+=s.rows) {
+            for(unsigned t=0;t<s.rows*k;t++) ++reads.at(i*k+t);
+            for(unsigned r=0;r<s.rows;r++) for(unsigned c=0;c<width;c++) {
+                assert(r*width+c<s.rows*s.columns);
+                ++writes.at((i+r)*k+j+c);
+            }
+        }
+    }
+    assert(passes==n/512-1);
+    for(auto v:reads) assert(v==passes);
+    for(auto v:weights) assert(v==1);
+    for(auto v:writes) assert(v==1);
+    printf("PASS stripe n=%u passes=%u VTCM=%u\n",n,passes,eldenStripeBytes(s));
+}
+
+// A truncated reply must not expose a partial output or remain reusable.
+static void checkExchange() {
+    elden::Client client;
+    int fd=client.openTestPair();
+    assert(fd>=0);
+    std::thread peer([&] {
+        elden::Request request{};
+        assert(elden::transfer(fd,&request,sizeof request,false));
+        assert(request.magic==elden::signature && request.method==ELDEN_PANEL_1024);
+        std::vector<uint8_t> packet(eldenInputBytes(request.method));
+        assert(elden::transfer(fd,packet.data(),packet.size(),false));
+        elden::Reply reply{elden::signature,request.method,1,1};
+        assert(elden::transfer(fd,&reply,sizeof reply,true));
+        assert(elden::transfer(fd,packet.data(),17,true));
+        close(fd);
+    });
+    auto b=std::make_unique<elden::compute::Scratch>();
+    assert(!client.run(ELDEN_PANEL_1024,b.get(),b->output));
+    peer.join();
+    assert(!client.last.serial && !client.stillConnected());
+}
 
 using namespace elden::compute;
 static void verify(bool quant,unsigned n,unsigned m,unsigned k,unsigned scalar) {
@@ -206,7 +259,21 @@ int main() {
     checkPlanes();
     checkVector();
     timing();
+    checkExchange();
     verify(true,512,3072,1024,4);
     verify(true,481,1963,1792,4);
     verify(false,431,1859,896,2);
+    for(unsigned n:{1024u,1536u,2048u}) checkStripe(n);
+    for(unsigned selector=0;selector<32;++selector) {
+        if (selector<10 || selector>15) {
+            assert(!eldenPanelSide(selector));
+            continue;
+        }
+        unsigned side=1024+512*((selector-10)/2);
+        assert(eldenPanelSide(selector)==side);
+        assert(eldenOutputBytes(selector)==side*side);
+        assert(eldenInputBytes(selector)==side*side*(selector%2?1:3));
+        assert(eldenWeightKey(selector)==(selector&~1u));
+        assert(eldenUsesWeights(selector)==bool(selector%2));
+    }
 }

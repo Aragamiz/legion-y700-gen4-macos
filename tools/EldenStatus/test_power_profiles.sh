@@ -35,6 +35,54 @@ for p in [PowerPreset.eco,.balanced,.performance] {
     assert(lp.evaluate(p,sample(),low:true,now:41).0==PowerPreset.eco.limits(0))
     print(p, "PASS thresholds, cooldown, GPU, pressure, sensor loss, low power")
 }
+func recoverySample() -> ThermalReading {
+    var r=sample(54,43.8,51)
+    r.xoC=42
+    r.rawState=0
+    return r
+}
+let good=recoverySample()
+for fault in 0...9 {
+    var curve=PowerCurve()
+    func step(_ r:ThermalReading,_ t:Double) -> Int {
+        _=curve.evaluate(.performance,r,low:false,now:t)
+        return curve.stage
+    }
+    assert(step(sample(77),0)==1)
+    assert(step(good,2)==1 && step(good,4)==1)
+    var next=good
+    var now=6.0
+    switch fault {
+    case 0: next.rawState=nil
+    case 1: next.rawState=1
+    case 2: next.thermalState=1
+    case 3: next.skinC=44.1
+    case 4: next.cpuC=65
+    case 5: next.gpuC=65
+    case 6: next.xoC=0
+    case 7: next.xoC=43.1
+    case 8: now=24
+    default: now=5
+    }
+    assert(step(next,now)==1)
+    assert(step(good,now+2)==1)
+    assert(step(good,now+4)==(fault<8 ? 1 : 0))
+    assert(step(good,now+6)==0)
+    assert(step(sample(52,45),now+7)==1)
+    assert(step(sample(52,48),now+8)==2)
+    for i in 5...9 { assert(step(good,now+Double(i*2))==2) }
+    assert(step(good,now+20)==1)
+}
+for p in [PowerPreset.balanced,.eco,.performance] {
+    var c=PowerCurve()
+    var s=good
+    s.skinC=p.thresholds[0].skin-1
+    _=c.evaluate(p,sample(p.thresholds[0].chip),low:false,now:0)
+    for i in 1...3 { _=c.evaluate(p,s,low:false,now:Double(2*i)) }
+    assert(c.stage==(p == .performance ? 0 : 1))
+    assert(c.evaluate(p,s,low:true,now:8).0==PowerPreset.eco.limits(1))
+}
+print("PASS performance recovery, raw pressure, sensor checks, sample gaps and unchanged hot recovery")
 let k = ["kern.erhai_cpu.cap0_khz","kern.erhai_cpu.cap1_khz","machdep.sm8750_gpu_max_mhz"]
 let oldValues = Dictionary(uniqueKeysWithValues:k.map{($0,Int32(0))})
 var values=oldValues

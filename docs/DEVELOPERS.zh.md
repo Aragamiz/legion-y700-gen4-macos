@@ -4,13 +4,15 @@
 
 本仓库采用 **可执行配置 + 刷前门禁 + 自动化单测** 管理全部硬件约束，避免散文文档过时漂移。二次开发或让 AI Agent 协助时，请直接读取下方单一真源文件。
 
+有关 v1 诊断构建、离线检查和旧版实测的适用范围，见 [Metal 与 Hexagon 实验](../tools/EldenMetalNPU/README.md)。
+
 ## 单一真源索引
 
 | 文件 | 用途 |
 | --- | --- |
 | [`boards/elden/board.toml`](../boards/elden/board.toml) + [`gop.toml`](../boards/elden/gop.toml) | TB322FC 实机硬件定义：CSOT 3K 屏（`1904×3040` / 16:10 HiDPI、`v0.17.0` `gop.toml` 与纯联想 `pins/`）、双 USB-C 热敏电阻（`0x747`/`0x147`）、传感器轴向（`a-x+y-z`）、RTC（`0xb0`）、SIP（`0x86f`）、WCD9395 双麦、前后双摄（`WL2868C`/`GC08A8`/`S5KJNS`） |
 | [`config/elden_config.toml`](../config/elden_config.toml) | 分区 LBA（`sda1..sda15` 禁写红线、`sda17..sda19` macOS 布局）、AVB 绿锁校验参数、联想固件 SHA-256 指纹、禁用模块黑名单及构建 Profile |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 89 条实机踩坑记录的机器可校验索引，1:1 映射到 `verify_release.py`、`tablet_selfcheck.py`、`elden-pack-boot.sh` 与 `tests/` 中的自动化守卫 |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 103 条实机踩坑记录的可校验索引及对应防护规则。 |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | 结构化实机试验台账（`#1..#N`、Profile、8 位 SHA-256、状态与实测结果） |
 | [`config/roadmap.toml`](../config/roadmap.toml) | 项目路线图规范（`T1_near` / `T2_mid` / `T3_long`）：已完成与待推进轨道、上游参考、安全门禁与验收标准 |
 | [`patches/v0.17.0-elden/`](../patches/v0.17.0-elden/series) | 按子系统拆分的纯文本补丁集（8 份补丁、218 个文件、0-fuzz、零二进制占位；`boards/elden/` 8 文件以顶层目录作为唯一真源），基于上游 `v0.17.0`（`8ba1bacd`，Metal 4 TurnipMetal） |

@@ -226,7 +226,7 @@
 +    // An indirect region may be filled by another command. Imageblocks,
 +    // dynamic strides and tile data must keep their original dispatch.
 +    const auto profile=(_region || hasImageblock || used.strides || used.readsTiles || used.readsPositions ||
-+                        !_serial || !elden::ringRequested()) ? Mode::Default : mode();
++                        !_serial) ? Mode::Default : mode();
 +#ifdef ELDEN_SIMDGROUP_TRIAL
 +    if (profile!=Mode::Default && !indirect && !dispatch.indirect && _indirect.entries().empty() &&
 +        vectorProduct(_recording,_bound,*_arguments,dispatch)) {
@@ -349,27 +349,17 @@
  }
 --- a/driver/Submissions.mm
 +++ b/driver/Submissions.mm
-@@ -3,6 +3,19 @@
+@@ -3,6 +3,9 @@
  #import "ResidencySet.h"
  #import "Sparse.h"
  #include "Retirement.h"
 +#ifdef ELDEN_SIMDGROUP_TRIAL
-+#include "elden/runtime/Dma.h"
-+#include <new>
-+#include <mach/mach_time.h>
-+namespace elden::compute {
-+inline uint64_t micros(uint64_t ticks) {
-+    mach_timebase_info_data_t b{};
-+    mach_timebase_info(&b);
-+    return ticks/b.denom*b.numer/1000;
-+}
-+}
-+#include "elden/runtime/Queue.inc"
++#include "elden/runtime/Hybrid.inc"
 +#endif
 
  #include <algorithm>
  #include <mach/mach_time.h>
-@@ -181,6 +194,9 @@
+@@ -181,6 +184,9 @@
              }
              named = nullptr;
          };
@@ -379,7 +369,7 @@
          for (size_t p = 0; p < parts.size(); p++) {
              const auto &[recording, segment] = parts[p];
              // What came before a wait does not wait, not even to be called done.
-@@ -192,6 +208,44 @@
+@@ -192,6 +198,83 @@
              if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
              if (named != recording) nameSurfaces(*recording, batch.surfaces);
              named = recording;
@@ -388,6 +378,25 @@
 +            if (segment->prefix && !segment->call && segment->waits.empty() && segment->signals.empty() &&
 +                batch.surfaces.empty() && !failure && p+1<parts.size()) {
 +                using namespace elden::compute;
++                // Keep independent GPU work in flight during conversion and
++                // transport. Never move a consumer or event across the join.
++                unsigned span=0,following=0;
++                auto clean=[&](size_t i) {
++                    const auto &part=parts[i];
++                    return part.recording==recording && part.segment->commands && !part.segment->call &&
++                        part.segment->waits.empty() && part.segment->signals.empty();
++                };
++                while (!elden::ringRequested() && span<4 && p+span+2<parts.size() && mode()!=Mode::Audit) {
++                    const size_t j=p+span+2;
++                    const auto *other=parts[j].segment;
++                    if (!clean(j-1) || !clean(j) || !other->adjacent ||
++                        !independent(segment->product,other->product)) break;
++                    if (!span && mode()==Mode::Parallel &&
++                        segment->balance->separate(segment->product,other->product)) break;
++                    span+=2;
++                    following+=other->product.columns;
++                }
++                if (elden::ringRequested()) {
 +                    if (segment->batchReady && !failure && executePlanes(*segment,_state->device->_gpu,_state->queue,
 +                        [&](VkCommandBuffer commands) -> uint64_t {
 +                            batch.commands.push_back(commands);
@@ -401,6 +410,26 @@
 +                            submitPart();
 +                            return failure ? 0 : _state->submitted;
 +                        })) continue;
++                } else if (worthTrying(*segment,following)) {
++                    submitPart();
++                    if (!failure && split(*segment,following,_state->device->_gpu,_state->queue,_state->submitted,
++                        [&](VkCommandBuffer commands) -> uint64_t {
++                            batch.commands.push_back(commands);
++                            submitPart();
++                            const auto fence=_state->submitted;
++                            if (span && !failure) {
++                                for (unsigned j=1;j<=span;++j)
++                                    batch.commands.push_back(parts[p+j].segment->commands);
++                                submitPart();
++                                p+=span;
++                            }
++                            return failure ? 0 : mode()==Mode::Serial ? _state->submitted : fence;
++                        },[&](VkCommandBuffer commands) -> uint64_t {
++                            batch.commands.push_back(commands);
++                            submitPart();
++                            return failure ? 0 : _state->submitted;
++                        })) continue;
++                }
 +            }
 +            if (segment->comparison.state && !segment->call && !failure && p+1<parts.size()) {
 +                batch.commands.push_back(segment->commands);
