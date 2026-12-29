@@ -28,7 +28,7 @@ ASSUME_YES=0
 STATUS_INSTALLED_IN_RUN=0
 UNLOCK_INSTALLED_IN_RUN=0
 
-ALL_TOOLS=(status keyboard powerkey ota haptics unlock)
+ALL_TOOLS=(toolbox status keyboard powerkey ota haptics unlock)
 
 usage() {
   cat <<'EOF'
@@ -52,6 +52,8 @@ usage() {
   -h, --help       显示本帮助
 
 可选工具代号与默认层级 / 自启策略:
+  toolbox   [应用级] EldenToolbox.app (/Applications)
+            · 独立管理中心与权限设置页（实时检测未授权项并一键跳转系统设置、组件自启与排障，无后台常驻）
   status    [应用级 + 系统级] EldenStatus.app (/Applications) + elden-refreshd / elden-npud（NPU 默认关闭）
             · EldenStatus.app 默认不自启（加 --autostart 写入 ~/Library/LaunchAgents/org.elden.EldenStatus.plist）
             · elden-refreshd 默认开机自启（系统级 /Library/LaunchDaemons/org.elden.refreshd.plist）
@@ -63,8 +65,8 @@ usage() {
             · boot-healthy 仅在开机/登录时执行一次 clear-attempts 即退出（非常驻）；若系统自带 org.erhai.boot-healthy.plist 则不重复安装
   haptics   [系统级 CLI] elden-haptic (/usr/local/bin)
             · 无后台进程，永不自启
-  unlock    [强系统级] EldenUnlock.app + EldenUnlockPlugin.bundle (/Library/Security/SecurityAgentPlugins) + elden-unlockd (LaunchDaemon)
-            · 部署设置应用、插件与守护进程，不自动修改 AuthorizationDB；卸载时自动先调用 restore_authdb.sh 还原原生锁屏
+  unlock    [强系统级] EldenUnlock.app + EldenUnlockPlugin.bundle (/Library/Security/SecurityAgentPlugins) + elden-unlockd (LaunchDaemon) + 内置人脸识别组件 (Face/)
+            · 部署设置应用、插件、守护进程与离线人脸识别组件（如工具包已内置），不自动修改 AuthorizationDB；卸载时自动先调用 restore_authdb.sh 还原原生锁屏
             · 若系统已安装 EldenStatus.app 且未指定 --no-autostart，将联动开启 EldenStatus 登录自启，避免自动息屏后落入原生锁屏
 EOF
 }
@@ -225,6 +227,18 @@ disable_system_daemon() {
 install_tool() {
   local item="$1"
   case "$item" in
+    toolbox)
+      echo "==> [toolbox] 安装 EldenToolbox.app（独立管理中心与权限设置页，应用级无后台常驻）..."
+      local tb_src
+      tb_src="$(find_artifact "EldenToolbox/EldenToolbox.app" "EldenToolbox/build/EldenToolbox.app")" || {
+        echo "ERROR: 找不到预编译的 EldenToolbox.app，请先下载 Releases toolkit 包或运行 tools/EldenToolbox/build_elden_toolbox.sh" >&2
+        return 1
+      }
+      run_cmd mkdir -p /Applications/EldenToolbox.app
+      run_cmd rsync -a --delete "$tb_src/" /Applications/EldenToolbox.app/
+      echo "    [提示] EldenToolbox.app 已装到 /Applications/EldenToolbox.app（可随时从启动台打开检查权限与组件）"
+      ;;
+
     status)
       echo "==> [status] 安装 EldenStatus.app（应用级）+ elden-refreshd（系统级）..."
       local app_src daemon_src plist_src npu_src
@@ -346,8 +360,8 @@ EOF
       ;;
 
     unlock)
-      echo "==> [unlock] 安装 EldenUnlock（强系统级锁屏插件，默认不改写 AuthorizationDB）..."
-      local pam_src settings_src bundle_src d_src ctl_src prev_src plist_src restore_src
+      echo "==> [unlock] 安装 EldenUnlock（强系统级锁屏插件 + 内置人脸组件，默认不改写 AuthorizationDB）..."
+      local pam_src settings_src bundle_src d_src ctl_src prev_src plist_src restore_src face_bin face_src
       bundle_src="$(find_artifact "EldenUnlock/EldenUnlockPlugin.bundle" "EldenUnlock/build/EldenUnlockPlugin.bundle")" || {
         echo "ERROR: 找不到预编译的 EldenUnlockPlugin.bundle" >&2
         return 1
@@ -361,6 +375,7 @@ EOF
       d_src="$(find_artifact "EldenUnlock/elden-unlockd" "EldenUnlock/build/elden-unlockd")" || return 1
       ctl_src="$(find_artifact "EldenUnlock/elden-unlock-ctl" "EldenUnlock/build/elden-unlock-ctl")" || return 1
       prev_src="$(find_artifact "EldenUnlock/elden-unlock-preview" "EldenUnlock/build/elden-unlock-preview")" || true
+      face_bin="$(find_artifact "EldenUnlock/Face/elden-face" "EldenUnlock/build/Face/elden-face")" || true
       plist_src="$SCRIPT_DIR/EldenUnlock/org.elden.unlockd.plist"
       restore_src="$SCRIPT_DIR/EldenUnlock/restore_authdb.sh"
 
@@ -384,6 +399,21 @@ EOF
       fi
       run_root install -o root -g wheel -m 0700 "$restore_src" "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh"
       run_root install -o root -g wheel -m 0700 "$d_src" "/Library/Application Support/org.elden.EldenUnlock/elden-unlockd"
+      if [ -n "${face_bin:-}" ] && [ -e "$face_bin" ]; then
+        face_src="$(dirname "$face_bin")"
+        run_root install -d -m 0700 -o root -g wheel "/Library/Application Support/org.elden.EldenUnlock/Face"
+        run_root rsync -a --delete "$face_src/" "/Library/Application Support/org.elden.EldenUnlock/Face/"
+        run_root chown -R root:wheel "/Library/Application Support/org.elden.EldenUnlock/Face"
+        run_root chmod -R u+rwX,go+rX,go-w "/Library/Application Support/org.elden.EldenUnlock/Face"
+        run_root chmod 0700 "/Library/Application Support/org.elden.EldenUnlock/Face"
+        run_root chmod 0755 "/Library/Application Support/org.elden.EldenUnlock/Face/elden-face"
+        if [ -e "$face_src/libonnxruntime.1.24.4.dylib" ]; then
+          run_root chmod 0755 "/Library/Application Support/org.elden.EldenUnlock/Face/libonnxruntime.1.24.4.dylib"
+        fi
+        echo "    [已内置] 离线人脸识别组件已安装至 /Library/Application Support/org.elden.EldenUnlock/Face"
+      else
+        echo "    [提示] 当前目录未包含预编译人脸识别组件（EldenUnlock/Face/elden-face），已跳过人脸组件安装。"
+      fi
       install_system_daemon_btm_safe "org.elden.unlockd" "$plist_src"
       UNLOCK_INSTALLED_IN_RUN=1
       echo "    [安全提示] 已部署但未替换系统锁屏；需先通过 'sudo /usr/local/bin/elden-unlock-ctl backup-authdb' 备份后再按需启用。"
@@ -411,6 +441,10 @@ EOF
 uninstall_tool() {
   local item="$1"
   case "$item" in
+    toolbox)
+      echo "==> [toolbox] 卸载 EldenToolbox.app..."
+      run_cmd rm -rf /Applications/EldenToolbox.app
+      ;;
     status)
       echo "==> [status] 卸载 EldenStatus.app 与 elden-refreshd（BTM 安全禁用自启）..."
       disable_user_app_agent "org.elden.EldenStatus"
@@ -522,6 +556,9 @@ set_autostart() {
   local mode="$1"  # on | off
   local item="$2"
   case "$item" in
+    toolbox)
+      echo "    [toolbox] EldenToolbox.app 为按需打开的独立管理中心，无后台自启项。"
+      ;;
     status)
       if [ "$mode" = "on" ]; then
         write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
@@ -585,6 +622,10 @@ show_status() {
   printf "%-10s %-14s %-12s %-18s %s\n" "代号" "层级" "已安装" "开机/登录自启" "主要路径"
   printf "%-10s %-14s %-12s %-18s %s\n" "----" "----" "------" "-------------" "--------"
 
+  local tb_app="否"
+  [ -d /Applications/EldenToolbox.app ] && tb_app="是"
+  printf "%-10s %-14s %-12s %-18s %s\n" "toolbox" "应用级" "$tb_app" "无(按需打开)" "/Applications/EldenToolbox.app"
+
   local st_app="否" st_auto="App:关"
   [ -d /Applications/EldenStatus.app ] && st_app="是"
   [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] && st_auto="App:开"
@@ -616,6 +657,9 @@ show_status() {
 
   local ul_bin="否" ul_auto="关"
   [ -d /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle ] && ul_bin="是"
+  if [ "$ul_bin" = "是" ] && [ -x "/Library/Application Support/org.elden.EldenUnlock/Face/elden-face" ]; then
+    ul_bin="是(+人脸)"
+  fi
   [ -f /Library/LaunchDaemons/org.elden.unlockd.plist ] && ul_auto="Daemon:开"
   printf "%-10s %-14s %-12s %-18s %s\n" "unlock" "强系统级" "$ul_bin" "$ul_auto" "/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle"
 
@@ -674,9 +718,9 @@ interactive_menu() {
   cat <<'MENU'
 
 请选择操作:
-  1) 推荐一键安装常用 4 件套（status + keyboard + powerkey + ota，含安全自启）
-  2) 安装全部 6 套工具（含 haptics + unlock 触控锁屏插件）
-  3) 自定义选择安装（输入代号，逗号分隔，如: status,keyboard,powerkey）
+  1) 推荐一键安装常用 5 件套（toolbox + status + keyboard + powerkey + ota，含安全自启）
+  2) 安装全部 7 套工具（含 haptics + unlock 触控锁屏插件）
+  3) 自定义选择安装（输入代号，逗号分隔，如: toolbox,status,keyboard,powerkey）
   4) 卸载指定工具或全部卸载
   5) 单独开启/关闭某工具的开机自启
   6) 初始化屏幕方向（横屏 90° / 270° 或竖屏 0°，默认不锁定自动旋转）
@@ -684,11 +728,11 @@ interactive_menu() {
 MENU
   read -r -p "输入序号 [0-6]: " choice
   case "$choice" in
-    1) ACTION="install"; ITEMS_ARG="status,keyboard,powerkey,ota" ;;
+    1) ACTION="install"; ITEMS_ARG="toolbox,status,keyboard,powerkey,ota" ;;
     2) ACTION="install"; ITEMS_ARG="all" ;;
     3)
       ACTION="install"
-      read -r -p "输入要安装的工具代号（status,keyboard,powerkey,ota,haptics,unlock 或 all）: " ITEMS_ARG
+      read -r -p "输入要安装的工具代号（toolbox,status,keyboard,powerkey,ota,haptics,unlock 或 all）: " ITEMS_ARG
       read -r -p "是否为应用级工具开启登录自启？[y/N]: " ans
       [[ "$ans" =~ ^[Yy]$ ]] && AUTOSTART_MODE="on"
       ;;

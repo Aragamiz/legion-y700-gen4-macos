@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Build, unit-test & ad-hoc sign standalone EldenToolbox.app (arm64 macOS 26.0+)
+# for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+#
+# Usage:
+#   bash tools/EldenToolbox/build_elden_toolbox.sh [--out <dir>] [--skip-tests]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+OUT_DIR=""
+SKIP_TESTS=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) OUT_DIR="$2"; shift 2 ;;
+    --skip-tests) SKIP_TESTS=1; shift ;;
+    -h|--help)
+      sed -n '2,7p' "$0"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+[ -z "$OUT_DIR" ] && OUT_DIR="$REPO_ROOT/.build/EldenToolbox"
+APP="$OUT_DIR/EldenToolbox.app"
+
+unset SDKROOT
+if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+  export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+fi
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+TARGET="${ELDEN_MACOS_TARGET:-arm64-apple-macos26.0}"
+
+mkdir -p "$OUT_DIR"
+
+if [ "$SKIP_TESTS" -eq 0 ]; then
+  echo "==> [0/3] Running host unit tests (EldenToolbox permission & routing engine)..."
+  swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" \
+    "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/tests/test_elden_toolbox.swift" \
+    -o "$OUT_DIR/test_elden_toolbox"
+  "$OUT_DIR/test_elden_toolbox"
+fi
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+echo "==> [1/3] Compiling EldenToolbox.app..."
+swiftc -parse-as-library -whole-module-optimization -target "$TARGET" -sdk "$SDK" -O \
+  "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/ToolboxScanner.swift" "$SCRIPT_DIR/EldenToolboxApp.swift" \
+  -framework AppKit -framework SwiftUI -framework Foundation \
+  -o "$APP/Contents/MacOS/EldenToolbox"
+
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>Elden 工具箱</string>
+    <key>CFBundleExecutable</key>
+    <string>EldenToolbox</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.elden.EldenToolbox</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>EldenToolbox</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>26.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+echo "==> [2/3] Generating icon, bundling diagnostics helper & signing EldenToolbox.app..."
+if [ -f "$REPO_ROOT/scripts/collect_blackbox_logs.sh" ]; then
+  cp "$REPO_ROOT/scripts/collect_blackbox_logs.sh" "$APP/Contents/Resources/collect_blackbox_logs.sh"
+  chmod 755 "$APP/Contents/Resources/collect_blackbox_logs.sh"
+fi
+ICON_DIR="$(mktemp -d)"
+trap 'rm -rf "$ICON_DIR"' EXIT
+mkdir "$ICON_DIR/AppIcon.iconset"
+swift "$SCRIPT_DIR/../EldenIcon.swift" EldenToolbox "$ICON_DIR/AppIcon.iconset"
+iconutil -c icns "$ICON_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+
+SIGN_ID="${ELDEN_CODESIGN_ID:--}"
+codesign --force --options runtime --sign "$SIGN_ID" "$APP"
+codesign --verify --deep --strict "$APP"
+
+echo "==> [3/3] Done: $APP ($(du -sh "$APP" | awk '{print $1}'))"

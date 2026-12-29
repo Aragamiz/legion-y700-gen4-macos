@@ -680,8 +680,10 @@ def build_installer_prep_cmd(
     if unlocked_bl:
         if flash_via_9008:
             cmd.append("--unlocked-9008")
-            if seed_inactive_boot and stock_boot is not None:
+            if stock_boot is not None:
                 cmd.extend(["--stock-boot", str(stock_boot)])
+            if avb_key is not None:
+                cmd.extend(["--key", str(avb_key)])
         else:
             cmd.append("--inspect-only")
     else:

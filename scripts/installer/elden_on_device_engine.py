@@ -67,7 +67,8 @@ SCAN_REL = Path("EFI/DARWIN/scan")
 BACKUP_REL = Path("EFI/elden-installer/backup")
 DEFAULT_AOSP_TESTKEY = Path("/opt/erhai/keys/aosp_testkey_rsa4096.pem")
 DEFAULT_ABL_CMDLINE = Path("/run/erhai/abl-cmdline")
-DEFAULT_INSTALLER_HOLD = Path("/run/installer-hold")
+# Upstream boot_slot.py reserves /run/installer-hold for a damaged GPT.
+DEFAULT_INSTALLER_HOLD = Path("/run/elden-installer-busy")
 DEFAULT_INSTALLER_ACTIVE = Path("/run/installer-active")
 DEFAULT_UPSTREAM_ADRENO_RAW = (
     "https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.17.0/firmware/vendor/erhai/Adreno830"
@@ -653,7 +654,7 @@ def installer_session_hold(
     *,
     heartbeat_interval_s: float = 30.0,
 ):
-    """Hold /run/installer-hold and periodically touch /run/installer-active during active installs.
+    """Keep /run/elden-installer-busy and refresh /run/installer-active during active installs.
 
     Prevents /init's SESSION_SECONDS (default 1800 s) idle timeout watchdog from issuing a mid-flash
     `sync; reboot -f` while downloading/decrypting the ~15 GiB Apple OS payload over slow Wi-Fi (Pitfall #78).
@@ -997,6 +998,8 @@ class DeviceOps:
         mirror_str = str(self.cfg.apple_mirror) if self.cfg.apple_mirror else None
 
         # Fetch pinned Apple 27.3 (26C62) members
+        if mirror_str is None and time.time() < ti.MIN_VALID_CLOCK_EPOCH:
+            ti.sync_system_clock(force=True)
         kbuild_pin = tomllib.loads((upstream / "pins/kernel-build.lock.toml").read_text(encoding="utf-8"))
         build_ver = kbuild_pin["desktop_collection"]["build"]
         ipsw_src, members = up_tablet.apple_members(build_ver)
@@ -1536,9 +1539,11 @@ def run_on_device_install(
             emit(steps_map["partition"], 25, 200)
 
         # ---- STAGE 3: DOWNLOAD & COMPLIANCE AUDIT ----
-        emit(steps_map["download"], 30, 180 if cfg.mode != "update" else 80, 0, "正在获取预编译引导与内核包…")
+        emit(steps_map["download"], 30, 180 if cfg.mode != "update" else 80, 0, "正在校时并获取预编译引导与内核包…")
         if not cfg.release_source:
             raise RuntimeError("Missing Plan A prebuilt release_source URL/path in /opt/erhai/release.json.")
+        if str(cfg.release_source).startswith(("http://", "https://")) and time.time() < ti.MIN_VALID_CLOCK_EPOCH:
+            ti.sync_system_clock()
 
         dl_t0 = [time.monotonic()]
         dl_last_idx = [-1]
@@ -1777,7 +1782,8 @@ def run_on_device_install(
         boot_sha = ti.flash_boot_a_with_readback(boot_dev, final_boot, dry_run=cfg.dry_run)
         slot_marked = False
         if not cfg.dry_run:
-            slot_marked = ti.mark_boot_slot_a_successful(cfg.esp_dev, cfg.upstream_repo)
+            if active_slot == "a":
+                slot_marked = ti.mark_boot_slot_a_successful(cfg.esp_dev, cfg.upstream_repo)
             with ops.mount_esp(writable=True) as esp_rw:
                 ti.save_resumable_state(
                     esp_rw,
@@ -1792,6 +1798,7 @@ def run_on_device_install(
                         "boot_a_sha256": boot_sha,
                         "rollback_index": rb_out,
                         "slot_marked": slot_marked,
+                        "android_boot_source": android_boot_source,
                     },
                 )
         emit(steps_map["boot"], 100, 0)

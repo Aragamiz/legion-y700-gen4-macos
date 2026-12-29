@@ -104,6 +104,9 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
     def test_shell_scripts_syntax_and_help(self) -> None:
         for script in (
             TOOLS_DIR / "install_elden_toolkit.sh",
+            TOOLS_DIR / "EldenToolbox/build_elden_toolbox.sh",
+            TOOLS_DIR / "EldenUnlock/build_elden_unlock.sh",
+            SCRIPTS_DIR / "package_toolkit_release.sh",
             SCRIPTS_DIR / "collect_blackbox_logs.sh",
         ):
             self.assertTrue(script.is_file(), f"Missing {script}")
@@ -112,19 +115,86 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
             res_h = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True)
             self.assertEqual(res_h.returncode, 0, f"--help failed for {script}: {res_h.stderr}")
 
+    def test_unlock_install_bundles_face_with_root_only_permissions(self) -> None:
+        inst_src = (TOOLS_DIR / "install_elden_toolkit.sh").read_text(encoding="utf-8")
+
+        def make_unlock_fixture(root: Path) -> Path:
+            tools_dir = root / "tools"
+            ul_dir = tools_dir / "EldenUnlock"
+            for d in ("EldenUnlockPlugin.bundle", "EldenAdmin.bundle", "EldenUnlock.app"):
+                (ul_dir / d).mkdir(parents=True)
+            for f in ("pam_elden.so", "elden-unlockd", "elden-unlock-ctl", "org.elden.unlockd.plist", "restore_authdb.sh"):
+                (ul_dir / f).write_text("", encoding="utf-8")
+            script = tools_dir / "install_elden_toolkit.sh"
+            script.write_text(inst_src, encoding="utf-8")
+            return script
+
+        # Case 1: Packaged toolkit with prebuilt Face/ inside tools/EldenUnlock/Face
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = make_unlock_fixture(root)
+            face_dir = root / "tools/EldenUnlock/Face"
+            face_dir.mkdir(parents=True)
+            for fname in ("elden-face", "libonnxruntime.1.24.4.dylib", "yunet.onnx", "sface.onnx", "yunet.LICENSE"):
+                (face_dir / fname).write_text("", encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(script), "--dry-run", "--yes", "--no-autostart", "--install", "unlock"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("/Library/Application\\ Support/org.elden.EldenUnlock/Face", res.stdout)
+            self.assertIn("chown -R root:wheel /Library/Application\\ Support/org.elden.EldenUnlock/Face", res.stdout)
+            self.assertIn("chmod 0700 /Library/Application\\ Support/org.elden.EldenUnlock/Face", res.stdout)
+            self.assertIn("chmod 0755 /Library/Application\\ Support/org.elden.EldenUnlock/Face/elden-face", res.stdout)
+            self.assertIn("libonnxruntime.1.24.4.dylib", res.stdout)
+            self.assertIn("[已内置]", res.stdout)
+
+        # Case 2: Git checkout where tools/EldenUnlock/Face has source only, and compiled Face is in .build/
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = make_unlock_fixture(root)
+            (root / "tools/EldenUnlock/Face").mkdir(parents=True)
+            (root / "tools/EldenUnlock/Face/EldenFace.mm").write_text("// src", encoding="utf-8")
+            built_face = root / ".build/EldenUnlock/Face"
+            built_face.mkdir(parents=True)
+            (built_face / "elden-face").write_text("", encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(script), "--dry-run", "--yes", "--no-autostart", "--install", "unlock"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn(".build/EldenUnlock/Face/", res.stdout)
+            self.assertIn("[已内置]", res.stdout)
+
+        # Case 3: Legacy/minimal layout without Face/ still succeeds cleanly
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = make_unlock_fixture(root)
+            res = subprocess.run(
+                ["bash", str(script), "--dry-run", "--yes", "--no-autostart", "--install", "unlock"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("已跳过人脸组件安装", res.stdout)
+
     def test_toolkit_installer_dry_run_uninstall_and_autostart(self) -> None:
         inst = TOOLS_DIR / "install_elden_toolkit.sh"
         res_st = subprocess.run(["bash", str(inst), "--status"], capture_output=True, text=True)
         self.assertEqual(res_st.returncode, 0, res_st.stderr)
+        self.assertIn("EldenToolbox.app", res_st.stdout)
         self.assertIn("EldenStatus.app", res_st.stdout)
         self.assertIn("elden-powerkey-sleep", res_st.stdout)
 
         res_un = subprocess.run(
-            ["bash", str(inst), "--dry-run", "--yes", "--uninstall", "status,keyboard,powerkey,ota,haptics,unlock"],
+            ["bash", str(inst), "--dry-run", "--yes", "--uninstall", "toolbox,status,keyboard,powerkey,ota,haptics,unlock"],
             capture_output=True,
             text=True,
         )
         self.assertEqual(res_un.returncode, 0, res_un.stderr)
+        self.assertIn("/Applications/EldenToolbox.app", res_un.stdout)
         self.assertIn("restore_authdb.sh", res_un.stdout)
         self.assertIn("org.elden.powerkey-sleep", res_un.stdout)
 

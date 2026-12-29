@@ -84,9 +84,10 @@ cat > "$PAD/Contents/Info.plist" <<'PADINFO'
 <key>LSUIElement</key><true/>
 </dict></plist>
 PADINFO
+SIGN_ID="${ELDEN_CODESIGN_ID:--}"
 swiftc -O -target arm64-apple-macos15.0 "$DIR/EldenPad.swift" -o "$PAD/Contents/MacOS/EldenPad"
-codesign --force --sign - "$PAD"
-codesign --force --sign - "$APP"
+codesign --force --sign "$SIGN_ID" "$PAD"
+codesign --force --sign "$SIGN_ID" "$APP"
 echo "[OK] Built $APP ($(ls -lh "$APP/Contents/MacOS/EldenStatus" | awk '{print $5}'))"
 
 DAEMON="$OUT_DIR/elden-refreshd"
@@ -95,18 +96,18 @@ swiftc -O -target arm64-apple-macos15.0 \
   -framework Foundation -framework IOKit -framework CoreAudio \
   "$DIR/../EldenKeyboard/FocusPolicy.swift" "$DIR/SleepPolicy.swift" "$DIR/SleepService.swift" \
   "$ICON_DIR/main.swift" -o "$DAEMON"
-codesign --force --sign - "$DAEMON"
+codesign --force --sign "$SIGN_ID" "$DAEMON"
 echo "[OK] Built $DAEMON ($(ls -lh "$DAEMON" | awk '{print $5}'))"
 
 WARMUP="$OUT_DIR/elden-shader-warmup"
 swiftc -O -parse-as-library -target arm64-apple-macos15.0 \
   -framework AppKit -framework CoreImage -framework Foundation -framework Metal \
   "$DIR/EldenShaderWarmup.swift" -o "$WARMUP"
-codesign --force --sign - "$WARMUP"
+codesign --force --sign "$SIGN_ID" "$WARMUP"
 echo "[OK] Built $WARMUP ($(ls -lh "$WARMUP" | awk '{print $5}'))"
 
 NPU_DAEMON="$OUT_DIR/elden-npud"
 xcrun clang++ -arch arm64 -mmacosx-version-min=15.0 -std=c++17 -O2 -Wall -Wextra -Werror \
   "$DIR/../EldenMetalNPU/runtime/npud.cpp" -o "$NPU_DAEMON" -framework IOKit -framework CoreFoundation
-codesign --force --sign - "$NPU_DAEMON"
+codesign --force --sign "$SIGN_ID" "$NPU_DAEMON"
 echo "[OK] Built $NPU_DAEMON"

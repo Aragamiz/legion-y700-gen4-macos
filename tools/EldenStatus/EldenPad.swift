@@ -442,6 +442,20 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     }
 }
 
+if CommandLine.arguments.contains("--probe-permissions") ||
+   CommandLine.arguments.contains("--probe-permissions-file") {
+    let ax = AXIsProcessTrusted()
+    let post = CGPreflightPostEventAccess()
+    let payload = "{\"bundleId\":\"org.elden.EldenPad\",\"axTrusted\":\(ax),\"postEvent\":\(post)}\n"
+    if let idx = CommandLine.arguments.firstIndex(of: "--probe-permissions-file"),
+       idx + 1 < CommandLine.arguments.count {
+        try? payload.write(toFile: CommandLine.arguments[idx + 1], atomically: true, encoding: .utf8)
+    } else {
+        print(payload, terminator: "")
+    }
+    exit(0)
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let driver = PadDriver()

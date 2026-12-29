@@ -673,6 +673,7 @@ def pack_prebuilt(
     dist: Path,
     cfg: dict,
     profile_name: str,
+    toolbox_app: Path | None = None,
 ) -> dict:
     repo = Path(repo).resolve()
     out = Path(out).resolve()
@@ -798,6 +799,14 @@ def pack_prebuilt(
         raise FileNotFoundError(f"Missing utilities/install: {util_inst}")
     userland_items.extend(_collect_dir_items(util_inst, "utilities/install", skip_prefixes=ELDEN_SKIP_UTILITIES))
 
+    tb_src = Path(toolbox_app).resolve() if toolbox_app is not None else (out / "toolbox/EldenToolbox.app")
+    toolbox_bundled = False
+    if tb_src.is_dir() and (tb_src / "Contents/MacOS/EldenToolbox").is_file():
+        userland_items.extend(_collect_dir_items(tb_src, "toolbox/EldenToolbox.app"))
+        toolbox_bundled = True
+    elif toolbox_app is not None:
+        raise FileNotFoundError(f"Missing EldenToolbox.app executable in {tb_src}")
+
     archives_meta: dict[str, dict] = {}
     for role, items in (("boot", boot_items), ("kernel", kernel_items), ("userland", userland_items)):
         filename = ARCHIVE_NAMES[role]
@@ -835,6 +844,8 @@ def pack_prebuilt(
     }
     if (out / NPU_MARKER).exists():
         manifest["npu"] = {"abi": 1, "default_enabled": False}
+    if toolbox_bundled:
+        manifest["toolbox_bundled"] = True
     manifest_path = dist / MANIFEST_NAME
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
@@ -845,6 +856,70 @@ def pack_prebuilt(
     violations = verify_prebuilt_dist(dist, cfg)
     if violations:
         raise ValueError("Prebuilt compliance gate failed:\n  - " + "\n  - ".join(violations))
+    return manifest
+
+
+def inject_toolbox_prebuilt(
+    *,
+    base_dist: Path,
+    toolbox_app: Path,
+    dist: Path,
+    cfg: dict,
+) -> dict:
+    """Embed EldenToolbox.app into a verified prebuilt userland archive while preserving boot/kernel byte-identically."""
+    base_dist = Path(base_dist).resolve()
+    toolbox_app = Path(toolbox_app).resolve()
+    dist = Path(dist).resolve()
+    if not (toolbox_app.is_dir() and (toolbox_app / "Contents/MacOS/EldenToolbox").is_file()):
+        raise FileNotFoundError(f"Invalid EldenToolbox.app bundle: {toolbox_app}")
+
+    base_violations = verify_prebuilt_dist(base_dist, cfg)
+    if base_violations:
+        raise ValueError("Refusing to inject toolbox into non-compliant base prebuilt:\n  - " + "\n  - ".join(base_violations))
+
+    dist.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((base_dist / MANIFEST_NAME).read_text(encoding="utf-8"))
+
+    # Preserve boot & kernel archives 100% bit-for-bit identical to the hardware-verified baseline
+    for role in ("boot", "kernel"):
+        fn = ARCHIVE_NAMES[role]
+        shutil.copyfile(base_dist / fn, dist / fn)
+
+    with tempfile.TemporaryDirectory(dir=dist, prefix=".inject-toolbox-") as tmp:
+        tmp_dir = Path(tmp)
+        user_tar = tmp_dir / "userland.tar"
+        user_root = tmp_dir / "userland-root"
+        _zstd_decompress(base_dist / ARCHIVE_NAMES["userland"], user_tar)
+        _safe_extract_tar(user_tar, user_root)
+
+        tb_dst = user_root / "toolbox/EldenToolbox.app"
+        if tb_dst.exists():
+            shutil.rmtree(tb_dst)
+        tb_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(toolbox_app, tb_dst, symlinks=True)
+
+        user_items = _collect_dir_items(user_root, "")
+        dest_user_zst = dist / ARCHIVE_NAMES["userland"]
+        _pack_tar_zst(user_items, dest_user_zst)
+
+    manifest["built_at_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    manifest["toolbox_bundled"] = True
+    manifest["archives"]["userland"] = {
+        "filename": ARCHIVE_NAMES["userland"],
+        "bytes": dest_user_zst.stat().st_size,
+        "sha256": sha256_file(dest_user_zst),
+        "members": len(user_items),
+    }
+    manifest_path = dist / MANIFEST_NAME
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    sum_files = sorted([MANIFEST_NAME, *ARCHIVE_NAMES.values()])
+    sums = "".join(f"{sha256_file(dist / name)}  {name}\n" for name in sum_files)
+    (dist / SUMS_NAME).write_text(sums, encoding="utf-8")
+
+    violations = verify_prebuilt_dist(dist, cfg)
+    if violations:
+        raise ValueError("Prebuilt compliance gate failed after toolbox injection:\n  - " + "\n  - ".join(violations))
     return manifest
 
 
@@ -921,6 +996,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
     saw_shim = False
     saw_unixnu = False
     saw_turnip = False
+    saw_toolbox_bin = False
     npu_parts = set()
     boot_shim_data: bytes | None = None
     boot_fd_size: int | None = None
@@ -1043,6 +1119,8 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
                             continue
                         if member.name == "rotate/install/usr/local/libexec/sm8750-rotated":
                             saw_rotated = True
+                        if member.name == "toolbox/EldenToolbox.app/Contents/MacOS/EldenToolbox":
+                            saw_toolbox_bin = True
                         _scan_stream_for_host_paths(filename, member.name, fobj, violations)
 
     if "npu" in manifest or npu_parts:
@@ -1075,6 +1153,8 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
         violations.append("userland archive missing wifi/install/usr/local/libexec/wcn7860-firmware")
     if not saw_rotated:
         violations.append("userland archive missing rotate/install/usr/local/libexec/sm8750-rotated")
+    if manifest.get("toolbox_bundled") and not saw_toolbox_bin:
+        violations.append("userland archive declares toolbox_bundled=true but misses toolbox/EldenToolbox.app/Contents/MacOS/EldenToolbox")
 
     return violations
 
@@ -1146,6 +1226,13 @@ def main() -> int:
     p_pack.add_argument("--dist", type=Path, required=True, help="Destination directory for .tar.zst + manifest + sums")
     p_pack.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p_pack.add_argument("--profile", default=DEFAULT_PROFILE)
+    p_pack.add_argument("--toolbox-app", type=Path, default=None, help="Optional prebuilt EldenToolbox.app to bundle into userland archive")
+
+    p_tb = sub.add_parser("inject-toolbox", help="Inject EldenToolbox.app into a verified prebuilt dist (boot/kernel untouched)")
+    p_tb.add_argument("--base", type=Path, required=True, help="Verified base prebuilt dist directory")
+    p_tb.add_argument("--toolbox-app", type=Path, required=True, help="Built & signed EldenToolbox.app directory")
+    p_tb.add_argument("--dist", type=Path, required=True, help="Destination dist directory")
+    p_tb.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
 
     p_npu = sub.add_parser("pack-npu", help="Build a paired default-off NPU release on macOS")
     for name, help_text in (
@@ -1176,6 +1263,16 @@ def main() -> int:
             pack_npu(args, cfg)
             print(f"PASS paired default-off NPU release -> {args.dist}")
             return 0
+        if args.cmd == "inject-toolbox":
+            man = inject_toolbox_prebuilt(
+                base_dist=args.base,
+                toolbox_app=args.toolbox_app,
+                dist=args.dist,
+                cfg=cfg,
+            )
+            u = man["archives"]["userland"]
+            print(f"PASS ✅ Injected EldenToolbox.app into {u['filename']} ({u['bytes']:,} B, sha256={u['sha256'][:12]}...)")
+            return 0
         if args.cmd == "pack":
             man = pack_prebuilt(
                 repo=args.repo,
@@ -1183,6 +1280,7 @@ def main() -> int:
                 dist=args.dist,
                 cfg=cfg,
                 profile_name=args.profile,
+                toolbox_app=args.toolbox_app,
             )
             total = sum(a["bytes"] for a in man["archives"].values())
             print(f"PASS ✅ Packed compliant elden prebuilt release ({total:,} B total, profile={man['profile']}):")

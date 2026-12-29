@@ -201,6 +201,7 @@ class LpPartition:
     name: str
     attributes: int
     extents: tuple[LpExtent, ...]
+    non_linear: bool = False
 
     @property
     def total_bytes(self) -> int:
@@ -286,12 +287,19 @@ def parse_lp_partitions(super_path: Path, slot: int = 0) -> tuple[dict, dict[str
             raw_name, attrs, first_ext, num_ext, _grp = struct.unpack_from("<36sIIII", tables, p_off + i * p_esz)
             name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
             exts: list[LpExtent] = []
+            has_non_linear = False
             for j in range(first_ext, first_ext + num_ext):
                 num_sec, ttype, tdata, tsrc = extents_raw[j]
                 if ttype != 0:
-                    raise ValueError(f"partition '{name}' has unsupported non-linear extent type {ttype}")
+                    has_non_linear = True
+                    continue
                 exts.append(LpExtent(offset_bytes=tdata * LP_SECTOR, size_bytes=num_sec * LP_SECTOR, source_bdev=tsrc))
-            parts[name] = LpPartition(name=name, attributes=attrs, extents=tuple(exts))
+            parts[name] = LpPartition(
+                name=name,
+                attributes=attrs,
+                extents=tuple(exts),
+                non_linear=has_non_linear,
+            )
         return geom, parts
 
 
@@ -768,8 +776,15 @@ def mount_and_extract_devices(
             try:
                 _set_ro(super_dev)
                 _geom, parts = parse_lp_partitions(super_dev, slot=slot_idx)
-                vname = f"vendor_{slot}"
-                part = parts.get(vname) or parts.get("vendor_a") or parts.get("vendor")
+                other_slot = "b" if slot == "a" else "a"
+                part = next(
+                    (
+                        parts[cand]
+                        for cand in (f"vendor_{slot}", f"vendor_{other_slot}", "vendor_a", "vendor_b", "vendor")
+                        if cand in parts and parts[cand].extents and not parts[cand].non_linear
+                    ),
+                    None,
+                )
                 if part and part.extents:
                     vmnt = tmp / "vendor"
                     if len(part.extents) == 1:

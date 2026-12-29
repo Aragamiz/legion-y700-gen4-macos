@@ -1052,6 +1052,8 @@ def build_elden_recipe_files(
     user_recipe: Path | None,
     account_settings: dict | None = None,
     initial_rotation: int | None = None,
+    toolbox_app: Path | None = None,
+    include_toolbox: bool = True,
 ) -> tuple[dict, list[dict], list[str]]:
     """Build Data + Project file lists for TB322FC (elden) without modifying the upstream checkout."""
     if account_settings is not None:
@@ -1134,6 +1136,13 @@ def build_elden_recipe_files(
     for item in options.get("file", []):
         assert user_recipe is not None
         files.append(dict(item, source=str((user_recipe.parent / item["source"]).resolve())))
+
+    # 5b. Factory-preinstall EldenToolbox.app into APFS Data:/Applications/EldenToolbox.app
+    # (writable & updatable on Data volume; shared by on-device installer, macOS host, and Linux host!)
+    if include_toolbox:
+        tb_dir = resolve_factory_toolbox_app(toolbox_app, hydrated_out=hydrated_out)
+        if tb_dir is not None:
+            append_toolbox_to_recipe_files(files, tb_dir)
 
     # Relocate Project files out of shared writable Data directories (exact upstream desktop.py contract)
     relocated_rules = (
@@ -1392,6 +1401,72 @@ def stage_builtin_runtime_into_data(
     subprocess.run(["chown", "-R", "0:0", str(elden_root)], check=False)
 
 
+def resolve_factory_toolbox_app(
+    explicit_path: Path | None = None,
+    *,
+    hydrated_out: Path | None = None,
+) -> Path | None:
+    """Locate a prebuilt EldenToolbox.app for factory Data:/Applications preinstallation."""
+    candidates: list[Path] = []
+    if explicit_path is not None:
+        candidates.append(explicit_path.resolve())
+    else:
+        if hydrated_out is not None:
+            candidates.append(hydrated_out / "toolbox/EldenToolbox.app")
+        candidates.extend([
+            REPO_ROOT / "tools/EldenToolbox/EldenToolbox.app",
+            REPO_ROOT / ".build/EldenToolbox/EldenToolbox.app",
+            REPO_ROOT / "tools/EldenToolbox/build/EldenToolbox.app",
+        ])
+    for cand in candidates:
+        if cand.is_dir() and (cand / "Contents/MacOS/EldenToolbox").is_file():
+            return cand
+    return None
+
+
+def append_toolbox_to_recipe_files(files: list[dict], toolbox_app: Path) -> int:
+    """Append Data-volume overlay entries for Applications/EldenToolbox.app/** into recipe_files."""
+    existing = {item.get("path") for item in files if item.get("volume") == "Data"}
+    added = 0
+    for p in sorted(toolbox_app.rglob("*")):
+        if p.name == ".DS_Store":
+            continue
+        rel = p.relative_to(toolbox_app).as_posix()
+        dest = f"Applications/EldenToolbox.app/{rel}"
+        if dest in existing:
+            continue
+        if p.is_symlink():
+            files.append(dict(link=os.readlink(p), path=dest, volume="Data", uid=0, gid=0))
+            existing.add(dest)
+            added += 1
+        elif p.is_file():
+            files.append(
+                dict(
+                    source=str(p.resolve()),
+                    path=dest,
+                    volume="Data",
+                    mode=p.stat().st_mode & 0o777,
+                    uid=0,
+                    gid=0,
+                )
+            )
+            existing.add(dest)
+            added += 1
+    return added
+
+
+def stage_toolbox_app_into_data(mnt_data: Path, toolbox_app: Path) -> Path:
+    """Copy standalone EldenToolbox.app into APFS Data:/Applications so fresh installs ship with it writable/updatable."""
+    apps_dir = mnt_data / "Applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    dst = apps_dir / "EldenToolbox.app"
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(toolbox_app, dst, symlinks=True)
+    subprocess.run(["chown", "-R", "0:0", str(dst)], check=True)
+    return dst
+
+
 def build_system_disk_macos(
     *,
     upstream: Path,
@@ -1406,6 +1481,7 @@ def build_system_disk_macos(
     runtime_archive: Path | None = None,
     runtime_mirror: str = "ghproxy_org",
     macho_inventory_bin: Path | None = None,
+    toolbox_app: Path | None = None,
 ) -> tuple[Path, Path, Path]:
     """Assemble full GPT + ISC + Main APFS disk.img, disk.json, and scratch-disk.img natively on macOS."""
     if os.geteuid() != 0:
@@ -1579,6 +1655,16 @@ def build_system_disk_macos(
                 runtime_mirror=runtime_mirror,
                 macho_inventory_bin=macho_inventory_bin,
             )
+
+        already_staged_tb = any(
+            item.get("volume") == "Data" and str(item.get("path", "")).startswith("Applications/EldenToolbox.app/")
+            for item in files
+        )
+        if toolbox_app is not None and not already_staged_tb:
+            dst_tb = stage_toolbox_app_into_data(mnt_data, toolbox_app)
+            print(f"    FACTORY TOOLBOX: preinstalled {dst_tb.name} -> Data:/Applications/EldenToolbox.app")
+        elif already_staged_tb:
+            print("    FACTORY TOOLBOX: preinstalled EldenToolbox.app -> Data:/Applications/EldenToolbox.app (via Data recipe)")
 
         # Populate Preboot Cryptexes/App and Cryptexes/OS natively
         for comp, target_sub, drop_x86 in (
@@ -1898,6 +1984,8 @@ def main() -> int:
     ap.add_argument("--bundle-runtime", action="store_true", help="Bake built-in arm64 Python 3.14 + elden-self-update into fresh APFS Data:/opt/elden (zero BOOT.BIN bloat)")
     ap.add_argument("--runtime-archive", type=Path, default=None, help="Optional pre-downloaded python-build-standalone .tar.gz for --bundle-runtime")
     ap.add_argument("--runtime-mirror", default="ghproxy_org", help="Mirror preset for --bundle-runtime download (default: ghproxy_org)")
+    ap.add_argument("--toolbox-app", type=Path, default=None, help="Optional prebuilt EldenToolbox.app to preinstall into Data:/Applications (auto-detected if present)")
+    ap.add_argument("--no-toolbox", action="store_true", help="Skip preinstalling EldenToolbox.app into Data:/Applications")
     ap.add_argument("--wifi-country", default=None, help="Optional 2-letter Wi-Fi country code override (e.g. CN, US, JP)")
     ap.add_argument("--gpu-ws-reserve-mib", type=int, default=None, help="Optional GPU WindowServer reserve MiB (0..4096; e.g. 1024 on 12 GB RAM)")
     ap.add_argument("--audio-atten", type=int, default=None, help="Optional AW88461 hardware attenuation (107..255, higher = quieter)")
@@ -2061,6 +2149,8 @@ def main() -> int:
         user_recipe=args.recipe,
         account_settings=resolved_settings,
         initial_rotation=initial_rotation,
+        toolbox_app=args.toolbox_app,
+        include_toolbox=not args.no_toolbox,
     )
 
     scanner = compile_native_macho_inventory(upstream, work, prebuilt_hint=args.macho_inventory)
@@ -2086,6 +2176,7 @@ def main() -> int:
         trust_ext_root = args.trust_external_root_inventory
     else:
         os_files, _ = ensure_apple_inputs(upstream, apple_cache, {"OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"})
+        factory_toolbox = None if args.no_toolbox else resolve_factory_toolbox_app(args.toolbox_app, hydrated_out=hydrated_out)
         disk_img, disk_json, scratch_disk = build_system_disk_macos(
             upstream=upstream,
             apfs_mod=apfs_mod,
@@ -2099,6 +2190,7 @@ def main() -> int:
             runtime_archive=args.runtime_archive,
             runtime_mirror=args.runtime_mirror,
             macho_inventory_bin=scanner,
+            toolbox_app=factory_toolbox,
         )
         trust_ext_root = args.trust_external_root_inventory
 

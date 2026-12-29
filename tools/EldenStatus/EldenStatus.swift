@@ -3020,6 +3020,11 @@ private final class SleepPreferences: NSObject {
     private let desktop = NSSegmentedControl(labels: ["双屏", "仅外屏", "黑屏触控板"],
         trackingMode: .selectOne, target: nil, action: nil)
     private let desktopState = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private let hdmi120Key = "elden-dp-1080p120"
+    private let hdmi120 = NSSwitch()
+    private lazy var hdmi120Row = Theme.row([
+        Theme.icon("display"), Theme.label("补充 HDMI 1080p 120 Hz 选项"), Theme.spacer(), hdmi120
+    ], spacing: 9)
     private var options = [(button: NSPopUpButton, path: WritableKeyPath<SleepSettings, SleepProfile>, row: Int)]()
     private var switches = [(button: NSSwitch, path: WritableKeyPath<SleepSettings, Bool>)]()
     private var loadError: Error?
@@ -3118,6 +3123,13 @@ private final class SleepPreferences: NSObject {
         desktop.selectedSegment = DesktopController.shared.mode.rawValue
         desktop.isEnabled = DesktopController.shared.supported
         desktopState.stringValue = DesktopController.shared.status
+        let enabled = IOKitReader.bool(IOKitReader.properties(ofClass: "Sm8750Dp"), hdmi120Key)
+        hdmi120.state = enabled == true ? .on : .off
+        hdmi120.isEnabled = enabled != nil
+        if hdmi120Row.isHidden != (enabled == nil), let window, let content = window.contentView {
+            hdmi120Row.isHidden = enabled == nil
+            window.setContentSize(content.fittingSize)
+        }
     }
 
     private func build() {
@@ -3188,9 +3200,15 @@ private final class SleepPreferences: NSObject {
         desktop.controlSize = .large
         desktop.segmentDistribution = .fillEqually
         desktop.setAccessibilityLabel("连接外接显示器时")
+        hdmi120.target = self
+        hdmi120.action = #selector(toggleHDMI120(_:))
+        hdmi120.setAccessibilityLabel("补充 HDMI 1080p 120 Hz 选项")
+        hdmi120Row.toolTip = "仅本次连接有效。开启后可在「系统设置 → 显示器」选择 120 Hz。若外屏黑屏，重新插拔扩展坞即可恢复。"
+        hdmi120Row.isHidden = true
         add(PanelSection(rows: [
             Theme.row([Theme.icon("display.2"), Theme.label("外接显示器"), Theme.spacer(), desktopState]),
             desktop,
+            hdmi120Row,
             toggle("外接键鼠唤亮", "keyboard", \.wakeWithKeyboard, "连接 USB 或蓝牙键鼠时保持运行，按键或移动鼠标唤亮屏幕")
         ]))
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: stack.fittingSize),
@@ -3200,6 +3218,14 @@ private final class SleepPreferences: NSObject {
         w.contentView = stack
         w.center()
         window = w
+    }
+
+    @objc private func toggleHDMI120(_ sender: NSSwitch) {
+        sender.isEnabled = false
+        if !IOKitReader.setProperty(ofClass: "Sm8750Dp", key: hdmi120Key, value: sender.state == .on) {
+            refresh()
+            NSSound.beep()
+        }
     }
 
     @objc private func selectDesktop(_ sender: NSSegmentedControl) {
@@ -3946,7 +3972,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
 @main
 struct EldenStatusMain {
+    private static func probeAutomationStatus(bundleId: String) -> String {
+        let target = NSAppleEventDescriptor(bundleIdentifier: bundleId)
+        guard let desc = target.aeDesc else { return "unknown" }
+        let status = AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, false)
+        switch status {
+        case noErr: return "granted"
+        case OSStatus(errAEEventNotPermitted): return "denied"
+        case OSStatus(errAEEventWouldRequireUserConsent): return "notDetermined"
+        case OSStatus(procNotFound): return "notRunning"
+        default: return "unknown"
+        }
+    }
+
     @MainActor static func main() {
+        if CommandLine.arguments.contains("--probe-permissions") ||
+           CommandLine.arguments.contains("--probe-permissions-file") {
+            let ax = AXIsProcessTrusted()
+            let post = CGPreflightPostEventAccess()
+            let listen = CGPreflightListenEventAccess()
+            let auto = probeAutomationStatus(bundleId: "com.apple.systemevents")
+            let payload = "{\"bundleId\":\"org.elden.EldenStatus\",\"axTrusted\":\(ax),\"postEvent\":\(post),\"listenEvent\":\(listen),\"automation\":\"\(auto)\"}\n"
+            if let idx = CommandLine.arguments.firstIndex(of: "--probe-permissions-file"),
+               idx + 1 < CommandLine.arguments.count {
+                try? payload.write(toFile: CommandLine.arguments[idx + 1], atomically: true, encoding: .utf8)
+            } else {
+                print(payload, terminator: "")
+            }
+            exit(0)
+        }
         // The hardware regression uses exactly the same authenticated client as the switch.
         if CommandLine.arguments.count == 2,
            let op = ["--npu-status": "?", "--npu-on": "1", "--npu-off": "0"][CommandLine.arguments[1]] {

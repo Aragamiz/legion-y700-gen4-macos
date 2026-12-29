@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// System scanner, non-prompting TCC permission probe runner, and safe action dispatcher for EldenToolbox.app.
+import AppKit
+import Darwin
+import Foundation
+
+enum ToolboxScanner {
+    static let unlockSocketPath = "/var/run/org.elden.unlock.sock"
+
+    private static func fileExists(_ path: String) -> Bool {
+        FileManager.default.fileExists(atPath: path)
+    }
+
+    private static func isExecutable(_ path: String) -> Bool {
+        FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    private static func runCapture(_ launchPath: String, _ args: [String], timeoutSec: TimeInterval = 2.0) -> (Int32, String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: launchPath)
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+        } catch {
+            return (-1, "")
+        }
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while proc.isRunning && Date() < deadline {
+            usleep(25_000)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            usleep(50_000)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            return (-2, "")
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let out = String(data: data, encoding: .utf8) ?? ""
+        return (proc.terminationStatus, out)
+    }
+
+    private static func isProcessRunning(exactName: String) -> Bool {
+        let (rc, _) = runCapture("/usr/bin/pgrep", ["-x", exactName], timeoutSec: 1.5)
+        return rc == 0
+    }
+
+    private static func probeAppPermissions(appBundlePath: String, executablePath: String) -> AppPermissionProbe? {
+        guard fileExists(appBundlePath), isExecutable(executablePath) else { return nil }
+        // Launch via LaunchServices (`open -n -g -W`) so macOS attributes TCC responsibility
+        // strictly to the target app bundle instead of inheriting EldenToolbox as responsible parent.
+        let tmpPath = NSTemporaryDirectory() + "elden-probe-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+        let (openRc, _) = runCapture(
+            "/usr/bin/open",
+            ["-n", "-g", "-W", appBundlePath, "--args", "--probe-permissions-file", tmpPath],
+            timeoutSec: 3.5
+        )
+        if openRc == 0,
+           let text = try? String(contentsOfFile: tmpPath, encoding: .utf8),
+           let probe = PermissionEvaluator.parseProbeJSON(text) {
+            return probe
+        }
+        return nil
+    }
+
+    private static func queryUnlockDaemonStatus() -> UnlockDaemonSnapshot? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var one: Int32 = 1
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let size = socklen_t(MemoryLayout<sockaddr_un>.size)
+        addr.sun_len = UInt8(size)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.copyBytes(from: unlockSocketPath.utf8)
+        }
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, size) }
+        }
+        guard connected == 0 else { return nil }
+        let req = Array("{\"cmd\":\"status\"}\n".utf8)
+        let written = req.withUnsafeBytes { write(fd, $0.baseAddress!, req.count) }
+        guard written == req.count else { return nil }
+
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 2048)
+        while data.count < 16384 {
+            let n = read(fd, &chunk, chunk.count)
+            if n <= 0 { break }
+            data.append(contentsOf: chunk.prefix(n))
+            if chunk.prefix(n).contains(10) { break }
+        }
+        return try? JSONDecoder().decode(UnlockDaemonSnapshot.self, from: data)
+    }
+
+    private static func readSysctlInt(_ name: String) -> Int {
+        var val: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname(name, &val, &size, nil, 0) == 0 else { return 0 }
+        return Int(val)
+    }
+
+    private static func detectSudoPamEnabled() -> Bool {
+        guard let text = try? String(contentsOfFile: "/etc/pam.d/sudo_local", encoding: .utf8) else {
+            return false
+        }
+        return text.split(separator: "\n").contains { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return !trimmed.hasPrefix("#") && trimmed.contains("pam_elden.so")
+        }
+    }
+
+    private static func detectAdminAnyActive() -> Bool {
+        let rights = [
+            "system.privilege.admin",
+            "system.install.software",
+            "system.preferences",
+            "com.apple.desktopservices",
+        ]
+        for r in rights {
+            let (rc, out) = runCapture("/usr/bin/security", ["authorizationdb", "read", r], timeoutSec: 1.5)
+            if rc == 0 && out.contains("org.elden.admin.") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func locateCompanionScript(_ relativeCandidates: [String]) -> String? {
+        let home = NSHomeDirectory()
+        let roots = [
+            "/Library/Application Support/org.elden.Toolbox",
+            "/Users/Shared/elden-toolkit",
+            "\(home)/Desktop",
+            "\(home)/Downloads",
+            Bundle.main.bundleURL.deletingLastPathComponent().path,
+            Bundle.main.resourcePath ?? "",
+        ]
+        for root in roots where !root.isEmpty {
+            for rel in relativeCandidates {
+                let candidate = (root as NSString).appendingPathComponent(rel)
+                if fileExists(candidate) { return candidate }
+            }
+        }
+        return nil
+    }
+
+    private static func readRotationState() -> (Int?, Bool?) {
+        var deg: Int?
+        var locked: Bool?
+        if isExecutable("/opt/erhai/libexec/sm8750-rotated") {
+            let (rc, out) = runCapture("/opt/erhai/libexec/sm8750-rotated", ["--probe"], timeoutSec: 1.5)
+            if rc == 0 {
+                if let range = out.range(of: #"(?:rot|rotation)[=: ]+(0|90|180|270)"#, options: .regularExpression) {
+                    let digits = out[range].filter(\.isNumber)
+                    deg = Int(digits)
+                }
+            }
+            let (lrc, lout) = runCapture("/usr/bin/defaults", ["read", "org.erhai.sm8750-rotated", "Locked"], timeoutSec: 1.0)
+            if lrc == 0 {
+                let trimmed = lout.trimmingCharacters(in: .whitespacesAndNewlines)
+                locked = (trimmed == "1" || trimmed.lowercased() == "true")
+            } else {
+                locked = false
+            }
+        }
+        return (deg, locked)
+    }
+
+    static func scan() -> ToolboxSnapshot {
+        let home = NSHomeDirectory()
+        let userAgents = "\(home)/Library/LaunchAgents"
+
+        let toolboxInstalled = fileExists("/Applications/EldenToolbox.app") ||
+            Bundle.main.bundleIdentifier == "org.elden.EldenToolbox"
+        let statusInstalled = fileExists("/Applications/EldenStatus.app")
+        let padPath = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
+        let padInstalled = fileExists(padPath)
+        let keyboardInstalled = fileExists("/Applications/EldenKeyboard.app")
+        let unlockAppInstalled = fileExists("/Applications/EldenUnlock.app")
+        let unlockPluginInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle")
+        let adminBundleInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenAdmin.bundle")
+        let faceInstalled = isExecutable("/Library/Application Support/org.elden.EldenUnlock/Face/elden-face")
+        let powerkeyInstalled = isExecutable("/usr/local/libexec/elden-powerkey-sleep")
+        let otaInstalled = isExecutable("/usr/local/bin/elden-ota")
+        let hapticsInstalled = isExecutable("/usr/local/bin/elden-haptic")
+
+        let statusRunning = isProcessRunning(exactName: "EldenStatus")
+        let refreshdRunning = isProcessRunning(exactName: "elden-refreshd")
+        let keyboardRunning = isProcessRunning(exactName: "EldenKeyboard")
+        let unlockdRunning = isProcessRunning(exactName: "elden-unlockd")
+        let powerkeyRunning = isProcessRunning(exactName: "elden-powerkey-sleep")
+
+        let statusAgentOn = fileExists("\(userAgents)/org.elden.EldenStatus.plist")
+        let refreshdDaemonOn = fileExists("/Library/LaunchDaemons/org.elden.refreshd.plist")
+        let keyboardAgentOn = fileExists("\(userAgents)/org.elden.EldenKeyboard.plist")
+        let unlockDaemonOn = fileExists("/Library/LaunchDaemons/org.elden.unlockd.plist")
+        let powerkeyDaemonOn = fileExists("/Library/LaunchDaemons/org.elden.powerkey-sleep.plist")
+        let otaAgentOn = fileExists("/Library/LaunchAgents/org.elden.boot-healthy.plist") ||
+            fileExists("/Library/LaunchAgents/org.erhai.boot-healthy.plist") ||
+            fileExists("/System/Library/LaunchAgents/org.erhai.boot-healthy.plist")
+
+        var stalledBtm: [String] = []
+        if statusInstalled && statusAgentOn && !statusRunning { stalledBtm.append("EldenStatus") }
+        if statusInstalled && refreshdDaemonOn && !refreshdRunning { stalledBtm.append("elden-refreshd") }
+        if keyboardInstalled && keyboardAgentOn && !keyboardRunning { stalledBtm.append("EldenKeyboard") }
+        if unlockPluginInstalled && unlockDaemonOn && !unlockdRunning { stalledBtm.append("elden-unlockd") }
+        if powerkeyInstalled && powerkeyDaemonOn && !powerkeyRunning { stalledBtm.append("elden-powerkey-sleep") }
+
+        let unlockSnap = unlockdRunning ? queryUnlockDaemonStatus() : nil
+        let kbProbe = keyboardInstalled
+            ? probeAppPermissions(
+                appBundlePath: "/Applications/EldenKeyboard.app",
+                executablePath: "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
+            )
+            : nil
+        let stProbe = statusInstalled
+            ? probeAppPermissions(
+                appBundlePath: "/Applications/EldenStatus.app",
+                executablePath: "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
+            )
+            : nil
+        let padProbe = padInstalled
+            ? probeAppPermissions(
+                appBundlePath: padPath,
+                executablePath: "\(padPath)/Contents/MacOS/EldenPad"
+            )
+            : nil
+
+        let sudoOn = detectSudoPamEnabled()
+        let adminActive = adminBundleInstalled && detectAdminAnyActive()
+
+        let evalInput = PermissionEvaluationInput(
+            keyboardInstalled: keyboardInstalled,
+            keyboardProbe: kbProbe,
+            statusInstalled: statusInstalled,
+            statusProbe: stProbe,
+            padInstalled: padInstalled,
+            padProbe: padProbe,
+            unlockInstalled: unlockAppInstalled,
+            unlockPluginInstalled: unlockPluginInstalled,
+            unlockDaemonRunning: unlockdRunning,
+            unlockStatus: unlockSnap,
+            sudoPamEnabled: sudoOn,
+            adminBundleInstalled: adminBundleInstalled,
+            adminAnyActive: adminActive,
+            faceComponentInstalled: faceInstalled,
+            btmStalledLabels: stalledBtm
+        )
+        let permissions = PermissionEvaluator.evaluate(evalInput)
+
+        let tools: [ToolRecord] = [
+            ToolRecord(
+                code: .toolbox,
+                installed: toolboxInstalled,
+                running: true,
+                autostartEnabled: false,
+                detail: "当前正在运行",
+                primaryPath: "/Applications/EldenToolbox.app",
+                extras: ["独立管理中心"]
+            ),
+            ToolRecord(
+                code: .status,
+                installed: statusInstalled,
+                running: statusRunning,
+                autostartEnabled: statusAgentOn,
+                detail: statusInstalled
+                    ? "菜单栏：\(statusRunning ? "运行中" : "未启动") · 刷新率守护：\(refreshdRunning ? "运行中" : "未启动")"
+                    : "未安装",
+                primaryPath: "/Applications/EldenStatus.app",
+                extras: [
+                    statusAgentOn ? "登录自启：开" : "登录自启：关",
+                    padInstalled ? "含 EldenPad 触控板" : "未含触控板",
+                ]
+            ),
+            ToolRecord(
+                code: .keyboard,
+                installed: keyboardInstalled,
+                running: keyboardRunning,
+                autostartEnabled: keyboardAgentOn,
+                detail: keyboardInstalled ? (keyboardRunning ? "运行中（内核虚拟 HID）" : "已安装，按需启动") : "未安装",
+                primaryPath: "/Applications/EldenKeyboard.app",
+                extras: [keyboardAgentOn ? "登录自启：开" : "登录自启：关"]
+            ),
+            ToolRecord(
+                code: .unlock,
+                installed: unlockAppInstalled || unlockPluginInstalled,
+                running: unlockdRunning,
+                autostartEnabled: unlockDaemonOn,
+                detail: {
+                    if !(unlockAppInstalled || unlockPluginInstalled) { return "未安装" }
+                    if !unlockdRunning { return "已安装，但 elden-unlockd 未运行" }
+                    if unlockSnap?.authdbEnabled == true {
+                        return "已接管系统锁屏" + (faceInstalled ? " · 含离线人脸组件" : "")
+                    }
+                    return "已安装但尚未接管系统锁屏（当前仍走原生）"
+                }(),
+                primaryPath: "/Applications/EldenUnlock.app",
+                extras: [
+                    unlockSnap?.pinEnabled == true ? "PIN：已设" : "PIN：未设",
+                    unlockSnap?.patternEnabled == true ? "手势：已设" : "手势：未设",
+                    faceInstalled ? (unlockSnap?.faceEnrolled == true ? "人脸：已录入" : "人脸：未录入") : "无离线人脸组件",
+                ]
+            ),
+            ToolRecord(
+                code: .powerkey,
+                installed: powerkeyInstalled,
+                running: powerkeyRunning,
+                autostartEnabled: powerkeyDaemonOn,
+                detail: powerkeyInstalled
+                    ? (powerkeyRunning ? "守护进程运行中（延迟握手已就绪）" : "已安装但守护进程未运行")
+                    : "未安装",
+                primaryPath: "/usr/local/libexec/elden-powerkey-sleep",
+                extras: [powerkeyDaemonOn ? "开机自启：开" : "开机自启：关"]
+            ),
+            ToolRecord(
+                code: .ota,
+                installed: otaInstalled,
+                running: false,
+                autostartEnabled: otaAgentOn,
+                detail: otaInstalled ? "CLI 已就绪" + (otaAgentOn ? " · 启动健康打卡已配置" : "") : "未安装",
+                primaryPath: "/usr/local/bin/elden-ota",
+                extras: [otaAgentOn ? "自动回滚保护：开" : "自动回滚保护：未配置"]
+            ),
+            ToolRecord(
+                code: .haptics,
+                installed: hapticsInstalled,
+                running: false,
+                autostartEnabled: false,
+                detail: hapticsInstalled ? "免 sudo 命令行已就绪（按需调用，无常驻）" : "未安装",
+                primaryPath: "/usr/local/bin/elden-haptic",
+                extras: ["无后台进程"]
+            ),
+        ]
+
+        let (_, sipOut) = runCapture("/usr/bin/csrutil", ["status"], timeoutSec: 1.5)
+        let sipLine = sipOut.split(separator: "\n").first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "未知"
+        let (rotDeg, rotLocked) = readRotationState()
+        let (_, espOut) = runCapture("/usr/sbin/ioreg", ["-rc", "EldenEspDisk", "-d", "1"], timeoutSec: 1.5)
+        let espReady = espOut.contains("EldenEspDisk")
+
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let restorePath = fileExists("/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh")
+            ? "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh" : nil
+
+        let sys = SystemHealthSnapshot(
+            macOSVersion: osVer,
+            sipSummary: sipLine,
+            powerkeyDeferMs: readSysctlInt("machdep.sm8750_policy_sleep_defer"),
+            rotationDegrees: rotDeg,
+            rotationLocked: rotLocked,
+            espLeaseReady: espReady,
+            toolkitScriptPath: locateCompanionScript(["install_elden_toolkit.sh", "tools/install_elden_toolkit.sh"]),
+            blackboxScriptPath: locateCompanionScript(["collect_blackbox_logs.sh", "scripts/collect_blackbox_logs.sh"]),
+            restoreAuthDbPath: restorePath
+        )
+
+        return ToolboxSnapshot(
+            scannedAt: Date(),
+            tools: tools,
+            permissions: permissions,
+            unlockStatus: unlockSnap,
+            system: sys
+        )
+    }
+
+    // MARK: - Actions
+
+    static func openTarget(_ target: SettingsTarget) {
+        switch target {
+        case .unlockApp:
+            let url = URL(fileURLWithPath: "/Applications/EldenUnlock.app")
+            if FileManager.default.fileExists(atPath: url.path) {
+                NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+            }
+        case .keyboardRequestAccessibility:
+            let kbApp = "/Applications/EldenKeyboard.app"
+            if fileExists(kbApp) {
+                // Launch via LaunchServices so TCC attributes the prompt to EldenKeyboard, not EldenToolbox.
+                _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", kbApp, "--args", "--request-accessibility-only"], timeoutSec: 3.0)
+            }
+            if let str = target.systemSettingsURLString, let url = URL(string: str) {
+                NSWorkspace.shared.open(url)
+            }
+        default:
+            if let str = target.systemSettingsURLString, let url = URL(string: str) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    static func revealInFinder(_ path: String) {
+        guard fileExists(path) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    static func launchApp(_ path: String) {
+        guard fileExists(path) else { return }
+        if path == "/Applications/EldenKeyboard.app",
+           !NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenKeyboard").isEmpty {
+            DistributedNotificationCenter.default().post(
+                name: Notification.Name("org.elden.EldenKeyboard.toggle"), object: nil)
+            return
+        }
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    static func setUserAutostart(tool: ToolCode, enable: Bool) -> (Bool, String) {
+        guard tool.supportsUserAutostart, let label = tool.userAgentLabel, let appPath = tool.appPath else {
+            return (false, "该组件不支持用户级自启切换。")
+        }
+        let execName = (appPath as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
+        let execPath = "\(appPath)/Contents/MacOS/\(execName)"
+        let agentsDir = "\(NSHomeDirectory())/Library/LaunchAgents"
+        let plistPath = "\(agentsDir)/\(label).plist"
+        let uid = getuid()
+
+        if enable {
+            guard isExecutable(execPath) else { return (false, "未找到已安装的 \(execName)。") }
+            try? FileManager.default.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "Label": label,
+                "ProgramArguments": [execPath],
+                "RunAtLoad": true,
+                "KeepAlive": false,
+                "LimitLoadToSessionType": "Aqua",
+            ]
+            guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) else {
+                return (false, "无法生成自启配置。")
+            }
+            do {
+                try data.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
+            } catch {
+                return (false, "写入 LaunchAgent 失败：\(error.localizedDescription)")
+            }
+            _ = runCapture("/bin/launchctl", ["enable", "gui/\(uid)/\(label)"], timeoutSec: 2.0)
+            let (printRc, _) = runCapture("/bin/launchctl", ["print", "gui/\(uid)/\(label)"], timeoutSec: 2.0)
+            if printRc == 0 {
+                _ = runCapture("/bin/launchctl", ["kickstart", "-k", "gui/\(uid)/\(label)"], timeoutSec: 3.0)
+            } else {
+                _ = runCapture("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath], timeoutSec: 3.0)
+            }
+            return (true, "已为 \(tool.displayName) 开启登录自启。")
+        } else {
+            _ = runCapture("/bin/launchctl", ["disable", "gui/\(uid)/\(label)"], timeoutSec: 2.0)
+            _ = runCapture("/bin/launchctl", ["bootout", "gui/\(uid)/\(label)"], timeoutSec: 3.0)
+            try? FileManager.default.removeItem(atPath: plistPath)
+            return (true, "已关闭 \(tool.displayName) 登录自启。")
+        }
+    }
+
+    static func setDisplayRotation(_ deg: Int) -> (Bool, String) {
+        let bin = "/opt/erhai/libexec/sm8750-rotated"
+        guard isExecutable(bin) else { return (false, "未找到屏幕旋转控制工具（仅实机支持）。") }
+        let (rc, out) = runCapture(bin, ["--set", String(deg)], timeoutSec: 3.0)
+        return rc == 0 ? (true, "已切换内屏方向至 \(deg)°。") : (false, out.isEmpty ? "旋转切换失败。" : out)
+    }
+
+    static func setRotationLocked(_ locked: Bool) -> (Bool, String) {
+        let (rc, _) = runCapture("/usr/bin/defaults", ["write", "org.erhai.sm8750-rotated", "Locked", "-bool", locked ? "true" : "false"], timeoutSec: 2.0)
+        _ = runCapture("/usr/bin/notifyutil", ["-p", "org.erhai.sm8750-rotated.prefs"], timeoutSec: 2.0)
+        return rc == 0 ? (true, locked ? "已锁定当前屏幕方向。" : "已恢复自动旋转。") : (false, "写入旋转锁定配置失败。")
+    }
+
+    static func resetTccPermission(service: String, bundleId: String) -> (Bool, String) {
+        let allowedServices: Set<String> = ["Accessibility", "ListenEvent", "AppleEvents", "Camera", "PostEvent"]
+        guard allowedServices.contains(service),
+              bundleId.hasPrefix("org.elden."),
+              bundleId.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }) else {
+            return (false, "不支持重置该权限项。")
+        }
+        let (rc, out) = runCapture("/usr/bin/tccutil", ["reset", service, bundleId], timeoutSec: 5.0)
+        if rc == 0 {
+            return (true, "已清掉 \(bundleId) 的旧 \(service) 授权记录；请前往系统设置重新开启开关（如列表未出现可点「在访达中显示」拖入）。")
+        }
+        // System-level TCC services may require administrator privileges on some macOS builds.
+        let (admOk, admOut) = runAdminScript(shellCommand: "/usr/bin/tccutil reset \(service) \(bundleId)")
+        if admOk {
+            return (true, "已清掉 \(bundleId) 的旧 \(service) 授权记录；请前往系统设置重新开启开关。")
+        }
+        let detail = admOut.isEmpty ? out.trimmingCharacters(in: .whitespacesAndNewlines) : admOut
+        return (false, detail.isEmpty ? "重置旧授权记录失败。" : detail)
+    }
+
+    static func runAdminScript(shellCommand: String) -> (Bool, String) {
+        let escaped = shellCommand
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "do shell script \"\(escaped)\" with administrator privileges"
+        let (rc, out) = runCapture("/usr/bin/osascript", ["-e", script], timeoutSec: 90.0)
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rc == 0 { return (true, trimmed.isEmpty ? "执行成功。" : trimmed) }
+        if trimmed.contains("User canceled") || trimmed.contains("-128") {
+            return (false, "已取消管理员授权。")
+        }
+        return (false, trimmed.isEmpty ? "命令执行失败（退出码 \(rc)）。" : trimmed)
+    }
+}

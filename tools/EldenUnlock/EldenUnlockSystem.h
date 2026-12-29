@@ -468,10 +468,38 @@ inline bool setAutoLogin(bool enable, const std::string &username = elden_unlock
     }
 }
 
+inline void terminateRootAssistiveControl() {
+    // Pitfall #16: Assistive Control writes preferences back on SIGTERM; use SIGKILL
+    // and restrict strictly to UID 0 (LoginWindow) so desktop user accessibility is untouched.
+    const int count = proc_listallpids(nullptr, 0);
+    if (count <= 0) return;
+    std::vector<pid_t> pids(static_cast<size_t>(count) + 64u, 0);
+    const int n = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+    const int limit = std::min(n, static_cast<int>(pids.size()));
+    for (int i = 0; i < limit; ++i) {
+        const pid_t pid = pids[static_cast<size_t>(i)];
+        if (pid <= 1) continue;
+        struct proc_bsdshortinfo si = {};
+        if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &si, sizeof(si)) != static_cast<int>(sizeof(si))) {
+            continue;
+        }
+        if (si.pbsi_uid != 0) continue;
+        char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
+        const int pathLen = proc_pidpath(pid, pathBuf, sizeof(pathBuf));
+        if (pathLen <= 0) continue;
+        if (std::strstr(pathBuf, "/Assistive Control.app/Contents/MacOS/Assistive Control") != nullptr) {
+            (void)kill(pid, SIGKILL);
+        }
+    }
+}
+
 inline void suppressLoginWindowAssistiveKeyboard() {
+    // Kill first (SIGKILL) so Assistive Control cannot write virtualKeyboardOnOff=1 back on exit.
+    terminateRootAssistiveControl();
+
     @autoreleasepool {
-        // Clear both global loginwindow accessibilitySettings and root cfprefsd domain so
-        // universalaccessd in LoginWindow never resurrects Assistive Control over EldenUnlockPlugin.
+        // Clear both global loginwindow accessibilitySettings and root cfprefsd domain
+        // (including AssistiveControlType=2) so cold-boot universalaccessd never launches it.
         CFStringRef lwDomain = CFSTR("com.apple.loginwindow");
         CFPreferencesSetValue(CFSTR("accessibilitySettings"), nullptr,
                               lwDomain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
@@ -482,9 +510,10 @@ inline void suppressLoginWindowAssistiveKeyboard() {
                               uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
         CFPreferencesSetValue(CFSTR("virtualKeyboardEnabledByAccessibility"), kCFBooleanFalse,
                               uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("AssistiveControlType"), nullptr,
+                              uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
         CFPreferencesSynchronize(uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 
-        // Also update the backing plists explicitly for tools reading the file directly.
         (void)runTask(@"/usr/bin/defaults",
                       @[@"delete", @"/Library/Preferences/com.apple.loginwindow", @"accessibilitySettings"],
                       nil, nil);
@@ -495,29 +524,12 @@ inline void suppressLoginWindowAssistiveKeyboard() {
                       @[@"write", @"com.apple.universalaccess",
                         @"virtualKeyboardEnabledByAccessibility", @"-bool", @"false"],
                       nil, nil);
+        (void)runTask(@"/usr/bin/defaults",
+                      @[@"delete", @"com.apple.universalaccess", @"AssistiveControlType"],
+                      nil, nil);
     }
 
-    // Terminate any root (LoginWindow session) Assistive Control process without touching desktop users.
-    const int count = proc_listallpids(nullptr, 0);
-    if (count > 0) {
-        std::vector<pid_t> pids(static_cast<size_t>(count) + 64u, 0);
-        const int n = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
-        for (int i = 0; i < n; ++i) {
-            const pid_t pid = pids[static_cast<size_t>(i)];
-            if (pid <= 1) continue;
-            struct proc_bsdshortinfo si = {};
-            if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &si, sizeof(si)) != static_cast<int>(sizeof(si))) {
-                continue;
-            }
-            if (si.pbsi_uid != 0) continue;
-            char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
-            const int pathLen = proc_pidpath(pid, pathBuf, sizeof(pathBuf));
-            if (pathLen <= 0) continue;
-            if (std::strstr(pathBuf, "/Assistive Control.app/Contents/MacOS/Assistive Control") != nullptr) {
-                (void)kill(pid, SIGTERM);
-            }
-        }
-    }
+    terminateRootAssistiveControl();
 }
 
 inline bool enableAuthDb(std::string &errMsg) {

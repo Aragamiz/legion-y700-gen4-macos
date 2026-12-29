@@ -72,12 +72,13 @@ PLIST
 
 cp "$SCRIPT_DIR/Pinyin.txt" "$SCRIPT_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
 
-echo "[2/2] Signing EldenKeyboard.app (ad-hoc)..."
+SIGN_ID="${ELDEN_CODESIGN_ID:--}"
+echo "[2/2] Signing EldenKeyboard.app ($SIGN_ID)..."
 ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$ICON_DIR"' EXIT
 mkdir "$ICON_DIR/AppIcon.iconset"
 swift "$SCRIPT_DIR/../EldenIcon.swift" EldenKeyboard "$ICON_DIR/AppIcon.iconset"
 iconutil -c icns "$ICON_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
-codesign --force --sign - --deep "$APP"
+codesign --force --sign "$SIGN_ID" --deep "$APP"
 ls -lh "$APP/Contents/MacOS/EldenKeyboard"
 echo "PASS ✅ Built $APP"

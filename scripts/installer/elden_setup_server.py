@@ -198,6 +198,7 @@ class EldenSetupServer:
         mark_bin: str = MARK_BIN,
         reboot_fn=None,
         install_fn=None,
+        clock_sync_fn=None,
         async_net: bool = True,
     ):
         self.send_line = send_fn
@@ -207,6 +208,7 @@ class EldenSetupServer:
         self.mark_bin = mark_bin
         self.reboot_fn = reboot_fn or (lambda act: subprocess.run(["sh", "-c", f"sync; {act} -f"], check=False))
         self.install_fn = install_fn
+        self.clock_sync_fn = clock_sync_fn or ti.sync_system_clock
         self.async_net = async_net
 
         self.lock = threading.Lock()
@@ -311,6 +313,11 @@ class EldenSetupServer:
 
     def _prewarm_wifi(self) -> None:
         self._refresh_net_status_quick()
+        if self.wifi_ip:
+            try:
+                self.clock_sync_fn(force=False)
+            except Exception:
+                pass
         self._do_scan()
         cur = self.current()
         if cur and cur.get("screen") == "welcome" and self.wifi_ip:
@@ -401,17 +408,27 @@ class EldenSetupServer:
         self.net_worker.start()
 
     def _do_connect(self, ssid: str, psk: str, proxy: str) -> None:
-        if proxy:
-            m = PROXY_RE.match(proxy.strip())
+        proxy_clean = proxy.strip()
+        if proxy_clean:
+            m = PROXY_RE.match(proxy_clean)
             if not m:
                 self.send(self._wifi_msg(error="proxy"))
                 return
             url = f"http://{m.group(1)}:{m.group(2)}"
             os.environ["http_proxy"] = url
             os.environ["https_proxy"] = url
+            os.environ["HTTP_PROXY"] = url
+            os.environ["HTTPS_PROXY"] = url
+        else:
+            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                os.environ.pop(k, None)
         try:
             args = ["connect", ssid] + ([psk] if psk else [])
             self._erhai_net(*args, timeout=45.0)
+            try:
+                self.clock_sync_fn(force=True)
+            except Exception:
+                pass
             self._refresh_net_status_quick()
             if not self.wifi_ssid:
                 self.wifi_ssid = ssid
@@ -521,10 +538,12 @@ class EldenSetupServer:
                 unlocked=bool(self.device.get("unlocked", False)),
             )
             res = engine.run_on_device_install(cfg, progress_cb=report_progress)
+            slot_warning = not cfg.dry_run and res["slot"] == "a" and not res["slot_marked"]
             self.send({
                 "screen": "done",
                 "mode": self.mode or "install",
-                "reboot_s": 10,
+                "reboot_s": 0 if slot_warning else 10,
+                "slot_warning": slot_warning,
                 "boot_a_sha256": res.get("boot_a_sha256", ""),
                 "rollback_index": res.get("rollback_index", 0),
                 "dry_run": bool(res.get("dry_run", False)),

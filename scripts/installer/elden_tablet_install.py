@@ -23,16 +23,22 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import email.utils
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import ssl
 import struct
 import subprocess
 import sys
+import time
 import tomllib
+import urllib.error
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -46,12 +52,217 @@ SECTOR_BYTES = 4096
 PRIMARY_GPT_BYTES = 24_576  # LBA 0..5 ONLY (LBA 6 starts protected sda1 proinfo)
 BACKUP_GPT_BYTES = 20_480   # 5 sectors (16 KiB entries + 4 KiB backup header)
 MIN_BATTERY_PCT = 50
+MIN_VALID_CLOCK_EPOCH = 1_767_225_600.0  # 2026-01-01 00:00:00 UTC
+_NTP_EPOCH_DELTA = 2_208_988_800
+CLOCK_SNTP_SERVERS: tuple[str, ...] = (
+    "ntp.aliyun.com",
+    "ntp.tencent.com",
+    "time.apple.com",
+    "pool.ntp.org",
+)
+CLOCK_HTTP_ENDPOINTS: tuple[str, ...] = (
+    "http://connect.rom.miui.com/generate_204",
+    "http://connectivitycheck.platform.hicloud.com/generate_204",
+    "http://www.baidu.com/",
+    "http://captive.apple.com/hotspot-detect.html",
+)
+_CLOCK_SYNCED = False
 GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
     "https://gh-proxy.org/",
     "https://wget.la/",
     "https://hk.gh-proxy.org/",
 )
 _PREFERRED_GITHUB_MIRROR: str | None = None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Return 3xx HTTP responses directly so plain-HTTP clock probes never redirect to HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def is_cert_time_error(exc: BaseException | None) -> bool:
+    """Return True when an exception chain indicates TLS certificate not-yet-valid or expired."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            if getattr(cur, "verify_code", None) in (9, 10):
+                return True
+        msg = str(cur).lower()
+        if "certificate is not yet valid" in msg or "certificate has expired" in msg:
+            return True
+        nxt = getattr(cur, "reason", None)
+        if isinstance(nxt, BaseException) and id(nxt) not in seen:
+            cur = nxt
+            continue
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _query_sntp_epoch(host: str, timeout_s: float = 2.5, min_valid_epoch: float = MIN_VALID_CLOCK_EPOCH) -> float | None:
+    """Query a single UDP/123 SNTP server (RFC 4330) using Python stdlib only."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout_s)
+            sock.sendto(b"\x1b" + b"\x00" * 47, (host, 123))
+            data, _ = sock.recvfrom(1024)
+        if len(data) < 48:
+            return None
+        secs, frac = struct.unpack("!II", data[40:48])
+        if secs < _NTP_EPOCH_DELTA:
+            return None
+        epoch = float(secs - _NTP_EPOCH_DELTA) + (frac / 4_294_967_296.0)
+        return epoch if epoch >= min_valid_epoch else None
+    except OSError:
+        return None
+
+
+def _query_http_date_epoch(url: str, timeout_s: float = 6.0, min_valid_epoch: float = MIN_VALID_CLOCK_EPOCH) -> float | None:
+    """Read real UTC epoch from a plain-HTTP Date header (+ Age if cached) without following redirects."""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    req = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={
+            "User-Agent": "elden-installer/1.0",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
+    )
+    headers = None
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            headers = resp.headers
+    except urllib.error.HTTPError as err:
+        headers = err.headers
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    if not headers:
+        return None
+    date_hdr = headers.get("Date")
+    if not date_hdr:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(date_hdr)
+        age_raw = headers.get("Age", "0")
+        age_s = 0
+        if age_raw:
+            try:
+                age_s = max(0, int(str(age_raw).split(",", 1)[0].strip()))
+            except ValueError:
+                age_s = 0
+        epoch = dt.timestamp() + age_s
+        return epoch if epoch >= min_valid_epoch else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _apply_system_clock(epoch_s: float) -> bool:
+    """Set CLOCK_REALTIME via clock_settime syscall, falling back to BusyBox `date -u -s`."""
+    try:
+        time.clock_settime(time.CLOCK_REALTIME, float(epoch_s))
+        return True
+    except (AttributeError, OSError):
+        pass
+    try:
+        res = subprocess.run(
+            ["date", "-u", "-s", f"@{int(epoch_s)}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def sync_system_clock(
+    *,
+    force: bool = False,
+    min_valid_epoch: float = MIN_VALID_CLOCK_EPOCH,
+    sntp_servers: tuple[str, ...] = CLOCK_SNTP_SERVERS,
+    http_endpoints: tuple[str, ...] = CLOCK_HTTP_ENDPOINTS,
+    set_clock_fn=None,
+) -> dict:
+    """Synchronize Linux RAM installer CLOCK_REALTIME via multi-source SNTP + plain-HTTP Date headers.
+
+    Qualcomm SM8750 PMIC RTC without Android's time_daemon offset boots far behind real time, causing
+    OpenSSL to reject HTTPS certificates with `certificate is not yet valid`. When an HTTP proxy is
+    active, plain-HTTP Date endpoints are probed first (carrying through the proxy); otherwise UDP
+    SNTP is probed first (immune to CDN cache staleness) with multi-endpoint HTTP Date fallback.
+    """
+    global _CLOCK_SYNCED
+    now_before = time.time()
+    if not force and _CLOCK_SYNCED and now_before >= min_valid_epoch:
+        return {
+            "ok": True,
+            "skipped": True,
+            "source": "cached",
+            "before": now_before,
+            "after": now_before,
+            "delta_s": 0.0,
+            "applied": False,
+        }
+
+    has_http_proxy = bool(os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY"))
+    probe_groups: list[tuple[str, tuple[str, ...]]] = (
+        [("http", http_endpoints), ("sntp", sntp_servers)]
+        if has_http_proxy
+        else [("sntp", sntp_servers), ("http", http_endpoints)]
+    )
+
+    apply_fn = set_clock_fn or _apply_system_clock
+    for kind, targets in probe_groups:
+        for target in targets:
+            epoch = (
+                _query_sntp_epoch(target, min_valid_epoch=min_valid_epoch)
+                if kind == "sntp"
+                else _query_http_date_epoch(target, min_valid_epoch=min_valid_epoch)
+            )
+            if epoch is None:
+                continue
+            before = time.time()
+            delta = epoch - before
+            applied = False
+            if abs(delta) > 30.0 or before < min_valid_epoch:
+                applied = bool(apply_fn(epoch))
+            _CLOCK_SYNCED = True
+            src = f"{kind}:{target}"
+            print(
+                f"[elden-clock] synced via {src} (delta={delta:+.1f}s, applied={applied}, "
+                f"utc={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(epoch))})",
+                file=sys.stderr,
+                flush=True,
+            )
+            return {
+                "ok": True,
+                "skipped": False,
+                "source": src,
+                "before": before,
+                "after": epoch,
+                "delta_s": delta,
+                "applied": applied,
+            }
+
+    now_fail = time.time()
+    print(
+        f"[elden-clock] WARNING: all SNTP/HTTP clock probes failed "
+        f"(current utc={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(now_fail))})",
+        file=sys.stderr,
+        flush=True,
+    )
+    return {
+        "ok": False,
+        "skipped": False,
+        "source": "",
+        "before": now_fail,
+        "after": now_fail,
+        "delta_s": 0.0,
+        "applied": False,
+    }
 
 
 def candidate_download_urls(url: str) -> list[str]:
@@ -231,41 +442,55 @@ def download_file_verified(
 
     try:
         if src_str.startswith(("http://", "https://")):
+            if src_str.startswith("https://") and time.time() < MIN_VALID_CLOCK_EPOCH:
+                sync_system_clock()
             urls = candidate_download_urls(src_str)
             last_err: Exception | None = None
+            clock_retried = False
             for idx, cand_url in enumerate(urls):
-                h = hashlib.sha256()
-                done = 0
-                total = 0
-                part.unlink(missing_ok=True)
-                # Use a fast 10s probe timeout on the initial direct GitHub attempt when mirrors are available
-                eff_timeout = min(timeout_s, 10.0) if (idx == 0 and len(urls) > 1 and cand_url == src_str and _PREFERRED_GITHUB_MIRROR is None) else timeout_s
-                try:
-                    req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
-                    with urllib.request.urlopen(req, timeout=eff_timeout) as resp, part.open("wb") as out:
-                        cl = resp.headers.get("Content-Length")
-                        total = int(cl) if cl and cl.isdigit() else 0
-                        while True:
-                            chunk = resp.read(1 << 20)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                            h.update(chunk)
-                            done += len(chunk)
-                            if progress_cb:
-                                progress_cb(done, total)
-                    got = h.hexdigest()
-                    if got != expected:
-                        raise ValueError(f"SHA-256 mismatch for {dest_path.name}: got {got}, expected {expected}")
-                    _remember_github_mirror(src_str, cand_url)
-                    os.replace(part, dest_path)
-                    return dest_path
-                except Exception as exc:
-                    last_err = exc
+                while True:
+                    h = hashlib.sha256()
+                    done = 0
+                    total = 0
                     part.unlink(missing_ok=True)
-                    if idx + 1 < len(urls):
-                        continue
+                    # Use a fast 10s probe timeout on the initial direct GitHub attempt when mirrors are available
+                    eff_timeout = min(timeout_s, 10.0) if (idx == 0 and len(urls) > 1 and cand_url == src_str and _PREFERRED_GITHUB_MIRROR is None) else timeout_s
+                    try:
+                        req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
+                        with urllib.request.urlopen(req, timeout=eff_timeout) as resp, part.open("wb") as out:
+                            cl = resp.headers.get("Content-Length")
+                            total = int(cl) if cl and cl.isdigit() else 0
+                            while True:
+                                chunk = resp.read(1 << 20)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                                h.update(chunk)
+                                done += len(chunk)
+                                if progress_cb:
+                                    progress_cb(done, total)
+                        got = h.hexdigest()
+                        if got != expected:
+                            raise ValueError(f"SHA-256 mismatch for {dest_path.name}: got {got}, expected {expected}")
+                        _remember_github_mirror(src_str, cand_url)
+                        os.replace(part, dest_path)
+                        return dest_path
+                    except Exception as exc:
+                        last_err = exc
+                        part.unlink(missing_ok=True)
+                        if is_cert_time_error(exc) and not clock_retried:
+                            clock_retried = True
+                            if sync_system_clock(force=True).get("ok"):
+                                continue
+                        break
+                if idx + 1 < len(urls):
+                    continue
             assert last_err is not None
+            if is_cert_time_error(last_err):
+                utc_now = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+                raise RuntimeError(
+                    f"系统时钟落后导致 HTTPS 证书校验失败（当前平板时间 {utc_now}，自动网络校时失败，请检查 Wi-Fi/代理）: {last_err}"
+                ) from last_err
             raise last_err
         else:
             src_p = Path(src_str)
@@ -314,25 +539,35 @@ def download_and_verify_prebuilt(
     is_http = src_str.startswith(("http://", "https://"))
 
     active_sums_path = sums_path
+    if is_http and src_str.startswith("https://") and time.time() < MIN_VALID_CLOCK_EPOCH:
+        sync_system_clock()
     if allow_remote_sums:
         remote_sums_dst = dest_dir / "PREBUILT-SHA256SUMS.remote"
         try:
             if is_http:
                 sums_raw_url = f"{src_str}/PREBUILT-SHA256SUMS"
+                sums_clock_retried = False
                 for cand_url in candidate_download_urls(sums_raw_url):
-                    try:
-                        req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
-                        with urllib.request.urlopen(req, timeout=10.0) as resp:
-                            raw_sums = resp.read()
-                        if 0 < len(raw_sums) < 65536:
-                            remote_sums_dst.write_bytes(raw_sums)
-                            parse_prebuilt_sums(remote_sums_dst)
-                            _remember_github_mirror(sums_raw_url, cand_url)
-                            active_sums_path = remote_sums_dst
-                            break
-                    except Exception:
-                        remote_sums_dst.unlink(missing_ok=True)
-                        continue
+                    while True:
+                        try:
+                            req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
+                            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                                raw_sums = resp.read()
+                            if 0 < len(raw_sums) < 65536:
+                                remote_sums_dst.write_bytes(raw_sums)
+                                parse_prebuilt_sums(remote_sums_dst)
+                                _remember_github_mirror(sums_raw_url, cand_url)
+                                active_sums_path = remote_sums_dst
+                                break
+                        except Exception as exc:
+                            remote_sums_dst.unlink(missing_ok=True)
+                            if is_cert_time_error(exc) and not sums_clock_retried:
+                                sums_clock_retried = True
+                                if sync_system_clock(force=True).get("ok"):
+                                    continue
+                        break
+                    if active_sums_path == remote_sums_dst:
+                        break
             else:
                 local_sums = Path(src_str) / "PREBUILT-SHA256SUMS"
                 if local_sums.is_file():
@@ -439,7 +674,15 @@ def mark_boot_slot_a_successful(esp_dev: Path, upstream_root: Path) -> bool:
     if not tool.is_file():
         return False
     res = subprocess.run([sys.executable, str(tool), str(esp_dev)], capture_output=True, text=True)
-    return res.returncode == 0
+    if res.returncode:
+        raise RuntimeError(res.stderr.strip() or f"boot_slot.py exited with status {res.returncode}")
+    # boot_slot.py also exits zero after a recoverable failure. Its request()
+    # interface uses the WARNING prefix to distinguish this from a verified mark.
+    report = res.stdout.strip()
+    if not report or report.startswith("WARNING"):
+        print(report or "boot_slot.py returned no status", file=sys.stderr)
+        return False
+    return True
 
 
 def apply_carved_gpt(lun0_dev: Path, plan: dict, *, dry_run: bool = False) -> None:

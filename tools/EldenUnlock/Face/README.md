@@ -2,7 +2,9 @@
 
 # EldenFace on TB322FC
 
-Build the matching daemon and plug-in with `build_elden_unlock.sh`. Build the optional worker separately using a macOS arm64 Python installation with onnxruntime 1.24.4 and the project's matching camera upstream.
+The official toolkit packager (`scripts/package_toolkit_release.sh`) builds and bundles `tools/EldenUnlock/Face/` directly into the companion toolkit, and `tools/install_elden_toolkit.sh --install unlock` (or `all`) automatically installs it into `/Library/Application Support/org.elden.EldenUnlock/Face` with root-only ownership and permissions.
+
+To build the matching daemon, plug-in, and face worker manually, pass `--upstream "$UPSTREAM"` to `build_elden_unlock.sh`, or build the worker separately using a macOS arm64 Python installation with onnxruntime 1.24.4 and the project's matching patched camera upstream:
 
 ```sh
 bash tools/EldenUnlock/Face/build_elden_face.sh "$UPSTREAM" "$OUT/Face"

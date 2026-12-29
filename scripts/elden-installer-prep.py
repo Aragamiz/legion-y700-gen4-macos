@@ -402,13 +402,21 @@ def prepare_unlocked_bl_installer(
     *,
     cfg: dict,
     stock_boot: Path | None = None,
+    key_path: Path | None = None,
     expected_sha256: str | None = None,
     slot: str = "a",
     gpt4: Path | None = None,
     rawprogram4: Path | None = None,
     seed_inactive_boot: bool = False,
 ) -> dict:
-    """Pack an exact 96 MiB unsigned GKI v4 installer + strict LUN4 boot_{a,b}-only XML for Unlocked BL 9008 flash."""
+    """Pack an exact 96 MiB AVB-signed GKI v4 installer + strict LUN4 boot_{a,b}-only XML for Unlocked BL.
+
+    Empirical TB322FC hardware fact: even in unlocked state (`unlocked: yes / flash_lock: no / secure: yes`),
+    TB322FC ABL rejects GKI v4 boot images missing an `AVB0`/`AVBf` footer (`Failed to load/authenticate boot
+    image: Load Error`) in BOTH 9008 boot_a flash and `fastboot boot`. Signing with the bundled public AOSP
+    testkey (inheriting `stock_boot` rollback_index & props when supplied, without failing on OEM pubkey)
+    satisfies ABL AVB metadata parsing on all unlocked-BL ROMs (ZUXOS .073/.096/.259/.358, HyperOS/OriginOS).
+    """
     if expected_sha256:
         got = sha256_file(installer_img)
         if got != expected_sha256.lower():
@@ -422,32 +430,46 @@ def prepare_unlocked_bl_installer(
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    raw_payload = out_dir / ".elden-installer-unlocked-payload.raw"
     out_img = out_dir / "elden-installer-unlocked.img"
     xml_path = out_dir / f"flash_installer_boot_{slot}.xml"
+    sign_mod = _load_sign_module()
 
-    # Copy exact GKI v4 payload and zero-pad to exact 96 MiB (24,576 x 4096 B sectors) with NO AVB footer.
-    # Zeroing the tail wipes any stale stock AVB footer at the end of boot_{slot} and guarantees the on-device
-    # installer's detect_bootloader_unlocked() recognizes Route 2 even if bootconfig omits androidboot.*.
-    with installer_img.open("rb") as src, out_img.open("wb") as dst:
-        remaining = v4["payload_size"]
-        while remaining > 0:
-            chunk = src.read(min(1 << 20, remaining))
-            if not chunk:
-                raise ValueError("unexpected EOF copying installer payload")
-            dst.write(chunk)
-            remaining -= len(chunk)
-        pad_rem = BOOT_PARTITION_BYTES - v4["payload_size"]
-        zero_chunk = b"\x00" * (1 << 20)
-        while pad_rem > 0:
-            n = min(len(zero_chunk), pad_rem)
-            dst.write(zero_chunk[:n])
-            pad_rem -= n
+    pem = key_path
+    if pem is None:
+        bundled = REPO_ROOT / "keys/aosp_testkey_rsa4096.pem"
+        if bundled.is_file():
+            pem = bundled
+    if pem is None or not pem.is_file():
+        raise FileNotFoundError(
+            "AOSP testkey PEM not found (pass --key <path/to/testkey_rsa4096.pem>)"
+        )
 
-    if out_img.stat().st_size != BOOT_PARTITION_BYTES:
-        raise ValueError(f"Unlocked installer size mismatch: {out_img.stat().st_size} != {BOOT_PARTITION_BYTES}")
-    verify_v4 = inspect_installer_boot_image(out_img)
-    if verify_v4["header_version"] != 4:
-        raise ValueError(f"Unlocked installer failed GKI v4 self-check: {verify_v4}")
+    try:
+        with installer_img.open("rb") as src, raw_payload.open("wb") as dst:
+            remaining = v4["payload_size"]
+            while remaining > 0:
+                chunk = src.read(min(1 << 20, remaining))
+                if not chunk:
+                    raise ValueError("unexpected EOF copying installer payload")
+                dst.write(chunk)
+                remaining -= len(chunk)
+
+        sign_report = sign_mod.sign_boot(
+            raw_path=raw_payload,
+            out_path=out_img,
+            key_path=pem,
+            ref_path=stock_boot if (stock_boot is not None and stock_boot.is_file()) else None,
+            match_reference_rollback=True,
+            allow_unlocked=True,
+        )
+    finally:
+        raw_payload.unlink(missing_ok=True)
+
+    target_rb = int(sign_report["rollback_index"])
+    verify_report = sign_mod.inspect_avb_boot(out_img, expected_rollback_index=target_rb)
+    if not verify_report.get("passed") or out_img.stat().st_size != BOOT_PARTITION_BYTES:
+        raise ValueError(f"Unlocked AVB installer failed self-verification: {verify_report}")
 
     seed_name: str | None = None
     if seed_inactive_boot:
@@ -477,8 +499,14 @@ def prepare_unlocked_bl_installer(
         "slot": slot,
         "seeded_inactive_boot": seed_name,
         "installer_v2": v4,
+        "avb_signed": True,
+        "rollback_index": target_rb,
+        "props": verify_report.get("props", {}),
+        "signed_image": str(out_img),
         "unsigned_image": str(out_img),
-        "unsigned_sha256": sha256_file(out_img),
+        "signed_sha256": verify_report["sha256"],
+        "unsigned_sha256": verify_report["sha256"],
+        "signed_size": out_img.stat().st_size,
         "unsigned_size": out_img.stat().st_size,
         "qdl_xml": str(xml_path),
     }
@@ -508,6 +536,7 @@ def main() -> int:
             args.out,
             cfg=cfg,
             stock_boot=args.stock_boot,
+            key_path=args.key,
             expected_sha256=args.expected_sha256,
             slot=args.slot,
             gpt4=args.gpt4,
@@ -515,7 +544,7 @@ def main() -> int:
             seed_inactive_boot=args.seed_inactive_boot,
         )
         print(json.dumps(res, indent=2))
-        print(f"\nPASS ✅ Ready for 6-second 9008 boot_{args.slot} flash (unlocked BL, zero LUN0 writes):")
+        print(f"\nPASS ✅ Ready for 6-second 9008 boot_{args.slot} flash (unlocked BL + AVB footer, zero LUN0 writes):")
         print(f"  qdl --storage ufs <firehose.elf> {res['qdl_xml']}")
         return 0
 

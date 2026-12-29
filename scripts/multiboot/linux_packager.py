@@ -25,7 +25,9 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 import tomllib
 import urllib.request
 
@@ -165,39 +167,56 @@ def _download_verified(
     total = 0
     try:
         if src_s.startswith(("http://", "https://")):
+            _ti_mod = None
+            try:
+                _inst_dir = str(Path(__file__).resolve().parents[1] / "installer")
+                if _inst_dir not in sys.path:
+                    sys.path.insert(0, _inst_dir)
+                import elden_tablet_install as _ti_mod  # type: ignore
+            except Exception:
+                _ti_mod = None
+            if _ti_mod is not None and src_s.startswith("https://") and time.time() < _ti_mod.MIN_VALID_CLOCK_EPOCH:
+                _ti_mod.sync_system_clock()
             urls = _candidate_github_urls(src_s)
             last_err: Exception | None = None
+            clock_retried = False
             for idx, cand_url in enumerate(urls):
-                h = hashlib.sha256()
-                done = 0
-                total = 0
-                part.unlink(missing_ok=True)
-                eff_timeout = min(timeout_s, 10.0) if (idx == 0 and len(urls) > 1 and cand_url == src_s and _PREFERRED_GITHUB_MIRROR is None) else timeout_s
-                try:
-                    req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-multiboot/1.0"})
-                    with urllib.request.urlopen(req, timeout=eff_timeout) as resp, part.open("wb") as out:
-                        cl = resp.headers.get("Content-Length")
-                        total = int(cl) if cl and cl.isdigit() else 0
-                        while True:
-                            chunk = resp.read(1 << 20)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                            h.update(chunk)
-                            done += len(chunk)
-                            if progress_cb:
-                                progress_cb(done, total)
-                    got = h.hexdigest()
-                    if want and got != want:
-                        raise ValueError(f"SHA-256 mismatch for {dest.name}: got {got}, expected {want}")
-                    _remember_github_mirror(src_s, cand_url)
-                    os.replace(part, dest)
-                    return dest
-                except Exception as exc:
-                    last_err = exc
+                while True:
+                    h = hashlib.sha256()
+                    done = 0
+                    total = 0
                     part.unlink(missing_ok=True)
-                    if idx + 1 < len(urls):
-                        continue
+                    eff_timeout = min(timeout_s, 10.0) if (idx == 0 and len(urls) > 1 and cand_url == src_s and _PREFERRED_GITHUB_MIRROR is None) else timeout_s
+                    try:
+                        req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-multiboot/1.0"})
+                        with urllib.request.urlopen(req, timeout=eff_timeout) as resp, part.open("wb") as out:
+                            cl = resp.headers.get("Content-Length")
+                            total = int(cl) if cl and cl.isdigit() else 0
+                            while True:
+                                chunk = resp.read(1 << 20)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                                h.update(chunk)
+                                done += len(chunk)
+                                if progress_cb:
+                                    progress_cb(done, total)
+                        got = h.hexdigest()
+                        if want and got != want:
+                            raise ValueError(f"SHA-256 mismatch for {dest.name}: got {got}, expected {want}")
+                        _remember_github_mirror(src_s, cand_url)
+                        os.replace(part, dest)
+                        return dest
+                    except Exception as exc:
+                        last_err = exc
+                        part.unlink(missing_ok=True)
+                        if _ti_mod is not None and _ti_mod.is_cert_time_error(exc) and not clock_retried:
+                            clock_retried = True
+                            if _ti_mod.sync_system_clock(force=True).get("ok"):
+                                continue
+                        break
+                if idx + 1 < len(urls):
+                    continue
             assert last_err is not None
             raise last_err
         else:

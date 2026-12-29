@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Core data models, permission evaluation rules, and System Settings routing for EldenToolbox.app.
+import Foundation
+
+enum ToolboxSection: String, CaseIterable, Identifiable {
+    case overview
+    case permissions
+    case tools
+    case diagnostics
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .overview: return "总览与引导"
+        case .permissions: return "权限与授权"
+        case .tools: return "组件与自启"
+        case .diagnostics: return "系统与排障"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .overview: return "square.grid.2x2"
+        case .permissions: return "checkmark.shield"
+        case .tools: return "shippingbox"
+        case .diagnostics: return "wrench.and.screwdriver"
+        }
+    }
+}
+
+enum ToolCode: String, CaseIterable, Identifiable {
+    case toolbox
+    case status
+    case keyboard
+    case unlock
+    case powerkey
+    case ota
+    case haptics
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .toolbox: return "Elden 工具箱"
+        case .status: return "EldenStatus 状态中心"
+        case .keyboard: return "EldenKeyboard 悬浮键盘"
+        case .unlock: return "EldenUnlock 触控锁屏"
+        case .powerkey: return "电源键息屏锁屏桥接"
+        case .ota: return "机内 OTA 更新工具"
+        case .haptics: return "线性马达震动 CLI"
+        }
+    }
+
+    var tierBadge: String {
+        switch self {
+        case .toolbox, .keyboard: return "应用级"
+        case .status: return "应用 + 系统级"
+        case .powerkey, .ota, .haptics: return "系统级"
+        case .unlock: return "强系统级"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .toolbox: return "统一管理配套组件、权限检测、未授权一键跳转与系统排障。"
+        case .status: return "菜单栏控制中心（60–165 Hz 刷新率、80% 限充、手电筒、旋转锁、触控板与刷新率守护）。"
+        case .keyboard: return "8.8 寸屏专用 6 行液态玻璃悬浮软键盘（内核虚拟 HID + 拼音输入 + 聚焦自动弹出）。"
+        case .unlock: return "液态玻璃 PIN / 手势 / 离线人脸锁屏插件，并支持 sudo 与管理员弹窗快捷验证。"
+        case .powerkey: return "保障电源键短按先切触控锁屏再休眠，以及自动息屏唤醒后的原生锁屏救援。"
+        case .ota: return "免 9008 机内原子级更新 BOOT.BIN / UEFI，并在启动失败时自动回滚 BOOT.PREV.BIN。"
+        case .haptics: return "双 AW86937 线性马达免 sudo 震动反馈命令行工具。"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .toolbox: return "square.grid.2x2.fill"
+        case .status: return "menubar.rectangle"
+        case .keyboard: return "keyboard"
+        case .unlock: return "lock.ipad"
+        case .powerkey: return "power"
+        case .ota: return "arrow.down.circle"
+        case .haptics: return "waveform.path"
+        }
+    }
+
+    var appPath: String? {
+        switch self {
+        case .toolbox: return "/Applications/EldenToolbox.app"
+        case .status: return "/Applications/EldenStatus.app"
+        case .keyboard: return "/Applications/EldenKeyboard.app"
+        case .unlock: return "/Applications/EldenUnlock.app"
+        default: return nil
+        }
+    }
+
+    var supportsUserAutostart: Bool {
+        self == .status || self == .keyboard
+    }
+
+    var userAgentLabel: String? {
+        switch self {
+        case .status: return "org.elden.EldenStatus"
+        case .keyboard: return "org.elden.EldenKeyboard"
+        default: return nil
+        }
+    }
+}
+
+struct ToolRecord: Identifiable, Sendable {
+    var id: String { code.rawValue }
+    let code: ToolCode
+    let installed: Bool
+    let running: Bool
+    let autostartEnabled: Bool
+    let detail: String
+    let primaryPath: String
+    let extras: [String]
+}
+
+enum PermissionStatus: String, Sendable, Equatable {
+    case missing        // Required / active feature blocked -> needs user action
+    case needsSetup     // Installed component not yet configured/enabled (e.g. AuthDB off)
+    case optional       // Optional enhancement not enabled yet
+    case unknown        // Binary too old or could not confirm; provide settings jump
+    case granted        // Authorized & active
+    case notInstalled   // Owning tool is not installed
+
+    var sortRank: Int {
+        switch self {
+        case .missing: return 0
+        case .needsSetup: return 1
+        case .unknown: return 2
+        case .optional: return 3
+        case .granted: return 4
+        case .notInstalled: return 5
+        }
+    }
+
+    var needsAttention: Bool {
+        self == .missing || self == .needsSetup || self == .unknown
+    }
+
+    var badgeText: String {
+        switch self {
+        case .missing: return "未授权"
+        case .needsSetup: return "未启用"
+        case .optional: return "可选"
+        case .unknown: return "待确认"
+        case .granted: return "已授权"
+        case .notInstalled: return "未安装"
+        }
+    }
+}
+
+enum PermissionCategory: String, CaseIterable, Sendable {
+    case privacy = "macOS 系统隐私与后台权限"
+    case systemFeature = "系统级接管与功能授权"
+}
+
+enum SettingsTarget: Equatable, Sendable {
+    case accessibility
+    case inputMonitoring
+    case automation
+    case camera
+    case loginItems
+    case unlockApp
+    case keyboardRequestAccessibility
+
+    var systemSettingsURLString: String? {
+        switch self {
+        case .accessibility, .keyboardRequestAccessibility:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        case .inputMonitoring:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        case .automation:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+        case .camera:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+        case .loginItems:
+            return "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        case .unlockApp:
+            return nil
+        }
+    }
+
+    var actionLabel: String {
+        switch self {
+        case .accessibility, .keyboardRequestAccessibility: return "去授权"
+        case .inputMonitoring: return "去授权"
+        case .automation: return "去授权"
+        case .camera: return "去授权"
+        case .loginItems: return "去开启"
+        case .unlockApp: return "去设置"
+        }
+    }
+}
+
+struct PermissionItem: Identifiable, Sendable {
+    let id: String
+    let category: PermissionCategory
+    let toolName: String
+    let title: String
+    let status: PermissionStatus
+    let required: Bool
+    let impact: String
+    let howToFix: String
+    let target: SettingsTarget
+    let revealPath: String?
+    let tccResetService: String?
+    let tccResetBundleId: String?
+
+    init(
+        id: String,
+        category: PermissionCategory,
+        toolName: String,
+        title: String,
+        status: PermissionStatus,
+        required: Bool,
+        impact: String,
+        howToFix: String,
+        target: SettingsTarget,
+        revealPath: String?,
+        tccResetService: String? = nil,
+        tccResetBundleId: String? = nil
+    ) {
+        self.id = id
+        self.category = category
+        self.toolName = toolName
+        self.title = title
+        self.status = status
+        self.required = required
+        self.impact = impact
+        self.howToFix = howToFix
+        self.target = target
+        self.revealPath = revealPath
+        self.tccResetService = tccResetService
+        self.tccResetBundleId = tccResetBundleId
+    }
+}
+
+struct AppPermissionProbe: Decodable, Sendable {
+    let bundleId: String
+    let axTrusted: Bool?
+    let postEvent: Bool?
+    let listenEvent: Bool?
+    let automation: String?
+}
+
+struct UnlockDaemonSnapshot: Decodable, Sendable {
+    let ok: Bool?
+    let authdbEnabled: Bool?
+    let autoLoginEnabled: Bool?
+    let vaultPresent: Bool?
+    let vaultCorrupt: Bool?
+    let pinEnabled: Bool?
+    let patternEnabled: Bool?
+    let faceAvailable: Bool?
+    let faceEnrolled: Bool?
+    let faceReady: Bool?
+    let username: String?
+}
+
+struct SystemHealthSnapshot: Sendable {
+    let macOSVersion: String
+    let sipSummary: String
+    let powerkeyDeferMs: Int
+    let rotationDegrees: Int?
+    let rotationLocked: Bool?
+    let espLeaseReady: Bool
+    let toolkitScriptPath: String?
+    let blackboxScriptPath: String?
+    let restoreAuthDbPath: String?
+}
+
+struct ToolboxSnapshot: Sendable {
+    let scannedAt: Date
+    let tools: [ToolRecord]
+    let permissions: [PermissionItem]
+    let unlockStatus: UnlockDaemonSnapshot?
+    let system: SystemHealthSnapshot
+
+    var installedCount: Int { tools.filter(\.installed).count }
+    var runningCount: Int { tools.filter(\.running).count }
+
+    var actionRequiredPermissions: [PermissionItem] {
+        permissions.filter { $0.status.needsAttention }.sorted(by: PermissionEvaluator.sortOrder)
+    }
+
+    var unauthorizedOrOptionalPermissions: [PermissionItem] {
+        permissions.filter { $0.status != .granted && $0.status != .notInstalled }
+            .sorted(by: PermissionEvaluator.sortOrder)
+    }
+
+    var allPermissionsSorted: [PermissionItem] {
+        permissions.sorted(by: PermissionEvaluator.sortOrder)
+    }
+}
+
+struct PermissionEvaluationInput: Sendable {
+    var keyboardInstalled: Bool = false
+    var keyboardProbe: AppPermissionProbe?
+    var statusInstalled: Bool = false
+    var statusProbe: AppPermissionProbe?
+    var padInstalled: Bool = false
+    var padProbe: AppPermissionProbe?
+    var unlockInstalled: Bool = false
+    var unlockPluginInstalled: Bool = false
+    var unlockDaemonRunning: Bool = false
+    var unlockStatus: UnlockDaemonSnapshot?
+    var sudoPamEnabled: Bool = false
+    var adminBundleInstalled: Bool = false
+    var adminAnyActive: Bool = false
+    var faceComponentInstalled: Bool = false
+    var btmStalledLabels: [String] = []
+}
+
+enum PermissionEvaluator {
+    static func parseProbeJSON(_ text: String) -> AppPermissionProbe? {
+        for rawLine in text.split(separator: "\n").reversed() {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("{"), line.hasSuffix("}"),
+                  let data = line.data(using: .utf8),
+                  let probe = try? JSONDecoder().decode(AppPermissionProbe.self, from: data) else {
+                continue
+            }
+            return probe
+        }
+        return nil
+    }
+
+    static func sortOrder(_ lhs: PermissionItem, _ rhs: PermissionItem) -> Bool {
+        if lhs.status.sortRank != rhs.status.sortRank {
+            return lhs.status.sortRank < rhs.status.sortRank
+        }
+        if lhs.required != rhs.required {
+            return lhs.required && !rhs.required
+        }
+        return lhs.id < rhs.id
+    }
+
+    static func evaluate(_ input: PermissionEvaluationInput) -> [PermissionItem] {
+        var items: [PermissionItem] = []
+
+        // 1. EldenKeyboard Accessibility & PostEvent
+        if !input.keyboardInstalled {
+            items.append(PermissionItem(
+                id: "kb_accessibility",
+                category: .privacy,
+                toolName: "悬浮键盘",
+                title: "辅助功能",
+                status: .notInstalled,
+                required: true,
+                impact: "聚焦自动弹出与拼音输入",
+                howToFix: "隐私与安全性 → 辅助功能",
+                target: .accessibility,
+                revealPath: nil
+            ))
+        } else if let p = input.keyboardProbe, let ax = p.axTrusted, let post = p.postEvent {
+            let ok = ax && post
+            items.append(PermissionItem(
+                id: "kb_accessibility",
+                category: .privacy,
+                toolName: "悬浮键盘",
+                title: "辅助功能",
+                status: ok ? .granted : .missing,
+                required: true,
+                impact: "聚焦自动弹出与拼音输入",
+                howToFix: "隐私与安全性 → 辅助功能",
+                target: .keyboardRequestAccessibility,
+                revealPath: "/Applications/EldenKeyboard.app",
+                tccResetService: "Accessibility",
+                tccResetBundleId: "org.elden.EldenKeyboard"
+            ))
+        } else {
+            items.append(PermissionItem(
+                id: "kb_accessibility",
+                category: .privacy,
+                toolName: "悬浮键盘",
+                title: "辅助功能",
+                status: .unknown,
+                required: true,
+                impact: "聚焦自动弹出与拼音输入",
+                howToFix: "隐私与安全性 → 辅助功能",
+                target: .accessibility,
+                revealPath: "/Applications/EldenKeyboard.app",
+                tccResetService: "Accessibility",
+                tccResetBundleId: "org.elden.EldenKeyboard"
+            ))
+        }
+
+        // 2. EldenPad (embedded inside EldenStatus) Accessibility / PostEvent
+        let padPath = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
+        if !input.padInstalled {
+            items.append(PermissionItem(
+                id: "pad_post_event",
+                category: .privacy,
+                toolName: "虚拟触控板",
+                title: "辅助功能",
+                status: .notInstalled,
+                required: false,
+                impact: "触控板指针移动与滚轮",
+                howToFix: "隐私与安全性 → 辅助功能",
+                target: .accessibility,
+                revealPath: nil
+            ))
+        } else if let p = input.padProbe, let post = p.postEvent {
+            items.append(PermissionItem(
+                id: "pad_post_event",
+                category: .privacy,
+                toolName: "虚拟触控板",
+                title: "辅助功能",
+                status: post ? .granted : .missing,
+                required: true,
+                impact: "触控板指针移动与滚轮",
+                howToFix: "隐私与安全性 → 辅助功能",
+                target: .accessibility,
+                revealPath: padPath,
+                tccResetService: "Accessibility",
+                tccResetBundleId: "org.elden.EldenPad"
+            ))
+        } else {
+            items.append(PermissionItem(
+                id: "pad_post_event",
+                category: .privacy,
+                toolName: "虚拟触控板",
+                title: "辅助功能",
+                status: .unknown,
+                required: true,
+                impact: "触控板指针移动与滚轮",
+                howToFix: "隐私与安全性 → 辅助功能",
+                target: .accessibility,
+                revealPath: padPath,
+                tccResetService: "Accessibility",
+                tccResetBundleId: "org.elden.EldenPad"
+            ))
+        }
+
+        // 3. EldenStatus Input Monitoring (global Ctrl+Cmd+Q lock monitor)
+        if input.statusInstalled {
+            if let p = input.statusProbe, let listen = p.listenEvent {
+                items.append(PermissionItem(
+                    id: "status_input_monitoring",
+                    category: .privacy,
+                    toolName: "状态中心",
+                    title: "输入监控",
+                    status: listen ? .granted : .optional,
+                    required: false,
+                    impact: "外接键盘 Ctrl+Cmd+Q 快捷锁屏",
+                    howToFix: "隐私与安全性 → 输入监控",
+                    target: .inputMonitoring,
+                    revealPath: "/Applications/EldenStatus.app",
+                    tccResetService: "ListenEvent",
+                    tccResetBundleId: "org.elden.EldenStatus"
+                ))
+            }
+            // 4. EldenStatus Automation (System Events shutdown/reboot dialog)
+            if let p = input.statusProbe, let auto = p.automation {
+                let st: PermissionStatus
+                switch auto {
+                case "granted": st = .granted
+                case "denied": st = .missing
+                case "notDetermined", "notRunning": st = .optional
+                default: st = .unknown
+                }
+                items.append(PermissionItem(
+                    id: "status_automation",
+                    category: .privacy,
+                    toolName: "状态中心",
+                    title: "自动化",
+                    status: st,
+                    required: st == .missing,
+                    impact: "菜单栏关机与重启确认窗",
+                    howToFix: "隐私与安全性 → 自动化",
+                    target: .automation,
+                    revealPath: "/Applications/EldenStatus.app",
+                    tccResetService: "AppleEvents",
+                    tccResetBundleId: "org.elden.EldenStatus"
+                ))
+            }
+        }
+
+        // 5. Background Login Items (BTM)
+        if !input.btmStalledLabels.isEmpty {
+            let joined = input.btmStalledLabels.joined(separator: "、")
+            items.append(PermissionItem(
+                id: "btm_login_items",
+                category: .privacy,
+                toolName: "后台服务",
+                title: "登录项与扩展",
+                status: .missing,
+                required: true,
+                impact: "未运行：\(joined)",
+                howToFix: "通用 → 登录项与扩展",
+                target: .loginItems,
+                revealPath: nil
+            ))
+        } else {
+            items.append(PermissionItem(
+                id: "btm_login_items",
+                category: .privacy,
+                toolName: "后台服务",
+                title: "登录项与扩展",
+                status: .granted,
+                required: true,
+                impact: "允许开机自启与后台守护",
+                howToFix: "通用 → 登录项与扩展",
+                target: .loginItems,
+                revealPath: nil
+            ))
+        }
+
+        // 6. System Feature: EldenUnlock LoginWindow AuthDB Takeover
+        if !input.unlockInstalled && !input.unlockPluginInstalled {
+            items.append(PermissionItem(
+                id: "unlock_authdb",
+                category: .systemFeature,
+                toolName: "触控锁屏",
+                title: "登录窗口接管",
+                status: .notInstalled,
+                required: false,
+                impact: "接管锁屏与开机登录界面",
+                howToFix: "在组件页安装",
+                target: .unlockApp,
+                revealPath: nil
+            ))
+        } else if !input.unlockDaemonRunning {
+            items.append(PermissionItem(
+                id: "unlock_authdb",
+                category: .systemFeature,
+                toolName: "触控锁屏",
+                title: "解锁后台服务",
+                status: .missing,
+                required: true,
+                impact: "启动 elden-unlockd 服务",
+                howToFix: "通用 → 登录项与扩展",
+                target: .loginItems,
+                revealPath: "/Applications/EldenUnlock.app"
+            ))
+        } else if let u = input.unlockStatus {
+            let hasSecret = (u.pinEnabled == true) || (u.patternEnabled == true)
+            items.append(PermissionItem(
+                id: "unlock_authdb",
+                category: .systemFeature,
+                toolName: "触控锁屏",
+                title: "登录窗口接管",
+                status: u.authdbEnabled == true ? .granted : .needsSetup,
+                required: true,
+                impact: u.authdbEnabled == true ? "已接管锁屏与开机登录" : (hasSecret ? "开启后替代原生锁屏" : "设置数字或手势密码并接管锁屏"),
+                howToFix: "解锁设置",
+                target: .unlockApp,
+                revealPath: "/Applications/EldenUnlock.app"
+            ))
+
+            // 7. Face Unlock Status (if Face component installed)
+            if input.faceComponentInstalled || u.faceAvailable == true {
+                let enrolled = u.faceEnrolled == true
+                items.append(PermissionItem(
+                    id: "unlock_face",
+                    category: .systemFeature,
+                    toolName: "触控锁屏",
+                    title: "人脸解锁",
+                    status: enrolled ? .granted : .optional,
+                    required: false,
+                    impact: enrolled ? (u.faceReady == true ? "唤醒前摄自动解锁" : "已录入，锁屏画一次手势激活") : "录入人脸用于唤醒解锁",
+                    howToFix: "解锁设置",
+                    target: .unlockApp,
+                    revealPath: "/Applications/EldenUnlock.app"
+                ))
+            }
+
+            // 8. Sudo & Admin Shortcut Auth (optional enhancements)
+            items.append(PermissionItem(
+                id: "unlock_sudo_admin",
+                category: .systemFeature,
+                toolName: "触控锁屏",
+                title: "sudo 与管理员授权",
+                status: (input.sudoPamEnabled || input.adminAnyActive) ? .granted : .optional,
+                required: false,
+                impact: "用手势 / PIN / 人脸批准提权",
+                howToFix: "解锁设置",
+                target: .unlockApp,
+                revealPath: "/Applications/EldenUnlock.app"
+            ))
+        }
+
+        return items.sorted(by: sortOrder)
+    }
+}

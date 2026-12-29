@@ -4,6 +4,7 @@
 #
 # Usage:
 #   bash tools/EldenUnlock/build_elden_unlock.sh [--out <dir>] [--deploy <user@host>] [--skip-tests]
+#                                                [--upstream <dir>] [--face-dir <dir>] [--face-cache <dir>] [--face-python <bin>] [--no-face]
 
 set -euo pipefail
 
@@ -12,14 +13,24 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR=""
 DEPLOY_TARGET=""
 SKIP_TESTS=0
+UPSTREAM_DIR="${ELDEN_UPSTREAM_DIR:-}"
+FACE_DIR=""
+FACE_CACHE=""
+FACE_PYTHON="${PYTHON:-}"
+NO_FACE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT_DIR="$2"; shift 2 ;;
     --deploy) DEPLOY_TARGET="$2"; shift 2 ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
+    --upstream) UPSTREAM_DIR="$2"; shift 2 ;;
+    --face-dir) FACE_DIR="$2"; shift 2 ;;
+    --face-cache) FACE_CACHE="$2"; shift 2 ;;
+    --face-python) FACE_PYTHON="$2"; shift 2 ;;
+    --no-face) NO_FACE=1; shift ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,9p' "$0"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -164,12 +175,46 @@ codesign --force --sign "$SIGN_ID" "$OUT_DIR/pam_elden.so"
 bash "$SCRIPT_DIR/Authorization/build.sh" "$OUT_DIR"
 bash "$SCRIPT_DIR/Settings/build.sh" "$OUT_DIR"
 
-echo "PASS: Built EldenUnlock.app, EldenUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')), elden-unlockd, elden-unlock-ctl, elden-unlock-preview"
+if [ "$NO_FACE" -eq 0 ]; then
+  if [ -n "$FACE_DIR" ]; then
+    echo "==> [4b/5] Staging prebuilt EldenFace component from $FACE_DIR..."
+    for f in elden-face libonnxruntime.1.24.4.dylib yunet.onnx sface.onnx onnxruntime.LICENSE yunet.LICENSE sface.LICENSE; do
+      [ -e "$FACE_DIR/$f" ] || { echo "ERROR: missing $FACE_DIR/$f" >&2; exit 1; }
+    done
+    rm -rf "$OUT_DIR/Face"
+    mkdir -p "$OUT_DIR/Face"
+    install -m 755 "$FACE_DIR/elden-face" "$FACE_DIR/libonnxruntime.1.24.4.dylib" "$OUT_DIR/Face/"
+    install -m 644 "$FACE_DIR/"*.onnx "$FACE_DIR/"*.LICENSE "$OUT_DIR/Face/"
+    "$OUT_DIR/Face/elden-face" --self-test
+  elif [ -n "$UPSTREAM_DIR" ]; then
+    echo "==> [4b/5] Building built-in EldenFace component..."
+    rm -rf "$OUT_DIR/Face"
+    face_args=("$UPSTREAM_DIR" "$OUT_DIR/Face")
+    if [ -n "$FACE_CACHE" ]; then
+      face_args+=("$FACE_CACHE")
+    fi
+    if [ -n "$FACE_PYTHON" ]; then
+      PYTHON="$FACE_PYTHON" bash "$SCRIPT_DIR/Face/build_elden_face.sh" "${face_args[@]}"
+    else
+      bash "$SCRIPT_DIR/Face/build_elden_face.sh" "${face_args[@]}"
+    fi
+  fi
+fi
+
+FACE_NOTE=""
+if [ -x "$OUT_DIR/Face/elden-face" ]; then
+  FACE_NOTE=", Face/ ($(du -sh "$OUT_DIR/Face" | awk '{print $1}'))"
+fi
+echo "PASS: Built EldenUnlock.app, EldenUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')), elden-unlockd, elden-unlock-ctl, elden-unlock-preview${FACE_NOTE}"
 
 if [ -n "$DEPLOY_TARGET" ]; then
   echo "==> [5/5] Deploying EldenUnlock safely to $DEPLOY_TARGET (AuthorizationDB remains stock until user enables)..."
+  TAR_ITEMS=(EldenUnlock.app EldenUnlockPlugin.bundle EldenAdmin.bundle pam_elden.so elden-unlockd elden-unlock-ctl elden-unlock-preview)
+  if [ -x "$OUT_DIR/Face/elden-face" ]; then
+    TAR_ITEMS+=(Face)
+  fi
   COPYFILE_DISABLE=1 tar -cf - -C "$OUT_DIR" \
-    EldenUnlock.app EldenUnlockPlugin.bundle EldenAdmin.bundle pam_elden.so elden-unlockd elden-unlock-ctl elden-unlock-preview \
+    "${TAR_ITEMS[@]}" \
     -C "$SCRIPT_DIR" org.elden.unlockd.plist restore_authdb.sh | \
   ssh "$DEPLOY_TARGET" '
     set -euo pipefail
@@ -200,6 +245,17 @@ if [ -n "$DEPLOY_TARGET" ]; then
       install -o root -g wheel -m 0700 /tmp/elden_unlock_stage/restore_authdb.sh \"/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh\"
       install -o root -g wheel -m 0700 /tmp/elden_unlock_stage/elden-unlockd \"/Library/Application Support/org.elden.EldenUnlock/elden-unlockd.new\"
       mv -f \"/Library/Application Support/org.elden.EldenUnlock/elden-unlockd.new\" \"/Library/Application Support/org.elden.EldenUnlock/elden-unlockd\"
+      if [ -d /tmp/elden_unlock_stage/Face ] && [ -e /tmp/elden_unlock_stage/Face/elden-face ]; then
+        install -d -m 0700 -o root -g wheel \"/Library/Application Support/org.elden.EldenUnlock/Face\"
+        rsync -a --delete /tmp/elden_unlock_stage/Face/ \"/Library/Application Support/org.elden.EldenUnlock/Face/\"
+        chown -R root:wheel \"/Library/Application Support/org.elden.EldenUnlock/Face\"
+        chmod -R u+rwX,go+rX,go-w \"/Library/Application Support/org.elden.EldenUnlock/Face\"
+        chmod 0700 \"/Library/Application Support/org.elden.EldenUnlock/Face\"
+        chmod 0755 \"/Library/Application Support/org.elden.EldenUnlock/Face/elden-face\"
+        if [ -e \"/Library/Application Support/org.elden.EldenUnlock/Face/libonnxruntime.1.24.4.dylib\" ]; then
+          chmod 0755 \"/Library/Application Support/org.elden.EldenUnlock/Face/libonnxruntime.1.24.4.dylib\"
+        fi
+      fi
 
       install -o root -g wheel -m 0644 /tmp/elden_unlock_stage/org.elden.unlockd.plist /Library/LaunchDaemons/org.elden.unlockd.plist
       /usr/local/bin/elden-unlock-ctl backup-authdb

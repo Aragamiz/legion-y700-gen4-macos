@@ -1028,7 +1028,7 @@ id = 78
 workspace_ids = [80]
 severity = "P0"
 subsystem = "mid_flash_reset_qdl_and_installer_hold"
-summary = "Two mid-flash auto-reset traps that strand TB322FC in rapid boot loops where long-press power-off appears ineffective while USB VBUS is attached: (1) qdl sends Firehose <power value='reset'/> by default after every invocation; splitting flash_gpt0_macos.xml and flash_stage2b_full.xml (or multiboot GPT + payload XMLs) into two separate qdl calls without -R/--skip-reset reboots out of 9008 immediately after carving LUN0 GPT before esp.fat/disk.sparse are written, leaving truncated userdata + unformatted EFI partition; (2) Plan B on-device installer /init enforces SESSION_SECONDS=1800 idle reboot -f unless /run/installer-hold exists, which previously was never created during 15 GiB Apple OS download/decrypt. Fix: combine GPT + Stage 2B XMLs into one qdl invocation (or require -R on step 1) across docs/FIRST_INSTALL.md, scripts/elden_gpt_carve.py, scripts/multiboot/esp_packager.py, and docs/MULTI_OS_COEXISTENCE_SPEC.md; document rapid-bootloop 9008 rescue (unplug both USB-C ports, S2 hard-reset blackout cutover to Vol+-only on long-edge native USB) in docs/TROUBLESHOOTING.md; and hold /run/installer-hold + heartbeat /run/installer-active via installer_session_hold() inside elden_on_device_engine.py::run_on_device_install()."
+summary = "Two mid-flash auto-reset traps that strand TB322FC in rapid boot loops where long-press power-off appears ineffective while USB VBUS is attached: (1) qdl sends Firehose <power value='reset'/> by default after every invocation; splitting flash_gpt0_macos.xml and flash_stage2b_full.xml (or multiboot GPT + payload XMLs) into two separate qdl calls without -R/--skip-reset reboots out of 9008 immediately after carving LUN0 GPT before esp.fat/disk.sparse are written, leaving truncated userdata + unformatted EFI partition; (2) Plan B on-device installer /init enforces SESSION_SECONDS=1800 idle reboot -f unless /run/elden-installer-busy or /run/installer-hold exists, which previously was never created during 15 GiB Apple OS download/decrypt. Fix: combine GPT + Stage 2B XMLs into one qdl invocation (or require -R on step 1) across docs/FIRST_INSTALL.md, scripts/elden_gpt_carve.py, scripts/multiboot/esp_packager.py, and docs/MULTI_OS_COEXISTENCE_SPEC.md; document rapid-bootloop 9008 rescue (unplug both USB-C ports, S2 hard-reset blackout cutover to Vol+-only on long-edge native USB) in docs/TROUBLESHOOTING.md; and hold /run/elden-installer-busy + heartbeat /run/installer-active via installer_session_hold() inside elden_on_device_engine.py::run_on_device_install()."
 enforcement = "automated_guard"
 guards = [
   "docs/FIRST_INSTALL.md::token:flash_gpt0_macos.xml flash_stage2b_full.xml",
@@ -1647,4 +1647,87 @@ guards = [
   "tools/EldenWizard/EldenWizard.swift::token:pythonSupportsTomllib",
   ".github/workflows/build-wizard-apps.yml::token:MAC_BUNDLE_SMOKE_OK",
   "Elden一键向导.command::token:resolve_python311",
+]
+
+[[pitfalls]]
+id = 125
+workspace_ids = []
+severity = "P1"
+subsystem = "dp_hdmi_fhd120"
+summary = "Issue #46. Missing VIC 63 timing hid advertised 1080p120. For HDMI docks that omit the timing, expose the optional mode only after explicit consent on a compatible connection. Preserve the advertised preferred mode and withdraw the extra timing on disconnect or insufficient bandwidth."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:dp_d0_host",
+  "run_upstream_host_tests.sh::suite:dp_d6_handoff",
+  "patches/v1.0.0-elden/06-wifi-bt-usb-dp-gpu.patch::token:testHdmiFhd120()",
+  "tools/EldenStatus/EldenStatus.swift::token:elden-dp-1080p120",
+]
+
+[[pitfalls]]
+id = 126
+workspace_ids = []
+severity = "P2"
+subsystem = "display_audio_volume"
+summary = "Issue #48. DisplayPort outputs skipped the HAL level and mute controls. Publish them without a built-in speaker selector and attenuate only the display stream in signed 24-bit units. Preserve full-scale samples and silence both channels at zero or mute."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:audio_output_volume",
+  "run_upstream_host_tests.sh::suite:audio_device_controls",
+  "patches/v1.0.0-elden/04-audio-aw88461-mic.patch::token:testDisplayVolume()",
+  "patches/v1.0.0-elden/04-audio-aw88461-mic.patch::token:erhai_output_scale_display(static_cast",
+]
+
+[[pitfalls]]
+id = 127
+workspace_ids = []
+severity = "P1"
+subsystem = "ble_reconnect_scan_state"
+summary = "Issue #50 investigation. Updating the scan flag before controller acknowledgement or ignoring Scan Timeout can select the wrong SRS reconfiguration sequence. Track confirmed scan state, preserve link-ready events for enhanced connections, and distinguish command replies, failed connections and LE disconnects."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:bt_hci_shim",
+  "patches/v1.0.0-elden/06-wifi-bt-usb-dp-gpu.patch::token:testLeReconnectScan()",
+  "patches/v1.0.0-elden/06-wifi-bt-usb-dp-gpu.patch::token:sm8750-bt-le-reconnect",
+  "scripts/collect_blackbox_logs.sh::token:le-reconnect",
+]
+
+[[pitfalls]]
+id = 128
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_session_and_slot_mark"
+summary = "Issue #52 investigation. Upstream boot_slot.py stops on /run/installer-hold to protect a damaged GPT. Use a separate busy file for the install session and honor both in the idle watchdog. Only run the slot A helper on A, propagate fatal errors and pause the automatic reboot on a zero-exit warning."
+enforcement = "automated_guard"
+guards = [
+  "test_on_device_installer.py::test_pitfall78_on_device_engine_holds_session_during_install",
+  "test_on_device_installer.py::test_on_device_engine_e2e_install_update_reinstall_and_redlines",
+  "test_on_device_installer.py::test_boot_slot_warning_pauses_automatic_restart",
+  "scripts/builder/elden-ui/ui.c::token:S_SLOT_WARNING",
+]
+
+[[pitfalls]]
+id = 129
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_network_clock_sync"
+summary = "On-device Linux RAM installer starts with raw Qualcomm PMIC RTC behind real UTC time; upstream erhai-net only probes http://captive.apple.com once and swallows errors silently, leaving HTTPS downloads failing with SSL CERTIFICATE_VERIFY_FAILED (certificate is not yet valid). Sync CLOCK_REALTIME via multi-source SNTP + non-redirecting plain-HTTP Date probes in erhai-net, after Wi-Fi connect (clearing stale proxy env when empty), before download stages, and auto-retry once on TLS cert-time errors."
+enforcement = "automated_guard"
+guards = [
+  "test_on_device_installer.py::test_clock_sync_sntp_http_fallback_and_ssl_cert_not_yet_valid_retry",
+  "scripts/installer/elden_tablet_install.py::token:def sync_system_clock(",
+  "scripts/installer/elden_tablet_install.py::token:def is_cert_time_error(",
+  "scripts/builder/elden-installer-build.py::token:def patch_erhai_net_clock_sync(",
+]
+
+[[pitfalls]]
+id = 130
+workspace_ids = []
+severity = "P0"
+subsystem = "touch_novatek_linux_multibatch_pid"
+summary = "Installer and mainline Linux novatek-nvt36xxx-spi driver hardcoded NVT_EXPECTED_PID 0x6097 in nvt36xxx_check_firmware_info(), returning -ENODEV (-19) after successful SRAM download and boot-ready on newer Lenovo TB322FC ZUXOS touch firmware batches (e.g. ZUXOS 1.5.10.251 v07.01, PID 0x609f). Accept any valid non-zero/non-0xffff PID once hardware trim ID, CRC, boot-ready, and version complement checksum pass, and enforce an ARM64 MOVZ #0x6097 binary guard in elden-installer-build.py alongside super ZERO-extent tolerance and vendor_b fallback in elden_fw_extract.py."
+enforcement = "automated_guard"
+guards = [
+  "test_on_device_installer.py::test_pitfall130_novatek_pid_binary_guard_and_super_zero_extent_fallback",
+  "scripts/builder/elden-installer-build.py::token:audit_novatek_module_pid_guard",
+  "scripts/installer/elden_fw_extract.py::token:non_linear: bool = False",
 ]

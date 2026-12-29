@@ -2294,6 +2294,27 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     static func main() {
+        if CommandLine.arguments.contains("--probe-permissions") ||
+           CommandLine.arguments.contains("--probe-permissions-file") {
+            let ax = AXIsProcessTrusted()
+            let post = CGPreflightPostEventAccess()
+            let listen = CGPreflightListenEventAccess()
+            let payload = "{\"bundleId\":\"org.elden.EldenKeyboard\",\"axTrusted\":\(ax),\"postEvent\":\(post),\"listenEvent\":\(listen)}\n"
+            if let idx = CommandLine.arguments.firstIndex(of: "--probe-permissions-file"),
+               idx + 1 < CommandLine.arguments.count {
+                try? payload.write(toFile: CommandLine.arguments[idx + 1], atomically: true, encoding: .utf8)
+            } else {
+                print(payload, terminator: "")
+            }
+            exit(0)
+        }
+        if CommandLine.arguments.contains("--request-accessibility-only") {
+            if !AXIsProcessTrusted() {
+                let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            }
+            exit(0)
+        }
         let app = NSApplication.shared
         let delegate = EldenKeyboardAppDelegate()
         app.delegate = delegate

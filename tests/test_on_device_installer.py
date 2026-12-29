@@ -889,6 +889,17 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                             },
                         }
 
+                # The upstream helper reserves installer-hold for a damaged GPT.
+                slot_tool = root / "fake-up/tools/installer/boot_slot.py"
+                slot_tool.parent.mkdir(parents=True)
+                slot_tool.write_text(
+                    "from pathlib import Path\n"
+                    "root = Path(__file__).resolve().parents[3]\n"
+                    "assert not (root / 'installer-hold').exists()\n"
+                    "assert (root / 'elden-installer-busy').is_file()\n"
+                    "print('boot_a marked as started successfully in both copies of the GPT')\n"
+                )
+
                 def make_cfg(mode: str, work_sub: str, *, cmdline: Path = cmdline_a, unlocked: bool | None = None) -> ENG.EngineConfig:
                     return ENG.EngineConfig(
                         mode=mode,
@@ -912,6 +923,8 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                         elden_repo=test_repo,
                         upstream_repo=root / "fake-up",
                         work_root=root / work_sub,
+                        installer_hold_path=root / ENG.DEFAULT_INSTALLER_HOLD.name,
+                        installer_active_path=root / ENG.DEFAULT_INSTALLER_ACTIVE.name,
                     )
 
                 with (
@@ -938,6 +951,10 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                     res_inst = ENG.run_on_device_install(cfg_inst, progress_cb=lambda s, p, e: prog_events.append((s, p, e)), ops=ops_inst)
                     self.assertTrue(res_inst["ok"])
                     self.assertEqual(res_inst["slot"], "a")
+                    self.assertTrue(res_inst["slot_marked"])
+                    saved = TAB.load_resumable_state(esp_dir)
+                    self.assertTrue(saved["slot_marked"])
+                    self.assertEqual(saved["android_boot_source"], res_inst["android_boot_source"])
                     self.assertTrue(res_inst["boot_signed"])
                     self.assertEqual(res_inst["boot_header_version"], 4)  # Pitfall #70 auto-repacked v2 -> GKI v4!
                     self.assertEqual(res_inst["rollback_index"], 0)
@@ -983,6 +1000,7 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                     res_slot_b = ENG.run_on_device_install(cfg_slot_b, ops=SyntheticOps(cfg_slot_b, esp_dir))
                     self.assertTrue(res_slot_b["ok"])
                     self.assertEqual(res_slot_b["slot"], "b")
+                    self.assertFalse(res_slot_b["slot_marked"])
                     self.assertEqual(TAB.sha256_file(boot_a_img), boot_a_before_b)  # boot_a untouched
                     self.assertEqual(TAB.sha256_file(boot_b_img), res_slot_b["boot_a_sha256"])
                     self.assertTrue(SIGN.inspect_avb_boot(boot_b_img, expected_rollback_index=0)["passed"])
@@ -1115,15 +1133,40 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "一加"):
                 ENG.resolve_tb322fc_firmware(fw_dir, up_dir, dl_dir, cfg)
 
+    def test_boot_slot_warning_pauses_automatic_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tool = root / "tools/installer/boot_slot.py"
+            tool.parent.mkdir(parents=True)
+            tool.write_text("print('WARNING boot_a is not marked as started successfully')\n")
+            with mock.patch.object(sys, "stderr"):
+                self.assertFalse(TAB.mark_boot_slot_a_successful(root / "esp", root))
+            tool.write_text("raise SystemExit('Do not restart')\n")
+            with self.assertRaisesRegex(RuntimeError, "Do not restart"):
+                TAB.mark_boot_slot_a_successful(root / "esp", root)
+
+        server = _load("elden_setup_server", "scripts/installer/elden_setup_server.py")
+        srv = server.EldenSetupServer(lambda line: None, async_net=False)
+        for slot, marked, warning in (("a", False, True), ("a", True, False), ("b", False, False)):
+            result = {"slot": slot, "slot_marked": marked}
+            with mock.patch.object(server.engine, "run_on_device_install", return_value=result):
+                srv._run_install()
+            self.assertEqual(srv.current()["slot_warning"], warning)
+            self.assertEqual(srv.current()["reboot_s"], 0 if warning else 10)
+
     def test_pitfall78_on_device_engine_holds_session_during_install(self) -> None:
-        """Pitfall #78: installer_session_hold() must create /run/installer-hold, heartbeat
+        """Pitfall #78: installer_session_hold() must create /run/elden-installer-busy, heartbeat
         /run/installer-active during long downloads/writes, and clean up on both success and failure."""
         import time
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            hold_p = root / "installer-hold"
+            hold_p = root / ENG.DEFAULT_INSTALLER_HOLD.name
             active_p = root / "installer-active"
+            init = BLD.generate_elden_init_script()
+            self.assertNotEqual(hold_p.name, "installer-hold")
+            self.assertIn(f"[ -e {ENG.DEFAULT_INSTALLER_HOLD} ]", init)
+            self.assertIn("[ -e /run/installer-hold ]", init)
 
             # 1. Normal completion: hold file exists inside context, active timestamp is written, cleaned up on exit
             with ENG.installer_session_hold(hold_p, active_p, heartbeat_interval_s=0.05):
@@ -1644,6 +1687,235 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             green_cmd.write_text("androidboot.verifiedbootstate=green androidboot.slot_suffix=_b\n", encoding="utf-8")
             self.assertFalse(ENG.detect_bootloader_unlocked(green_cmd, boot_dev=pdir / "boot_a", probe_boot_dev=True))
             self.assertEqual(ENG.detect_active_slot(green_cmd), "b")
+
+    def test_clock_sync_sntp_http_fallback_and_ssl_cert_not_yet_valid_retry(self) -> None:
+        """Multi-source SNTP/HTTP clock sync must recover from PMIC RTC lag and retry SSL CERTIFICATE_VERIFY_FAILED."""
+        import io
+        import os
+        import ssl
+        import urllib.error
+
+        # 1. Cert-time error classification
+        cert_err = urllib.error.URLError(
+            ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: certificate is not yet valid (_ssl.c:1000)")
+        )
+        self.assertTrue(TAB.is_cert_time_error(cert_err))
+        self.assertFalse(TAB.is_cert_time_error(urllib.error.URLError("timed out")))
+
+        # 2. SNTP primary succeeds when no proxy is configured
+        applied_epochs: list[float] = []
+        old_synced = TAB._CLOCK_SYNCED
+        try:
+            TAB._CLOCK_SYNCED = False
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("http_proxy", None)
+                os.environ.pop("HTTP_PROXY", None)
+                with (
+                    mock.patch.object(TAB, "_query_sntp_epoch", return_value=1_798_548_600.0) as m_sntp,
+                    mock.patch.object(TAB, "_query_http_date_epoch", return_value=None) as m_http,
+                    mock.patch("time.time", return_value=100.0),
+                ):
+                    res = TAB.sync_system_clock(force=True, set_clock_fn=lambda ep: applied_epochs.append(ep) or True)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["applied"])
+            self.assertTrue(res["source"].startswith("sntp:"))
+            self.assertEqual(applied_epochs, [1_798_548_600.0])
+            self.assertEqual(m_sntp.call_count, 1)
+            self.assertEqual(m_http.call_count, 0)
+
+            # 3. HTTP Date fallback works when SNTP fails (e.g. UDP/123 blocked) and parses HTTPError Date + Age
+            applied_epochs.clear()
+            with (
+                mock.patch.object(TAB, "_query_sntp_epoch", return_value=None),
+                mock.patch.object(TAB, "_query_http_date_epoch", side_effect=[None, 1_798_548_700.0]),
+                mock.patch("time.time", return_value=100.0),
+            ):
+                res2 = TAB.sync_system_clock(force=True, set_clock_fn=lambda ep: applied_epochs.append(ep) or True)
+            self.assertTrue(res2["ok"])
+            self.assertTrue(res2["source"].startswith("http:"))
+            self.assertEqual(applied_epochs, [1_798_548_700.0])
+
+            # 4. download_file_verified self-heals on 'certificate is not yet valid' by forcing sync_system_clock and retrying
+            raw_url = "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.2-elden/clock-test.bin"
+            payload = b"clock-synced-https-payload"
+            want_sha = hashlib.sha256(payload).hexdigest()
+            calls = [0]
+
+            class _Resp(io.BytesIO):
+                headers = {"Content-Length": str(len(payload))}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            def fake_urlopen(req, timeout=10.0):
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise cert_err
+                return _Resp(payload)
+
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "clock-test.bin"
+                old_pref = TAB._PREFERRED_GITHUB_MIRROR
+                try:
+                    TAB._PREFERRED_GITHUB_MIRROR = None
+                    with (
+                        mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                        mock.patch.object(TAB, "sync_system_clock", return_value={"ok": True, "source": "sntp:ntp.aliyun.com"}) as m_sync,
+                    ):
+                        got = TAB.download_file_verified(raw_url, dst, want_sha)
+                    self.assertEqual(got.read_bytes(), payload)
+                    self.assertEqual(calls[0], 2)
+                    m_sync.assert_called_once_with(force=True)
+                finally:
+                    TAB._PREFERRED_GITHUB_MIRROR = old_pref
+
+            # 5. EldenSetupServer._do_connect clears stale proxy when empty and syncs clock after erhai-net connect
+            setup_mod = _load("elden_setup_server_clock_test", "scripts/installer/elden_setup_server.py")
+            clock_calls: list[bool] = []
+            msgs: list[dict] = []
+            srv = setup_mod.EldenSetupServer(
+                lambda line: msgs.append(json.loads(line)),
+                async_net=False,
+                clock_sync_fn=lambda force=False: clock_calls.append(force) or {"ok": True},
+                device_probe_fn=lambda: {
+                    "model": "TB322FC", "ram_gb": 16, "disk_gb": 512, "systems": ["android"],
+                    "battery": 85, "charging": True, "unlocked": False, "fw_ok": True, "fw_count": 14, "installed": None,
+                },
+            )
+            os.environ["http_proxy"] = "http://10.0.0.1:7890"
+            os.environ["https_proxy"] = "http://10.0.0.1:7890"
+            try:
+                with (
+                    mock.patch.object(srv, "_erhai_net", return_value=""),
+                    mock.patch.object(srv, "_refresh_net_status_quick", return_value=True),
+                ):
+                    srv._do_connect("TestWiFi", "secret123", "")
+                self.assertNotIn("http_proxy", os.environ)
+                self.assertNotIn("https_proxy", os.environ)
+                self.assertEqual(clock_calls, [True])
+            finally:
+                for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                    os.environ.pop(k, None)
+
+            # 6. patch_erhai_net_clock_sync rewrites upstream set_clock() cleanly and stays syntax-valid
+            build_mod = _load("elden_installer_build_clock_test", "scripts/builder/elden-installer-build.py")
+            with tempfile.TemporaryDirectory() as td:
+                fake_net = Path(td) / "erhai-net"
+                fake_net.write_text(
+                    "import email.utils, http.client, sys, time, urllib.request\n\n"
+                    "def set_clock():\n    pass\n\ndef main():\n    pass\n",
+                    encoding="utf-8",
+                )
+                build_mod.patch_erhai_net_clock_sync(fake_net)
+                patched_txt = fake_net.read_text(encoding="utf-8")
+                self.assertIn("sync_system_clock(force=True)", patched_txt)
+                compile(patched_txt, str(fake_net), "exec")
+        finally:
+            TAB._CLOCK_SYNCED = old_synced
+
+    def test_pitfall130_novatek_pid_binary_guard_and_super_zero_extent_fallback(self) -> None:
+        """Pitfall #130: guard novatek-nvt36xxx-spi.ko against hardcoded 0x6097 PID rejection, tolerate super ZERO extents, and fall back to vendor_b when vendor_a is empty."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_dir = root / "lib/modules"
+            mod_dir.mkdir(parents=True)
+            ko = mod_dir / "novatek-nvt36xxx-spi.ko"
+
+            # 1. Hardcoded ARM64 `mov w0, #0x6097` (0x528c12e0) must fail closed
+            ko.write_bytes(struct.pack("<4I", 0xD503201F, 0x528C12E0, 0x6B00027F, 0xD65F03C0))
+            errs = BLD.audit_novatek_module_pid_guard(ko)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("0x6097", errs[0])
+            comp_errs = BLD.audit_initramfs_compliance(root)
+            self.assertTrue(any("0x6097" in e for e in comp_errs))
+
+            # 2. Multi-batch PID range check (`mov w0, #0xfffd` = 0x529fffa0) must pass cleanly
+            ko.write_bytes(struct.pack("<4I", 0xD503201F, 0x529FFFA0, 0x6B33201F, 0xD65F03C0))
+            self.assertEqual(BLD.audit_novatek_module_pid_guard(ko), [])
+            self.assertEqual(BLD.audit_initramfs_compliance(root), [])
+
+            # 3. super with an unrelated LP_TARGET_TYPE_ZERO (ttype=1) partition + empty vendor_a + populated vendor_b
+            super_img = root / "super_zero_ext.img"
+            meta_max = 65536
+            geom = bytearray(52)
+            struct.pack_into("<II", geom, 0, FW_EXT.LP_GEOM_MAGIC, 52)
+            struct.pack_into("<III", geom, 40, meta_max, 2, 4096)
+            geom[8:40] = hashlib.sha256(geom).digest()
+
+            # 3 partitions: mi_ext_a (1 ZERO extent), vendor_a (0 extents), vendor_b (1 LINEAR extent)
+            part_tbl = (
+                struct.pack("<36sIIII", b"mi_ext_a".ljust(36, b"\x00"), 1, 0, 1, 0)
+                + struct.pack("<36sIIII", b"vendor_a".ljust(36, b"\x00"), 1, 1, 0, 0)
+                + struct.pack("<36sIIII", b"vendor_b".ljust(36, b"\x00"), 1, 1, 1, 0)
+            )
+            ext_tbl = (
+                struct.pack("<QIQI", 64, 1, 0, 0)       # LP_TARGET_TYPE_ZERO on unrelated mi_ext_a
+                + struct.pack("<QIQI", 128, 0, 2048, 0)  # LP_TARGET_TYPE_LINEAR on vendor_b
+            )
+            tables = part_tbl + ext_tbl
+            hdr = bytearray(128)
+            struct.pack_into("<IHHI", hdr, 0, FW_EXT.LP_HDR_MAGIC, 10, 0, 128)
+            struct.pack_into("<I", hdr, 44, len(tables))
+            hdr[48:80] = hashlib.sha256(tables).digest()
+            struct.pack_into("<III", hdr, 80, 0, 3, 52)
+            struct.pack_into("<III", hdr, 92, len(part_tbl), 2, 24)
+            struct.pack_into("<III", hdr, 104, len(tables), 0, 48)
+            struct.pack_into("<III", hdr, 116, len(tables), 0, 64)
+            hdr[12:44] = hashlib.sha256(hdr).digest()
+
+            buf = bytearray((2048 + 128) * 512)
+            buf[4096 : 4096 + 52] = geom
+            buf[8192 : 8192 + 52] = geom
+            buf[12288 : 12288 + 128] = hdr
+            buf[12288 + 128 : 12288 + 128 + len(tables)] = tables
+            struct.pack_into("<I", buf, 2048 * 512 + 1024, FW_EXT.EROFS_MAGIC)
+            super_img.write_bytes(buf)
+
+            _geom, parts = FW_EXT.parse_lp_partitions(super_img, slot=0)
+            self.assertTrue(parts["mi_ext_a"].non_linear)
+            self.assertEqual(parts["vendor_a"].extents, ())
+            self.assertFalse(parts["vendor_b"].non_linear)
+            self.assertEqual(len(parts["vendor_b"].extents), 1)
+            self.assertEqual(parts["vendor_b"].extents[0].offset_bytes, 2048 * 512)
+
+    def test_toolbox_bundled_in_prebuilt_and_staged_into_data_recipe(self) -> None:
+        """Factory EldenToolbox.app inside prebuilt userland must resolve cleanly and populate Data:/Applications/EldenToolbox.app in shared recipe_files."""
+        asm_mod = _load("elden_assemble_macos_tb_test", "scripts/elden-assemble-macos.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hyd = root / "hydrated"
+            tb = hyd / "toolbox/EldenToolbox.app"
+            (tb / "Contents/MacOS").mkdir(parents=True)
+            (tb / "Contents/Resources").mkdir(parents=True)
+            (tb / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+            exec_p = tb / "Contents/MacOS/EldenToolbox"
+            exec_p.write_bytes(b"\xcf\xfa\xed\xfeEldenToolbox-stub")
+            exec_p.chmod(0o755)
+            (tb / "Contents/Resources/collect_blackbox_logs.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            # 1. resolve_factory_toolbox_app prefers hydrated prebuilt toolbox over repo fallbacks
+            resolved = asm_mod.resolve_factory_toolbox_app(None, hydrated_out=hyd)
+            self.assertEqual(resolved, tb)
+
+            # 2. append_toolbox_to_recipe_files adds Data-volume entries preserving executable mode
+            files: list[dict] = []
+            count = asm_mod.append_toolbox_to_recipe_files(files, tb)
+            self.assertEqual(count, 3)
+            by_path = {f["path"]: f for f in files}
+            self.assertIn("Applications/EldenToolbox.app/Contents/MacOS/EldenToolbox", by_path)
+            self.assertEqual(by_path["Applications/EldenToolbox.app/Contents/MacOS/EldenToolbox"]["volume"], "Data")
+            self.assertEqual(by_path["Applications/EldenToolbox.app/Contents/MacOS/EldenToolbox"]["mode"], 0o755)
+            self.assertIn("Applications/EldenToolbox.app/Contents/Resources/collect_blackbox_logs.sh", by_path)
+            # Re-running is idempotent (no duplicate entries)
+            self.assertEqual(asm_mod.append_toolbox_to_recipe_files(files, tb), 0)
+
+            # 3. _collect_dir_items on userland root includes toolbox/EldenToolbox.app cleanly
+            items = PACK._collect_dir_items(hyd, "")
+            arcnames = {a for a, _, _ in items}
+            self.assertIn("toolbox/EldenToolbox.app/Contents/MacOS/EldenToolbox", arcnames)
 
 
 if __name__ == "__main__":

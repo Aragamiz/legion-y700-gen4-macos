@@ -376,20 +376,19 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         if self.ctrl.env["tools"].get("qdl") or Path(gui._resolve_qdl_executable()).is_file():
             self.assertIn("flash_installer_boot_a.xml", joined_9008)
 
-        # 2. Unlocked BL WITHOUT Firehose and WITHOUT stock_boot -> succeeds cleanly in Fastboot download-only mode
+        # 2. Unlocked BL WITHOUT Firehose and WITHOUT stock_boot -> still emits AVB-signed 96 MiB image for Fastboot
         st_fb = self._run_job_to_completion(
             "tablet_installer",
             {"slot": "a", "unlocked_bl": True, "firehose_path": "", "stock_boot": "", "dry_run": True},
         )
         self.assertEqual(st_fb["status"], "done", st_fb)
         joined_fb = "\n".join(st_fb["lines"])
-        self.assertIn("--inspect-only", joined_fb)
+        self.assertIn("--unlocked-9008", joined_fb)
         self.assertIn("未选取高通 9008 引导文件", st_fb["summary"])
         self.assertIn("fastboot boot", st_fb["summary"])
-        # out_dir must point to installer image directory, NOT empty installer-prep-a
-        self.assertNotIn("installer-prep-a", st_fb["out_dir"])
+        self.assertIn("elden-installer-unlocked.img", st_fb["summary"])
 
-    def test_unlocked_9008_prep_emits_exact_96mib_unsigned_gki_v4_and_lun4_only_xml(self) -> None:
+    def test_unlocked_9008_prep_emits_exact_96mib_avb_signed_gki_v4_and_lun4_only_xml(self) -> None:
         import importlib.util
         import struct
         import tomllib
@@ -400,10 +399,10 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         sys.modules["elden_installer_prep_t"] = prep
         prep_spec.loader.exec_module(prep)
 
-        eng_spec = importlib.util.spec_from_file_location("elden_engine_t", REPO_ROOT / "scripts/installer/elden_on_device_engine.py")
-        eng = importlib.util.module_from_spec(eng_spec)
-        sys.modules["elden_engine_t"] = eng
-        eng_spec.loader.exec_module(eng)
+        sign_spec = importlib.util.spec_from_file_location("elden_sign_boot_t", REPO_ROOT / "scripts/elden-sign-boot.py")
+        sign_mod = importlib.util.module_from_spec(sign_spec)
+        sys.modules["elden_sign_boot_t"] = sign_mod
+        sign_spec.loader.exec_module(sign_mod)
 
         # Build a minimal valid GKI v4 installer image (header_version=4, header_size=1584, ARMd @ +0x38)
         kernel = bytearray(8192)
@@ -417,10 +416,24 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         out_dir = self.work_dir / "prep-unlocked-a"
         res = prep.prepare_unlocked_bl_installer(inst_path, out_dir, cfg=cfg, slot="a")
         self.assertEqual(res["route"], "unlocked_bl_9008")
-        out_img = Path(res["unsigned_image"])
+        self.assertTrue(res["avb_signed"])
+        out_img = Path(res["signed_image"])
         self.assertEqual(out_img.stat().st_size, 100_663_296)
-        # Tail must be zero-padded (no AVB footer) so on-device detect_bootloader_unlocked() returns True
-        self.assertTrue(eng.detect_bootloader_unlocked(self.work_dir / "no-cmdline", boot_dev=out_img, probe_boot_dev=True))
+        # MUST carry a valid AVB0/AVBf footer so TB322FC unlocked ABL does not fail with Load Error
+        avb_rep = sign_mod.inspect_avb_boot(out_img, expected_rollback_index=0)
+        self.assertTrue(avb_rep["passed"], avb_rep)
+        self.assertTrue(avb_rep["pubkey_matches_aosp_testkey"])
+
+        # Also verify inheriting a custom ROM rollback_index (e.g. y700-hyper 1769904000) even if ref fails key check
+        ref_boot = self.work_dir / "ref_y700_hyper_boot.img"
+        raw_ref = bytearray(out_img.read_bytes())
+        vb_off = avb_rep["vbmeta_offset"]
+        struct.pack_into(">Q", raw_ref, vb_off + 112, 1769904000)
+        ref_boot.write_bytes(bytes(raw_ref))
+        out_dir_ref = self.work_dir / "prep-unlocked-ref"
+        res_ref = prep.prepare_unlocked_bl_installer(inst_path, out_dir_ref, cfg=cfg, stock_boot=ref_boot, slot="a")
+        self.assertEqual(res_ref["rollback_index"], 1769904000)
+        self.assertTrue(sign_mod.inspect_avb_boot(Path(res_ref["signed_image"]), expected_rollback_index=1769904000)["passed"])
 
         # XML must strictly target LUN4 boot_a ONLY (zero LUN0 writes)
         root = ET.parse(res["qdl_xml"]).getroot()

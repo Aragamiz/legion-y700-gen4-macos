@@ -1744,8 +1744,10 @@ class WizardController:
         job.log(f"安装器镜像就绪：{installer_img}")
 
         if unlocked:
-            job.set_progress(40, "步骤 2/4：已勾选解锁 Bootloader，跳过绿锁签名校验…")
-            avb_key = None
+            job.set_progress(40, "步骤 2/4：校验内置公开 AOSP 密钥（TB322FC 解锁 BL 同样需要标准 AVB 页脚）…")
+            avb_key = wiz.ensure_aosp_testkey(self.state, dry_run=dry_run)
+            if avb_key:
+                job.log(f"已解锁 BL 将补齐标准 AVB 页脚（使用内置公开 AOSP 密钥：{avb_key}）")
         else:
             job.set_progress(40, "步骤 2/4：校验内置公开 AOSP 绿锁密钥…")
             avb_key = wiz.ensure_aosp_testkey(self.state, dry_run=dry_run)
@@ -1824,9 +1826,9 @@ class WizardController:
             job.out_dir = str(prep_dir)
         else:
             if use_9008_unlocked:
-                job.set_progress(60, "步骤 3/4：为已解锁 BL 生成免签名 96 MB 安装器与单分区刷机清单…")
+                job.set_progress(60, "步骤 3/4：为已解锁 BL 生成带标准 AVB 页脚的 96 MB 安装器与单分区刷机清单…")
             elif unlocked:
-                job.set_progress(60, "步骤 3/4：校验平板触控安装器镜像（未选 9008 引导，不写入平板）…")
+                job.set_progress(60, "步骤 3/4：生成带标准 AVB 页脚的 96 MB 安装器镜像（未选 9008 引导，不写入平板）…")
             else:
                 job.set_progress(60, "步骤 3/4：为触控安装器生成绿锁签名与单分区刷机清单…")
             prep_cmd = wiz.build_installer_prep_cmd(
@@ -1835,7 +1837,7 @@ class WizardController:
                 stock_boot=stock_boot,
                 avb_key=avb_key,
                 unlocked_bl=unlocked,
-                flash_via_9008=use_9008_unlocked,
+                flash_via_9008=unlocked,
                 slot=slot,
                 gpt4=gpt4 if (slot == "b" or seed_inactive) else None,
                 seed_inactive_boot=seed_inactive,
@@ -1843,12 +1845,13 @@ class WizardController:
             job.run_subproc(prep_cmd, dry_run=dry_run)
 
             if unlocked and not use_9008_unlocked:
-                job.out_dir = str(installer_img.parent)
+                signed_unlocked = prep_dir / "elden-installer-unlocked.img"
+                job.out_dir = str(prep_dir)
                 job.summary = (
-                    "未选取高通 9008 引导文件，本次仅完成安装器镜像下载与校验（尚未向平板刷入任何数据）。"
+                    "未选取高通 9008 引导文件，已为你生成带标准 AVB 页脚的 96 MB 安装器镜像（尚未写入平板）。"
                     "如需在向导内一键 6 秒直刷，请返回上一步选取 prog_firehose_ddr.elf 并连接 9008；"
-                    f"或手动让平板进入 Fastboot 模式执行：fastboot boot \"{installer_img}\" "
-                    f"（或 fastboot flash boot_{slot} \"{installer_img}\" 后重启）。"
+                    f"或手动让平板进入 Fastboot 模式执行：fastboot set_active {slot} && fastboot boot \"{signed_unlocked}\" "
+                    f"（或 fastboot flash boot_{slot} \"{signed_unlocked}\" && fastboot reboot）。"
                 )
                 return
 

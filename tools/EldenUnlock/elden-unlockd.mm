@@ -1237,7 +1237,18 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
     if (cmd == "touch_acquire") {
         if (!peer.isSecurityAgentHelper && !peer.isRoot) return errJson("unauthorized");
-        if (isAuthDbEnabled()) suppressLoginWindowAssistiveKeyboard();
+        if (isAuthDbEnabled()) {
+            suppressLoginWindowAssistiveKeyboard();
+            // Cold boot universalaccessd can spawn Assistive Control ~0.5-1.5s after loginwindow starts.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700LL * NSEC_PER_MSEC),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                if (isAuthDbEnabled()) suppressLoginWindowAssistiveKeyboard();
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1800LL * NSEC_PER_MSEC),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                if (isAuthDbEnabled()) suppressLoginWindowAssistiveKeyboard();
+            });
+        }
         uint32_t prev = gTouchGuard.acquireDirectTouch();
         gAudioSpinGuard.notifyTouchAcquire();
         return "{\"ok\":true,\"prevMode\":" + std::to_string(prev) + "}";
@@ -1489,6 +1500,9 @@ int main() {
     ensureBaseDir();
     std::string bakErr;
     (void)ensureAuthDbBackup(bakErr);
+    if (isAuthDbEnabled()) {
+        suppressLoginWindowAssistiveKeyboard();
+    }
 
     {
         DisplayAlignState bootDst;

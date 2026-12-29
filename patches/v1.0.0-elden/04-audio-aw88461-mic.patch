@@ -1112,7 +1112,7 @@ index 453b6055..d08e1544 100644
  static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, graph(s)->device);}
  static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_device_logger(o, c, s->port, t, graph(s));}
 diff --git a/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp b/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
-index d9120590..2218bb82 100644
+index d912059..88a211c 100644
 --- a/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
 +++ b/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
 @@ -117,6 +117,11 @@ struct Role {
@@ -1136,7 +1136,64 @@ index d9120590..2218bb82 100644
      IOBufferMemoryDescriptor *statusMemory, *ring;
      IOLock *lock;
      thread_t engine;
-@@ -405,7 +410,7 @@ void Sm8750AudioDevice::stop(IOService *provider) {
+@@ -159,7 +164,7 @@ public:
+     IOReturn startIO();
+     IOReturn stopIO();
+     void publish(IORegistryEntry *entry);
+-    OSArray *controls() const;
++    OSArray *controls(uint32_t levelPercent, bool muted) const;
+     IOReturn setProperties(OSObject *properties) override;
+     IOReturn apply(OSObject *properties, IORegistryEntry *client);
+     static void outputReadyThunk(void *ctx, uint64_t hostTime) { static_cast<Sm8750AudioDevice *>(ctx)->outputReady(hostTime); }
+@@ -355,32 +360,36 @@ void Sm8750AudioDevice::publish(IORegistryEntry *e) {
+     e->setProperty("sm8750-audio-transport", transport->name);
+     e->setProperty("sm8750-audio-timing-contract", tp.contract);
+     e->setProperty("sm8750-audio-ring-contract", SM8750_AUDIO_RING_CONTRACT);
+-    if (isDisplay) return;   // its volume is its own, as on a Mac
+-    if (OSArray *a = controls()) { e->setProperty("controls", a); a->release(); }
++    IOLockLock(lock);
++    const uint32_t levelPercent = volumePercent;
++    const bool muted = masterMute;
++    IOLockUnlock(lock);
++    if (OSArray *a = controls(levelPercent, muted)) { e->setProperty("controls", a); a->release(); }
+     e->setProperty("sm8750-audio-control-contract", "levl/vlme");
+     e->setProperty("sm8750-audio-level-map-contract", isInput ? "range-array:raw0-100:db-fixed32.32:-36-0" : "range-array:raw0-100:db-fixed32.32:-60-0");
+     e->setProperty("sm8750-audio-notification-contract", "counted-cval64:raw-integer");
+-    setNumber(e, sm8750_audio_level_key(isInput), volumePercent);
+-    e->setProperty(sm8750_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse);
++    setNumber(e, sm8750_audio_level_key(isInput), levelPercent);
++    e->setProperty(sm8750_audio_mute_key(isInput), muted ? kOSBooleanTrue : kOSBooleanFalse);
+     if (isInput) {
+         e->setProperty("sm8750-audio-input-contract", "mic-delivery1:inpt/main:stereo:db-linear:pre-HAL");
+-        setNumber(e, "sm8750-audio-input-gain-q15", masterMute ? 0 : sm8750_audio_input_q15(volumePercent));
++        setNumber(e, "sm8750-audio-input-gain-q15", muted ? 0 : sm8750_audio_input_q15(levelPercent));
+         e->setProperty("sm8750-audio-input-zero", "raw0=silence;finite-db-floor=-36;raw1-100=db-linear");
+     } else {
+-        setNumber(e, "sm8750-audio-output-gain-q15", masterMute ? 0 : erhai_output_volume_q15(int(volumePercent)));
++        setNumber(e, "sm8750-audio-output-gain-q15", muted ? 0 : erhai_output_volume_q15(int(levelPercent)));
+         e->setProperty("sm8750-audio-output-zero", "raw0=silence;finite-db-floor=-60;raw1-100=db-linear");
+     }
+ }
+
+-OSArray *Sm8750AudioDevice::controls() const {
++OSArray *Sm8750AudioDevice::controls(uint32_t levelPercent, bool muted) const {
+     OSArray *a = OSArray::withCapacity(3);
+     if (!a) return a;
+-    OSDictionary *level = makeControl(ControlVolume, LevelBaseClass, LevelClass, volumePercent, false, isInput);
+-    OSDictionary *mute = makeControl(ControlMute, MuteBaseClass, MuteClass, masterMute ? 1 : 0, true, isInput);
++    OSDictionary *level = makeControl(ControlVolume, LevelBaseClass, LevelClass, levelPercent, false, isInput);
++    OSDictionary *mute = makeControl(ControlMute, MuteBaseClass, MuteClass, muted ? 1 : 0, true, isInput);
+     if (level) { a->setObject(level); level->release(); }
+     if (mute) { a->setObject(mute); mute->release(); }
+-    erhai_audio_add_data_source<OSDictionary, OSNumber, OSString>(a, ControlDataSource, isInput, kOSBooleanTrue,
+-        [](OSDictionary *d, const char *key, uint32_t v) { return setNumber(d, key, v); });
++    if (!isDisplay)
++        erhai_audio_add_data_source<OSDictionary, OSNumber, OSString>(a, ControlDataSource, isInput, kOSBooleanTrue,
++            [](OSDictionary *d, const char *key, uint32_t v) { return setNumber(d, key, v); });
+     return a;
+ }
+
+@@ -405,7 +414,7 @@ void Sm8750AudioDevice::stop(IOService *provider) {
      gone = true;
      IOLockUnlock(lock);
      stopIO();
@@ -1145,7 +1202,62 @@ index d9120590..2218bb82 100644
      super::stop(provider);
  }
  
-@@ -891,9 +896,9 @@ extern "C" int erhai_audio_devices_attach_mask(const Sm8750PcmTransport *transpo
+@@ -425,7 +434,7 @@ IOReturn Sm8750AudioDevice::newUserClient(task_t owningTask, void *securityID, U
+ }
+
+ // The HAL writes "exclusive access owner" (the hog pid or -1); refusing it makes VirtualAudio give the device up. Level and
+-// mute go to the transport's control (who may set them: AudioDeviceControls.h). Other keys are ignored.
++// mute go to the transport or the display PCM path (who may set them: AudioDeviceControls.h).
+ IOReturn Sm8750AudioDevice::apply(OSObject *properties, IORegistryEntry *client) {
+     OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+     if (!d) return kIOReturnBadArgument;
+@@ -435,11 +444,14 @@ IOReturn Sm8750AudioDevice::apply(OSObject *properties, IORegistryEntry *client)
+         OSBoolean *mute = OSDynamicCast(OSBoolean, d->getObject(sm8750_audio_mute_key(isInput)));
+         const int v = volume && volume->unsigned32BitValue() <= 100 ? int(volume->unsigned32BitValue()) : -1;
+         const int m = mute ? (mute->isTrue() ? 1 : 0) : -1;
+-        if (!isDisplay && (v >= 0 || m >= 0)) {
++        if (v >= 0 || m >= 0) {
+             auto control = isInput ? transport->input_control : transport->control;
+             if (control) control(transport->context, v, m);
+-            if (v >= 0) { volumePercent = uint32_t(v); setNumber(this, sm8750_audio_level_key(isInput), volumePercent); controlsChanged = true; }
+-            if (m >= 0) { masterMute = m != 0; setProperty(sm8750_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse); controlsChanged = true; }
++            IOLockLock(lock);
++            if (v >= 0) volumePercent = uint32_t(v);
++            if (m >= 0) masterMute = m != 0;
++            IOLockUnlock(lock);
++            controlsChanged = true;
+         }
+     }
+     if (OSNumber *owner = OSDynamicCast(OSNumber, d->getObject("exclusive access owner"))) {
+@@ -605,6 +617,8 @@ uint32_t Sm8750AudioDevice::pullOutput(void *stereo, uint32_t count, uint64_t ho
+     auto *to = static_cast<int16_t *>(stereo);
+     const uint32_t words = frameBytes() / sizeof *to;
+     sm8750_audio_copy_from_ring(to, buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, words);
++    if (isDisplay)
++        erhai_output_scale_display(static_cast<int32_t *>(stereo), count * channels(), int(volumePercent), masterMute);
+     int any = 0;
+     for (uint32_t i = 0; i < count * words; ++i) any |= to[i];
+     if (any) ++pacedSoundPeriods;
+@@ -746,7 +760,7 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
+         startedIO = false;
+         return device->stopIO();
+     case 2: {                                              // SetControlValue: control UCID, integer raw value
+-        if (!device || device->isDisplay || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
++        if (!device || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
+         const uint32_t id = uint32_t(a->scalarInput[0]);
+         const uint64_t raw = a->scalarInput[1];
+         OSDictionary *d = OSDictionary::withCapacity(1);
+@@ -767,7 +781,9 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
+         if (result == kIOReturnSuccess) result = device->apply(d, this);
+         d->release();
+         if (!result) {
++            IOLockLock(device->lock);
+             const uint32_t applied = id == ControlMute ? (device->masterMute ? 1U : 0U) : device->volumePercent;
++            IOLockUnlock(device->lock);
+             const mach_msg_return_t sent = sendControlNotification(id, applied);
+             if (__sync_fetch_and_add(&controlLogCount, 1) < 32)
+                 IOLog("Sm8750Audio: counted-cval64:raw-integer UCID %u input %llu applied %u count 1 bytes 64 send 0x%x\n",
+@@ -891,9 +907,9 @@ extern "C" int erhai_audio_devices_attach_mask(const Sm8750PcmTransport *transpo
      }
      if (gTransport != transport) return -1;
      if ((mask & 1) && !(gPublishedDirections & 1) &&
@@ -1157,7 +1269,7 @@ index d9120590..2218bb82 100644
      if (gPublishedDirections) gStage = 4;
      return int(gPublishedDirections);
  }
-@@ -903,13 +908,16 @@ extern "C" void erhai_audio_display(const Sm8750PcmTransport *transport, const S
+@@ -903,13 +919,16 @@ extern "C" void erhai_audio_display(const Sm8750PcmTransport *transport, const S
      static IOService *nub;
      static uint32_t shown;
      if (gStage < 3) return;
@@ -1801,3 +1913,73 @@ index 00000000..d7cd157e
 +    std::puts("PASS aw88461_host: all attenuation, fault, soft-reset, and fade-stop invariants verified");
 +    return 0;
 +}
+diff --git a/drivers/soc/audio/OutputVolume.h b/drivers/soc/audio/OutputVolume.h
+index 34298f5..fb7aa15 100644
+--- a/drivers/soc/audio/OutputVolume.h
++++ b/drivers/soc/audio/OutputVolume.h
+@@ -4,9 +4,9 @@
+
+ #include <stdint.h>
+
+-/* Built-in speaker output shares one -60..0 dB linear-in-dB curve between
++/* Speaker and display outputs share one -60..0 dB linear-in-dB curve between
+  * the IOAudio2 range map published to the HAL (0.6 dB/step) and the PCM gain
+- * applied in ErhaiAudio::fill(). Raw 0 is exact silence; raw 1..100 maps
++ * applied to each output. Raw 0 is exact silence; raw 1..100 maps
+  * -59.4..0 dB as Q15 (32767 = 0 dB). */
+ #define ERHAI_OUTPUT_VOLUME_FLOOR_DB (-60)
+ #define ERHAI_OUTPUT_VOLUME_STEPS 100
+@@ -44,6 +44,21 @@ static inline int16_t erhai_output_scale_sample(int16_t sample, int32_t gain_q15
+     return (int16_t)((product + (product < 0 ? -half : half)) / ERHAI_OUTPUT_VOLUME_Q15_ONE);
+ }
+
++/* DisplayPort carries signed 24-bit samples in the high bits of each HAL word.
++ * Round in 24-bit units before the transport drops the eight padding bits. */
++static inline void erhai_output_scale_display(int32_t *samples, uint32_t count, int percent, int muted)
++{
++    const int32_t gain = muted ? 0 : erhai_output_volume_q15(percent);
++    if (gain == ERHAI_OUTPUT_VOLUME_Q15_ONE)
++        return;
++    const int32_t half = ERHAI_OUTPUT_VOLUME_Q15_ONE / 2;
++    for (uint32_t i = 0; i < count; ++i) {
++        const int64_t product = (int64_t)(samples[i] >> 8) * gain;
++        const int64_t scaled = (product + (product < 0 ? -half : half)) / ERHAI_OUTPUT_VOLUME_Q15_ONE;
++        samples[i] = (int32_t)(scaled * 256);
++    }
++}
++
+ #ifdef __cplusplus
+ template <class Dictionary, class Array, class SetNumber>
+ static bool erhai_output_level_dictionary(Dictionary *d, uint32_t value, SetNumber number, uint32_t channels = 2)
+diff --git a/drivers/soc/audio/tests/output_volume.cpp b/drivers/soc/audio/tests/output_volume.cpp
+index 12997e4..aea81b1 100644
+--- a/drivers/soc/audio/tests/output_volume.cpp
++++ b/drivers/soc/audio/tests/output_volume.cpp
+@@ -73,8 +73,27 @@ static float decibels(const Curve &c, int32_t raw)
+
+ } // namespace
+
++static void testDisplayVolume()
++{
++    const int32_t input[] = {INT32_MIN, 0x7fffff00, -31 * 256, 31 * 256, 0, 0x12345678};
++    constexpr uint32_t count = sizeof(input) / sizeof(input[0]);
++    int32_t samples[count];
++    for (int level = 0; level <= 100; ++level) {
++        std::memcpy(samples, input, sizeof(input));
++        erhai_output_scale_display(samples, count, level, false);
++        for (uint32_t i = 0; i < count; ++i) {
++            const double gain = double(erhai_output_volume_q15(level)) / 32767.0;
++            const auto expected = std::llround(double(input[i] >> 8) * gain) * 256;
++            CHECK(samples[i] == (level == 100 ? input[i] : expected));
++        }
++        erhai_output_scale_display(samples, count, level, true);
++        for (int32_t sample : samples) CHECK(sample == 0);
++    }
++}
++
+ int main()
+ {
++    testDisplayVolume();
+     CHECK(ERHAI_OUTPUT_VOLUME_FLOOR_DB == -60);
+     CHECK(ERHAI_OUTPUT_VOLUME_STEPS == 100);
+     CHECK(ERHAI_OUTPUT_VOLUME_Q15_ONE == 32767);

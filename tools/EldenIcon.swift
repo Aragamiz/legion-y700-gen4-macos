@@ -3,6 +3,7 @@
 import AppKit
 let unlock = CommandLine.arguments[1] == "EldenUnlock"
 let status = CommandLine.arguments[1] == "EldenStatus"
+let toolbox = CommandLine.arguments[1] == "EldenToolbox"
 let dir = URL(fileURLWithPath: CommandLine.arguments[2])
 func rgb(_ n: Int) -> NSColor {
     NSColor(srgbRed:CGFloat(n >> 16)/255, green:CGFloat((n >> 8)&255)/255, blue:CGFloat(n&255)/255, alpha:1)
@@ -20,7 +21,8 @@ for pt in [16,32,128,256,512] {
         gc.cgContext.scaleBy(x:CGFloat(pixels)/100,y:CGFloat(pixels)/100)
         gc.cgContext.setShadow(offset:CGSize(width:0,height:-1),blur:2,color:NSColor.black.withAlphaComponent(0.24).cgColor)
         let base=rect(9,9,82,82,19)
-        NSGradient(starting:rgb(unlock ? 0x43e5c1 : status ? 0x28cee4:0x8398ff), ending:rgb(unlock ? 0x06607e : status ? 0x085aca:0x4727be))!.draw(in:base,angle:-73)
+        NSGradient(starting:rgb(unlock ? 0x43e5c1 : status ? 0x28cee4 : toolbox ? 0xffb347 : 0x8398ff),
+                   ending:rgb(unlock ? 0x06607e : status ? 0x085aca : toolbox ? 0xd94826 : 0x4727be))!.draw(in:base,angle:-73)
         NSColor.white.withAlphaComponent(0.45).setStroke()
         base.lineWidth=0.6
         base.stroke()
@@ -44,6 +46,23 @@ for pt in [16,32,128,256,512] {
                 rect(x,CGFloat(y+3),12,12,6).fill()
                 NSGraphicsContext.restoreGraphicsState()
             }
+        } else if toolbox {
+            // 2x2 rounded control tiles + top-right shield/check accent
+            let tiles: [(CGFloat, CGFloat)] = [(23, 53), (53, 53), (23, 23), (53, 23)]
+            for (idx, (x, y)) in tiles.enumerated() {
+                if idx == 1 {
+                    NSColor.white.withAlphaComponent(0.92).setFill()
+                } else {
+                    NSColor.white.setFill()
+                }
+                rect(x, y, 24, 24, 6.5).fill()
+            }
+            gc.cgContext.setShadow(offset:.zero,blur:0,color:nil)
+            rgb(0xe05528).setFill()
+            rect(29, 59, 12, 12, 3.5).fill()
+            rect(59, 29, 12, 12, 6).fill()
+            rect(29, 32, 12, 6, 3).fill()
+            rect(59, 62, 12, 6, 3).fill()
         } else {
             rect(18,28,64,44,8).fill()
             gc.cgContext.setShadow(offset:.zero,blur:0,color:nil)

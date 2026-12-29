@@ -89,7 +89,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   3. blackbox-last-console.txt <- sysctl -n machdep.sm8750_last_console
   4. current-dmesg.txt         <- dmesg
   5. version-and-bootargs.txt  <- uname -a, ioreg chosen, VERSION, nvram boot-args
-  6. hardware-telemetry.txt    <- ioreg ErhaiPower / Sm8750Sensors / Sm8750UsbHost / Sm8750Dp / Thermal / Policy / GPU / Touch + rotated --probe
+  6. hardware-telemetry.txt    <- ioreg ErhaiPower / Sm8750Sensors / Sm8750UsbHost / Sm8750Dp / Thermal / Policy / GPU / Touch / BLE / Audio + rotated --probe
   7. diagnostic-reports.txt    <- 最近 WindowServer / panic 崩溃报告列表
   8. system-log.txt            <- $( [ "$SKIP_SYSTEM_LOG" -eq 1 ] && echo "已跳过 (--skip-system-log)" || echo "log show --last ${MINUTES}m --style compact" )
 EOF
@@ -142,12 +142,18 @@ echo "==> [2/6] 采集本次启动版本、boot-args 与当前 dmesg..."
 
 { dmesg 2>&1 || true; } | sanitize_stream > "$OUT_DIR/current-dmesg.txt"
 
-echo "==> [3/6] 采集关键硬件状态遥测 (电源/双口USB/传感器/温控/睡眠策略/GPU/触控)..."
+echo "==> [3/6] 采集关键硬件状态遥测 (电源/双口USB/传感器/温控/睡眠策略/GPU/触控/蓝牙/音频)..."
 {
   for cls in ErhaiPower Sm8750Sensors Sm8750UsbHost Sm8750Dp Sm8750Thermal Sm8750Policy Sm8750Gpu ErhaiTouchHID ErhaiBootMailbox; do
     echo "=== ioreg -rc $cls -d 1 ==="
     ioreg -rc "$cls" -d 1 2>&1 || true
   done
+  echo "=== BLE reconnect (ff = no result) ==="
+  ioreg -r -c Sm8750Bluetooth -l -d 1 -w 0 |
+    grep -E '"sm8750-bt-(state|host-ready|le-reconnect|h4-(le-[a-z-]+|disconnections|resyncs|backpressure))" =' || true
+  echo "=== Audio output ==="
+  ioreg -r -c Sm8750AudioDevice -l -d 1 -w 0 |
+    grep -E '"sm8750-audio-(transport|volume|mute|output-gain-q15|control-contract)" =' || true
   if [ -x /opt/erhai/libexec/sm8750-rotated ]; then
     echo "=== sm8750-rotated --probe ==="
     /opt/erhai/libexec/sm8750-rotated --probe 2>&1 || true

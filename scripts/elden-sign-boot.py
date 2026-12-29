@@ -554,17 +554,30 @@ def sign_boot(
     raw_path: Path,
     out_path: Path,
     key_path: Path,
-    ref_path: Path,
+    ref_path: Path | None,
     match_reference_rollback: bool = False,
+    allow_unlocked: bool = False,
 ) -> dict:
-    if match_reference_rollback:
+    ref_props: dict[str, str] = {}
+    if allow_unlocked:
+        target_rb = EXPECTED_ROLLBACK_INDEX
+        if ref_path is not None and ref_path.is_file():
+            ref = inspect_avb_boot(ref_path, expected_rollback_index=None)
+            ref_props = dict(ref.get("props") or {})
+            if match_reference_rollback and ref.get("rollback_index") is not None:
+                target_rb = int(ref["rollback_index"])
+    elif ref_path is None:
+        raise ValueError("Route 1 locked-BL signing requires --reference <stock_boot.img>")
+    elif match_reference_rollback:
         ref = inspect_avb_boot(ref_path, expected_rollback_index=None)
         if not ref["passed"]:
             summary = "; ".join(it["message"] for it in ref["issues"])
             raise ValueError(f"Reference stock boot_a failed AVB validation: {summary}")
+        ref_props = dict(ref["props"])
         target_rb = int(ref["rollback_index"])
     else:
         ref = parse_avb_boot(ref_path, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
+        ref_props = dict(ref["props"])
         target_rb = EXPECTED_ROLLBACK_INDEX
 
     hashes, serialization, padding, _rsa = _require_cryptography()
@@ -583,7 +596,7 @@ def sign_boot(
 
     salt = hashlib.sha256(b"elden-boot-salt:" + payload[:4096] + struct.pack(">Q", orig_size)).digest()
     desc_blob = make_hash_desc("boot", payload, salt)
-    for k, v in ref["props"].items():
+    for k, v in ref_props.items():
         desc_blob += make_prop_desc(k, v)
 
     aux_raw = desc_blob + pk_blob
@@ -632,7 +645,7 @@ def sign_boot(
 
     # Mandatory self-verification (rollback_index MUST match reference exactly)
     verified = parse_avb_boot(out_path, expected_rollback_index=target_rb)
-    if verified["props"] != ref["props"]:
+    if verified["props"] != ref_props:
         raise ValueError("Signed image props mismatch reference stock boot.img")
     return verified
 

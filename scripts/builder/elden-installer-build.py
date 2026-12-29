@@ -200,9 +200,33 @@ def verify_public_aosp_testkey_pem(pem_path: Path) -> bool:
         return False
 
 
+def audit_novatek_module_pid_guard(ko_path: Path) -> list[str]:
+    """Fail closed if novatek-nvt36xxx-spi.ko hardcodes single-batch PID 0x6097 (Pitfall #130).
+
+    Newer TB322FC ZUXOS batches (e.g. 1.5.10.251 v07.01, PID 0x609f) fail with -ENODEV if
+    nvt36xxx_check_firmware_info() compiles `mov w*, #0x6097` (`0x528c12e0..0x528c12ff`).
+    """
+    data = ko_path.read_bytes()
+    hits = 0
+    for off in range(0, len(data) - 3, 4):
+        insn = struct.unpack_from("<I", data, off)[0]
+        # ARM64 MOVZ (32-bit or 64-bit, hw=0) with imm16 == 0x6097
+        if (insn & 0x7FE00000) == 0x52800000 and ((insn >> 5) & 0xFFFF) == 0x6097:
+            hits += 1
+    if hits:
+        return [
+            f"DRIVER_GUARD: {ko_path.name} contains {hits} ARM64 MOVZ #0x6097 instruction(s); "
+            "remove hardcoded NVT_EXPECTED_PID 0x6097 check so multi-batch ZUXOS touch FW (e.g. 0x609f) works"
+        ]
+    return []
+
+
 def audit_initramfs_compliance(root: Path) -> list[str]:
     """Fail-closed compliance & privacy audit over the staged initramfs tree."""
     errors: list[str] = []
+    nvt_ko = root / "lib/modules/novatek-nvt36xxx-spi.ko"
+    if nvt_ko.is_file():
+        errors.extend(audit_novatek_module_pid_guard(nvt_ko))
     for p in sorted(root.rglob("*")):
         if p.is_symlink() or not p.is_file():
             continue
@@ -254,7 +278,7 @@ installer-mark
 (
     while sleep 10; do
         read -r up _ </proc/uptime; read -r last </run/installer-active || last=
-        [ -e /run/installer-hold ] || [ -z "$last" ] || [ "$((${{up%.*}} - last))" -lt "$SESSION_SECONDS" ] || break
+        [ -e /run/elden-installer-busy ] || [ -e /run/installer-hold ] || [ -z "$last" ] || [ "$((${{up%.*}} - last))" -lt "$SESSION_SECONDS" ] || break
     done
     sync
     if [ -e /run/installer-host ] || ! pidof erhai-installer-ui >/dev/null; then
@@ -492,6 +516,49 @@ def adapt_ui_sources_for_elden(src_ui_dir: Path, dst_ui_dir: Path) -> None:
         if old in uc:
             uc = uc.replace(old, new)
     ui_c.write_text(uc, encoding="utf-8")
+
+
+def patch_erhai_net_clock_sync(erhai_net_path: Path) -> None:
+    """Upgrade upstream erhai-net set_clock() to use Elden's multi-source SNTP + HTTP Date sync."""
+    txt = erhai_net_path.read_text(encoding="utf-8")
+    replacement = (
+        "def set_clock():\n"
+        "    \"\"\"Sync CLOCK_REALTIME via Elden multi-source SNTP + plain-HTTP Date helper.\"\"\"\n"
+        "    try:\n"
+        "        _inst_dir = '/opt/erhai/elden/scripts/installer'\n"
+        "        if _inst_dir not in sys.path:\n"
+        "            sys.path.insert(0, _inst_dir)\n"
+        "        import elden_tablet_install as _ti\n"
+        "        if _ti.sync_system_clock(force=True).get('ok'):\n"
+        "            return\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    for _url in (\n"
+        "        'http://connect.rom.miui.com/generate_204',\n"
+        "        'http://connectivitycheck.platform.hicloud.com/generate_204',\n"
+        "        'http://www.baidu.com/',\n"
+        "        'http://captive.apple.com/hotspot-detect.html',\n"
+        "    ):\n"
+        "        try:\n"
+        "            _req = urllib.request.Request(_url, method='HEAD', headers={'Cache-Control': 'no-cache'})\n"
+        "            with urllib.request.urlopen(_req, timeout=6) as _reply:\n"
+        "                _hdr = _reply.headers.get('Date')\n"
+        "                if not _hdr:\n"
+        "                    continue\n"
+        "                _age_raw = _reply.headers.get('Age', '0')\n"
+        "                _age = int(str(_age_raw).split(',', 1)[0].strip()) if _age_raw else 0\n"
+        "                _now = email.utils.parsedate_to_datetime(_hdr).timestamp() + max(0, _age)\n"
+        "            if _now >= 1767225600.0 and abs(_now - time.time()) > 30:\n"
+        "                time.clock_settime(time.CLOCK_REALTIME, _now)\n"
+        "            if _now >= 1767225600.0:\n"
+        "                return\n"
+        "        except (OSError, TypeError, ValueError, http.client.HTTPException):\n"
+        "            continue\n\n\n"
+    )
+    patched, count = re.subn(r"def set_clock\(\):[\s\S]*?(?=\ndef main\(\):)", replacement, txt, count=1)
+    if count != 1:
+        raise RuntimeError(f"Failed to patch set_clock() in {erhai_net_path}")
+    erhai_net_path.write_text(patched, encoding="utf-8")
 
 
 def write_newc_cpio(root: Path, out_cpio: Path) -> None:
@@ -927,6 +994,8 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     ):
         dst = root / dst_rel
         shutil.copy2(up_repo / "boot/installer" / src_name, dst)
+        if src_name == "erhai-net":
+            patch_erhai_net_clock_sync(dst)
         os.chmod(dst, 0o755)
 
     # 7. Copy kernel modules (.ko) built in B3

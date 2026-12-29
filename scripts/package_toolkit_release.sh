@@ -5,6 +5,7 @@
 #
 # Usage:
 #   bash scripts/package_toolkit_release.sh [--version <tag>] [--out <dir>] [--skip-build] [--npu]
+#                                           [--upstream <dir>] [--face-dir <dir>] [--face-cache <dir>] [--face-python <bin>] [--no-face]
 # --npu requires verified pack-npu archives already in --out.
 set -euo pipefail
 
@@ -14,6 +15,11 @@ VERSION="v1.0.0-elden"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 NPU=0
+UPSTREAM_DIR="${ELDEN_UPSTREAM_DIR:-}"
+FACE_DIR=""
+FACE_CACHE=""
+FACE_PYTHON="${PYTHON:-}"
+INCLUDE_FACE=1
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -21,8 +27,13 @@ while [ $# -gt 0 ]; do
     --out) OUT_DIR="$2"; shift 2 ;;
     --npu) NPU=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
+    --upstream) UPSTREAM_DIR="$2"; shift 2 ;;
+    --face-dir) FACE_DIR="$2"; shift 2 ;;
+    --face-cache) FACE_CACHE="$2"; shift 2 ;;
+    --face-python) FACE_PYTHON="$2"; shift 2 ;;
+    --no-face) INCLUDE_FACE=0; shift ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,9p' "$0"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -77,12 +88,66 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   echo "==> [1/4] Building all 6 arm64 companion tools..."
   bash "$REPO_ROOT/tools/EldenHaptics/build_elden_haptic.sh" --out "$STAGE/tools/EldenHaptics"
   bash "$REPO_ROOT/tools/EldenOta/build_elden_ota.sh" --out "$STAGE/tools/EldenOta"
+  bash "$REPO_ROOT/tools/EldenToolbox/build_elden_toolbox.sh" --out "$STAGE/tools/EldenToolbox"
   bash "$REPO_ROOT/tools/EldenStatus/build_elden_status.sh" --out "$STAGE/tools/EldenStatus"
   bash "$REPO_ROOT/tools/EldenKeyboard/build_elden_keyboard.sh" --out "$STAGE/tools/EldenKeyboard"
-  bash "$REPO_ROOT/tools/EldenUnlock/build_elden_unlock.sh" --out "$STAGE/tools/EldenUnlock"
+
+  UNLOCK_ARGS=(--out "$STAGE/tools/EldenUnlock")
+  if [ "$INCLUDE_FACE" -eq 1 ]; then
+    if [ -n "$FACE_DIR" ]; then
+      UNLOCK_ARGS+=(--face-dir "$FACE_DIR")
+    else
+      FACE_UPSTREAM="$UPSTREAM_DIR"
+      if [ -z "$FACE_UPSTREAM" ]; then
+        FACE_UPSTREAM="$STAGE_PARENT/upstream-patched"
+        LOCAL_UPSTREAM="$REPO_ROOT/../refs/onepluspad-2pro-macos"
+        if [ -d "$LOCAL_UPSTREAM/.git" ] && git -C "$LOCAL_UPSTREAM" cat-file -e "${UPSTREAM_REV}^{commit}" 2>/dev/null; then
+          git clone --quiet --local "$LOCAL_UPSTREAM" "$FACE_UPSTREAM"
+        else
+          git clone --quiet https://github.com/yzddmr6/onepluspad-2pro-macos.git "$FACE_UPSTREAM"
+        fi
+        git -C "$FACE_UPSTREAM" checkout --quiet "$UPSTREAM_REV"
+        CAM_PATCH="$REPO_ROOT/patches/${PATCH_BASE}-elden/07-haptics-camera-ota-ufs.patch"
+        if [ -f "$CAM_PATCH" ]; then
+          git -C "$FACE_UPSTREAM" apply "$CAM_PATCH"
+        else
+          for p in "$REPO_ROOT/patches/${PATCH_BASE}-elden/"*.patch; do
+            git -C "$FACE_UPSTREAM" apply "$p"
+          done
+        fi
+      fi
+
+      RESOLVED_FACE_PY="$FACE_PYTHON"
+      if [ -z "$RESOLVED_FACE_PY" ]; then
+        if python3 -c 'import onnxruntime as o; assert o.__version__ == "1.24.4"' >/dev/null 2>&1; then
+          RESOLVED_FACE_PY="$(command -v python3)"
+        else
+          ORT_VENV="$STAGE_PARENT/ort-venv"
+          echo "==> [1b/4] Bootstrapping isolated onnxruntime==1.24.4 venv for built-in EldenFace..."
+          if command -v uv >/dev/null 2>&1; then
+            uv venv --quiet --python 3.12 "$ORT_VENV"
+            uv pip install --quiet --python "$ORT_VENV/bin/python" "onnxruntime==1.24.4"
+          else
+            python3 -m venv "$ORT_VENV"
+            "$ORT_VENV/bin/pip" install --quiet "onnxruntime==1.24.4"
+          fi
+          RESOLVED_FACE_PY="$ORT_VENV/bin/python"
+        fi
+      fi
+      UNLOCK_ARGS+=(--upstream "$FACE_UPSTREAM" --face-python "$RESOLVED_FACE_PY")
+      if [ -n "$FACE_CACHE" ]; then
+        UNLOCK_ARGS+=(--face-cache "$FACE_CACHE")
+      fi
+    fi
+  else
+    UNLOCK_ARGS+=(--no-face)
+  fi
+  bash "$REPO_ROOT/tools/EldenUnlock/build_elden_unlock.sh" "${UNLOCK_ARGS[@]}"
   bash "$REPO_ROOT/tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh" --out "$STAGE/tools/EldenPowerKeySleep"
   # Remove build intermediates (.o, test binaries, dSYM) before packaging
   rm -rf \
+    "$STAGE/tools/EldenToolbox/test_elden_toolbox" \
+    "$STAGE/tools/EldenToolbox/test_elden_toolbox.dSYM" \
     "$STAGE/tools/EldenUnlock/"*.o \
     "$STAGE/tools/EldenUnlock/test_elden_unlock_core" \
     "$STAGE/tools/EldenUnlock/test_elden_unlock_core.dSYM" \
@@ -169,11 +234,12 @@ bash tools/install_elden_toolkit.sh                  # 中文交互式菜单
 bash tools/install_elden_toolkit.sh --status         # 查看安装层级与自启状态
 bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota
 \`\`\`
+- \`tools/EldenToolbox/EldenToolbox.app\`（独立应用级，出厂可预装，无常驻）：Y700 四代工具箱管理中心与权限设置页（实时检测未授权项并一键跳转系统设置、组件与登录自启管理、屏幕方向与黑匣子诊断）
 - \`tools/EldenStatus/EldenStatus.app\`（应用级，默认不自启）+ elden-npud（实验性 NPU 加速默认关闭，需要配套内核和 Metal 驱动）+ \`elden-refreshd\`（系统级 LaunchDaemon，默认自启）：菜单栏控制中心（60–165Hz 自适应刷新率、80%/40–60%/旁路充放保护、固件限充检测与一键解除、四档手电筒、旋转锁、PD/PPS 双口功率与温控实时显示）
 - \`tools/EldenKeyboard/EldenKeyboard.app\`（应用级，默认不自启）：8.8 寸屏专用 6 行液态玻璃浮动软键盘（内核虚拟 HID，免辅助功能弹窗）
 - \`tools/EldenOta/elden-ota\`（系统级 CLI）+ \`org.elden.boot-healthy.plist\`（登录一次性打卡，非常驻）：免 9008 机内 \`BOOT.BIN\` 原子级更新与 \`BOOT.PREV.BIN\` 自动回滚工具
 - \`tools/EldenHaptics/elden-haptic\`（系统级 CLI，无自启）：免 sudo 双线性马达震动反馈命令行工具
-- \`tools/EldenUnlock/\`（强系统级锁屏插件，默认不改 AuthorizationDB）：触控 PIN/图案锁屏插件 + 1 秒还原脚本 \`restore_authdb.sh\`
+- \`tools/EldenUnlock/\`（强系统级锁屏插件，默认不改 AuthorizationDB）：触控 PIN/图案/离线人脸解锁插件（内置 \`Face/\` 人脸识别组件）+ 1 秒还原脚本 \`restore_authdb.sh\`
 - \`tools/EldenPowerKeySleep/elden-powerkey-sleep\`（系统级 LaunchDaemon，默认自启）+ \`install_powerkey_sleep.sh\`：电源键息屏/瞬时锁屏守护进程（解决 \`disablesleep 1\` 或外接 USB 扩展坞抑制深睡时的电源键息屏问题）
 - \`scripts/collect_blackbox_logs.sh\`：黑匣子日志一键采集与脱敏脚本（读取 \`machdep.sm8750_last_reset\` / \`last_panic\` / \`last_console\` 三大硬件黑匣子 + \`dmesg\` + 硬件遥测）
 - \`scripts/elden_sensor_pack.py\`：TB322FC 传感器配置包（\`EFI/DARWIN/erhai-sensors.pack\`）生成与校验脚本（从本机 \`vendor_a\` 与可选 \`persist\` 打包，解决首次装机后自动旋转与自动亮度不工作）
@@ -205,11 +271,12 @@ cp -r <本工具包目录>/boards/elden boards/
 ## English Quick Guide
 
 ### 1. Included Pre-Built macOS arm64 Utilities (\`tools/\`)
+- \`tools/EldenToolbox/EldenToolbox.app\`: Standalone management hub & permission center (live non-prompting permission audit, one-click jump to macOS Privacy & Security panes, component/autostart controls, and diagnostics)
 - \`tools/EldenStatus/EldenStatus.app\` + \`elden-refreshd\`: Menu bar control center with elden-npud (experimental NPU off by default, requires matching kernel and Metal driver) (60–165 Hz adaptive refresh, 80%/40–60%/bypass charge limits, firmware charge-limit detection & one-click unlock, 4-level rear torch, rotation lock, live PD/PPS dual-port power & thermal telemetry)
 - \`tools/EldenKeyboard/EldenKeyboard.app\`: 6-row Liquid Glass floating keyboard via Kernel Virtual HID (zero TCC prompts)
 - \`tools/EldenOta/elden-ota\` + \`org.elden.boot-healthy.plist\`: Atomic on-device \`BOOT.BIN\` updater & UEFI \`BOOT.PREV.BIN\` auto-rollback helper
 - \`tools/EldenHaptics/elden-haptic\`: Zero-sudo dual AW86937 linear haptics CLI
-- \`tools/EldenUnlock/\`: PIN/pattern touch lockscreen AuthorizationPlugin + 1-second \`restore_authdb.sh\` recovery
+- \`tools/EldenUnlock/\`: PIN/pattern/offline face touch lockscreen AuthorizationPlugin (with built-in \`Face/\` worker & models) + 1-second \`restore_authdb.sh\` recovery
 - \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`: Power-key display-sleep & instant-lock daemon (restores physical power-key screen-off when \`disablesleep 1\` or USB Host/DP dock sleep hold is active)
 - \`docs/FIRST_INSTALL.md\`: End-to-end first-time EDL 9008 install & reproducible stage2b packaging guide (including \`elden_sensor_pack.py\` for auto-rotation & ALS, GKI v4 boot signing, \`.259/.358\` LUN4 zero-downgrade \`elden_resign_testkey_chain.py\`, \`elden_gpt_carve.py\`, and \`prepare_stage2b.py\`)
 - \`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\`: Multi-OS coexistence spec & CLI toolkit (Android / macOS / Mainline Linux Tier 1 presets plus opt-in experimental iPadOS / WOA planning, 4K LUN0 GPT planner, \`unixnu.toml\` menu builder, single-\`boot_a\` Stage 0 hook/unhook, and offline \`doctor\`)
@@ -269,12 +336,23 @@ if [ -n "$PRIV_HITS" ]; then
 fi
 echo "PASS: zero proprietary binaries and zero private identifiers in stage."
 
-echo "==> [4/4] Creating tar.gz archive & SHA256SUMS.txt..."
+echo "==> [4/4] Creating tar.gz archive, standalone EldenToolbox zip & SHA256SUMS.txt..."
 ARCHIVE="$OUT_DIR/${PKG_NAME}.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
+TOOLBOX_ZIP=""
+if [ "$SKIP_BUILD" -eq 0 ] && [ -d "$STAGE/tools/EldenToolbox/EldenToolbox.app" ]; then
+  TOOLBOX_ZIP="EldenToolbox-${VERSION}-macos-arm64.zip"
+  rm -f "$OUT_DIR/$TOOLBOX_ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$STAGE/tools/EldenToolbox/EldenToolbox.app" "$OUT_DIR/$TOOLBOX_ZIP"
+  echo "    Standalone Toolbox zip: $OUT_DIR/$TOOLBOX_ZIP ($(du -sh "$OUT_DIR/$TOOLBOX_ZIP" | awk '{print $1}'))"
+fi
 (
   cd "$OUT_DIR"
-  shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
+  if [ -n "$TOOLBOX_ZIP" ]; then
+    shasum -a 256 "${PKG_NAME}.tar.gz" "$TOOLBOX_ZIP" > SHA256SUMS.txt
+  else
+    shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
+  fi
 )
 
 (

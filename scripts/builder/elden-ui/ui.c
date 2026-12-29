@@ -71,7 +71,7 @@ enum {
     S_WIFI_READY, S_ERR_AUTH, S_ERR_DHCP, S_ERR_DNS, S_ERR_PROXY, S_ERR_TIMEOUT,
     S_CONFIRM_TITLE, S_ERASE, S_KEEP, S_SIZES, S_MINUTES, S_HOLD, S_STARTING,
     S_INSTALLING, S_UPDATING, S_ETA_MIN, S_ETA_LESS, S_CHARGER,
-    S_DONE, S_REBOOT_NOW, S_REBOOT_IN, S_ERR_TITLE, S_ERR_STEP, S_RETRY, S_COUNT
+    S_DONE, S_SLOT_WARNING, S_REBOOT_NOW, S_REBOOT_IN, S_ERR_TITLE, S_ERR_STEP, S_RETRY, S_COUNT
 };
 
 static const char *const STR[S_COUNT][2] = {
@@ -155,6 +155,8 @@ static const char *const STR[S_COUNT][2] = {
     [S_ETA_LESS]      = { "预计剩余不到 1 分钟", "Less than 1 min remaining" },
     [S_CHARGER]       = { "请保持电源连接，完成前请勿强制断电。", "Keep charger connected and do not force power off." },
     [S_DONE]          = { "操作已完成", "Completed" },
+    [S_SLOT_WARNING]  = { "A 槽未标记为启动成功。多次重启后，平板可能停在 Fastboot。",
+                          "Slot A was not marked successful. After several restarts the tablet may stop in Fastboot." },
     [S_REBOOT_NOW]    = { "立即重启", "Reboot Now" },
     [S_REBOOT_IN]     = { "%d 秒后自动重启", "Rebooting in %d s" },
     [S_ERR_TITLE]     = { "未能完成当前操作", "Operation Did Not Finish" },
@@ -1337,14 +1339,15 @@ static void on_reboot(lv_event_t *e) { (void)e; countdown = 0; send_action("rebo
 
 static void build_done(const cJSON *m)
 {
-    (void)m;
+    const int warning = jbool(m, "slot_warning");
     char a[128];
     lv_obj_t *col = stack(root, LV_FLEX_FLOW_COLUMN, 32);
     lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_center(col);
-    lv_obj_t *c = box(col, 0, 0, 160, 160, C_GREEN, -1, 0, 80);
-    lv_obj_center(text(c, "✓", F_HERO_B, 0x052E16, 0));
+    lv_obj_t *c = box(col, 0, 0, 160, 160, warning ? C_AMBER : C_GREEN, -1, 0, 80);
+    lv_obj_center(text(c, warning ? "!" : "✓", F_HERO_B, 0x052E16, 0));
     text(col, T(S_DONE), F_HERO_B, C_FG, 0);
+    if (warning) text(col, T(S_SLOT_WARNING), F_MD, C_AMBER, 1560);
     if (countdown > 0) {
         snprintf(a, sizeof a, T(S_REBOOT_IN), countdown);
         text(col, a, F_MD, C_MUTED, 0);
