@@ -308,70 +308,140 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       margin-top: 1px;
     }}
 
+    .nav-head {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 8px 6px;
+    }}
+
     .nav-label {{
       font-size: 11px;
       font-weight: 600;
       color: var(--text-3);
-      padding: 8px 10px 4px;
     }}
 
-    .stepper {{
+    .nav-frac {{
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--blue);
+      font-variant-numeric: tabular-nums;
+    }}
+
+    .rail-bar {{
+      height: 4px;
+      margin: 0 8px 14px;
+      border-radius: 999px;
+      background: var(--divider);
+      overflow: hidden;
+    }}
+
+    .rail-bar-fill {{
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--blue);
+      transition: width 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+
+    /* Strictly read-only macOS Installer vertical progress timeline (non-clickable) */
+    .progress-timeline {{
+      list-style: none;
+      margin: 0;
+      padding: 2px 8px 0;
       display: flex;
       flex-direction: column;
-      gap: 3px;
+      gap: 0;
+      pointer-events: none;
     }}
 
-    .step-chip {{
+    .step-node {{
+      position: relative;
       display: flex;
-      align-items: center;
-      gap: 10px;
-      width: 100%;
-      padding: 8px 10px;
-      border: none;
-      border-radius: 8px;
-      background: transparent;
-      color: var(--text);
-      font: inherit;
-      text-align: left;
-      cursor: pointer;
-      transition: background 0.14s ease, color 0.14s ease, transform 0.14s ease;
+      align-items: flex-start;
+      gap: 11px;
+      padding-bottom: 18px;
+      transition: opacity 0.2s ease;
     }}
 
-    .step-chip:hover {{ background: var(--hover-bg); }}
-
-    .step-chip.active {{
-      background: var(--blue);
-      color: #ffffff;
+    .step-node:last-child {{
+      padding-bottom: 4px;
     }}
 
-    .step-chip.active .step-sub {{ color: rgba(255, 255, 255, 0.82); }}
+    /* Vertical connector line between step circles */
+    .step-node:not(:last-child)::before {{
+      content: "";
+      position: absolute;
+      left: 10px;
+      top: 23px;
+      bottom: 2px;
+      width: 2px;
+      border-radius: 2px;
+      background: var(--divider);
+      transition: background 0.28s ease;
+    }}
+
+    .step-node.done:not(:last-child)::before {{
+      background: var(--green-dot);
+    }}
+
+    .step-node.pending {{
+      opacity: 0.52;
+    }}
 
     .step-num {{
+      position: relative;
+      z-index: 1;
       width: 22px;
       height: 22px;
       border-radius: 50%;
       display: grid;
       place-items: center;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 700;
       background: var(--subtle-bg);
+      border: 1.5px solid var(--sep);
       color: var(--text-2);
       flex-shrink: 0;
-      transition: background 0.16s ease, color 0.16s ease;
+      transition: background 0.22s ease, border-color 0.22s ease, color 0.22s ease, box-shadow 0.22s ease;
     }}
 
-    .step-chip.active .step-num {{
-      background: rgba(255, 255, 255, 0.24);
+    .step-node.active .step-num {{
+      background: var(--blue);
+      border-color: var(--blue);
       color: #ffffff;
+      box-shadow: 0 0 0 4px color-mix(in srgb, var(--blue) 18%, transparent);
     }}
 
-    .step-chip.done .step-num {{
+    .step-node.done .step-num {{
       background: var(--green-dot);
+      border-color: var(--green-dot);
       color: #ffffff;
     }}
 
-    .step-title {{ font-size: 13px; font-weight: 500; line-height: 1.2; }}
-    .step-sub {{ font-size: 11px; color: var(--text-2); margin-top: 1px; }}
+    .step-text {{
+      padding-top: 1px;
+      min-width: 0;
+    }}
+
+    .step-title {{
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.25;
+      color: var(--text);
+    }}
+
+    .step-node.active .step-title {{
+      font-weight: 650;
+      color: var(--blue);
+    }}
+
+    .step-sub {{
+      font-size: 11px;
+      color: var(--text-2);
+      margin-top: 2px;
+      line-height: 1.3;
+    }}
 
     .sidebar-spacer {{ flex: 1; }}
 
@@ -462,6 +532,34 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       border-bottom: 1px solid var(--divider);
       background: var(--win-bg);
     }}
+
+    .titlebar-left {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }}
+
+    .back-pill {{
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 25px;
+      padding: 0 9px 0 6px;
+      border-radius: 6px;
+      border: 1px solid var(--sep);
+      background: var(--card-bg);
+      color: var(--text);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      box-shadow: var(--shadow-btn);
+      transition: background 0.12s ease;
+    }}
+
+    .back-pill:hover:not(:disabled) {{ background: var(--hover-bg); }}
+    .back-pill:disabled {{ opacity: 0.45; cursor: not-allowed; }}
 
     .titlebar-title {{
       font-size: 13.5px;
@@ -1036,8 +1134,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         </div>
       </div>
 
-      <div class="nav-label">当前引导流程</div>
-      <nav class="stepper" id="stepper-nav" aria-label="安装步骤"></nav>
+      <div class="nav-head">
+        <span class="nav-label">安装进度</span>
+        <span class="nav-frac" id="nav-frac">1 / 3</span>
+      </div>
+      <div class="rail-bar" role="progressbar" aria-label="向导进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="33" id="rail-bar">
+        <div class="rail-bar-fill" id="rail-bar-fill"></div>
+      </div>
+      <ol class="progress-timeline" id="stepper-nav" aria-label="安装步骤进度"></ol>
 
       <div class="sidebar-spacer"></div>
 
@@ -1061,7 +1165,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     <!-- Right Main Pane -->
     <div class="main-pane">
       <header class="titlebar" data-drag-region>
-        <span class="titlebar-title" id="toolbar-title">选择要执行的操作</span>
+        <div class="titlebar-left">
+          <button type="button" class="back-pill hidden" id="btn-top-back" aria-label="返回上一步">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>
+            <span>返回</span>
+          </button>
+          <span class="titlebar-title" id="toolbar-title">选择要执行的操作</span>
+        </div>
         <span class="titlebar-meta" id="host-summary">正在读取本机环境…</span>
       </header>
 
@@ -1653,17 +1763,19 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     function renderSidebarStepper() {{
       const flow = currentFlow();
+      const pct = Math.round(((app.stepIdx + 1) / flow.length) * 100);
+      $('nav-frac').textContent = `第 ${{app.stepIdx + 1}} / ${{flow.length}} 步`;
+      $('rail-bar-fill').style.width = `${{pct}}%`;
+      $('rail-bar').setAttribute('aria-valuenow', String(pct));
       $('stepper-nav').innerHTML = flow.map((st, idx) => {{
-        const cls = idx === app.stepIdx ? 'active' : (idx < app.stepIdx ? 'done' : '');
+        const stateCls = idx === app.stepIdx ? 'active' : (idx < app.stepIdx ? 'done' : 'pending');
         const num = idx < app.stepIdx ? '✓' : String(idx + 1);
-        return `<button type="button" class="step-chip ${{cls}}" data-idx="${{idx}}">
-          <span class="step-num">${{num}}</span>
-          <span><div class="step-title">${{st.title}}</div><div class="step-sub">${{st.sub}}</div></span>
-        </button>`;
+        const ariaCur = idx === app.stepIdx ? ' aria-current="step"' : '';
+        return `<li class="step-node ${{stateCls}}"${{ariaCur}}>
+          <span class="step-num" aria-hidden="true">${{num}}</span>
+          <div class="step-text"><div class="step-title">${{st.title}}</div><div class="step-sub">${{st.sub}}</div></div>
+        </li>`;
       }}).join('');
-      $('stepper-nav').querySelectorAll('.step-chip').forEach((btn) => {{
-        btn.addEventListener('click', () => goStepIndex(parseInt(btn.dataset.idx, 10)));
-      }});
     }}
 
     function goStepIndex(nextIdx) {{
@@ -1692,6 +1804,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const isFirst = clamped === 0;
       const isLast = clamped === flow.length - 1;
       $('btn-prev').classList.toggle('hidden', isFirst);
+      $('btn-top-back').classList.toggle('hidden', isFirst);
       $('btn-next').classList.toggle('hidden', isFirst || isLast);
       if (isFirst) {{
         $('bottom-hint').textContent = '点选上方任意卡片直接进入下一步 · 随时可返回';
@@ -1995,6 +2108,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('btn-open-out').classList.add('hidden');
       $('btn-run-dry').disabled = true;
       $('btn-run-real').disabled = true;
+      $('btn-prev').disabled = true;
+      $('btn-top-back').disabled = true;
       $('btn-cancel-job').classList.remove('hidden');
       $('job-step-label').textContent = '正在启动任务…';
       $('job-progress').value = 5;
@@ -2010,6 +2125,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }} catch (err) {{
         $('btn-run-dry').disabled = false;
         $('btn-run-real').disabled = false;
+        $('btn-prev').disabled = false;
+        $('btn-top-back').disabled = false;
         $('btn-cancel-job').classList.add('hidden');
         $('job-banner').className = 'callout danger';
         $('job-banner').classList.remove('hidden');
@@ -2036,6 +2153,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           app.jobPollTimer = null;
           $('btn-run-dry').disabled = false;
           $('btn-run-real').disabled = false;
+          $('btn-prev').disabled = false;
+          $('btn-top-back').disabled = false;
           $('btn-cancel-job').classList.add('hidden');
 
           const banner = $('job-banner');
@@ -2162,6 +2281,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }});
 
     $('btn-prev').addEventListener('click', () => goStepIndex(app.stepIdx - 1));
+    $('btn-top-back').addEventListener('click', () => goStepIndex(app.stepIdx - 1));
     $('btn-next').addEventListener('click', () => goStepIndex(app.stepIdx + 1));
 
     document.querySelectorAll('#os-cards .choice-card').forEach((card) => {{

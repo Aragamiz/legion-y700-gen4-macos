@@ -98,6 +98,10 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("slideInRight", html)
         self.assertIn("prefers-reduced-motion", html)
         self.assertIn("coach-prep", html)
+        self.assertIn('class="progress-timeline"', html)
+        self.assertIn("pointer-events: none;", html)
+        self.assertIn('id="btn-top-back"', html)
+        self.assertNotIn("step-chip", html)  # Sidebar progress timeline must NOT be clickable jump tabs
         self.assertEqual(html.count('class="action-card'), 4)
         self.assertIn(self.token, html)
 
