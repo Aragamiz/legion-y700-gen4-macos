@@ -767,6 +767,120 @@ def detect_9008_device() -> dict[str, Any]:
     return {"connected": False, "details": "", "lenovo_normal": False}
 
 
+def _find_bundled_windows_qcom_driver() -> Path | None:
+    """Locate bundled Qualcomm WHQL-signed WinUSB 9008 driver installer inside EldenWizard-Windows-x64."""
+    names = ("qcom_usb_userspace_drivers_x64.exe", "qcom_usb_userspace_drivers_arm64.exe")
+    for base in (
+        REPO_ROOT.parent / "drivers",
+        REPO_ROOT / "drivers",
+        Path(sys.executable).resolve().parent.parent / "drivers",
+    ):
+        if not base.is_dir():
+            continue
+        for nm in names:
+            cand = base / nm
+            if cand.is_file():
+                return cand
+    return None
+
+
+def detect_windows_qcom_driver() -> dict[str, Any]:
+    """Fast (<2ms) read-only check for Qualcomm 9008 WinUSB (qcserlib.inf) or QUD COM (qcwdfser.inf) driver on Windows."""
+    if platform.system() != "Windows":
+        return {"applicable": False, "installed": True, "infs": [], "bundled_installer": ""}
+    bundled = _find_bundled_windows_qcom_driver()
+    found_infs: list[str] = []
+    sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    repo_dir = sys_root / "System32" / "DriverStore" / "FileRepository"
+    if repo_dir.is_dir():
+        for inf in ("qcserlib.inf", "qcwdfser.inf"):
+            try:
+                if any(repo_dir.glob(f"{inf}_*")):
+                    found_infs.append(inf)
+            except OSError:
+                continue
+    return {
+        "applicable": True,
+        "installed": bool(found_infs),
+        "infs": found_infs,
+        "bundled_installer": str(bundled) if bundled else "",
+    }
+
+
+def install_windows_qcom_driver() -> dict[str, Any]:
+    """Run bundled Qualcomm WHQL-signed WinUSB 9008 driver installer with Windows UAC elevation (no manual Zadig)."""
+    if platform.system() != "Windows":
+        raise RuntimeError("仅 Windows 系统需要安装高通 9008 驱动。")
+    exe = _find_bundled_windows_qcom_driver()
+    if exe is None or not exe.is_file():
+        raise FileNotFoundError(
+            "未找到内置的高通官方 9008 驱动安装包（drivers/qcom_usb_userspace_drivers_x64.exe）。"
+            "请下载最新版 EldenWizard-Windows-x64.zip 完整解压后重试。"
+        )
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    exe_s = str(exe).replace("'", "''")
+    # 1. Verify Qualcomm Authenticode signature before UAC elevation
+    sig_ps = (
+        f"$s = Get-AuthenticodeSignature -FilePath '{exe_s}'; "
+        "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'Qualcomm') { "
+        "Write-Error ('Invalid signature: ' + $s.Status); exit 2 }"
+    )
+    chk = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", sig_ps],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=15,
+        creationflags=no_win,
+    )
+    if chk.returncode != 0:
+        raise RuntimeError(f"高通驱动数字签名校验未通过：{chk.stderr.strip() or chk.stdout.strip()}")
+
+    # 2. Launch Qualcomm WHQL installer elevated via UAC and wait for completion
+    run_ps = (
+        f"$p = Start-Process -FilePath '{exe_s}' -Verb RunAs -Wait -PassThru; "
+        "exit $p.ExitCode"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", run_ps],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=180,
+        creationflags=no_win,
+    )
+    if res.returncode == 1223 or "canceled by the user" in (res.stderr or "").lower():
+        raise RuntimeError("已取消管理员授权，未安装驱动。")
+
+    # 3. Older Windows 10 pnputil rejects /force inside qdinstall.exe (exit 1); finish via elevated pnputil /add-driver
+    status = detect_windows_qcom_driver()
+    if not status["installed"] and res.returncode == 1:
+        qud_inf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files") / "Qualcomm" / "Qualcomm USB Drivers" / "qcserlib.inf"
+        if qud_inf.is_file():
+            inf_s = str(qud_inf).replace("'", "''")
+            fb_ps = (
+                f"$p = Start-Process -FilePath 'pnputil.exe' -ArgumentList '/add-driver', '\"{inf_s}\"', '/install' "
+                "-Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", fb_ps],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=90,
+                creationflags=no_win,
+            )
+            status = detect_windows_qcom_driver()
+
+    if res.returncode != 0 and not status["installed"]:
+        raise RuntimeError(f"高通官方驱动安装未成功（退出码 {res.returncode}）。{res.stderr.strip()}")
+    return {
+        "ok": True,
+        "driver": status,
+        "message": "高通官方 WHQL 9008 驱动已安装完成！请重新插拔一次数据线或直接点击下方按钮继续。",
+    }
+
+
 def compute_layout_preview(
     *,
     sku_gb: int,
@@ -962,6 +1076,14 @@ class JobRecord:
         if self.cancelled:
             raise InterruptedError("任务已中止")
         if rc != 0:
+            if platform.system() == "Windows" and "qdl" in Path(str(cmd[0])).name.lower():
+                with self.lock:
+                    recent = "\n".join(self.lines[-30:]).lower()
+                if "unable to open usb device" in recent or "failed to claim usb interface" in recent:
+                    raise RuntimeError(
+                        "Windows 无法打开高通 9008 USB 设备（通常是因为未安装高通 9008 驱动，或被其它 9008 工具占用）。"
+                        "请返回步骤 2 点「一键安装内置高通 9008 驱动」（无需手动下载 Zadig），并关闭其它刷机软件后重试！"
+                    )
             raise RuntimeError(f"命令执行失败（退出码 {rc}）：{cmd[0]}")
 
     def cancel(self) -> None:
@@ -994,6 +1116,7 @@ class WizardController:
         self.env = wiz.detect_host_environment()
         return {
             "env": self.env,
+            "win_driver": detect_windows_qcom_driver(),
             "state": asdict(self.state),
             "bundled_key": get_bundled_aosp_key_status(),
             "mirrors": wiz.MIRROR_PRESETS,
@@ -1961,6 +2084,9 @@ def create_gui_server(
                 if parsed.path == "/api/open-folder":
                     ok = open_folder_in_os(str(body.get("path", "")))
                     self._send_json({"ok": ok})
+                    return
+                if parsed.path == "/api/install-win-driver":
+                    self._send_json(install_windows_qcom_driver())
                     return
                 if parsed.path == "/api/clean-cache":
                     res = clean_wizard_cache(ctrl.work_dir)

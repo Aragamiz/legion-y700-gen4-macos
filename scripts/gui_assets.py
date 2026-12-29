@@ -1350,7 +1350,20 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             <div class="card" id="sec-firehose">
               <div class="card-head">
                 <h3>① 连接平板（高通 9008 模式）并选好引导文件</h3>
-                <button type="button" class="btn sm" id="btn-refresh-edl">手动刷新</button>
+                <div style="display:flex; gap:6px; align-items:center;">
+                  <button type="button" class="btn sm hidden" id="btn-install-win-drv-hdr">安装/修复 9008 驱动</button>
+                  <button type="button" class="btn sm" id="btn-refresh-edl">手动刷新</button>
+                </div>
+              </div>
+
+              <div class="callout warn hidden" id="win-driver-box" style="margin-bottom:10px;">
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+                  <div>
+                    <strong style="font-size:12.5px;">未检测到高通官方 9008 驱动（免 Zadig）</strong>
+                    <div class="hint" id="win-driver-msg">已内置高通 WHQL 官方数字签名驱动，点右侧按钮一键安装后即可直接读写 9008。</div>
+                  </div>
+                  <button type="button" class="btn primary sm" id="btn-install-win-drv">一键安装 9008 驱动</button>
+                </div>
               </div>
 
               <div class="edl-radar" id="edl-radar-prep">
@@ -2590,6 +2603,20 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         mBox.classList.add('hidden');
       }}
 
+      const winDrv = data.win_driver || {{}};
+      const drvBox = $('win-driver-box');
+      const drvHdrBtn = $('btn-install-win-drv-hdr');
+      if (drvBox && drvHdrBtn) {{
+        if (isWin && winDrv.applicable) {{
+          drvHdrBtn.classList.remove('hidden');
+          drvHdrBtn.textContent = winDrv.installed ? '修复 9008 驱动' : '一键安装 9008 驱动';
+          drvBox.classList.toggle('hidden', Boolean(winDrv.installed));
+        }} else {{
+          drvHdrBtn.classList.add('hidden');
+          drvBox.classList.add('hidden');
+        }}
+      }}
+
       if (st.firehose_path && (forceBackupFields || !$('inp-firehose').value)) $('inp-firehose').value = st.firehose_path;
       if (st.stock_boot && (forceBackupFields || !$('inp-stock-boot').value)) $('inp-stock-boot').value = st.stock_boot;
       if (st.gpt_main0 && (forceBackupFields || !$('inp-gpt0').value)) $('inp-gpt0').value = st.gpt_main0;
@@ -2705,6 +2732,33 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }});
     $('btn-refresh-edl').addEventListener('click', refreshEdl);
     $('btn-refresh-edl-run').addEventListener('click', refreshEdl);
+
+    async function runInstallWinDriver() {{
+      const box = $('win-driver-box');
+      const msg = $('win-driver-msg');
+      const btn = $('btn-install-win-drv');
+      const hdrBtn = $('btn-install-win-drv-hdr');
+      if (box) box.classList.remove('hidden', 'ok', 'danger');
+      if (box) box.classList.add('warn');
+      if (msg) msg.textContent = '正在弹出 Windows 管理员授权并安装高通官方 WHQL 9008 驱动（约 5～15 秒）…';
+      if (btn) btn.disabled = true;
+      if (hdrBtn) hdrBtn.disabled = true;
+      try {{
+        const res = await apiPost('/api/install-win-driver', {{}});
+        if (box) box.className = 'callout ok';
+        if (msg) msg.textContent = '✓ ' + (res.message || '高通官方 9008 驱动安装成功！');
+        await reloadBootstrapQuiet(false);
+        await refreshEdl();
+      }} catch (err) {{
+        if (box) box.className = 'callout danger';
+        if (msg) msg.textContent = '驱动安装未完成：' + err.message;
+      }} finally {{
+        if (btn) btn.disabled = false;
+        if (hdrBtn) hdrBtn.disabled = false;
+      }}
+    }}
+    if ($('btn-install-win-drv')) $('btn-install-win-drv').addEventListener('click', runInstallWinDriver);
+    if ($('btn-install-win-drv-hdr')) $('btn-install-win-drv-hdr').addEventListener('click', runInstallWinDriver);
 
     $('btn-import-rom-dir').addEventListener('click', async () => {{
       const btn = $('btn-import-rom-dir');

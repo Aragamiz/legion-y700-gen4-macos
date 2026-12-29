@@ -17,6 +17,8 @@ permissions:
 env:
   QDL_VERSION: "v2.9.1"
   WIN_PY_VERSION: "3.12.8"
+  QCOM_WIN_DRV_TAG: "release-win-v1.0.2.3"
+  QCOM_WIN_DRV_VER: "1.0.2.3"
 
 jobs:
   build-macos-app:
@@ -116,6 +118,21 @@ jobs:
             Copy-Item $_.FullName -Destination $binDir -Force
           }
 
+          # 2b. Official Qualcomm WHQL-signed WinUSB 9008 Driver Installer (BSD-3-Clause, ~1.3 MB, eliminates manual Zadig!)
+          $drvDir = "$stage\drivers"
+          New-Item -ItemType Directory -Force -Path $drvDir | Out-Null
+          $drvZip = "$env:RUNNER_TEMP\qcom-usb-userspace.zip"
+          Invoke-WebRequest -Uri "https://github.com/qualcomm/qcom-usb-userspace-drivers/releases/download/$env:QCOM_WIN_DRV_TAG/qcom_usb_userspace_drivers_$env:QCOM_WIN_DRV_VER.zip" -OutFile $drvZip
+          Expand-Archive -Path $drvZip -DestinationPath "$env:RUNNER_TEMP\qcom-drv" -Force
+          $drvExe = Get-ChildItem -Path "$env:RUNNER_TEMP\qcom-drv" -Recurse -File -Filter "qcom_usb_userspace_drivers_x64.exe" | Select-Object -First 1
+          if (-not $drvExe) { throw "Missing qcom_usb_userspace_drivers_x64.exe in Qualcomm driver bundle" }
+          $sig = Get-AuthenticodeSignature -FilePath $drvExe.FullName
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Qualcomm') {
+            throw "Qualcomm driver Authenticode check failed: $($sig.Status) / $($sig.SignerCertificate.Subject)"
+          }
+          Copy-Item $drvExe.FullName -Destination (Join-Path $drvDir "qcom_usb_userspace_drivers_x64.exe") -Force
+          Write-Host "Bundled signed Qualcomm 9008 WinUSB driver: $($sig.SignerCertificate.Subject)"
+
           # 3. Stage standalone wizard scripts + bundled public AOSP testkey
           Copy-Item elden.py, elden_gui.py -Destination $appDir -Force
           foreach ($d in @('keys', 'config', 'boards', 'scripts', 'templates')) {
@@ -123,8 +140,8 @@ jobs:
           }
           Get-ChildItem -Path $appDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 
-          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + Win32 SetupAPI 9008 probe + qdl)
-          & "$pyDir\python.exe" -c "import cryptography, sys, time; sys.path.insert(0, r'$appDir'); import elden_gui as g; st=g.get_bundled_aosp_key_status(); assert st['sha1_ok'], st; t0=time.monotonic(); edl=g._detect_9008_windows_setupapi(); dt_ms=(time.monotonic()-t0)*1000; assert isinstance(edl, dict) and 'connected' in edl, edl; print(f'WIN_BUNDLE_SMOKE_OK setupapi={dt_ms:.1f}ms', st, edl)"
+          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + Win32 SetupAPI 9008 probe + bundled driver + qdl)
+          & "$pyDir\python.exe" -c "import cryptography, sys, time; sys.path.insert(0, r'$appDir'); import elden_gui as g; st=g.get_bundled_aosp_key_status(); assert st['sha1_ok'], st; t0=time.monotonic(); edl=g._detect_9008_windows_setupapi(); dt_ms=(time.monotonic()-t0)*1000; assert isinstance(edl, dict) and 'connected' in edl, edl; drv=g.detect_windows_qcom_driver(); assert drv['applicable'] and drv['bundled_installer'], drv; print(f'WIN_BUNDLE_SMOKE_OK setupapi={dt_ms:.1f}ms', st, edl, drv)"
           if ($LASTEXITCODE -ne 0) { throw "Embedded Python smoke check failed" }
           & "$binDir\qdl.exe" --version
 
