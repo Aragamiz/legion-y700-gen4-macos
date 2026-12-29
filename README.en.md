@@ -112,6 +112,8 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 - **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)): Keeps physical power-button screen-off and instant lock working even while docked or with system sleep disabled.
 - **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)) & **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)): Touch-friendly PIN/pattern lockscreen and dual linear-motor haptics utility.
 
+Build [EldenKeyboard](tools/EldenKeyboard) from source for nine-key Pinyin, a number pad, custom shortcuts and Doubao dictation. Build [EldenVoice](tools/EldenVoice) separately for push-to-talk with Doubao or WeChat Input, plus Backspace and Return.
+
 ---
 
 ## What You'll Need

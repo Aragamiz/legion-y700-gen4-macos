@@ -112,6 +112,8 @@
 - **EldenPowerKeySleep**（[tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)）：电源键一键息屏与瞬时锁屏小工具，开启防休眠或接扩展坞时按电源键也能立刻关屏锁屏。
 - **EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）& **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）：大按钮触控 PIN/图案锁屏与双线性马达震动工具。
 
+源码版键盘新增九宫格、数字页、快捷键和豆包语音。可单独构建 [EldenVoice](tools/EldenVoice) 语音浮窗。
+
 ---
 
 ## 开始前需要准备什么？
