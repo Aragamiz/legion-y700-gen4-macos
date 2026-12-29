@@ -42,7 +42,7 @@ BOOT_PARTITION_BYTES = 100_663_296  # 96 MiB (24,576 x 4096 B)
 MAX_PAYLOAD_BYTES = BOOT_PARTITION_BYTES - 65_536
 
 DEFAULT_RELEASE_URL = (
-    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v0.17.0-elden-toolkit5.6"
+    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.2-elden"
 )
 
 # Strictly banned patterns inside the zero-proprietary-firmware initramfs staging tree
@@ -124,6 +124,7 @@ ctypes.CDLL('liblzfse.so.1')
 sys.path.insert(0, '/opt/erhai/elden/scripts/installer')
 sys.path.insert(0, '/opt/erhai/elden/scripts')
 import elden_fw_extract, elden_tablet_install, elden_on_device_engine, elden_setup_server, elden_gpt_carve, elden_sensor_pack
+from multiboot import gpt_planner, menu_builder, boot_hook_elden, linux_packager
 elden_on_device_engine.DeviceOps(elden_on_device_engine.EngineConfig()).check_assembly()
 assert elden_on_device_engine.main(['--self-test']) == 0
 assert elden_setup_server.main(['--self-test']) == 0
@@ -910,15 +911,17 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     for ko in sorted((work / "out-modules").glob("*.ko")):
         shutil.copy2(ko, root / "lib/modules" / ko.name)
 
-    # 8. Stage TB322FC installer engine + configs + upstream pure-Python assembly sources (ZERO vendor FW!)
+    # 8. Stage TB322FC installer engine + multiboot toolkit + configs + upstream pure-Python assembly sources (ZERO vendor FW!)
     for rel in (
         "scripts/installer/elden_fw_extract.py",
         "scripts/installer/elden_tablet_install.py",
         "scripts/installer/elden_on_device_engine.py",
         "scripts/installer/elden_setup_server.py",
         "scripts/builder/elden-pack-prebuilt.py",
+        "scripts/builder/elden-pack-linux-prebuilt.py",
         "scripts/elden-assemble-macos.py",
         "scripts/elden_gpt_carve.py",
+        "scripts/elden_multiboot.py",
         "scripts/elden_sensor_pack.py",
         "scripts/elden-sign-boot.py",
         "scripts/check_firmware_pins.py",
@@ -933,6 +936,15 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
             dst = root / "opt/erhai/elden" / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+    # Stage full scripts/multiboot package (gpt_planner, menu_builder, boot_hook_elden, linux_packager, os_catalog)
+    mb_src = elden_repo / "scripts/multiboot"
+    if mb_src.is_dir():
+        shutil.copytree(
+            mb_src,
+            root / "opt/erhai/elden/scripts/multiboot",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            dirs_exist_ok=True,
+        )
     # Optional: stage verified public AOSP testkey (SHA-1 2597c218...) for standalone Route 1 locked-BL boot_a signing
     aosp_key = options.get("aosp_testkey")
     if aosp_key:
@@ -1098,9 +1110,11 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
                 {
                     "screen": "layouts",
                     "status": status_online,
+                    "usable_gb": 448,
                     "options": [
-                        {"id": "android-macos", "parts": [["android", 356], ["macos", 128]]},
-                        {"id": "macos", "parts": [["android", 64], ["macos", 420]]},
+                        {"id": "android-macos", "parts": [["android", 128], ["macos", 320]]},
+                        {"id": "android-linux-macos", "parts": [["android", 128], ["linux", 96], ["macos", 224]]},
+                        {"id": "macos", "parts": [["android", 1], ["macos", 447]]},
                     ],
                     "regions": ["zh_CN", "zh_TW", "en_US", "en_GB", "ja_JP", "ko_KR"],
                 }
@@ -1271,7 +1285,7 @@ def main() -> int:
     ap.add_argument("--work", type=Path, required=True, help="Working directory (with inputs/, apfsprogs/, out-modules/, Image, dtb, prebuilt.sha256)")
     ap.add_argument("--up-repo", type=Path, required=True, help="Upstream onepluspad-2pro-macos repo path")
     ap.add_argument("--elden-repo", type=Path, default=REPO_ROOT, help="legion-y700-gen4-macos repo path")
-    ap.add_argument("--version", default="v0.17.0-elden-toolkit5.6")
+    ap.add_argument("--version", default="v1.0.2-elden")
     ap.add_argument("--release-url", default=DEFAULT_RELEASE_URL)
     ap.add_argument("--session-seconds", type=int, default=1800)
     ap.add_argument("--aosp-testkey", type=Path, default=None, help="Optional public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...) for standalone locked-BL boot_a signing")

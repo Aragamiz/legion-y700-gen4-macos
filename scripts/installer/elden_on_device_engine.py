@@ -420,9 +420,13 @@ def installer_session_hold(
 class EngineConfig:
     mode: str = "update"  # "update" | "reinstall-macos" | "install"
     layout: str = "android-macos"
+    android_gib: int | None = None
+    linux_gib: int | None = None
     region: str = "zh_CN"
     account: dict | None = None
     release_source: str = ""
+    linux_release_source: str = ""
+    linux_archive: Path | None = None
     apple_mirror: Path | None = None
     upstream_adreno_source: str | Path = DEFAULT_UPSTREAM_ADRENO_RAW
     profile: str = DEFAULT_PROFILE
@@ -436,10 +440,12 @@ class EngineConfig:
     esp_dev: Path = Path("/dev/disk/by-partlabel/macos_esp")
     nvram_dev: Path = Path("/dev/disk/by-partlabel/macos_nvram")
     macos_dev: Path = Path("/dev/disk/by-partlabel/macos")
+    linux_dev: Path = Path("/dev/disk/by-partlabel/linux_rootfs")
     partlabel_dir: Path = Path("/dev/disk/by-partlabel")
     cmdline_path: Path = DEFAULT_ABL_CMDLINE
     power_sysfs: Path = Path("/sys/class/power_supply")
     fw_dir: Path = Path("/run/elden-fw")
+    linux_fw_dir: Path = Path("/lib/firmware")
     fw_report: Path = Path("/run/erhai/fw-extract.json")
     prebuilt_sums: Path = Path("/opt/erhai/prebuilt.sha256")
     aosp_testkey: Path = DEFAULT_AOSP_TESTKEY
@@ -559,6 +565,28 @@ class DeviceOps:
             yield mp
         finally:
             subprocess.run(["umount", str(mp)], check=False)
+
+    def install_linux(self, *, progress_cb=None) -> dict:
+        """Install zero-FW Mainline Linux onto linux_rootfs + inject tablet's own RO-extracted firmware."""
+        if self.cfg.dry_run:
+            return {"ok": True, "dry_run": True, "partlabel": "linux_rootfs"}
+        scripts_dir = str(self.cfg.elden_repo / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from multiboot.linux_packager import install_linux_to_block_device  # noqa: E402
+
+        src = self.cfg.linux_release_source or self.cfg.release_source
+        return install_linux_to_block_device(
+            linux_dev=self.cfg.linux_dev,
+            archive_path=self.cfg.linux_archive,
+            release_source=src,
+            partlabel="linux_rootfs",
+            work_dir=self.cfg.work_root / "linux-install",
+            fw_dir=self.cfg.fw_dir,
+            linux_fw_src=self.cfg.linux_fw_dir if self.cfg.linux_fw_dir.is_dir() else None,
+            config_path=self.cfg.elden_repo / "config/elden_config.toml",
+            progress_cb=progress_cb,
+        )
 
     def build_project_and_system(
         self,
@@ -936,11 +964,13 @@ def run_on_device_install(
         if progress_cb:
             progress_cb(step_idx, pct, eta_s)
 
-    steps_map = (
-        {"check": 0, "download": 1, "assemble": 1, "boot": 2}
-        if cfg.mode == "update"
-        else {"check": 0, "partition": 1, "download": 2, "assemble": 3, "boot": 4}
-    )
+    target_systems_early = systems_for_layout(cfg.layout)
+    if cfg.mode == "update":
+        steps_map = {"check": 0, "download": 1, "assemble": 1, "boot": 2}
+    elif cfg.mode == "install" and "linux" in target_systems_early:
+        steps_map = {"check": 0, "partition": 1, "download": 2, "linux": 3, "assemble": 4, "boot": 5}
+    else:
+        steps_map = {"check": 0, "partition": 1, "download": 2, "assemble": 3, "boot": 4}
 
     cfg.work_root.mkdir(parents=True, exist_ok=True)
     downloads_dir = cfg.work_root / "downloads"
@@ -995,7 +1025,10 @@ def run_on_device_install(
         carve_layout = plan_check["layout"]
         if cfg.mode == "install":
             emit(steps_map["partition"], 18, 240)
-            ud_gib = userdata_gib_for_layout(cfg.layout, int(plan_check["disk_gib"]))
+            if cfg.android_gib is not None:
+                ud_gib = 1 if cfg.layout == "macos" else max(16, int(cfg.android_gib))
+            else:
+                ud_gib = userdata_gib_for_layout(cfg.layout, int(plan_check["disk_gib"]))
             if cfg.layout == "android-linux-macos":
                 scripts_dir = str(cfg.elden_repo / "scripts")
                 if scripts_dir not in sys.path:
@@ -1006,7 +1039,7 @@ def run_on_device_install(
                     plan_check["original_primary_gpt_bytes"],
                     ("macos", "linux", "android"),
                     board_toml=board_toml,
-                    sizing=MultiBootSizing(android_gib=ud_gib),
+                    sizing=MultiBootSizing(android_gib=ud_gib, linux_gib=cfg.linux_gib),
                     boot_slot=active_slot,
                 )
                 plan = {
@@ -1087,10 +1120,23 @@ def run_on_device_install(
         if hydrated_out.exists():
             shutil.rmtree(hydrated_out)
         pack_mod.hydrate_prebuilt(prebuilt_dir, hydrated_out, elden_cfg)
-        emit(steps_map["download"], 50, 140 if cfg.mode != "update" else 50)
+        emit(steps_map["download"], 48, 160 if cfg.mode != "update" else 50)
+
+        # ---- STAGE 3.5: MAINLINE LINUX DEPLOYMENT (triple-boot install only) ----
+        linux_result: dict | None = None
+        if cfg.mode == "install" and "linux" in target_systems_early:
+            emit(steps_map["linux"], 50, 150)
+
+            def _lin_prog(done_b: int, total_b: int) -> None:
+                if total_b > 0:
+                    frac = min(1.0, done_b / float(total_b))
+                    emit(steps_map["linux"], 50 + int(frac * 8), 140)
+
+            linux_result = ops.install_linux(progress_cb=_lin_prog)
+            emit(steps_map["linux"], 58, 130)
 
         # ---- STAGE 4: ASSEMBLE ----
-        emit(steps_map["assemble"], 52, 130 if cfg.mode != "update" else 45)
+        emit(steps_map["assemble"], 60 if linux_result else 52, 130 if cfg.mode != "update" else 45)
         recipe_toml = cfg.work_root / "user-recipe.toml"
         recipe_toml.write_text(render_user_recipe_toml(cfg.region, cfg.account), encoding="utf-8")
 
@@ -1262,6 +1308,8 @@ def run_on_device_install(
             "sensors_pack_installed": bool(sensors_pack_sha),
             "sensors_pack_sha256": sensors_pack_sha,
             "multiboot_stage0_used": multiboot_stage0_used,
+            "linux_installed": bool(linux_result and linux_result.get("ok")),
+            "linux_result": linux_result,
             "touch_fw_staged": bool(assembled.get("touch_fw")),
             "fw_warnings": fw_warnings,
             "carve_layout": carve_layout,

@@ -47,7 +47,7 @@ DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"
 DEFAULT_WORK_ROOT = Path.home() / "EldenMacOS-Work"
 
 GITHUB_REPO = "chenyuhao0628/legion-y700-gen4-macos"
-DEFAULT_RELEASE_TAG = "v1.0.0-elden"
+DEFAULT_RELEASE_TAG = "v1.0.2-elden"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 UPSTREAM_GIT_URL = "https://github.com/yzddmr6/onepluspad-2pro-macos.git"
 UPSTREAM_PINNED_COMMIT = "4c19514fc7847b5dd0d81e6828c0347e28923fb3"
@@ -86,6 +86,13 @@ PREBUILT_REQUIRED_FILES = (
     "elden-prebuilt-kernel.tar.zst",
     "elden-prebuilt-userland.tar.zst",
 )
+LINUX_PREBUILT_REQUIRED_FILES = (
+    "LINUX-PREBUILT-SHA256SUMS",
+    "linux-prebuilt-manifest.json",
+    "elden-linux-rootfs-fwfree.tar.zst",
+)
+INSTALLER_IMG_NAME = "elden-installer-gki-v4.img"
+INSTALLER_SHA_NAME = "elden-installer-gki-v4.sha256"
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +250,8 @@ class WizardState:
     sensors_pack: str = ""
     prebuilt_dir: str = ""
     prebuilt_tag: str = ""
+    linux_prebuilt_dir: str = ""
+    installer_img_path: str = ""
     upstream_dir: str = ""
     avb_key_path: str = ""
     disk_img: str = ""
@@ -310,6 +319,12 @@ def detect_host_environment() -> dict[str, Any]:
         "zstd": shutil.which("zstd"),
         "mmd": shutil.which("mmd"),
         "mcopy": shutil.which("mcopy"),
+        "mke2fs": (
+            shutil.which("mke2fs")
+            or shutil.which("mkfs.ext4")
+            or ("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs" if Path("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs").is_file() else None)
+            or ("/usr/local/opt/e2fsprogs/sbin/mke2fs" if Path("/usr/local/opt/e2fsprogs/sbin/mke2fs").is_file() else None)
+        ),
         "qdl": shutil.which("qdl"),
         "clang": shutil.which("clang"),
         "ssh": shutil.which("ssh"),
@@ -335,7 +350,7 @@ def detect_host_environment() -> dict[str, Any]:
         )
     else:
         assembler_script = None
-        install_hint = "请在 macOS、Linux 或 Windows WSL2(KVM) 环境下运行本向导。"
+        install_hint = "Windows 用户请直接使用主菜单 [2]「平板机内触控安装器」（6 秒 9008 刷入，免 Linux/Mac/WSL2），或在 WSL2(KVM) 中运行本向导。"
 
     return {
         "os": sys_name,
@@ -615,6 +630,37 @@ def build_multiboot_stage_cmd(
         cmd.append("--allow-research")
     if build_esp_fat:
         cmd.append("--build-esp-fat")
+    return cmd
+
+
+def build_installer_prep_cmd(
+    *,
+    installer_img: Path,
+    out_dir: Path,
+    stock_boot: Path | None = None,
+    avb_key: Path | None = None,
+    unlocked_bl: bool = False,
+    slot: str = "a",
+    gpt4: Path | None = None,
+) -> list[str]:
+    """Construct exact CLI arguments for scripts/elden-installer-prep.py (Plan B 6s host prep)."""
+    cmd = [
+        sys.executable,
+        str(SCRIPTS_DIR / "elden-installer-prep.py"),
+        "--installer", str(installer_img),
+        "--out", str(out_dir),
+    ]
+    if unlocked_bl:
+        cmd.append("--inspect-only")
+    else:
+        if stock_boot is not None:
+            cmd.extend(["--stock-boot", str(stock_boot)])
+        if avb_key is not None:
+            cmd.extend(["--key", str(avb_key)])
+    if slot == "b":
+        cmd.extend(["--slot", "b"])
+        if gpt4 is not None:
+            cmd.extend(["--gpt4", str(gpt4)])
     return cmd
 
 
@@ -921,6 +967,89 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
     return dest_dir
 
 
+def ensure_linux_prebuilt_archive(state: WizardState, *, dry_run: bool = False) -> Path:
+    """Download & SHA-256 verify zero-proprietary-firmware elden-linux-rootfs-fwfree.tar.zst."""
+    tag = state.prebuilt_tag or "latest"
+    dest_dir = Path(state.linux_prebuilt_dir) if state.linux_prebuilt_dir else (Path(state.work_dir) / "linux-prebuilt" / (tag if tag != "latest" else DEFAULT_RELEASE_TAG))
+    arc_dst = dest_dir / "elden-linux-rootfs-fwfree.tar.zst"
+    sums_dst = dest_dir / "LINUX-PREBUILT-SHA256SUMS"
+    if dry_run:
+        print(c_cyan(f"  [DRY-RUN] 将通过 {mirror_status_label(state)} 获取并核验零固件 Linux 预构建包 -> {arc_dst}"))
+        return arc_dst
+
+    if state.mirror_mode == "offline":
+        if not arc_dst.is_file():
+            raise RuntimeError(f"当前处于纯离线模式，请将零固件 Linux 预构建包放入：{dest_dir}")
+        return arc_dst
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    from multiboot.linux_packager import download_and_verify_linux_prebuilt  # noqa: E402
+
+    base_url = (
+        f"https://github.com/{GITHUB_REPO}/releases/latest/download"
+        if tag == "latest"
+        else f"https://github.com/{GITHUB_REPO}/releases/download/{tag}"
+    )
+    print(f"  正在通过 {mirror_status_label(state)} 下载零专有固件 Linux 预构建包（约 1.2 GB，支持断点复用）...")
+    last_mb = [-1]
+
+    def _prog(done: int, total: int) -> None:
+        mb = done // (20 * 1024 * 1024)
+        if mb != last_mb[0]:
+            last_mb[0] = mb
+            if total > 0:
+                print(f"\r    Linux 预构建包 {done / (1<<20):.0f} / {total / (1<<20):.0f} MiB ({done * 100 // total}%)", end="", flush=True)
+            else:
+                print(f"\r    Linux 预构建包 {done / (1<<20):.0f} MiB", end="", flush=True)
+
+    got = download_and_verify_linux_prebuilt(
+        base_url,
+        dest_dir,
+        mirror_rewrite=lambda u: rewrite_github_url(u, state.mirror_mode, state.custom_mirror_prefix),
+        progress_cb=_prog,
+    )
+    print()
+    state.linux_prebuilt_dir = str(dest_dir)
+    state.save()
+    print(c_green(f"  PASS 零专有固件 Linux 预构建包已通过 SHA-256 校验：{got['elden-linux-rootfs-fwfree.tar.zst']}"))
+    return got["elden-linux-rootfs-fwfree.tar.zst"]
+
+
+def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = False) -> Path:
+    """Download & SHA-256 verify TB322FC zero-FW GKI v4 on-device touch installer image."""
+    tag = state.prebuilt_tag or "latest"
+    dest_dir = Path(state.work_dir) / "installer-img" / (tag if tag != "latest" else DEFAULT_RELEASE_TAG)
+    img_dst = dest_dir / INSTALLER_IMG_NAME
+    sha_dst = dest_dir / INSTALLER_SHA_NAME
+    if state.installer_img_path and Path(state.installer_img_path).is_file() and not dry_run:
+        return Path(state.installer_img_path).resolve()
+    if dry_run:
+        print(c_cyan(f"  [DRY-RUN] 将通过 {mirror_status_label(state)} 获取并校验机内触控安装器 {INSTALLER_IMG_NAME} -> {img_dst}"))
+        return img_dst
+    if state.mirror_mode == "offline":
+        if not img_dst.is_file():
+            raise RuntimeError(f"当前处于纯离线模式，请将 {INSTALLER_IMG_NAME} 放入：{dest_dir}")
+        return img_dst
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    sha_url = rewrite_github_url(_release_download_url(tag, INSTALLER_SHA_NAME), state.mirror_mode, state.custom_mirror_prefix)
+    img_url = rewrite_github_url(_release_download_url(tag, INSTALLER_IMG_NAME), state.mirror_mode, state.custom_mirror_prefix)
+    _download_with_progress(sha_url, sha_dst, state=state)
+    want_sha = sha_dst.read_text(encoding="utf-8").strip().split()[0].lower()
+    if len(want_sha) != 64:
+        raise RuntimeError(f"无效的 {INSTALLER_SHA_NAME} 校验内容")
+    if not (img_dst.is_file() and _sha256_file(img_dst) == want_sha):
+        _download_with_progress(img_url, img_dst, state=state)
+        if _sha256_file(img_dst) != want_sha:
+            raise RuntimeError(f"{INSTALLER_IMG_NAME} SHA-256 校验失败，请切换镜像源后重试。")
+    state.installer_img_path = str(img_dst.resolve())
+    state.save()
+    print(c_green(f"  PASS 机内触控安装器校验通过（{want_sha[:12]}...）：{img_dst}"))
+    return img_dst.resolve()
+
+
 def _has_working_git() -> bool:
     git_bin = shutil.which("git")
     if not git_bin:
@@ -1190,7 +1319,12 @@ def run_9008_readonly_backup(state: WizardState, firehose: Path, *, slot: str = 
 def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run: bool = False) -> int:
     print_banner("首次安装向导（单系统 macOS / 双系统 / 三系统）")
     if not env_info["supported_host"]:
-        print(c_red("当前操作系统不支持本地组装：" + env_info["install_hint"]))
+        print(c_yellow("当前系统为 Windows（原生不支持本地 APFS 组装），推荐直接走「平板机内触控安装器」路线："))
+        print("  • 只需 6 秒通过 9008 刷入机内安装器，无需 Mac / Linux / WSL2，也无需手动提取固件；")
+        print("  • 平板直接进入 3K 触控界面，可自由选择单系统/双系统/三系统与自定义空间比例！")
+        if ask_yes_no("是否立即启动「平板机内触控安装器」6 秒刷入向导？", default=True):
+            return flow_tablet_installer(state, env_info, dry_run=dry_run)
+        print(c_red("已取消。也可在 WSL2(KVM) 中运行本向导。"))
         return 1
     if env_info["missing_assemble"]:
         print(c_red(f"缺少必要组装依赖：{', '.join(env_info['missing_assemble'])}"))
@@ -1330,14 +1464,31 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
     android_gib: int | None = None
     linux_gib: int | None = None
     shared_gib = 0
+    include_linux_rootfs = False
     if is_multiboot:
-        rec_and = 128 if sku_gb >= 512 else 64
-        android_gib = ask_int("分配给原厂 Android 的空间 (GiB)", default=rec_and, min_val=16, max_val=max(32, sku_gb - 96))
+        usable_est = 926 if sku_gb >= 900 else (448 if sku_gb >= 512 else 210)
+        rec_and = 256 if sku_gb >= 900 else (128 if sku_gb >= 512 else 64)
+        max_and = max(32, usable_est - 64 - (32 if ("linux" in preset or preset == "all-5os-lab") else 0))
+        android_gib = ask_int("分配给原厂 Android 的空间 (GiB)", default=min(rec_and, max_and), min_val=16, max_val=max_and)
         if "linux" in preset or preset == "all-5os-lab":
-            rec_lin = 96 if sku_gb >= 512 else 56
-            linux_gib = ask_int("分配给 Mainline Linux 的空间 (GiB)", default=rec_lin, min_val=32, max_val=max(48, sku_gb - android_gib - 80))
+            rec_lin = 128 if sku_gb >= 900 else (96 if sku_gb >= 512 else 56)
+            max_lin = max(32, usable_est - android_gib - 64)
+            linux_gib = ask_int("分配给 Mainline Linux 的空间 (GiB)", default=min(rec_lin, max_lin), min_val=32, max_val=max_lin)
+            include_linux_rootfs = ask_yes_no(
+                "是否一并自动下载零固件 Linux 预构建包、注入本机固件并打包直刷镜像（强烈推荐，开机即可直接进 Linux）？",
+                default=True,
+            )
         if ask_yes_no("是否顺带切出一个跨系统共享的 exFAT 分区（Android/macOS/Linux 互传文件）？", default=False):
-            shared_gib = ask_int("共享分区大小 (GiB)", default=32, min_val=4, max_val=128)
+            max_sh = max(4, min(256, usable_est - android_gib - (linux_gib or 0) - 64))
+            shared_gib = ask_int("共享分区大小 (GiB)", default=min(32, max_sh), min_val=4, max_val=max_sh)
+        mac_est = max(64, usable_est - android_gib - (linux_gib or 0) - shared_gib)
+        summary_parts = [f"Android {android_gib} GiB ({android_gib * 100 // usable_est}%)"]
+        if linux_gib:
+            summary_parts.append(f"Linux {linux_gib} GiB ({linux_gib * 100 // usable_est}%)")
+        if shared_gib:
+            summary_parts.append(f"共享 {shared_gib} GiB ({shared_gib * 100 // usable_est}%)")
+        summary_parts.append(f"macOS ~{mac_est} GiB ({mac_est * 100 // usable_est}%)")
+        print(c_green("  [自定义分配预览] " + "  +  ".join(summary_parts)))
 
     mac_user = ask_text("设置 macOS 开机用户名（英文小写）", default="y700")
     mac_pass = ask_text("设置 macOS 开机登录密码", default="123456")
@@ -1471,11 +1622,35 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
         if not dry_run:
             for sp in ("disk.sparse", "disk-header.sparse"):
                 shutil.copy2(sparse_dir / sp, bundle_dir / sp)
+        flash_xmls = ["flash_gpt0_multiboot.xml", "flash_stage2b_multiboot.xml"]
+        if include_linux_rootfs:
+            print_banner("正在准备 Mainline Linux 系统镜像（注入本机原厂固件 + 自动启用 Boot Guard）")
+            linux_arc = ensure_linux_prebuilt_archive(state, dry_run=dry_run)
+            if dry_run:
+                print(c_cyan(f"  [DRY-RUN] 将解包 {linux_arc} -> 注入 {fw_dir} 固件 -> 生成 {bundle_dir / 'linux_rootfs.sparse'}"))
+            else:
+                if str(SCRIPTS_DIR) not in sys.path:
+                    sys.path.insert(0, str(SCRIPTS_DIR))
+                from multiboot.linux_packager import build_linux_ext4_sparse  # noqa: E402
+
+                lay_mb = json.loads((bundle_dir / "layout_summary.json").read_text(encoding="utf-8"))
+                lin_part = lay_mb["by_name"]["linux_rootfs"]
+                build_linux_ext4_sparse(
+                    archive_path=linux_arc,
+                    partition_sectors=int(lin_part["num_sectors"]),
+                    out_sparse=bundle_dir / "linux_rootfs.sparse",
+                    work_dir=Path(state.work_dir) / f"linux-stage-{preset}",
+                    partlabel=str(lin_part["name"]),
+                    fw_dir=fw_dir,
+                    downloads_dir=Path(state.work_dir) / "downloads",
+                    config_path=DEFAULT_CONFIG,
+                    mirror_rewrite=lambda u: rewrite_github_url(u, state.mirror_mode, state.custom_mirror_prefix),
+                )
+            flash_xmls.append("flash_linux_rootfs.xml")
         run_cmd(
             [sys.executable, str(SCRIPTS_DIR / "elden_multiboot.py"), "doctor", "--bundle", str(bundle_dir), "--require-user-payloads"],
             dry_run=dry_run,
         )
-        flash_xmls = ["flash_gpt0_multiboot.xml", "flash_stage2b_multiboot.xml"]
     else:
         bundle_dir = sparse_dir
         if not dry_run:
@@ -1514,6 +1689,118 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
         print("  - 开机将直接显示 3K 图形化多系统选单（触控点击或音量键选择，电源键确认）；")
         print("  - 首次切回原厂 Android 前，请先在 Android Recovery 里执行一次 Format data，让加密区对齐新容量（不会影响 macOS/Linux 分区）；")
         print("  - 进 macOS 后可用本向导菜单 [3] 一键安装 EldenStatus（自带菜单栏免密码切换系统）。")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Flow 1B: Plan B On-Device 3K Touch Installer 6-Second Launcher (Win/Mac/Linux)
+# ---------------------------------------------------------------------------
+
+def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_run: bool = False) -> int:
+    print_banner("平板机内触控安装器（Windows / Mac / Linux 通用 · 6 秒刷入）")
+    print("  优势：无需 Mac/Linux/WSL2，无需手动提取原厂固件！刷入后平板直接进 3K 触控界面：")
+    print("        • 自动从本机只读提取原厂固件（14/14）与传感器校准；")
+    print("        • 触控自由选择单系统 / 双系统 / 三系统，并用 -16G / +16G 按钮自定义分配比例；")
+    print("        • 连上 Wi-Fi 自动装齐 macOS + Mainline Linux + 绿锁多系统启动菜单！")
+
+    slot = ask_choice(
+        "第 1 步：确认平板当前激活槽位（绝大多数机器为 A 槽）",
+        [("a", "A 槽（默认，boot_a）"), ("b", "B 槽（boot_b，需提供 gpt_main4.bin）")],
+        default_idx=1 if state.slot == "a" else 2,
+    )
+    state.slot = slot
+
+    auto_fh = Path(state.firehose_path) if state.firehose_path and Path(state.firehose_path).is_file() else auto_discover_firehose()
+    firehose = ask_path("第 2 步：指定 Firehose 引导文件（prog_firehose_ddr.elf）", default=auto_fh, must_exist=not dry_run)
+    if firehose:
+        state.firehose_path = str(firehose)
+
+    has_backup = ask_yes_no("是否已备份原厂 gpt_main0.bin 和 boot_a/b.img？（未备份将先执行只读备份）", default=bool(state.stock_boot))
+    if not has_backup:
+        if firehose is None:
+            print(c_red("需要 Firehose 引导文件才能执行 9008 只读备份。"))
+            return 1
+        run_9008_readonly_backup(state, firehose, slot=slot, dry_run=dry_run)
+
+    stock_boot = ask_path(
+        f"指定原厂 boot_{slot}.img 备份（用于自动继承防回滚号并验签）",
+        default=Path(state.stock_boot) if state.stock_boot else None,
+        must_exist=not dry_run,
+    )
+    gpt_main4: Path | None = None
+    if slot == "b":
+        gpt_main4 = ask_path(
+            "B 槽需要原厂 LUN4 分区表备份（gpt_main4.bin）",
+            default=Path(state.gpt_main4) if state.gpt_main4 else None,
+            must_exist=not dry_run,
+        )
+    assert stock_boot is not None
+    state.stock_boot = str(stock_boot)
+    if gpt_main4:
+        state.gpt_main4 = str(gpt_main4)
+    state.save()
+
+    unlocked_bl = state.unlocked_bl
+    if not dry_run and stock_boot.is_file():
+        avb_rep = inspect_stock_boot(stock_boot)
+        route = classify_boot_avb_route(avb_rep)
+        print(f"  [AVB 路线] {route['summary']}")
+        if route["needs_oem_resign"]:
+            unlocked_choice = ask_choice(
+                "检测到 .259/.358 联想 OEM 签名，请选择 Bootloader 状态",
+                [
+                    ("unlocked", "我已解锁 Bootloader（直接 fastboot boot 零写入启动安装器）"),
+                    ("resign_guide", "我是原厂绿锁（请先用 scripts/elden_resign_testkey_chain.py 完成 Stage A 重签）"),
+                ],
+                default_idx=1,
+            )
+            if unlocked_choice == "resign_guide":
+                print(c_yellow("\n请先按 docs/FIRST_INSTALL.md §1.3 完成 Stage A 三分区 testkey 重签，再运行本向导！"))
+                return 0
+            unlocked_bl = True
+        else:
+            unlocked_bl = not ask_yes_no("是否保持原厂绿锁（免解 BL，推荐选 Y）？", default=True)
+    state.unlocked_bl = unlocked_bl
+
+    installer_img = ensure_on_device_installer_image(state, dry_run=dry_run)
+    avb_key = None if unlocked_bl else ensure_aosp_testkey(state, dry_run=dry_run)
+
+    prep_dir = Path(state.work_dir) / f"installer-prep-{slot}"
+    prep_cmd = build_installer_prep_cmd(
+        installer_img=installer_img,
+        out_dir=prep_dir,
+        stock_boot=stock_boot,
+        avb_key=avb_key,
+        unlocked_bl=unlocked_bl,
+        slot=slot,
+        gpt4=gpt_main4,
+    )
+    run_cmd(prep_cmd, dry_run=dry_run)
+
+    if unlocked_bl:
+        print(c_green("\nPASS 已就绪！已解锁 BL 可在 Fastboot 模式下零写入直接启动："))
+        print(c_bold(f"  fastboot boot {installer_img}"))
+        return 0
+
+    xml_name = f"flash_installer_boot_{slot}.xml"
+    if not (prep_dir / xml_name).is_file():
+        xml_name = "flash_installer_boot_a.xml"
+    if firehose is None or not env_info["tools"].get("qdl"):
+        print(c_yellow(f"未检测到 qdl 或 Firehose，已将签好名的安装器与 XML 备妥在：{prep_dir}"))
+        return 0
+
+    run_cmd(["qdl", "-n", "-s", "ufs", str(firehose), xml_name], cwd=prep_dir, dry_run=dry_run)
+    print_banner("最后确认：6 秒刷入机内触控安装器（仅写 boot，绝不触碰数据与 sda1..sda15）")
+    if dry_run:
+        run_cmd(["qdl", "-s", "ufs", str(firehose), xml_name], cwd=prep_dir, dry_run=True)
+        return 0
+    if input("\n确认电量 >= 50% 并已进入 9008 模式，输入大写 YES 开始刷入: ").strip() != "YES":
+        print(c_yellow(f"已取消刷写。安装器文件完好保存在：{prep_dir}"))
+        return 0
+
+    run_cmd(["qdl", "-s", "ufs", str(firehose), xml_name], cwd=prep_dir, dry_run=False)
+    print(c_green("\nPASS 刷入完成！平板重启约 16 秒后将直接进入 3K 触控安装界面。"))
+    print("  在平板屏幕上：选系统组合 → 点 -16G/+16G 调比例 → 连 Wi-Fi → 按住 2 秒开始即可！")
     return 0
 
 
@@ -1848,7 +2135,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "action",
         nargs="?",
-        choices=("menu", "install", "update", "toolkit", "restore", "doctor", "mirror"),
+        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "doctor", "mirror"),
         default="menu",
         help="可选直接进入指定流程（默认 menu 打开交互菜单）",
     )
@@ -1881,6 +2168,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.action == "install":
         return flow_first_install(state, env_info, dry_run=args.dry_run)
+    if args.action == "tablet-installer":
+        return flow_tablet_installer(state, env_info, dry_run=args.dry_run)
     if args.action == "update":
         return flow_one_click_update(state, env_info, dry_run=args.dry_run)
     if args.action == "toolkit":
@@ -1901,7 +2190,8 @@ def main(argv: list[str] | None = None) -> int:
         choice = ask_choice(
             "请选择你要执行的操作",
             [
-                ("install", "首次安装（单系统 macOS / Android+macOS 双系统 / 三系统）"),
+                ("install", "电脑端一键首次安装（单系统 macOS / 双系统 / 含 Linux 三系统自定义比例）"),
+                ("tablet-installer", "平板机内触控安装器（Windows/Mac/Linux 通用 · 6 秒刷入 · 免提固件 · 自定义比例三系统）"),
                 ("update", "一键无损更新 macOS（免 9008 · 1 分钟增量重拼 · 机内自动回滚）"),
                 ("toolkit", "安装 / 更新平板配套小工具（EldenStatus 一键切系统、软键盘等）"),
                 ("restore", "1 分钟无损恢复原厂单系统安卓"),
@@ -1917,6 +2207,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if choice == "install":
                 flow_first_install(state, env_info, dry_run=args.dry_run)
+            elif choice == "tablet-installer":
+                flow_tablet_installer(state, env_info, dry_run=args.dry_run)
             elif choice == "update":
                 flow_one_click_update(state, env_info, dry_run=args.dry_run)
             elif choice == "toolkit":

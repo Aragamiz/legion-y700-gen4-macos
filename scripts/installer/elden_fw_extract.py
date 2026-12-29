@@ -89,7 +89,7 @@ MACOS_FW_SPECS: tuple[dict, ...] = (
         "source": "vendor",
         "candidates": ("firmware/vpu35_4v.mbn", "etc/firmware/vpu35_4v.mbn", "firmware/image/vpu35_4v.mbn"),
         "macos_rel": "elden_video_fw/vpu35_4v.mbn",
-        "linux_rel": None,
+        "linux_rel": "qcom/vpu/vpu35_p4.mbn",
         "pin_key": "vpu35_mbn_sha256",
         "alt_list_key": "vpu35_mbn_alt_sha256",
         "required": True,
@@ -98,7 +98,7 @@ MACOS_FW_SPECS: tuple[dict, ...] = (
         "source": "vendor",
         "candidates": ("firmware/aw882xx_acf.bin", "etc/firmware/aw882xx_acf.bin"),
         "macos_rel": "elden_audio_fw/aw882xx_acf.bin",
-        "linux_rel": None,
+        "linux_rel": "awinic/y700-gen4-speakers.bin",
         "pin_key": "aw88461_acf_sha256",
         "required": True,
     },
@@ -364,6 +364,7 @@ def extract_from_roots(
     cfg: dict,
     strict_pins: bool = False,
     persist_dir: Path | None = None,
+    bluetooth_dir: Path | None = None,
     soc0_dir: Path | None = None,
     sensors_pack_out: Path | None = None,
     build_sensors_pack: bool = True,
@@ -387,6 +388,8 @@ def extract_from_roots(
         "banned_hits": [],
         "pin_mismatches": [],
         "linux_adsp_copied": 0,
+        "linux_cdsp_copied": 0,
+        "linux_bt_copied": 0,
         "sensors_pack": {"built": False, "path": None},
         "ok": False,
     }
@@ -451,8 +454,8 @@ def extract_from_roots(
             _copy_file(found, linux_fw_out / spec["linux_rel"])
         report["files"].append(entry)
 
-    # Optional: copy split ADSP firmware (adsp.mdt / adsp_dtb.mdt / adsp.b*) into Linux /lib/firmware
-    # so Linux pmic_glink + qcom_battmgr can read battery percentage & charger online status live.
+    # Optional: copy split ADSP + CDSP + TME-L firmware into Linux /lib/firmware
+    # so Linux pmic_glink + qcom_battmgr + AudioReach + FastRPC work out-of-the-box.
     if linux_fw_out and modem_dir and modem_dir.is_dir():
         img_dir = modem_dir / "image"
         if not img_dir.is_dir():
@@ -461,9 +464,37 @@ def extract_from_roots(
             qcom_dst = linux_fw_out / "qcom/sm8750"
             for p in sorted(img_dir.iterdir()):
                 lname = p.name.lower()
-                if p.is_file() and (lname.startswith("adsp.") or lname.startswith("adsp_dtb.")):
+                if not p.is_file():
+                    continue
+                if lname.startswith("adsp.") or lname.startswith("adsp_dtb.") or lname in ("adspr.jsn", "adsps.jsn", "adspua.jsn", "adspuo.jsn", "battmgr.jsn"):
                     _copy_file(p, qcom_dst / lname)
                     report["linux_adsp_copied"] += 1
+                elif lname.startswith("cdsp.") or lname.startswith("cdsp_dtb.") or lname == "cdspr.jsn":
+                    _copy_file(p, qcom_dst / lname)
+                    report["linux_cdsp_copied"] += 1
+                elif lname == "tmel_peach_20.elf":
+                    _copy_file(p, linux_fw_out / "qca/tmel_peach_20.elf")
+
+    # Optional: copy Linux Bluetooth firmware from read-only bluetooth_{a,b} partition when present
+    if linux_fw_out and bluetooth_dir and bluetooth_dir.is_dir():
+        for p in sorted(bluetooth_dir.rglob("*")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            lname = p.name.lower()
+            if lname in ("brhbtfw20.tlv", "brhbtnv20.bin", "brhperifw20.tlv", "brhperinv20.bin"):
+                _copy_file(p, linux_fw_out / "qca" / lname)
+                report["linux_bt_copied"] += 1
+
+    # Optional: mirror vendor_a/etc/sensors into Linux /lib/firmware/sm8750/LENOVO/TB322FC/sensors/
+    if linux_fw_out and vendor_dir and vendor_dir.is_dir():
+        for srel in ("etc/sensors", "sensors"):
+            sroot = vendor_dir / srel
+            if sroot.is_dir():
+                for p in sorted(sroot.rglob("*")):
+                    if p.is_file() and not p.is_symlink():
+                        rel = p.relative_to(sroot).as_posix()
+                        _copy_file(p, linux_fw_out / "sm8750/LENOVO/TB322FC/sensors" / rel)
+                break
 
     # Build TB322FC EFI/DARWIN/erhai-sensors.pack from read-only vendor_a/etc/sensors (+ optional persist + soc0)
     # so fresh installs have working Sm8750Sensors auto-rotation and ALS auto-brightness (Pitfall #82).
@@ -523,17 +554,19 @@ def mount_and_extract_devices(
     cfg: dict,
     strict_pins: bool = False,
     persist_dev: Path | None = None,
+    bluetooth_dev: Path | None = None,
     soc0_dir: Path | None = None,
     sensors_pack_out: Path | None = None,
     build_sensors_pack: bool = True,
 ) -> dict:
-    """Mount TB322FC super/vendor_{a,b}, modem_{a,b}, and optional persist (sda6) strictly read-only, extract, and unmount cleanly."""
+    """Mount TB322FC super/vendor_{a,b}, modem_{a,b}, optional bluetooth_{a,b}, and optional persist (sda6) strictly read-only, extract, and unmount cleanly."""
     slot_idx = 0 if slot == "a" else 1
     cleanups: list[list[str]] = []
     tmp = Path(tempfile.mkdtemp(prefix="elden-fw-mnt-"))
     vendor_mnt: Path | None = None
     modem_mnt: Path | None = None
     persist_mnt: Path | None = None
+    bluetooth_mnt: Path | None = None
     persist_mount_warn: str | None = None
     try:
         if super_dev and super_dev.exists():
@@ -622,6 +655,20 @@ def mount_and_extract_devices(
             else:
                 persist_mount_warn = f"read-only mount of persist ({persist_dev}) skipped: {rc.stderr.strip() or rc.returncode}"
 
+        if bluetooth_dev and bluetooth_dev.exists():
+            _set_ro(bluetooth_dev)
+            bmnt = tmp / "bluetooth"
+            bmnt.mkdir()
+            brc = subprocess.run(
+                ["mount", "-t", "vfat", "-o", "ro,shortname=lower", str(bluetooth_dev), str(bmnt)],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if brc.returncode == 0:
+                bluetooth_mnt = bmnt
+                cleanups.append(["umount", str(bmnt)])
+
         rep = extract_from_roots(
             vendor_mnt,
             modem_mnt,
@@ -630,6 +677,7 @@ def mount_and_extract_devices(
             cfg=cfg,
             strict_pins=strict_pins,
             persist_dir=persist_mnt,
+            bluetooth_dir=bluetooth_mnt,
             soc0_dir=soc0_dir,
             sensors_pack_out=sensors_pack_out,
             build_sensors_pack=build_sensors_pack,
@@ -686,6 +734,9 @@ def main() -> int:
         super_dev = args.super_dev or Path("/dev/disk/by-partlabel/super")
         modem_dev = args.modem_dev or Path(f"/dev/disk/by-partlabel/modem_{args.slot}")
         persist_dev = args.persist_dev or Path("/dev/disk/by-partlabel/persist")
+        bluetooth_dev = Path(f"/dev/disk/by-partlabel/bluetooth_{args.slot}")
+        if not bluetooth_dev.exists():
+            bluetooth_dev = Path(f"/dev/disk/by-partlabel/bt_firmware_{args.slot}")
         report = mount_and_extract_devices(
             super_dev,
             modem_dev,
@@ -695,6 +746,7 @@ def main() -> int:
             cfg=cfg,
             strict_pins=args.strict_pins,
             persist_dev=persist_dev,
+            bluetooth_dev=bluetooth_dev if bluetooth_dev.exists() else None,
             soc0_dir=soc0_dir,
             sensors_pack_out=args.sensors_pack_out,
             build_sensors_pack=not args.no_sensors_pack,

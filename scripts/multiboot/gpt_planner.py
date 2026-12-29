@@ -810,12 +810,24 @@ def render_multiboot_qdl_xmls(
                 f"num_sectors = {spec['num_sectors']}\n"
             )
 
-    return {
+    out = {
         "flash_gpt0_multiboot.xml": gpt_xml,
         "flash_multiboot_esp_boot.xml": esp_boot_xml,
         "flash_stage2b_multiboot.xml": "\n".join(stage2b_lines),
         "multiboot_partitions_snippet.toml": "\n".join(toml_blocks),
     }
+    linux_part = next((p for p in layout["partitions"] if p.get("role") == "linux_rootfs"), None)
+    if linux_part is not None:
+        out["flash_linux_rootfs.xml"] = (
+            '<?xml version="1.0" ?>\n'
+            f'<!-- TB322FC Multi-OS ({sys_label}) Mainline Linux rootfs sparse flash (never touches sda1..sda15). -->\n'
+            "<data>\n"
+            f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="linux_rootfs.sparse" '
+            f'label="{linux_part["name"]}" num_partition_sectors="{linux_part["num_sectors"]}" '
+            f'physical_partition_number="0" sparse="true" start_sector="{linux_part["start_sector"]}"/>\n'
+            "</data>\n"
+        )
+    return out
 
 
 def write_carve_outputs(carved: dict, out_dir: Path, *, signed_boot_filename: str = "boot-elden-multiboot-signed.img") -> dict[str, Path]:

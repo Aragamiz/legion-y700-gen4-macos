@@ -8,7 +8,8 @@
 > - **多系统引导、图形选单与工具链已完整打通**：
 >   - 开机图形选单（`UniXNU.efi`）已适配 Y700 四代原生 `1904×3040` 竖屏 GOP，通过软件 90° 横屏旋转呈现 **3040×1904 暗色中英双语卡片选单**（最多支持 6 个 OS 卡片），并支持零专有固件合规的运行时触控加载（将本机 `novatek_ts_csot_3k_fw.bin` 放到 `/EFI/UniXNU/touch.bin` 即可直接触控点选，未放时自动无缝退回音量键+电源键操作）。
 >   - 系统内一键切换：macOS 侧 [EldenStatus](../tools/EldenStatus) 菜单栏已内置「多系统切换」面板（通过 `ErhaiBootMailbox` IOKit 直连，**免 `sudo` 密码**，一键预约下次重启进入 Android / Linux / 启动菜单并支持随时取消）。
->   - 离线与机内安装方案：`scripts/elden_multiboot.py`、`scripts/multiboot/` 与机内安装引擎 `scripts/installer/elden_on_device_engine.py` 均已打通 **Android（ZUXOS）+ macOS 27.3 + Mainline Linux（`elden-linux`）** 任意组合、256GB / 512GB / 1TB、A/B 槽、免解 BL 绿锁（单 `boot_a` Stage 0 挂载）及共享 exFAT 分区。
+>   - 离线与机内安装方案：[`elden.py`](../elden.py)（电脑端一键向导）、`scripts/elden_multiboot.py`、`scripts/multiboot/` 与机内触控安装器 `elden-installer-gki-v4.img`（`scripts/installer/elden_on_device_engine.py`）均已打通 **Android（ZUXOS）+ macOS 27.3 + Mainline Linux（`elden-linux`）** 任意组合、**自定义分区比例**、**零专有固件 Linux 预构建包自动下载与本机固件注入（含 `boot-switch` 健康打卡）**、256GB / 512GB / 1TB、A/B 槽、免解 BL 绿锁（单 `boot_a` Stage 0 挂载）及共享 exFAT 分区。
+  - **新手推荐入口**：Windows/Mac/Linux 通用请用 `python3 elden.py tablet-installer`（6 秒刷入机内 3K 触控安装器，免手动提固件、触控 `-16G/+16G` 自定义比例一键装三系统）；Mac/Linux 用户也可直接跑 `python3 elden.py` 选三系统自动打包 `linux_rootfs.sparse` 一并刷入。
 > - **实机验证边界**：单系统 macOS 已通过实机长期验证；多系统工具链、3K 旋转选单与 `EldenStatus` 一键切换已通过全部主机 C（ASan/UBSan）、Swift 与 Python 单元测试及 `doctor` 红线门禁，**多系统完整真机刷写切换仍建议动手前务必做好第 1 步的原厂三件套双份备份**。
 
 ---

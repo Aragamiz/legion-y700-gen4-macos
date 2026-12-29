@@ -126,15 +126,63 @@ def probe_tb322fc_device(
     }
 
 
+def usable_gib_for_sku(disk_gb: int) -> int:
+    """Return practical user-allocatable GiB after protected sda1..sda15 (~23 GiB) + ESP/NVRAM."""
+    if disk_gb <= 256:
+        return 210
+    if disk_gb >= 900:
+        return 926
+    return 448
+
+
 def tb322fc_layout_options(disk_gb: int) -> list[dict]:
     """Protected-sda1..sda15 layout choices for 256 GB / 512 GB / 1 TB TB322FC."""
-    usable = max(120, disk_gb - 26)
-    mac_std = 64 if disk_gb <= 256 else 128
-    mac_large = max(96, usable - 64)
+    usable = usable_gib_for_sku(disk_gb)
+    if disk_gb <= 256:
+        dual_and, tri_and, tri_lin = 64, 64, 56
+    elif disk_gb >= 900:
+        dual_and, tri_and, tri_lin = 256, 256, 128
+    else:
+        dual_and, tri_and, tri_lin = 128, 128, 96
     return [
-        {"id": "android-macos", "parts": [["android", max(40, usable - mac_std - 2)], ["macos", mac_std]]},
-        {"id": "macos", "parts": [["android", max(32, usable - mac_large - 2)], ["macos", mac_large]]},
+        {"id": "android-macos", "parts": [["android", dual_and], ["macos", max(64, usable - dual_and)]]},
+        {
+            "id": "android-linux-macos",
+            "parts": [
+                ["android", tri_and],
+                ["linux", tri_lin],
+                ["macos", max(64, usable - tri_and - tri_lin)],
+            ],
+        },
+        {"id": "macos", "parts": [["android", 1], ["macos", max(64, usable - 1)]]},
     ]
+
+
+def clamp_custom_layout_sizes(
+    layout_id: str,
+    disk_gb: int,
+    android_gib: int | None = None,
+    linux_gib: int | None = None,
+) -> tuple[int | None, int | None, list[list]]:
+    """Clamp user-selected custom Android / Linux GiB safely within SKU capacity bounds."""
+    usable = usable_gib_for_sku(disk_gb)
+    if layout_id == "macos":
+        return 1, None, [["android", 1], ["macos", max(64, usable - 1)]]
+
+    defaults = {o["id"]: o["parts"] for o in tb322fc_layout_options(disk_gb)}
+    def_parts = dict(defaults.get(layout_id, defaults["android-macos"]))
+    if layout_id == "android-linux-macos":
+        a_val = int(android_gib) if android_gib is not None else int(def_parts.get("android", 128))
+        l_val = int(linux_gib) if linux_gib is not None else int(def_parts.get("linux", 96))
+        a_val = max(16, min(a_val, usable - 64 - 32))
+        l_val = max(32, min(l_val, usable - 64 - a_val))
+        m_val = max(64, usable - a_val - l_val)
+        return a_val, l_val, [["android", a_val], ["linux", l_val], ["macos", m_val]]
+
+    a_val = int(android_gib) if android_gib is not None else int(def_parts.get("android", 128))
+    a_val = max(16, min(a_val, usable - 64))
+    m_val = max(64, usable - a_val)
+    return a_val, None, [["android", a_val], ["macos", m_val]]
 
 
 class EldenSetupServer:
@@ -166,6 +214,8 @@ class EldenSetupServer:
         self.device: dict = {}
         self.mode: str | None = None
         self.layout: str | None = None
+        self.android_gib: int | None = None
+        self.linux_gib: int | None = None
         self.region: str = "zh_CN"
         self.account: dict = {}
         self.lang: str = "zh"
@@ -251,9 +301,11 @@ class EldenSetupServer:
             self.send(self._welcome_msg())
 
     def _layouts_msg(self) -> dict:
+        disk_gb = int(self.device.get("disk_gb", 512))
         return {
             "screen": "layouts",
-            "options": tb322fc_layout_options(int(self.device.get("disk_gb", 512))),
+            "usable_gb": usable_gib_for_sku(disk_gb),
+            "options": tb322fc_layout_options(disk_gb),
             "regions": REGIONS,
         }
 
@@ -296,7 +348,7 @@ class EldenSetupServer:
             "connected_ip": self.wifi_ip,
             "can_continue": not self.wifi_standalone,
             "error": error,
-            "download_gib": 0.02 if self.mode == "update" else 14.8,
+            "download_gib": 0.02 if self.mode == "update" else (16.0 if self.layout == "android-linux-macos" else 14.8),
         }
 
     def _open_wifi_screen(self, *, standalone: bool) -> None:
@@ -371,15 +423,20 @@ class EldenSetupServer:
         self.net_worker.start()
 
     def _confirm_msg(self) -> dict:
-        opts = {o["id"]: o["parts"] for o in tb322fc_layout_options(int(self.device.get("disk_gb", 512)))}
-        parts = opts.get(self.layout or "android-macos", opts["android-macos"])
+        disk_gb = int(self.device.get("disk_gb", 512))
+        layout_id = self.layout or "android-macos"
+        _a, _l, parts = clamp_custom_layout_sizes(layout_id, disk_gb, self.android_gib, self.linux_gib)
         if self.mode == "update":
             erase = ["macos_boot"]
             keep = ["android_system", "android_data", "macos_data"]
             mins = 2
+        elif layout_id == "android-linux-macos":
+            erase = ["macos_data", "linux_data", "macos_boot"]
+            keep = ["android_system"]
+            mins = 16
         else:
             erase = ["macos_data", "macos_boot"]
-            keep = ["android_system", "android_data"]
+            keep = ["android_system", "android_data"] if layout_id != "macos" else ["android_system"]
             mins = 12
         return {
             "screen": "confirm",
@@ -391,7 +448,12 @@ class EldenSetupServer:
         }
 
     def _run_install(self) -> None:
-        steps = ["check", "download", "boot"] if self.mode == "update" else ["check", "partition", "download", "assemble", "boot"]
+        if self.mode == "update":
+            steps = ["check", "download", "boot"]
+        elif self.layout == "android-linux-macos":
+            steps = ["check", "partition", "download", "linux", "assemble", "boot"]
+        else:
+            steps = ["check", "partition", "download", "assemble", "boot"]
         last_step = ["check"]
 
         def report_progress(active_idx: int, pct: int, eta_s: int = 180) -> None:
@@ -412,12 +474,19 @@ class EldenSetupServer:
                 return
 
             dry_run = os.environ.get("ELDEN_INSTALLER_DRY_RUN", "0") == "1"
+            disk_gb = int(self.device.get("disk_gb", 512))
+            a_gib, l_gib, _ = clamp_custom_layout_sizes(
+                self.layout or "android-macos", disk_gb, self.android_gib, self.linux_gib
+            )
             cfg = engine.EngineConfig(
                 mode=self.mode or "install",
                 layout=self.layout or "android-macos",
+                android_gib=a_gib,
+                linux_gib=l_gib,
                 region=self.region or "zh_CN",
                 account=dict(self.account) if self.account else None,
                 release_source=str(self.release.get("assets", "")),
+                linux_release_source=str(self.release.get("linux_assets", "") or self.release.get("assets", "")),
                 dry_run=dry_run,
                 unlocked=bool(self.device.get("unlocked", False)),
             )
@@ -467,6 +536,10 @@ class EldenSetupServer:
         elif kind == "layout" and screen == "layouts":
             self.layout = action.get("id", "android-macos")
             self.region = action.get("region", self.region)
+            raw_a = action.get("android_gib")
+            raw_l = action.get("linux_gib")
+            self.android_gib = int(raw_a) if isinstance(raw_a, (int, float)) else None
+            self.linux_gib = int(raw_l) if isinstance(raw_l, (int, float)) else None
             self.send({"screen": "account", "error": None})
         elif kind in ("account", "default_account") and screen == "account":
             if kind == "account":

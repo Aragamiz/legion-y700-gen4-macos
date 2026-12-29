@@ -104,10 +104,10 @@ static const char *const STR[S_COUNT][2] = {
     [S_FW_MISSING]    = { "未提取 (%d/14)", "Incomplete (%d/14)" },
     [S_BL_GREEN]      = { "未解锁 · 绿锁兼容", "Locked · Green Boot OK" },
     [S_BL_UNLOCKED]   = { "已解锁 · Fastboot", "Unlocked · Fastboot" },
-    [S_LAYOUT_TITLE]  = { "选择分区方案", "Choose Storage Layout" },
-    [S_LAYOUT_SUB]    = { "只读保护原厂 sda1..sda15 分区，不会破坏 Android 系统与原厂固件", "Stock sda1..sda15 stay strictly read-only; Android system stays intact" },
-    [S_LAYOUT_SAFE_TITLE] = { "安全边界与分区说明", "Safety Boundary & Partition Plan" },
-    [S_LAYOUT_SAFE_BODY]  = { "• 原厂 LUN0 关键分区 sda1..sda15（含 Modem/XBL/原厂固件）全程保持只读保护\n• 仅在 userdata 尾部无损切分 macos_esp (1 GiB)、macos_nvram (64 MiB) 与 macos (APFS)\n• 随时可通过 9008 在 6 秒内恢复原厂 Android boot_a，不影响原厂系统", "• Protected LUN0 partitions sda1..sda15 remain strictly read-only at all times\n• Carves macos_esp (1 GiB), macos_nvram (64 MiB), and macos (APFS) from tail of userdata\n• Stock Android boot_a can be restored in ~6 s via EDL 9008 at any time" },
+    [S_LAYOUT_TITLE]  = { "选择系统组合与空间分配比例", "Choose Systems & Storage Split" },
+    [S_LAYOUT_SUB]    = { "只读保护原厂 sda1..sda15；可自由调整各系统容量，剩余空间自动分给 macOS", "Stock sda1..sda15 stay read-only; adjust per-OS capacity freely (remainder → macOS)" },
+    [S_LAYOUT_SAFE_TITLE] = { "安全边界与多系统说明", "Safety Boundary & Multi-OS Plan" },
+    [S_LAYOUT_SAFE_BODY]  = { "• 原厂关键分区 sda1..sda15（含 Modem/XBL/原厂固件）全程保持只读保护，绝不触碰\n• 切分 macos_esp (1 GiB)、macos_nvram (8 MiB)、可选 Linux (ext4) 与 macOS (APFS)\n• 三系统模式将自动下载零固件 Linux 并注入本机原厂固件；随时可 9008 恢复原厂安卓", "• Protected LUN0 partitions sda1..sda15 remain strictly read-only at all times\n• Carves macos_esp (1 GiB), macos_nvram (8 MiB), optional Linux (ext4), and macOS (APFS)\n• Triple-OS mode auto-installs zero-FW Linux + local stock firmware; 9008 rollback works anytime" },
     [S_REGION]        = { "macOS 系统语言与地区", "macOS Language & Region" },
     [S_BACK]          = { "返回", "Back" },
     [S_CONTINUE]      = { "继续", "Continue" },
@@ -172,6 +172,7 @@ static const struct name_entry SYSTEM_NAMES[] = {
 static const struct name_entry DATA_NAMES[] = {
     { "android_system", "原厂 sda1..sda15 与 Android 系统", "Stock sda1..sda15 & Android OS" },
     { "android_data", "Android 用户数据", "Android user data" },
+    { "linux_data", "Mainline Linux 系统分区 (linux_rootfs)", "Mainline Linux rootfs partition" },
     { "macos_data", "macOS 现有系统与用户数据", "Existing macOS data" },
     { "macos_boot", "macOS 引导分区 (macos_esp) 与 boot_a", "macOS ESP & signed boot_a" },
     { NULL, NULL, NULL },
@@ -179,7 +180,8 @@ static const struct name_entry DATA_NAMES[] = {
 static const struct name_entry STEP_NAMES[] = {
     { "check", "环境与电源自检", "Preflight check" },
     { "partition", "安全分区 (保护 sda1..sda15)", "Partition storage" },
-    { "download", "下载并校验构建产物", "Download & verify" },
+    { "download", "下载并校验预构建产物", "Download & verify" },
+    { "linux", "部署 Linux 系统并注入本机固件", "Install Linux & inject stock FW" },
     { "assemble", "本地组装 APFS 与 BOOT.BIN", "Assemble APFS & BOOT.BIN" },
     { "boot", "绿锁签包并写入 boot_a", "Sign & write boot_a" },
     { NULL, NULL, NULL },
@@ -214,6 +216,10 @@ static cJSON *cur;
 static char cur_screen[32];
 static char sel_layout[64] = "android-macos";
 static char sel_region[16] = "zh_CN";
+static int custom_usable_gb = 448;
+static int custom_android_gb = 128;
+static int custom_linux_gb = 96;
+static int custom_inited_for_layout = 0;
 #define FIELD_MAX 128
 static char sel_ssid[128], tried_ssid[128], psk[FIELD_MAX], proxy[FIELD_MAX];
 static int psk_shown, kb_mode, typing_proxy;
@@ -516,36 +522,161 @@ static void build_welcome(const cJSON *m)
     device_row(card, T(S_BOOT_MODE), T(unlocked ? S_BL_UNLOCKED : S_BL_GREEN), C_GREEN);
 }
 
-/* ---- Screen 2: Layouts ---- */
+/* ---- Screen 2: Layouts (3 presets + interactive custom partition ratio steppers) ---- */
 
-static void on_layout(lv_event_t *e) { snprintf(sel_layout, sizeof sel_layout, "%s", (const char *)lv_event_get_user_data(e)); redraw(); }
+#define MIN_ANDROID_GB 16
+#define MIN_LINUX_GB   32
+#define MIN_MACOS_GB   64
+#define STEP_GB        16
+
+static void sync_layout_defaults_from_cur(const cJSON *m)
+{
+    int usable = (int)jnum(m, "usable_gb", 0);
+    if (usable >= 120)
+        custom_usable_gb = usable;
+    const cJSON *opt;
+    cJSON_ArrayForEach(opt, cJSON_GetObjectItemCaseSensitive(m, "options")) {
+        const char *id = jstr(opt, "id");
+        if (!id || strcmp(id, sel_layout)) continue;
+        const cJSON *parts = cJSON_GetObjectItemCaseSensitive(opt, "parts"), *p;
+        int sum = 0;
+        int got_a = 0, got_l = 0;
+        cJSON_ArrayForEach(p, parts) {
+            const cJSON *pid = cJSON_GetArrayItem(p, 0), *v = cJSON_GetArrayItem(p, 1);
+            int gb = cJSON_IsNumber(v) ? v->valueint : 0;
+            sum += gb;
+            if (cJSON_IsString(pid)) {
+                if (!strcmp(pid->valuestring, "android")) got_a = gb;
+                else if (!strcmp(pid->valuestring, "linux")) got_l = gb;
+            }
+        }
+        if (usable < 120 && sum >= 120)
+            custom_usable_gb = sum;
+        custom_android_gb = got_a > 0 ? got_a : MIN_ANDROID_GB;
+        custom_linux_gb = got_l > 0 ? got_l : 96;
+        break;
+    }
+    custom_inited_for_layout = 1;
+}
+
+static void clamp_custom_sizes(void)
+{
+    if (!strcmp(sel_layout, "macos")) {
+        custom_android_gb = 1;
+        custom_linux_gb = 0;
+        return;
+    }
+    int is_triple = !strcmp(sel_layout, "android-linux-macos");
+    int max_a = custom_usable_gb - MIN_MACOS_GB - (is_triple ? MIN_LINUX_GB : 0);
+    if (max_a < MIN_ANDROID_GB) max_a = MIN_ANDROID_GB;
+    if (custom_android_gb < MIN_ANDROID_GB) custom_android_gb = MIN_ANDROID_GB;
+    if (custom_android_gb > max_a) custom_android_gb = max_a;
+
+    if (is_triple) {
+        int max_l = custom_usable_gb - MIN_MACOS_GB - custom_android_gb;
+        if (max_l < MIN_LINUX_GB) max_l = MIN_LINUX_GB;
+        if (custom_linux_gb < MIN_LINUX_GB) custom_linux_gb = MIN_LINUX_GB;
+        if (custom_linux_gb > max_l) custom_linux_gb = max_l;
+    } else {
+        custom_linux_gb = 0;
+    }
+}
+
+static void on_layout(lv_event_t *e)
+{
+    snprintf(sel_layout, sizeof sel_layout, "%s", (const char *)lv_event_get_user_data(e));
+    custom_inited_for_layout = 0;
+    if (cur) sync_layout_defaults_from_cur(cur);
+    clamp_custom_sizes();
+    redraw();
+}
+
+static void on_adjust_android(lv_event_t *e)
+{
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+    custom_android_gb += delta;
+    clamp_custom_sizes();
+    redraw();
+}
+
+static void on_adjust_linux(lv_event_t *e)
+{
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+    custom_linux_gb += delta;
+    clamp_custom_sizes();
+    redraw();
+}
+
+static void on_reset_sizes(lv_event_t *e)
+{
+    (void)e;
+    if (cur) sync_layout_defaults_from_cur(cur);
+    clamp_custom_sizes();
+    redraw();
+}
+
 static void on_region(lv_event_t *e) { snprintf(sel_region, sizeof sel_region, "%s", (const char *)lv_event_get_user_data(e)); redraw(); }
-static void on_layout_go(lv_event_t *e) { (void)e; send_action("layout", "id", sel_layout, "region", sel_region); }
+
+static void on_layout_go(lv_event_t *e)
+{
+    (void)e;
+    clamp_custom_sizes();
+    cJSON *msg = cJSON_CreateObject();
+    cJSON_AddStringToObject(msg, "action", "layout");
+    cJSON_AddStringToObject(msg, "id", sel_layout);
+    cJSON_AddStringToObject(msg, "region", sel_region);
+    if (strcmp(sel_layout, "macos") != 0)
+        cJSON_AddNumberToObject(msg, "android_gib", custom_android_gb);
+    if (!strcmp(sel_layout, "android-linux-macos"))
+        cJSON_AddNumberToObject(msg, "linux_gib", custom_linux_gb);
+    ui_send(msg);
+}
+
+static uint32_t color_for_os(const char *pid)
+{
+    if (!pid) return 0x64748B;
+    if (!strcmp(pid, "macos")) return C_ACCENT;
+    if (!strcmp(pid, "linux")) return C_GREEN;
+    return 0x64748B;
+}
 
 static void build_layouts(const cJSON *m)
 {
     char a[256];
+    if (!custom_inited_for_layout)
+        sync_layout_defaults_from_cur(m);
+    clamp_custom_sizes();
+
     lv_obj_t *t = text(root, T(S_LAYOUT_TITLE), F_TITLE_B, C_FG, 0);
-    lv_obj_set_pos(t, M, 168);
+    lv_obj_set_pos(t, M, 150);
     lv_obj_t *sub = text(root, T(S_LAYOUT_SUB), F_BODY, C_MUTED, W - 2 * M);
-    lv_obj_set_pos(sub, M, 262);
+    lv_obj_set_pos(sub, M, 232);
+
+    const cJSON *opts = cJSON_GetObjectItemCaseSensitive(m, "options");
+    int opt_count = cJSON_IsArray(opts) ? cJSON_GetArraySize(opts) : 0;
+    if (opt_count > 3) opt_count = 3;
+    int gap = 36;
+    int cw = opt_count > 0 ? (W - 2 * M - gap * (opt_count - 1)) / opt_count : 1380;
+    int ch = 256;
 
     int i = 0;
     const cJSON *opt;
-    cJSON_ArrayForEach(opt, cJSON_GetObjectItemCaseSensitive(m, "options")) {
+    cJSON_ArrayForEach(opt, opts) {
         const char *id = jstr(opt, "id");
-        if (!id || i >= 2) continue;
+        if (!id || i >= 3) continue;
         int sel = !strcmp(id, sel_layout);
-        int cw = 1380, ch = 410;
-        lv_obj_t *card = box(root, M + i * (cw + 60), 356, cw, ch, sel ? C_SEL : C_CARD, sel ? C_BDR_HI : C_BDR, sel ? 4 : 2, 28);
+        lv_obj_t *card = box(root, M + i * (cw + gap), 296, cw, ch, sel ? C_SEL : C_CARD, sel ? C_BDR_HI : C_BDR, sel ? 4 : 2, 26);
         lv_obj_set_clickable(card, true);
         lv_obj_add_event_cb(card, on_layout, LV_EVENT_CLICKED, (void *)id);
 
-        const char *title_txt = !strcmp(id, "android-macos")
-            ? (lang ? "Android + macOS (Recommended)" : "Android + macOS 双系统（推荐）")
-            : (lang ? "macOS Large Space" : "macOS 大空间方案");
-        lv_obj_t *l = text(card, title_txt, F_LG_B, C_FG, cw - 96);
-        lv_obj_set_pos(l, 48, 44);
+        const char *title_txt =
+            !strcmp(id, "android-macos")
+                ? (lang ? "Android + macOS (Rec)" : "Android + macOS 双系统")
+                : !strcmp(id, "android-linux-macos")
+                    ? (lang ? "Android + Linux + macOS" : "Android + Linux + macOS 三系统")
+                    : (lang ? "macOS Max Space" : "单系统 macOS（最大空间）");
+        lv_obj_t *l = text(card, title_txt, F_MD_B, C_FG, cw - 72);
+        lv_obj_set_pos(l, 36, 30);
 
         const cJSON *parts = cJSON_GetObjectItemCaseSensitive(opt, "parts"), *p;
         double total = 0;
@@ -555,47 +686,129 @@ static void build_layouts(const cJSON *m)
             double gb = cJSON_IsNumber(v) ? v->valuedouble : 0;
             total += gb;
             size_t len = strlen(a);
-            snprintf(a + len, sizeof a - len, "%s%s %d GB", len ? "   ·   " : "",
+            snprintf(a + len, sizeof a - len, "%s%s %dG", len ? " · " : "",
                      name_of(SYSTEM_NAMES, cJSON_IsString(pid) ? pid->valuestring : "?"), (int)gb);
         }
-        l = text(card, a, F_MD, C_MUTED, cw - 96);
-        lv_obj_set_pos(l, 48, 134);
+        l = text(card, a, F_SM, C_MUTED, cw - 72);
+        lv_obj_set_pos(l, 36, 98);
 
-        int bw = cw - 96, x = 0, n = cJSON_GetArraySize(parts), k = 0;
-        lv_obj_t *bar = box(card, 48, ch - 110, bw, 52, C_WELL, -1, 0, 26);
+        int bw = cw - 72, x = 0, n = cJSON_GetArraySize(parts), k = 0;
+        lv_obj_t *bar = box(card, 36, ch - 70, bw, 34, C_WELL, -1, 0, 17);
         lv_obj_set_style_clip_corner(bar, true, 0);
         cJSON_ArrayForEach(p, parts) {
             const cJSON *pid = cJSON_GetArrayItem(p, 0), *v = cJSON_GetArrayItem(p, 1);
             int w = (++k == n || total <= 0) ? bw - x : (int)(bw * (cJSON_IsNumber(v) ? v->valuedouble : 0) / total);
-            uint32_t col = (cJSON_IsString(pid) && !strcmp(pid->valuestring, "macos")) ? C_ACCENT : 0x64748B;
-            if (w > 6) box(bar, x, 0, w - (k == n ? 0 : 6), 52, (int)col, -1, 0, 0);
+            uint32_t col = color_for_os(cJSON_IsString(pid) ? pid->valuestring : NULL);
+            if (w > 4) box(bar, x, 0, w - (k == n ? 0 : 4), 34, (int)col, -1, 0, 0);
             x += w;
         }
         i++;
     }
 
+    /* Interactive custom storage ratio panel (y=580..940) */
+    int is_triple = !strcmp(sel_layout, "android-linux-macos");
+    int is_single = !strcmp(sel_layout, "macos");
+    int mac_gb = custom_usable_gb - custom_android_gb - (is_triple ? custom_linux_gb : 0);
+    if (mac_gb < MIN_MACOS_GB) mac_gb = MIN_MACOS_GB;
+
+    lv_obj_t *scard = box(root, M, 580, W - 2 * M, 356, C_CARD, C_BDR, 2, 26);
+    lv_obj_set_pos(
+        text(scard,
+             lang ? "Custom Capacity Split (Remaining → macOS)" : "自定义空间分配比例（点 - / + 自由调整，剩余自动给 macOS）",
+             F_MD_B, C_FG, 0),
+        44, 28);
+    snprintf(a, sizeof a, lang ? "Usable: ~%d GiB" : "可分配总空间：约 %d GiB", custom_usable_gb);
+    lv_obj_t *ut = text(scard, a, F_BODY, C_MUTED, 0);
+    lv_obj_align(ut, LV_ALIGN_TOP_RIGHT, -44, 32);
+
+    /* Live colored proportional bar */
+    int fbw = W - 2 * M - 88;
+    lv_obj_t *fbar = box(scard, 44, 96, fbw, 56, C_WELL, -1, 0, 28);
+    lv_obj_set_style_clip_corner(fbar, true, 0);
+    int bx = 0;
+    int wa = is_single ? 18 : (int)((int64_t)fbw * custom_android_gb / (custom_usable_gb > 0 ? custom_usable_gb : 1));
+    if (wa > 4) box(fbar, bx, 0, wa - 4, 56, (int)color_for_os("android"), -1, 0, 0);
+    bx += wa;
+    if (is_triple) {
+        int wl = (int)((int64_t)fbw * custom_linux_gb / (custom_usable_gb > 0 ? custom_usable_gb : 1));
+        if (wl > 4) box(fbar, bx, 0, wl - 4, 56, (int)color_for_os("linux"), -1, 0, 0);
+        bx += wl;
+    }
+    if (fbw - bx > 4)
+        box(fbar, bx, 0, fbw - bx, 56, (int)color_for_os("macos"), -1, 0, 0);
+
+    /* Live stepper controls row */
+    if (is_single) {
+        snprintf(a, sizeof a,
+                 lang ? "Single-OS mode: 1 GiB stock placeholder kept · macOS gets ~%d GiB (100%% max space)"
+                      : "单系统大空间模式：保留 1 GiB 原厂占位（保护 sda1..sda15）· macOS 独享约 %d GiB",
+                 mac_gb);
+        lv_obj_set_pos(text(scard, a, F_MD, C_ACCENT, fbw), 44, 200);
+    } else {
+        lv_obj_t *srow = stack(scard, LV_FLEX_FLOW_ROW, 28);
+        lv_obj_set_pos(srow, 44, 186);
+
+        /* Android stepper */
+        lv_obj_t *apill = box(srow, 0, 0, LV_SIZE_CONTENT, 126, C_WELL, C_BDR, 2, 22);
+        lv_obj_set_style_pad_hor(apill, 22, 0);
+        lv_obj_set_flex_flow(apill, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(apill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(apill, 18, 0);
+        text(apill, "Android", F_BODY, C_MUTED, 0);
+        button(apill, 124, 86, "-16G", 0, on_adjust_android, (void *)(intptr_t)(-STEP_GB));
+        snprintf(a, sizeof a, "%d GiB", custom_android_gb);
+        text(apill, a, F_MD_B, C_FG, 0);
+        button(apill, 124, 86, "+16G", 0, on_adjust_android, (void *)(intptr_t)(STEP_GB));
+
+        /* Linux stepper (triple-boot only) */
+        if (is_triple) {
+            lv_obj_t *lpill = box(srow, 0, 0, LV_SIZE_CONTENT, 126, C_WELL, C_GREEN, 2, 22);
+            lv_obj_set_style_pad_hor(lpill, 22, 0);
+            lv_obj_set_flex_flow(lpill, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(lpill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_column(lpill, 18, 0);
+            text(lpill, "Linux", F_BODY, C_GREEN, 0);
+            button(lpill, 124, 86, "-16G", 0, on_adjust_linux, (void *)(intptr_t)(-STEP_GB));
+            snprintf(a, sizeof a, "%d GiB", custom_linux_gb);
+            text(lpill, a, F_MD_B, C_FG, 0);
+            button(lpill, 124, 86, "+16G", 0, on_adjust_linux, (void *)(intptr_t)(STEP_GB));
+        }
+
+        /* macOS auto remainder readout */
+        lv_obj_t *mpill = box(srow, 0, 0, LV_SIZE_CONTENT, 126, C_WELL, C_BDR_HI, 2, 22);
+        lv_obj_set_style_pad_hor(mpill, 28, 0);
+        lv_obj_set_flex_flow(mpill, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(mpill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(mpill, 14, 0);
+        snprintf(a, sizeof a, lang ? "macOS (Auto): %d GiB" : "macOS（自动）: %d GiB", mac_gb);
+        text(mpill, a, F_MD_B, C_ACCENT, 0);
+
+        /* Reset to recommended defaults button */
+        button(srow, LV_SIZE_CONTENT, 108, lang ? "Reset" : "恢复推荐", 0, on_reset_sizes, NULL);
+    }
+
     lv_obj_t *rl = text(root, T(S_REGION), F_MD_B, C_MUTED, 0);
-    lv_obj_set_pos(rl, M, 860);
+    lv_obj_set_pos(rl, M, 964);
     lv_obj_t *rrow = stack(root, LV_FLEX_FLOW_ROW, 24);
-    lv_obj_set_pos(rrow, M, 934);
+    lv_obj_set_pos(rrow, M, 1028);
     const cJSON *r;
     cJSON_ArrayForEach(r, cJSON_GetObjectItemCaseSensitive(m, "regions")) {
         if (!cJSON_IsString(r)) continue;
         int sel = !strcmp(r->valuestring, sel_region);
-        lv_obj_t *chip = box(rrow, 0, 0, LV_SIZE_CONTENT, 100, sel ? C_SEL : C_CARD, sel ? C_BDR_HI : C_BDR, sel ? 3 : 2, 50);
-        lv_obj_set_style_pad_hor(chip, 44, 0);
+        lv_obj_t *chip = box(rrow, 0, 0, LV_SIZE_CONTENT, 88, sel ? C_SEL : C_CARD, sel ? C_BDR_HI : C_BDR, sel ? 3 : 2, 44);
+        lv_obj_set_style_pad_hor(chip, 40, 0);
         lv_obj_set_clickable(chip, true);
         lv_obj_add_event_cb(chip, on_region, LV_EVENT_CLICKED, r->valuestring);
         lv_obj_center(text(chip, name_of(REGION_NAMES, r->valuestring), F_BODY, sel ? C_FG : C_MUTED, 0));
     }
 
-    lv_obj_t *safe = box(root, M, 1110, W - 2 * M, LV_SIZE_CONTENT, C_CARD, C_BDR, 2, 26);
-    lv_obj_set_style_pad_hor(safe, 48, 0);
-    lv_obj_set_style_pad_ver(safe, 34, 0);
+    lv_obj_t *safe = box(root, M, 1146, W - 2 * M, LV_SIZE_CONTENT, C_CARD, C_BDR, 2, 26);
+    lv_obj_set_style_pad_hor(safe, 44, 0);
+    lv_obj_set_style_pad_ver(safe, 28, 0);
     lv_obj_set_flex_flow(safe, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(safe, 14, 0);
-    text(safe, T(S_LAYOUT_SAFE_TITLE), F_MD_B, C_GREEN, W - 2 * M - 96);
-    text(safe, T(S_LAYOUT_SAFE_BODY), F_BODY, C_MUTED, W - 2 * M - 96);
+    lv_obj_set_style_pad_row(safe, 12, 0);
+    text(safe, T(S_LAYOUT_SAFE_TITLE), F_MD_B, C_GREEN, W - 2 * M - 88);
+    text(safe, T(S_LAYOUT_SAFE_BODY), F_BODY, C_MUTED, W - 2 * M - 88);
 
     lv_obj_t *bk = button(root, 360, 124, T(S_BACK), 0, on_action, "back");
     lv_obj_set_pos(bk, M, 1610);
@@ -1142,7 +1355,10 @@ static void draw(const cJSON *m, int entering)
 
     draw_frame(m);
     if (!strcmp(s, "welcome")) build_welcome(m);
-    else if (!strcmp(s, "layouts")) build_layouts(m);
+    else if (!strcmp(s, "layouts")) {
+        if (entering) custom_inited_for_layout = 0;
+        build_layouts(m);
+    }
     else if (!strcmp(s, "account")) build_account(m);
     else if (!strcmp(s, "wifi")) build_wifi(m);
     else if (!strcmp(s, "confirm")) build_confirm(m);

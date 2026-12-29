@@ -1045,8 +1045,8 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         self.assertGreaterEqual(ENG.userdata_gib_for_layout("android-macos", 1024), 700)
         self.assertEqual(ENG.userdata_gib_for_layout("macos", 1024), 1)
 
-        # 2. DEFAULT_RELEASE_URL targets v0.17.0-elden-toolkit5.6 & write_gki_v4_boot passes PREP inspector
-        self.assertIn("v0.17.0-elden-toolkit5.6", BLD.DEFAULT_RELEASE_URL)
+        # 2. DEFAULT_RELEASE_URL targets latest release & write_gki_v4_boot passes PREP inspector
+        self.assertIn("v1.0.2-elden", BLD.DEFAULT_RELEASE_URL)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_img = bytearray(8192)
