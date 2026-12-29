@@ -50,6 +50,8 @@ class SpecBoardTests(unittest.TestCase):
             self.assertIn(label, text)
         for cmd in ("claim", "take", "unclaim", "release", "ready", "needs-hw-test"):
             self.assertIn(cmd, text)
+        self.assertIn("PROJECT_SYNC_TOKEN", text)
+        self.assertIn("addProjectV2ItemById", text)
         # Ensure untrusted issue/comment content is never shell-interpolated
         self.assertNotIn("${{ github.event.comment.body", text)
         self.assertNotIn("${{ github.event.issue.body", text)
