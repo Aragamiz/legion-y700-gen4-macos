@@ -11,7 +11,7 @@
 
 ## 0. AI Agent 最高优先级行为红线（绝不可违背）
 
-1. **先只读体检 + 双份备份，再谈任何写入**：在第一次写盘前，必须确认设备确实为四代 `TB322FC`（严禁跨代用于二代 `TB320FC` / 三代 `TB321FU` / 五代 `TB323FU` / 无极 `TB324ZC`），并完成原厂救命分区（`gpt_main0`/`gpt_backup0`/`gpt_main4` + 当前槽 `boot`/`init_boot`/`vbmeta`/`dtbo`/`abl` + `persist`/`proinfo`）只读备份与 SHA-256 校验。
+1. **先只读体检 + 双份备份（含个人数据），再谈任何写入**：在第一次写盘前，必须确认设备确实为四代 `TB322FC`（严禁跨代用于二代 `TB320FC` / 三代 `TB321FU` / 五代 `TB323FU` / 无极 `TB324ZC`）；**先确认用户已将 Android 个人数据（照片、文档、App 数据等）备份至外部存储或云端**（装机缩容 `userdata` 及后续 Recovery 重置均会清空个人数据），再完成原厂救命分区（`gpt_main0`/`gpt_backup0`/`gpt_main4` + 双槽 `boot`/`init_boot`/`vbmeta`/`dtbo`/`abl` + `persist`/`proinfo`）只读备份与 SHA-256 校验。
 2. **绝不可触碰的分区与操作禁区**：
    - 严禁在任何 9008 工具中勾选 `Erase All` / `Format All`；
    - 严禁写入 LUN0 保护分区 `sda1..sda15`（`LBA 6..5,972,391`，含 `proinfo`、`persist`、`vbmeta_system_a` 等）；
@@ -75,11 +75,13 @@ dumpsys battery | grep -E "level:|temperature:"
   3. 松开电源和音量减，**只按住「音量加」单键不放**，将直连主板原生 USB 口的数据线插入平板**长边 USB-C 口**保持 3–5 秒；
   4. 确认宿主机枚举出 9008 端口后松手（屏幕纯黑属正常现象）。
 
-### 2.2 必备份分区清单（强烈建议留两份 + 生成 `SHA256SUMS`）
-先用只读方式回读并解析 LUN0 / LUN4 分区表，再按实机 LBA 回读：
-1. **分区表**：`gpt_main0..5.bin` + `gpt_backup0..5.bin`（尤其 LUN0 `0/0+6` 与 LUN4）
+### 2.2 必备份清单（个人数据 + 分区双份留底 + `SHA256SUMS`）
+**前置必做（防个人数据不可逆丢失）**：机内安装器缩容 `userdata` 时会清理分区头，且双系统首次切回 Android 需执行 `Factory data reset`。动手前**必须向用户核实 Android 照片、文件、聊天记录与 App 数据已完整导出备份**（参考 [`MULTI_OS_GUIDE.zh.md`](MULTI_OS_GUIDE.zh.md)）。
+
+随后用只读方式回读并解析 LUN0 / LUN4 分区表，再按实机 LBA 回读：
+1. **分区表**：`gpt_main0..5.bin` + `gpt_backup0..5.bin`（尤其 LUN0 `0/0+6` 与末尾备 GPT、以及 LUN4）
 2. **唯一三码与出厂校准（丢了无法由他人替代）**：`proinfo`、`persist`、`lenovolock`、`misc`、`keystore`、`frp`、`devinfo`、`secdata`、`storsec`、`connsec`、`spunvm`、`uefivarstore`、LUN5 `modemst1`/`modemst2`/`fsg`/`fsc`
-3. **当前槽（及建议双槽）引导链**：`boot`、`init_boot`、`vbmeta`、`vbmeta_system`、`dtbo`、`vendor_boot`、`recovery`、`abl`、`xbl`、`tz`
+3. **A/B 双槽引导链（强烈建议双槽全备，启用 `--seed-inactive-boot` 前必备非活动槽 `boot`）**：`boot_a`/`boot_b`、`init_boot`、`vbmeta`、`vbmeta_system`、`dtbo`、`vendor_boot`、`recovery`、`abl`、`xbl`、`tz`
 4. **（可选但极有价值）原厂 `super.img`**：便于日后 100% 还原原厂系统或提取原厂校准/固件文件。
 
 备份完成后跑只读离线体检：
@@ -90,7 +92,7 @@ python3 scripts/elden_gpt_carve.py --gpt-main <备份的gpt_main0.bin> --inspect
 
 > **9008 安全退出小技巧**：若不需要继续写盘、想让平板从黑屏 9008 正常重启回系统，而 `qdl` 拒绝识别仅含 `<power value="reset"/>` 的独立 XML 时，只需执行一条**不带 `-R`** 的单扇区只读指令（例如只读 `0/0+1`），`qdl` 会在零写入读完后自动发送标准复位重启设备。
 
-**阶段 1 退出门禁**：本地已保存原厂分区表 + 关键引导 + 唯一校准分区备份，并完成 SHA-256 校验；`elden-sign-boot.py inspect` 与 `elden_gpt_carve.py --inspect-only` 确认无异常。
+**阶段 1 退出门禁**：用户已确认个人数据备份完成；本地已保存原厂主备分区表 + 关键引导（含非活动槽 `boot`）+ 唯一校准分区备份并完成 SHA-256 校验；`elden-sign-boot.py inspect` 与 `elden_gpt_carve.py --inspect-only` 确认无异常。
 
 ---
 
@@ -109,21 +111,22 @@ python3 scripts/elden_gpt_carve.py --gpt-main <备份的gpt_main0.bin> --inspect
 > 如采用 Mac / Linux(KVM) 离线预编译组装路线，请直接按 [`FIRST_INSTALL.md`](FIRST_INSTALL.md) 与 [`MULTI_OS_GUIDE.zh.md`](MULTI_OS_GUIDE.zh.md) 执行，严守 `elden_gpt_carve.py` 输出的 `--disk-size-mib`（已扣除 store 头与位图块）与 `erhai-sensors.pack` 必备门禁。
 
 ### 4.1 准备并刷入 3K 触控安装器（~6 秒）
-1. **同步备份当前 Android 引导**：如果阶段 2 刚换过 Android ROM，务必先 9008 只读备份**当前正在运行的 Android** 的 `boot`、`init_boot`、`vbmeta`、`gpt_main0`、`gpt_main4`。
+1. **同步备份当前 Android 引导（含非活动槽 `boot`）**：如果阶段 2 刚换过 Android ROM，务必先 9008 只读备份**当前正在运行的 Android** 的 `boot`、`init_boot`、`vbmeta`、`gpt_main0`、`gpt_main4`；**若准备使用 `--seed-inactive-boot`，必须同时先只读备份非活动槽原 `boot` 并校验 SHA-256 留存**（因该参数会直接覆写非活动槽 `boot`）。
 2. **下载并校验最新 Release 镜像**：从 GitHub Releases 下载最新 `elden-installer-gki-v4.img` 并严格核对 SHA-256（建议优先使用已包含最新多批次触控 PID 修复的 Release）。
 3. **使用向导或 CLI 生成签名镜像与 XML**：
+   - **锁 BL `.259`/`.358` 重签路线特别注意**：`scripts/elden-installer-prep.py` 会拒绝原厂联想 OEM 签名（`8fcb864f...`）的 `--stock-boot`。在完成阶段 0 规定的 LUN4 三分区 testkey 重签后，此处 `--stock-boot` **必须传入重签链路生成的 AOSP testkey 版 `boot` 镜像**（同时妥善保留原厂 OEM `boot`/`vbmeta`/`abl` 备份供日后还原）。
    ```bash
-   # 示例：当前 Android 运行在 A 槽，需保留原厂绿锁时：
+   # 示例：当前 Android 运行在 A 槽，需保留原厂绿锁时（使用 --seed-inactive-boot 前确保已备份非活动槽 boot）：
    python3 scripts/elden-installer-prep.py \
      --installer <已校验的elden-installer-gki-v4.img> \
-     --stock-boot <当前活动槽Android原版boot.img> \
+     --stock-boot <当前活动槽AOSP_testkey签名boot.img> \
      --slot a \
      --gpt4 <本机gpt_main4.bin> \
      --key keys/aosp_testkey_rsa4096.pem \
      --seed-inactive-boot \
      --out <工作目录>
    ```
-   > **⚠️ 关键防坑点 `--seed-inactive-boot`**：如果平板曾发生过跨槽刷机（例如原厂在 B 槽运行旧版 ZUXOS，后来在 A 槽刷了新系统），**务必加 `--seed-inactive-boot`** 将当前活动 Android 的原版 `boot` 种入非活动槽，确保机内安装器后续合成双系统 Stage 0 引导时抓到的是**当前 Android 的内核**，而不是残留在另一槽的旧系统内核！
+   > **⚠️ 关键防坑点 `--seed-inactive-boot`**：该参数原用于非活动槽为空的设备；如果平板曾发生过跨槽刷机（例如原厂在 B 槽运行旧版 ZUXOS，后来在 A 槽刷了新系统），在**已先备份原非活动槽 `boot` 并校验 SHA-256** 的前提下，传入 `--seed-inactive-boot` 可将当前活动 Android 的 `boot` 种入非活动槽，防止机内安装器后续合成双系统 Stage 0 引导时错抓残留的旧系统内核！
 4. **先空跑再实刷**：执行 `qdl -n` 干测通过后实刷（通常约 2–6 秒），平板将自动重启进入 3K 触控安装器界面。
 
 ### 4.2 平板端 3K 触控安装器操作门禁
@@ -157,15 +160,16 @@ bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota,hapti
 2. **SSH 下重启 GUI App 的正确姿势**：SSH 会话中直接 `open -a` 容易报 `-600`，改用 `launchctl kickstart -k gui/$(id -u)/<LaunchAgentLabel>` 刷新生效。
 3. **关闭原生黑色无障碍键盘的安全顺序**：苹果自带的无障碍键盘（`Assistive Control`）仅用于装机兜底，在横屏下无法输入数字且不易点击关闭。**必须先让用户在任意输入框确认 `EldenKeyboard` 液态玻璃软键盘已正常弹出打字后**，再关闭原生无障碍键盘（`virtualKeyboardOnOff = 0` 并结束 `Assistive Control`），切忌提前关闭导致无键盘可用！
 
-### 5.3 首次切回 Android 对齐缩容分区（双/三系统必做）
-1. 在顶部 `EldenStatus` 菜单栏选择切回 Android，或终端/SSH 执行：
+### 5.3 首次切回 Android 对齐缩容分区（仅含 Android 的双/三系统需要）
+1. 在顶部 `EldenStatus` 菜单栏选择切回 Android 并重启，或在终端/SSH 执行（`boot-switch` 仅设置下次启动目标，**必须随后执行 `sudo reboot` 重启**）：
    ```bash
    sudo /usr/local/bin/boot-switch next android
+   sudo reboot
    ```
    > `boot-switch` 支持目标：`macos` / `linux` / `android` / `menu` / `fastboot`（不支持直接跳 `recovery`）。
-2. 由于双系统安装缩容了 LUN0 `userdata`，首次切回 Android 时系统会提示数据损坏或进入 Recovery——按音量键选择 **`Factory data reset`** 格式化一次即可对齐（**只清 Android `userdata`，绝不影响 `macos_esp` 与 `macos` 分区**）。
+2. 重启进入 Android / Recovery 后，由于双系统安装缩容了 LUN0 `userdata`，首次切回 Android 时系统会提示数据损坏或自动进入 Recovery——按音量键选择 **`Factory data reset`** 格式化一次即可对齐（**只清 Android `userdata`，绝不影响 `macos_esp` 与 `macos` 分区**）。
 
-**阶段 4 退出门禁**：macOS 桌面与工具箱正常、Android 缩容后顺利开机并可双向自由切换。
+**阶段 4 退出门禁**：macOS 桌面与工具箱正常；**若选择了含 Android 的双/三系统布局**，Android 缩容后顺利开机并可双向自由切换。
 
 ---
 
@@ -213,18 +217,34 @@ bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota,hapti
 | **系统设置改密码失败**（Pitfall #79） | 旧版 `board.toml` 缺 `no-effaceable-storage = 1` 遗留孤儿 `secureaccesstoken.plist` | 更新含修复的 `BOOT.BIN` 后按 [`TROUBLESHOOTING.md §7.4`](TROUBLESHOOTING.md#stage2b-store-and-uefi-fb) 无损清理孤儿 token 并重启 `opendirectoryd` |
 
 ### 7.4 终极安全兜底：1 分钟无损还原原厂 Android
-只要保留了阶段 1 的原厂备份，无论处于何种软件故障态，进 9008 执行以下一条命令即可还原原厂单系统 Android：
+只要保留了阶段 1 的原厂主备 GPT（`gpt_main0.bin` + `gpt_backup0.bin`）与原厂引导备份，无论处于何种软件故障态，进 9008 按对应版本路线即可还原原厂单系统 Android（务必同时传 `--restore-gpt` 与 `--gpt-backup` 保持主备 GPT 一致）：
 ```bash
-# AOSP testkey 原厂备份（.096 / .073 / .063）：
-scripts/restore_android_boot.sh --boot-img <原厂boot_a.img> --restore-gpt <原厂gpt_main0.bin>
+# 1. AOSP testkey 原厂备份（.096 / .073 / .063）：
+scripts/restore_android_boot.sh \
+  --boot-img <原厂boot_a.img> \
+  --restore-gpt <原厂gpt_main0.bin> \
+  --gpt-backup <原厂gpt_backup0.bin>
 
-# 若原厂活动槽为 B 槽，追加 --slot b --gpt4：
-scripts/restore_android_boot.sh --slot b --gpt4 <原厂gpt_main4.bin> --boot-img <原厂boot_b.img> --restore-gpt <原厂gpt_main0.bin>
+# 2. 若原厂活动槽为 B 槽，追加 --slot b --gpt4：
+scripts/restore_android_boot.sh \
+  --slot b \
+  --gpt4 <原厂gpt_main4.bin> \
+  --boot-img <原厂boot_b.img> \
+  --restore-gpt <原厂gpt_main0.bin> \
+  --gpt-backup <原厂gpt_backup0.bin>
 
-# 联想 OEM 签名原厂备份（.259 / .358）：
-scripts/restore_android_boot.sh --boot-img <原厂boot.img> --allow-stock-oem --restore-gpt <原厂gpt_main0.bin>
+# 3. 未改过原厂 OEM abl/vbmeta（或已解锁 BL）的 .259 / .358 还原：
+scripts/restore_android_boot.sh \
+  --boot-img <原厂boot.img> \
+  --allow-stock-oem \
+  --restore-gpt <原厂gpt_main0.bin> \
+  --gpt-backup <原厂gpt_backup0.bin>
 ```
-恢复原厂 `gpt_main0.bin` 后，在 Android Recovery 执行一次 `Factory data reset` 即可恢复满容量原厂存储。
+> **⚠️ `.259` / `.358` 走过「LUN4 三分区 testkey 重签路线」时的还原必读**：  
+> 该路线同时替换了活动槽的 `boot`、`vbmeta` 与 `abl` 三个分区。**切勿只用 `restore_android_boot.sh` 单独写回 OEM `boot`**（否则会与留在 LUN4 的 testkey `vbmeta`/`abl` 信任链不匹配导致锁 BL 无法开机）！  
+> 正确做法：在 9008 下使用 `scripts/elden_resign_testkey_chain.py` 自动生成的回滚 XML（`restore_stock_lun4.xml`，确保与原厂活动槽位 `_a`/`_b` 一致）**将备份的原厂 OEM `boot`、`vbmeta`、`abl` 三个分区一并写回**，并同步写回原厂 `gpt_main0.bin` + `gpt_backup0.bin`。
+
+恢复原厂主备 GPT 后，在 Android Recovery 执行一次 `Factory data reset` 即可恢复满容量原厂存储。
 
 ---
 
