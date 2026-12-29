@@ -1792,6 +1792,8 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
     print("  1. 平板电量 >= 50%，数据线直连电脑主板原生 USB 口（不要用扩展坞）；")
     print("  2. 原厂备份已妥善留存；")
     print("  3. 写入期间切勿拔线或强制重启。")
+    if is_multiboot:
+        print(c_yellow("安卓分区缩小后，首次进入安卓前需在 Recovery 执行 Format data，清空安卓个人数据。请提前备份。"))
     if dry_run:
         run_cmd(["qdl", "-s", "ufs", str(firehose), *flash_xmls], cwd=bundle_dir, dry_run=True)
         return 0
@@ -1804,7 +1806,7 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
     if is_multiboot:
         print("\n【多系统首次使用提醒】")
         print("  - 开机将直接显示 3K 图形化多系统选单（触控点击或音量键选择，电源键确认）；")
-        print("  - 首次切回原厂 Android 前，请先在 Android Recovery 里执行一次 Format data，让加密区对齐新容量（不会影响 macOS/Linux 分区）；")
+        print("  - 安卓分区缩小后，首次进入安卓前请先在 Recovery 执行 Format data，按新容量重建数据分区。")
         print("  - 进 macOS 后可用本向导菜单 [3] 一键安装 EldenStatus（自带菜单栏免密码切换系统）。")
     return 0
 

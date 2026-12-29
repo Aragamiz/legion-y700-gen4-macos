@@ -1605,3 +1605,17 @@ guards = [
   "test_linux_prebuilt_assembly.py::test_kvm_prerequisite_check_reports_missing_tools_and_apt_hint",
   "test_elden_wizard.py::test_linux_wizard_detects_missing_cpio",
 ]
+
+[[pitfalls]]
+id = 122
+workspace_ids = []
+severity = "P0"
+subsystem = "android_userdata_resize_confirmation"
+summary = "Shrinking Android userdata changes its partition boundary while F2FS may still report the old capacity. Show backup and Recovery formatting instructions for a fresh multi-OS install. Keep Android data in the preserved list only for updates and macOS-only reinstalls."
+enforcement = "automated_guard"
+guards = [
+  "scripts/installer/elden_setup_server.py::_confirm_msg",
+  "scripts/builder/elden-ui/ui.c::token:android_resize",
+  "test_on_device_installer.py::test_android_data_confirmation_matches_partition_operation",
+  "test_elden_gui_and_bundled_key.py::test_index_html_modern_web_standards_and_accessibility",
+]

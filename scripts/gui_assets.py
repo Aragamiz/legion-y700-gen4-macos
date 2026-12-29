@@ -1711,7 +1711,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <!-- Native Modal Sheet: Safety Confirmation -->
   <dialog id="dlg-confirm" aria-labelledby="dlg-confirm-title">
     <h3 id="dlg-confirm-title">开始写入平板前，请确认 3 项安全条件</h3>
-    <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-2);">勾选以下确认项后即可开始执行：</p>
+    <p id="android-resize-note" class="hidden">安卓分区缩小后，首次进入安卓前需在 Recovery 执行 Format data，清空安卓个人数据。请先备份照片和文件。</p>
     <label class="check-label">
       <input type="checkbox" class="confirm-chk">
       <span><span>平板电量 ≥ 50%，数据线直连电脑原生 USB 口（勿经过扩展坞）</span></span>
@@ -2526,6 +2526,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     function openConfirmDialog(action) {{
       app.pendingAction = action;
+      const needsFormat = action === 'pc_install' && app.preset !== 'macos-only';
+      $('android-resize-note').classList.toggle('hidden', !needsFormat);
       document.querySelectorAll('.confirm-chk').forEach((c) => {{ c.checked = false; }});
       $('btn-dlg-ok').disabled = true;
       $('dlg-confirm').showModal();

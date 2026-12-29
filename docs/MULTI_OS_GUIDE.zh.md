@@ -16,6 +16,8 @@
 
 ## 0. 先选好你的多系统组合与空间分配
 
+**缩小安卓分区前，请把照片、文件和应用数据备份到电脑。** 缩容后首次进入安卓前，需在 Recovery 执行 `Format data`，这会清空安卓个人数据。原厂引导和分区表备份只用于恢复启动和分区布局。
+
 原厂保护分区 `sda1..sda15`（`LBA 6..5,972,391`，约 22.8 GiB）**100% 保持原样绝不触碰**。剩余可用空间约为 **449.75 GiB（512GB 版）** 或 **211.41 GiB（256GB 版）**：
 
 | 预设名（`--preset`） | 包含系统 | 锁 BL 绿锁 | 512GB 推荐分配 | 256GB 推荐分配 |
@@ -172,6 +174,7 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
 ## 7. 各系统首次初始化（务必按此顺序）
 
 ### 7.1 Android 侧：缩容后格式化 `userdata` 一次
+- 如果已经进了安卓，且 `df -h /data` 仍显示旧容量，请先把个人数据备份到电脑，再进 Recovery 格式化。即使已用空间低于新容量，文件系统仍可能访问分区范围外的块。
 - 由于原厂加密的 `sda16`（`userdata`）尾部被缩容，**首次切回 Android 前必须进一次 Android Recovery 执行 `Format data / Wipe userdata`**，让文件级加密（FBE）尾元数据对齐新的 `sda16` 结束扇区。
 - Recovery 的 `Format data` **只格式化 `sda16`（`userdata`）**，不会动到 `sda17`（`macos_esp`）、`sda18`（`macos_nvram`）、`macos`、`linux_rootfs` 或 LUN4 `boot_a`。
 - 切回安卓后按正常首次开机走完 ZUXOS 向导即可，后续即可随时和 macOS / Linux 互切。

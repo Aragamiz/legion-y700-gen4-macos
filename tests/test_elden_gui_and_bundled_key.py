@@ -88,6 +88,8 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("color-scheme: light dark;", html)
         self.assertIn("overscroll-behavior: contain;", html)
         self.assertIn('<dialog id="dlg-confirm"', html)
+        self.assertIn('id="android-resize-note"', html)
+        self.assertIn("Recovery 执行 Format data", html)
         self.assertIn('id="btn-dlg-cancel" autofocus', html)
         self.assertIn("公开 AOSP 绿锁密钥已内置", html)
         self.assertIn("#007aff", html)  # Authentic Apple macOS System Blue

@@ -1388,6 +1388,8 @@ class WizardController:
 
         job.run_subproc(["qdl", "-s", "ufs", str(fh), *flash_xmls], cwd=bundle_dir, dry_run=False)
         job.summary = f"全部系统刷写完成！平板将自动重启进入新系统（刷机包留存于 {bundle_dir}）。"
+        if is_mb:
+            job.summary += "安卓分区缩小后，首次进入安卓前请先在 Recovery 执行 Format data。"
 
     def _exec_update_macos(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         fw_dir = self._require_path(cfg.get("fw_dir", ""), "本机固件目录", dry_run=dry_run, is_dir=True)
