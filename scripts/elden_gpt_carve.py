@@ -52,6 +52,28 @@ MIN_MACOS_GIB = 64
 MIB = 1024 * 1024
 
 
+def scan_disk_bytes(layout: dict) -> int:
+    """Legacy Linux scans omit size_mib. system_disk.geometry reserves 1 MiB after APFS for the backup GPT."""
+    if "size_mib" in layout:
+        return int(layout["size_mib"]) * MIB
+    main = layout["main"]
+    return int(main["offset"]) + int(main["size"]) + MIB
+
+
+def set_scan_disk_size(layout: dict, logical_bytes: int) -> bool:
+    """Update a scan to the disk's geometry and report whether it changed."""
+    main = layout["main"]
+    size_mib = logical_bytes // MIB
+    main_size = logical_bytes - int(main["offset"]) - MIB
+    if main_size <= 0 or logical_bytes % MIB:
+        raise ValueError(f"Invalid scan geometry for logical disk of {logical_bytes} bytes")
+    if layout.get("size_mib") == size_mib and main["size"] == main_size:
+        return False
+    layout["size_mib"] = size_mib
+    main["size"] = main_size
+    return True
+
+
 def macos_store_capacity_mib(macos_partition_bytes: int) -> int:
     """Compute the largest whole-MiB macOS disk.img whose UniXNU persistent store fits in macos_partition_bytes.
 
