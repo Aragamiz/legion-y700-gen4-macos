@@ -83,7 +83,7 @@ install -m 0644 "$VMLINUZ" "$BOOT_DIR/vmlinuz.new"
 install -m 0644 "$INITRD"  "$BOOT_DIR/initrd.img.new"
 install -m 0644 "$DTB"     "$BOOT_DIR/dtb.new"
 
-CMDLINE="root=PARTLABEL={linux_part_name} rootwait rw earlycon=efifb keep_bootcon clk_ignore_unused pd_ignore_unused"
+CMDLINE="console=ttyGS0,115200 console=tty0 earlycon=efifb keep_bootcon loglevel=8 ignore_loglevel printk.devkmsg=on panic=15 clk_ignore_unused pd_ignore_unused arm-smmu.disable_bypass=0 root=PARTLABEL={linux_part_name} elden_root=LABEL={linux_part_name} rootwait rw"
 if [[ -n "$EXTRA_CMDLINE" ]]; then
   CMDLINE="$CMDLINE $EXTRA_CMDLINE"
 fi
