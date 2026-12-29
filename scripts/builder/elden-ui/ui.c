@@ -232,7 +232,7 @@ static lv_timer_t *done_timer;
 static uint32_t hold_start;
 static int hold_fired;
 static lv_obj_t *hold_fill, *hold_label;
-static lv_obj_t *pg_pct, *pg_eta, *pg_bar, *pg_steps;
+static lv_obj_t *pg_pct, *pg_eta, *pg_bar, *pg_stage_bar, *pg_detail, *pg_steps;
 
 static const char *jstr(const cJSON *o, const char *k)
 {
@@ -1229,6 +1229,7 @@ static void build_confirm(const cJSON *m)
 static void fill_steps(const cJSON *m)
 {
     lv_obj_clean(pg_steps);
+    int spct = (int)jnum(m, "stage_pct", -1);
     const cJSON *s;
     cJSON_ArrayForEach(s, cJSON_GetObjectItemCaseSensitive(m, "steps")) {
         const char *state = jstr(s, "state") ? jstr(s, "state") : "pending";
@@ -1240,12 +1241,18 @@ static void fill_steps(const cJSON *m)
         if (done) lv_obj_center(text(dot, "✓", F_SM, 0x052E16, 0));
         lv_obj_t *l = text(row, name_of(STEP_NAMES, jstr(s, "id")), F_MD_B, (done || act) ? C_FG : C_DIM, 0);
         lv_obj_align(l, LV_ALIGN_LEFT_MID, 88, 0);
+        if (act && spct >= 0) {
+            char b[24];
+            snprintf(b, sizeof b, "%d%%", spct);
+            lv_obj_t *p = text(row, b, F_MD_B, C_ACCENT, 0);
+            lv_obj_align(p, LV_ALIGN_RIGHT_MID, 0, 0);
+        }
     }
 }
 
 static void update_progress(const cJSON *m)
 {
-    char a[128];
+    char a[256];
     int pct = (int)jnum(m, "percent", 0);
     snprintf(a, sizeof a, "%d%%", pct);
     lv_label_set_text(pg_pct, a);
@@ -1255,6 +1262,18 @@ static void update_progress(const cJSON *m)
     else if (eta < 60) snprintf(a, sizeof a, "%s", T(S_ETA_LESS));
     else snprintf(a, sizeof a, T(S_ETA_MIN), (int)((eta + 59) / 60));
     lv_label_set_text(pg_eta, a);
+
+    int spct = (int)jnum(m, "stage_pct", -1);
+    const char *det = jstr(m, "detail");
+    if (pg_stage_bar) {
+        lv_bar_set_value(pg_stage_bar, spct >= 0 ? spct : pct, LV_ANIM_OFF);
+    }
+    if (pg_detail) {
+        if (det && *det)
+            lv_label_set_text(pg_detail, det);
+        else
+            lv_label_set_text(pg_detail, lang ? "Working on current stage…" : "正在执行当前阶段…");
+    }
     fill_steps(m);
 }
 
@@ -1275,9 +1294,25 @@ static void build_progress(const cJSON *m)
     lv_obj_set_style_bg_opa(pg_bar, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(pg_bar, lv_color_hex(C_ACCENT), LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(pg_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-    box(left, 0, 0, 1, 24, -1, -1, 0, 0);
+
+    /* Independent per-stage progress bar & live download speed / bytes readout */
+    lv_obj_t *scard = box(left, 0, 0, 1320, LV_SIZE_CONTENT, C_CARD, C_BDR, 2, 22);
+    lv_obj_set_style_pad_all(scard, 28, 0);
+    lv_obj_set_flex_flow(scard, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(scard, 16, 0);
+    pg_detail = text(scard, lang ? "Preparing current stage…" : "正在准备当前阶段…", F_MD, C_FG, 1260);
+    pg_stage_bar = lv_bar_create(scard);
+    lv_obj_set_size(pg_stage_bar, 1260, 18);
+    lv_bar_set_range(pg_stage_bar, 0, 100);
+    lv_obj_set_style_radius(pg_stage_bar, 9, 0);
+    lv_obj_set_style_radius(pg_stage_bar, 9, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(pg_stage_bar, lv_color_hex(C_WELL), 0);
+    lv_obj_set_style_bg_opa(pg_stage_bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(pg_stage_bar, lv_color_hex(C_GREEN), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(pg_stage_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+
     lv_obj_t *hint = box(left, 0, 0, 1320, LV_SIZE_CONTENT, C_CARD, C_AMBER, 2, 22);
-    lv_obj_set_style_pad_all(hint, 32, 0);
+    lv_obj_set_style_pad_all(hint, 28, 0);
     text(hint, T(S_CHARGER), F_BODY, C_AMBER, 1250);
 
     pg_steps = box(root, 0, 0, 1200, LV_SIZE_CONTENT, C_CARD, C_BDR, 2, 28);
@@ -1353,7 +1388,7 @@ static void draw(const cJSON *m, int entering)
     snprintf(cur_screen, sizeof cur_screen, "%s", s);
     lv_obj_clean(root);
     ta = proxy_ta = kb = focused_field = username_ta = password_ta = repeat_ta = NULL;
-    hold_fill = hold_label = pg_pct = pg_eta = pg_bar = pg_steps = NULL;
+    hold_fill = hold_label = pg_pct = pg_eta = pg_bar = pg_stage_bar = pg_detail = pg_steps = NULL;
     hold_start = 0;
     hold_fired = 0;
 

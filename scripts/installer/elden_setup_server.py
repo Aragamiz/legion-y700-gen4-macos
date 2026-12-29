@@ -476,7 +476,7 @@ class EldenSetupServer:
             steps = ["check", "partition", "download", "assemble", "boot"]
         last_step = ["check"]
 
-        def report_progress(active_idx: int, pct: int, eta_s: int = 180) -> None:
+        def report_progress(active_idx: int, pct: int, eta_s: int = 180, stage_pct: int = -1, detail: str = "") -> None:
             self.mark()
             idx = max(0, min(active_idx, len(steps) - 1))
             last_step[0] = steps[idx]
@@ -484,7 +484,18 @@ class EldenSetupServer:
                 {"id": sid, "state": "done" if i < idx else ("active" if i == idx else "pending")}
                 for i, sid in enumerate(steps)
             ]
-            self.send({"screen": "progress", "mode": self.mode or "install", "percent": pct, "eta_s": eta_s, "steps": st_list}, record=False)
+            msg = {
+                "screen": "progress",
+                "mode": self.mode or "install",
+                "percent": pct,
+                "eta_s": eta_s,
+                "steps": st_list,
+            }
+            if stage_pct >= 0:
+                msg["stage_pct"] = max(0, min(100, int(stage_pct)))
+            if detail:
+                msg["detail"] = str(detail)[:160]
+            self.send(msg, record=False)
 
         try:
             report_progress(0, 5, 180)
@@ -520,6 +531,7 @@ class EldenSetupServer:
                 "dry_run": bool(res.get("dry_run", False)),
             })
         except Exception as exc:
+            traceback.print_exc()
             self.send({
                 "screen": "error",
                 "step": last_step[0],

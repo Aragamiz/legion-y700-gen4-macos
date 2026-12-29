@@ -60,6 +60,7 @@ for _p in (str(THIS_DIR), str(SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 import elden_tablet_install as ti  # noqa: E402
+from elden_gpt_carve import scan_disk_bytes, set_scan_disk_size  # noqa: E402
 
 DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"
 SCAN_REL = Path("EFI/DARWIN/scan")
@@ -514,6 +515,11 @@ class DeviceOps:
             return
         flag = "--setro" if readonly else "--setrw"
         subprocess.run(["blockdev", flag, str(self.cfg.lun0_dev)], check=False)
+        if not readonly:
+            # Unlock ONLY carved target partitions (never sda1..sda15) so reinstall/update can write ESP/NVRAM/macOS
+            for part in (self.cfg.esp_dev, self.cfg.nvram_dev, self.cfg.macos_dev, self.cfg.linux_dev):
+                if part.is_block_device():
+                    subprocess.run(["blockdev", "--setrw", str(part)], check=False)
 
     def refresh_partlabels(self) -> None:
         if not self.cfg.lun0_dev.is_block_device():
@@ -536,12 +542,19 @@ class DeviceOps:
                 link.symlink_to(f"/dev/{dname}")
 
     def format_esp_fat32(self) -> None:
+        if self.cfg.lun0_dev.is_block_device():
+            subprocess.run(["blockdev", "--setrw", str(self.cfg.lun0_dev)], check=False)
+        if self.cfg.esp_dev.is_block_device():
+            subprocess.run(["blockdev", "--setrw", str(self.cfg.esp_dev)], check=False)
         subprocess.run(["mkfs.fat", "-F", "32", "-n", "MACOS_ESP", str(self.cfg.esp_dev)], check=True)
 
     def zero_nvram(self) -> None:
         # Clear 8 MiB macos_nvram so stale boot-guard counters never trigger false rollback
         size = 8 * 1024 * 1024
         if self.cfg.nvram_dev.is_block_device():
+            if self.cfg.lun0_dev.is_block_device():
+                subprocess.run(["blockdev", "--setrw", str(self.cfg.lun0_dev)], check=False)
+            subprocess.run(["blockdev", "--setrw", str(self.cfg.nvram_dev)], check=False)
             size = min(size, int(subprocess.check_output(["blockdev", "--getsize64", str(self.cfg.nvram_dev)], text=True).strip()))
         elif self.cfg.nvram_dev.is_file():
             size = min(size, self.cfg.nvram_dev.stat().st_size)
@@ -559,6 +572,11 @@ class DeviceOps:
     def mount_esp(self, *, writable: bool = False):
         mp = self.cfg.work_root / ("mnt-esp-rw" if writable else "mnt-esp-ro")
         mp.mkdir(parents=True, exist_ok=True)
+        if writable:
+            if self.cfg.lun0_dev.is_block_device():
+                subprocess.run(["blockdev", "--setrw", str(self.cfg.lun0_dev)], check=False)
+            if self.cfg.esp_dev.is_block_device():
+                subprocess.run(["blockdev", "--setrw", str(self.cfg.esp_dev)], check=False)
         opts = "rw" if writable else "ro"
         subprocess.run(["mount", "-t", "vfat", "-o", opts, str(self.cfg.esp_dev), str(mp)], check=True)
         try:
@@ -601,9 +619,33 @@ class DeviceOps:
         progress_cb,
     ) -> dict:
         """Execute Linux arm64 APFS + Mach-O inventory + KC + BOOT.BIN + GKI v4 raw boot assembly."""
-        def _emit(pct: int, eta_s: int) -> None:
+        def _emit(pct: int, eta_s: int, stage_pct: int = -1, detail: str = "") -> None:
             if progress_cb is not None:
-                progress_cb(3, pct, eta_s)
+                try:
+                    progress_cb(3, pct, eta_s, stage_pct, detail)
+                except TypeError:
+                    progress_cb(3, pct, eta_s)
+
+        def _make_rate_cb(label: str, pct_lo: int, pct_hi: int, total_hint: int):
+            t0 = time.monotonic()
+            last_t = [0.0]
+
+            def _cb(_step: str, done_b: int, total_b: int) -> None:
+                tot = total_b if total_b > 0 else total_hint
+                now = time.monotonic()
+                frac = min(1.0, done_b / float(tot)) if tot > 0 else 0.0
+                if done_b < tot and (now - last_t[0]) < 0.35:
+                    return
+                last_t[0] = now
+                elapsed = max(0.05, now - t0)
+                mb_s = (done_b / 1_000_000.0) / elapsed
+                rem_s = int(max(1.0, (tot - done_b) / max(1.0, done_b / elapsed))) if done_b > 0 and tot > done_b else 15
+                ov = pct_lo + int(frac * (pct_hi - pct_lo))
+                st_pct = int(frac * 100)
+                detail = f"{label} · {done_b / (1 << 20):,.0f} / {tot / (1 << 20):,.0f} MiB · {mb_s:.1f} MB/s"
+                _emit(ov, rem_s, st_pct, detail)
+
+            return _cb
 
         # Clean stale assembly artifacts from any prior failed attempt in the same RAM session:
         # upstream build_volumes.empty() ('xb'), build_volumes.overlay() ('x'), and packed_ramdisk.pack() ('xb')
@@ -653,8 +695,14 @@ class DeviceOps:
         build_ver = kbuild_pin["desktop_collection"]["build"]
         ipsw_src, members = up_tablet.apple_members(build_ver)
         kc_member = members["KernelCache"]
-        kc_archive = up_tablet.download_member(ipsw_src, kc_member, downloads_dir, up_tablet.Progress(None, "download", kc_member["compressed"]), mirror_str)
-        _emit(55, 180)
+        kc_archive = up_tablet.download_member(
+            ipsw_src,
+            kc_member,
+            downloads_dir,
+            up_tablet.Progress(_make_rate_cb("下载苹果内核缓存", 52, 55, kc_member["compressed"]), "download", kc_member["compressed"]),
+            mirror_str,
+        )
+        _emit(55, 180, 100, "内核缓存就绪，正在构建驱动包 project.img…")
 
         # Build containerless APFS project.img + DBRDISK1 scratch-project.img
         proj_tmp = work_dir / "proj-build"
@@ -688,9 +736,14 @@ class DeviceOps:
                     raise RuntimeError(f"Existing macos_esp missing {SCAN_REL / name}")
                 shutil.copyfile(src, work_dir / name)
             layout_record = json.loads(anchor.read_text(encoding="utf-8"))
-            up_tablet.bind(work_dir / "root-inventory.json", anchor)
             installed_ver_path = esp_scan_dir.parent / "VERSION"
-            disk_bytes = json.loads(installed_ver_path.read_text(encoding="utf-8"))["disk_bytes"] if installed_ver_path.is_file() else int(layout_record["main"]["offset"] + layout_record["main"]["size"])
+            if installed_ver_path.is_file():
+                disk_bytes = json.loads(installed_ver_path.read_text(encoding="utf-8"))["disk_bytes"]
+            else:
+                disk_bytes = scan_disk_bytes(layout_record)
+            set_scan_disk_size(layout_record, disk_bytes)
+            anchor.write_text(json.dumps(layout_record, indent=2) + "\n", encoding="utf-8")
+            up_tablet.bind(work_dir / "root-inventory.json", anchor)
             system_disk.empty_seed(seed, disk_bytes)
             inventory = trust_gate.scan(
                 anchor,
@@ -760,34 +813,54 @@ class DeviceOps:
                 )
                 apple_tc_path.write_bytes(apple_bundle)
 
-                # Stream-decrypt Apple OS directly into disk_loop @ main_geom[0]; Cryptexes onto UFS scratch ext4
+                # Stream-decrypt encrypted Apple OS/Cryptex (.aea) and pass plain .dmg (e.g. Cryptex1,AppOS) directly
                 images: dict[str, Path] = {}
+                comp_meta = {
+                    "OS": ("下载 macOS 主镜像", "解密写入 macOS 系统盘", 56, 66, 66, 72),
+                    "Cryptex1,SystemOS": ("下载系统 Cryptex 镜像", "解密系统 Cryptex", 72, 75, 75, 77),
+                    "Cryptex1,AppOS": ("下载应用 Cryptex 镜像", "校验应用 Cryptex", 77, 78, 78, 79),
+                }
                 for comp in ("OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"):
                     m = members[comp]
+                    dl_lbl, dec_lbl, dl_lo, dl_hi, dec_lo, dec_hi = comp_meta[comp]
                     plain = ufs_cache / m["plain"] if comp != "OS" and m.get("plain") else None
                     if plain is not None and up_tablet._have(plain, m["plain_bytes"], m["plain_sha256"]):
                         images[comp] = plain
+                        _emit(dec_hi, 80, 100, f"{dl_lbl}已命中本地缓存")
                         continue
                     arc = up_tablet.download_member(
                         ipsw_src, m, ufs_cache,
-                        up_tablet.Progress(None, "download", m["compressed"]), mirror_str,
+                        up_tablet.Progress(_make_rate_cb(dl_lbl, dl_lo, dl_hi, m["compressed"]), "download", m["compressed"]),
+                        mirror_str,
                     )
+                    # Plain unencrypted .dmg member (e.g. Cryptex1,AppOS has no `plain` AEA key) — use directly!
+                    if comp != "OS" and plain is None:
+                        images[comp] = arc
+                        _emit(dec_hi, 75, 100, f"{dl_lbl}校验通过")
+                        continue
                     key = up_tablet.decryption_key(m, arc, mirror_str)
                     if comp == "OS":
-                        up_tablet.decrypt(m, arc, key, disk_loop, main_geom[0], up_tablet.Progress(None, "assemble", m["plain_bytes"]))
+                        up_tablet.decrypt(
+                            m, arc, key, disk_loop, main_geom[0],
+                            up_tablet.Progress(_make_rate_cb(dec_lbl, dec_lo, dec_hi, m["plain_bytes"]), "assemble", m["plain_bytes"]),
+                        )
                     else:
                         assert plain is not None
                         plain.unlink(missing_ok=True)
-                        up_tablet.decrypt(m, arc, key, plain, 0, up_tablet.Progress(None, "assemble", m["plain_bytes"]))
+                        up_tablet.decrypt(
+                            m, arc, key, plain, 0,
+                            up_tablet.Progress(_make_rate_cb(dec_lbl, dec_lo, dec_hi, m["plain_bytes"]), "assemble", m["plain_bytes"]),
+                        )
                         arc.unlink(missing_ok=True)
                         images[comp] = plain
-                _emit(75, 100)
+                _emit(79, 70, 20, "正在构建 APFS 系统卷与合并驱动…")
 
                 disk_bytes = logical
                 layout_record = build_volumes.system(
                     ufs_tools, Path(disk_loop), logical, images.get, profile_dict, False, tmp=ufs_work, grown=grown
                 )
                 anchor.write_text(json.dumps(layout_record, indent=2) + "\n", encoding="utf-8")
+                _emit(81, 55, 50, "正在扫描系统可执行文件清单 (TrustCache)…")
                 system_disk.empty_seed(seed, logical)
                 inventory = trust_gate.scan(
                     disk_loop, seed, work_dir, scanner, project_image=scratch_proj, tools=ufs_tools, layout=layout_record
@@ -799,8 +872,10 @@ class DeviceOps:
                 up_tablet.detach(scratch_loop)
                 scratch_loop = None
 
+                _emit(83, 40, 75, "正在扩展 APFS 容器并执行 apfsck 完整性校验…")
                 written = system_disk.finish(disk_loop, tools.mkapfs())
                 final_layout = system_disk.volumes(disk_loop, tools.mkapfs())
+                final_layout["size_mib"] = logical >> 20
                 anchor.write_text(json.dumps(final_layout, indent=2) + "\n", encoding="utf-8")
                 # The final layout replaces disk.json. Bind both inventories to that exact file.
                 up_tablet.bind(work_dir / "root-inventory.json", anchor)
@@ -811,6 +886,7 @@ class DeviceOps:
                 up_tablet.detach(disk_loop)
                 disk_loop = None
                 up_tablet.store_commit(partition, pages, (workspace, {p for p in written if p >= workspace}))
+                _emit(85, 30, 90, "APFS 校验通过，正在打包 BOOT.BIN…")
                 layout_record = final_layout
                 scan_outputs = {
                     "disk.json": anchor,
@@ -989,9 +1065,12 @@ def run_on_device_install(
     unlocked = cfg.resolved_unlocked()
     boot_dev = cfg.resolved_boot_dev()
 
-    def emit(step_idx: int, pct: int, eta_s: int) -> None:
+    def emit(step_idx: int, pct: int, eta_s: int, stage_pct: int = -1, detail: str = "") -> None:
         if progress_cb:
-            progress_cb(step_idx, pct, eta_s)
+            try:
+                progress_cb(step_idx, pct, eta_s, stage_pct, detail)
+            except TypeError:
+                progress_cb(step_idx, pct, eta_s)
 
     target_systems_early = systems_for_layout(cfg.layout)
     if cfg.mode == "update":
@@ -1089,6 +1168,7 @@ def run_on_device_install(
             ti.apply_carved_gpt(cfg.lun0_dev, plan, dry_run=cfg.dry_run)
             if not cfg.dry_run:
                 ops.refresh_partlabels()
+                ops.set_lun0_ro(False)
                 ops.format_esp_fat32()
                 ops.zero_nvram()
                 with ops.mount_esp(writable=True) as esp_root:
@@ -1118,6 +1198,7 @@ def run_on_device_install(
                         shutil.copytree(esp_ro / BACKUP_REL, saved_bak)
                     if (esp_ro / "EFI/DARWIN/erhai-sensors.pack").is_file():
                         shutil.copyfile(esp_ro / "EFI/DARWIN/erhai-sensors.pack", saved_sensors_pack)
+                ops.set_lun0_ro(False)
                 ops.format_esp_fat32()
                 ops.zero_nvram()
                 with ops.mount_esp(writable=True) as esp_rw:
@@ -1137,13 +1218,28 @@ def run_on_device_install(
             emit(steps_map["partition"], 25, 200)
 
         # ---- STAGE 3: DOWNLOAD & COMPLIANCE AUDIT ----
-        emit(steps_map["download"], 30, 180 if cfg.mode != "update" else 80)
+        emit(steps_map["download"], 30, 180 if cfg.mode != "update" else 80, 0, "正在获取预编译引导与内核包…")
         if not cfg.release_source:
             raise RuntimeError("Missing Plan A prebuilt release_source URL/path in /opt/erhai/release.json.")
 
-        def _dl_prog(_fname: str, idx: int, count: int, _done: int, _tot: int) -> None:
-            pct = 30 + int(((idx + 1) / max(1, count)) * 18)
-            emit(steps_map["download"], min(48, pct), 150 if cfg.mode != "update" else 60)
+        dl_t0 = [time.monotonic()]
+        dl_last_idx = [-1]
+        dl_last_emit = [0.0]
+
+        def _dl_prog(fname: str, idx: int, count: int, done_b: int, tot_b: int) -> None:
+            now = time.monotonic()
+            if idx != dl_last_idx[0]:
+                dl_last_idx[0] = idx
+                dl_t0[0] = now
+            if tot_b > 0 and done_b < tot_b and (now - dl_last_emit[0]) < 0.35:
+                return
+            dl_last_emit[0] = now
+            sub_frac = min(1.0, done_b / float(tot_b)) if tot_b > 0 else 1.0
+            overall_frac = (idx + sub_frac) / max(1, count)
+            pct = 30 + int(overall_frac * 18)
+            mb_s = (done_b / 1_000_000.0) / max(0.05, now - dl_t0[0])
+            det = f"{fname} ({idx + 1}/{count}) · {done_b / (1 << 20):.1f}/{tot_b / (1 << 20):.1f} MiB · {mb_s:.1f} MB/s" if tot_b > 0 else f"正在校验 {fname}…"
+            emit(steps_map["download"], min(48, pct), 150 if cfg.mode != "update" else 60, int(overall_frac * 100), det)
 
         ti.download_and_verify_prebuilt(
             cfg.release_source, cfg.prebuilt_sums, prebuilt_dir, elden_cfg, progress_cb=_dl_prog
@@ -1151,20 +1247,28 @@ def run_on_device_install(
         if hydrated_out.exists():
             shutil.rmtree(hydrated_out)
         pack_mod.hydrate_prebuilt(prebuilt_dir, hydrated_out, elden_cfg)
-        emit(steps_map["download"], 48, 160 if cfg.mode != "update" else 50)
+        emit(steps_map["download"], 48, 160 if cfg.mode != "update" else 50, 100, "预编译包核验与解压完成")
 
         # ---- STAGE 3.5: MAINLINE LINUX DEPLOYMENT (triple-boot install only) ----
         linux_result: dict | None = None
         if cfg.mode == "install" and "linux" in target_systems_early:
-            emit(steps_map["linux"], 50, 150)
+            emit(steps_map["linux"], 50, 150, 0, "正在格式化 linux_rootfs 并下载 Mainline Linux…")
+            lin_t0 = time.monotonic()
+            lin_last_emit = [0.0]
 
             def _lin_prog(done_b: int, total_b: int) -> None:
                 if total_b > 0:
+                    now = time.monotonic()
+                    if done_b < total_b and (now - lin_last_emit[0]) < 0.35:
+                        return
+                    lin_last_emit[0] = now
                     frac = min(1.0, done_b / float(total_b))
-                    emit(steps_map["linux"], 50 + int(frac * 8), 140)
+                    mb_s = (done_b / 1_000_000.0) / max(0.05, now - lin_t0)
+                    det = f"下载 Linux 7.3.6 · {done_b / (1 << 20):,.0f} / {total_b / (1 << 20):,.0f} MiB · {mb_s:.1f} MB/s"
+                    emit(steps_map["linux"], 50 + int(frac * 8), 140, int(frac * 100), det)
 
             linux_result = ops.install_linux(progress_cb=_lin_prog)
-            emit(steps_map["linux"], 58, 130)
+            emit(steps_map["linux"], 58, 130, 100, "Mainline Linux 7.3.6 与本机固件注入完成")
 
         # ---- STAGE 4: ASSEMBLE ----
         emit(steps_map["assemble"], 60 if linux_result else 52, 130 if cfg.mode != "update" else 45)
@@ -1194,7 +1298,7 @@ def run_on_device_install(
             downloads_dir=downloads_dir,
             work_dir=cfg.work_root / "asm-work",
             esp_scan_dir=esp_scan_copy,
-            progress_cb=lambda _step, pct, eta: emit(steps_map["assemble"], pct, eta),
+            progress_cb=lambda _step, pct, eta, sp=-1, det="": emit(steps_map["assemble"], pct, eta, sp, det),
         )
         # Stage locally extracted erhai-sensors.pack (Pitfall #82: auto-rotation + ALS) if present and valid
         sensors_pack_sha: str | None = None
