@@ -134,11 +134,11 @@
 
 ### 方式二：交给 AI 助手带你完成
 
-在用 **Claude Code / Cursor / Codex / Antigravity / Gemini CLI**？直接把下面这段话发给它：
+在用 **Claude Code / Cursor / Codex / Antigravity / Gemini CLI**？把 **[AI 执行与排障手册](docs/AI_AGENT_PLAYBOOK.md)** 和下面这段话发给它：
 
 ```text
-请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.0.0-elden / b80c3c3f）。
-先阅读 docs/FIRST_INSTALL.md、docs/MULTI_OS_GUIDE.zh.md、docs/TROUBLESHOOTING.md 与 SECURITY.md，确认我的容量/内存、A/B 槽、BL 状态（绿锁/.259-.358重签/已解锁）和单/多系统需求，优先引导我使用根目录 python3 elden.py 一键向导完成体检、组装、干跑校验与安全刷写（严守 sda1..sda15 禁写红线）。
+请按 https://github.com/chenyuhao0628/legion-y700-gen4-macos 的 docs/AI_AGENT_PLAYBOOK.md 帮我的 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.0.0-elden / b80c3c3f）。
+先做只读体检与 9008 备份，确认容量/内存、A/B 槽、BL 状态与单/多系统需求，优先用根目录 python3 elden.py 向导完成干跑校验与安全刷写（严守 sda1..sda15 禁写红线）。
 ```
 
 ### 方式三：自己动手（预编译组装 / 源码构建命令行）
