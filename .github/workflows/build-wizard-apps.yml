@@ -175,7 +175,7 @@ jobs:
           cd "${{ runner.temp }}/bundles"
           sha256sum EldenWizard-macOS-arm64.zip EldenWizard-Windows-x64.zip > WIZARD-APPS-SHA256SUMS.txt
           cat WIZARD-APPS-SHA256SUMS.txt
-          gh release upload "$TAG" --clobber \
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
             EldenWizard-macOS-arm64.zip \
             EldenWizard-Windows-x64.zip \
             WIZARD-APPS-SHA256SUMS.txt
