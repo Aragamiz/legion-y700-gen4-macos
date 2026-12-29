@@ -35,7 +35,7 @@ enum UnlockService {
         precondition(session==key)
         if command=="sleep" {return Reply(ok:false,error:"desktop_unavailable")}
         if command=="expire" {return Reply(ok:false,error:"session_expired")}
-        return Reply(ok:command=="sudo_enable" || command=="admin_enable" || command=="setup_pin")
+        return Reply(ok:command=="sudo_enable" || command=="admin_enable" || command=="setup_pin" || command=="authdb_enable" || command=="authdb_disable")
     }
 }
 @main struct TestSession {
@@ -50,6 +50,10 @@ enum UnlockService {
         r=await s.perform("admin_enable",password:"",scope:"finder")
         precondition(r.ok && s.unlocked)
         r=await s.perform("setup_pin",password:"",secret:"1234")
+        precondition(r.ok && s.unlocked)
+        r=await s.perform("authdb_enable",password:"")
+        precondition(r.ok && s.unlocked)
+        r=await s.perform("authdb_disable",password:"")
         precondition(r.ok && s.unlocked)
         r=await s.perform("expire",password:"")
         precondition(!r.ok && !s.unlocked)

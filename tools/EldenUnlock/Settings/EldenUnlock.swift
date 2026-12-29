@@ -98,14 +98,11 @@ private struct UnlockHome: View {
                             !pattern ? "请先设置手势密码" : !available ? "未安装人脸识别组件" : "录入后，唤醒时看向前摄即可",
                             face ? "移除…" : "录入…", disabled: !pattern || (!face && !available))
                     } header: { Text("解锁方式") } footer: {
-                        Text("人脸默认只用于登录窗口。授权其他用途需单独开启。")
+                        Text("首次设置数字或手势密码时会自动启用触控锁屏。人脸默认只用于登录窗口，授权其他用途需单独开启。")
                     }
+                    LockScreenSettings(state: s, refresh: refresh) { message in result = message }
                     AuthorizationSettings(state:s,refresh:refresh)
                     AdminSettings(state:s,refresh:refresh)
-                    if s.authdbEnabled != true {
-                        Text("登录窗口插件尚未启用。保存设置不会自动启用或替换系统登录窗口。")
-                            .foregroundStyle(.orange)
-                    }
                     if !result.isEmpty { Label(result, systemImage:"checkmark.circle.fill").foregroundStyle(.green) }
                 } else {
                     Label(s.vaultCorrupt == true ? "无法读取原有配置，已停止更改。" : s.message,
@@ -114,7 +111,7 @@ private struct UnlockHome: View {
             } else { ProgressView("正在读取解锁设置…") }
         }
         .formStyle(.grouped)
-        .frame(width: 492, height: 480)
+        .frame(width: 492, height: 540)
         .toolbar {
             Button(session.unlocked ? "锁定设置" : "解锁设置",systemImage:session.unlocked ? "lock.open" : "lock") {
                 if session.unlocked {session.lock()} else {unlock=true}
@@ -192,8 +189,9 @@ private struct SetupSheet: View {
             busy = false
             if reply.ok {
                 closed = true; first = ""
-                finish(op == .enroll ? "已录入人脸" : op == .remove ? "已移除人脸" :
-                        op == .pin ? "已保存数字密码" : "已保存手势密码")
+                let base = op == .enroll ? "已录入人脸" : op == .remove ? "已移除人脸" :
+                    op == .pin ? "已保存数字密码" : "已保存手势密码"
+                finish(reply.authdbAutoEnabled == true ? base + "，并已自动启用触控锁屏" : base)
             } else {
                 error = reply.message
                 if confirmed { typing = true }
@@ -252,5 +250,99 @@ private struct SetupSheet: View {
         .onDisappear { enrollment?.cancel() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in cancel() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.sessionDidResignActiveNotification)) { _ in cancel() }
+    }
+}
+
+private struct LockScreenSettings: View {
+    @EnvironmentObject var session: SettingsSession
+    let state: Reply
+    let refresh: () -> Void
+    let onChanged: (String) -> Void
+    @State private var confirm = false
+    @State private var password = ""
+    @State private var busy = false
+    @State private var error = ""
+
+    private var enabled: Bool { state.authdbEnabled == true }
+    private var hasMethod: Bool { state.pinEnabled == true || state.patternEnabled == true }
+    private var pluginInstalled: Bool { state.authdbPluginInstalled ?? true }
+    private var isAdmin: Bool { state.isAdmin ?? true }
+    private var canEnable: Bool { hasMethod && pluginInstalled && isAdmin }
+    private var canToggle: Bool { enabled ? isAdmin : canEnable }
+
+    private var subtitle: String {
+        if enabled {
+            return "息屏锁屏与开机登录已由触控锁屏接管，并自动屏蔽系统辅助虚拟键盘。"
+        }
+        if !pluginInstalled { return "未安装登录窗口锁屏插件（EldenUnlockPlugin.bundle）。" }
+        if !isAdmin { return "仅管理员账户可启用或停用登录窗口插件。" }
+        if !hasMethod { return "请先在上方设置数字密码或手势密码。" }
+        return "当前仍为系统原生锁屏；打开此开关后将接管锁屏与登录窗口。"
+    }
+
+    private func submit() {
+        let pw = password
+        let turningOff = enabled
+        let cmd = turningOff ? "authdb_disable" : "authdb_enable"
+        password = ""; busy = true; error = ""
+        Task {
+            let reply = await session.perform(cmd, password: pw)
+            busy = false
+            if reply.ok {
+                confirm = false
+                onChanged(turningOff ? "已恢复系统原生登录窗口" : "已启用触控锁屏与登录窗口")
+            } else {
+                error = reply.message
+            }
+        }
+    }
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(get: { enabled }, set: { _ in confirm = true })) {
+                Label("启用触控锁屏（登录窗口）", systemImage: "lock.ipad")
+                Text(subtitle)
+                    .foregroundStyle(!enabled && hasMethod && pluginInstalled ? Color.orange : Color.secondary)
+            }
+            .toggleStyle(.switch)
+            .disabled(!canToggle)
+        } header: {
+            Text("锁屏与登录窗口")
+        } footer: {
+            Text("启用时会自动关闭免密自动登录并屏蔽登录界面的系统辅助小键盘；可随时关闭恢复原生登录窗口。")
+        }
+        .sheet(isPresented: $confirm, onDismiss: { password = ""; error = ""; refresh() }) {
+            let turningOff = enabled
+            VStack(spacing: 16) {
+                Image(systemName: turningOff ? "lock.open.display" : "lock.ipad").font(.largeTitle)
+                Text(turningOff ? "恢复系统原生登录窗口" : "启用触控锁屏（登录窗口）").font(.title2.bold())
+                Text(turningOff
+                     ? "关闭后将恢复 macOS 原生登录与锁屏界面，已保存的数字、手势密码与管理员授权设置不受影响。"
+                     : "启用后，锁屏、息屏唤醒与开机登录将切换为液态玻璃触控界面（同时关闭免密自动登录并屏蔽系统虚拟小键盘）。原厂授权配置已安全备份，可随时一键恢复。")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(.secondary)
+                if !session.unlocked {
+                    SecureField("当前管理员的 macOS 登录密码", text: $password)
+                        .onSubmit { if !password.isEmpty { submit() } }
+                }
+                if !error.isEmpty {
+                    Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Button("取消") { confirm = false }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    if busy { ProgressView().controlSize(.small) }
+                    Button(turningOff ? "关闭并恢复原生" : "启用触控锁屏") { submit() }
+                        .disabled(!session.unlocked && password.isEmpty)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .controlSize(.large).padding(24).frame(width: 410)
+            .disabled(busy).interactiveDismissDisabled(busy)
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+                password = ""; confirm = false
+            }
+        }
     }
 }

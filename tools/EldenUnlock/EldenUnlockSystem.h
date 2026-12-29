@@ -16,9 +16,14 @@
 
 #include <fcntl.h>
 #include <functional>
+#include <libproc.h>
+#include <notify.h>
+#include <signal.h>
+#include <sys/proc.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -37,6 +42,7 @@ static constexpr const char *kBootAutoLoginMarker = "/var/run/org.elden.unlock.b
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
 static constexpr const char *kPluginBundle        = "/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle";
 static constexpr const char *kPluginMechanism     = "EldenUnlockPlugin:pin";
+static constexpr const char *kNotifyAuthDbChanged = "org.elden.unlock.authdb.changed";
 
 inline std::string getHardwareUuid() {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
@@ -462,6 +468,58 @@ inline bool setAutoLogin(bool enable, const std::string &username = elden_unlock
     }
 }
 
+inline void suppressLoginWindowAssistiveKeyboard() {
+    @autoreleasepool {
+        // Clear both global loginwindow accessibilitySettings and root cfprefsd domain so
+        // universalaccessd in LoginWindow never resurrects Assistive Control over EldenUnlockPlugin.
+        CFStringRef lwDomain = CFSTR("com.apple.loginwindow");
+        CFPreferencesSetValue(CFSTR("accessibilitySettings"), nullptr,
+                              lwDomain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(lwDomain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+
+        CFStringRef uaDomain = CFSTR("com.apple.universalaccess");
+        CFPreferencesSetValue(CFSTR("virtualKeyboardOnOff"), kCFBooleanFalse,
+                              uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("virtualKeyboardEnabledByAccessibility"), kCFBooleanFalse,
+                              uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+
+        // Also update the backing plists explicitly for tools reading the file directly.
+        (void)runTask(@"/usr/bin/defaults",
+                      @[@"delete", @"/Library/Preferences/com.apple.loginwindow", @"accessibilitySettings"],
+                      nil, nil);
+        (void)runTask(@"/usr/bin/defaults",
+                      @[@"write", @"com.apple.universalaccess", @"virtualKeyboardOnOff", @"-bool", @"false"],
+                      nil, nil);
+        (void)runTask(@"/usr/bin/defaults",
+                      @[@"write", @"com.apple.universalaccess",
+                        @"virtualKeyboardEnabledByAccessibility", @"-bool", @"false"],
+                      nil, nil);
+    }
+
+    // Terminate any root (LoginWindow session) Assistive Control process without touching desktop users.
+    const int count = proc_listallpids(nullptr, 0);
+    if (count > 0) {
+        std::vector<pid_t> pids(static_cast<size_t>(count) + 64u, 0);
+        const int n = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+        for (int i = 0; i < n; ++i) {
+            const pid_t pid = pids[static_cast<size_t>(i)];
+            if (pid <= 1) continue;
+            struct proc_bsdshortinfo si = {};
+            if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &si, sizeof(si)) != static_cast<int>(sizeof(si))) {
+                continue;
+            }
+            if (si.pbsi_uid != 0) continue;
+            char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
+            const int pathLen = proc_pidpath(pid, pathBuf, sizeof(pathBuf));
+            if (pathLen <= 0) continue;
+            if (std::strstr(pathBuf, "/Assistive Control.app/Contents/MacOS/Assistive Control") != nullptr) {
+                (void)kill(pid, SIGTERM);
+            }
+        }
+    }
+}
+
 inline bool enableAuthDb(std::string &errMsg) {
     @autoreleasepool {
         if (access(kPluginBundle, R_OK) != 0) {
@@ -517,19 +575,13 @@ inline bool enableAuthDb(std::string &errMsg) {
             return false;
         }
         setAutoLogin(false);
-        // Disable loginwindow & root-session AssistiveControl black keyboard so it never covers the Liquid Glass PIN/Pattern UI
         (void)runTask(@"/usr/bin/defaults",
-                      @[@"delete", @"/Library/Preferences/com.apple.loginwindow", @"accessibilitySettings"],
+                      @[@"delete", @"/Library/Preferences/com.apple.loginwindow", @"autoLoginUserScreenLocked"],
                       nil, nil);
-        (void)runTask(@"/usr/bin/defaults",
-                      @[@"write", @"/var/root/Library/Preferences/com.apple.universalaccess",
-                        @"virtualKeyboardOnOff", @"-bool", @"false"],
-                      nil, nil);
-        (void)runTask(@"/usr/bin/defaults",
-                      @[@"write", @"/var/root/Library/Preferences/com.apple.universalaccess",
-                        @"virtualKeyboardEnabledByAccessibility", @"-bool", @"false"],
-                      nil, nil);
-        return isAuthDbEnabled();
+        suppressLoginWindowAssistiveKeyboard();
+        const bool enabled = isAuthDbEnabled();
+        if (enabled) (void)notify_post(kNotifyAuthDbChanged);
+        return enabled;
     }
 }
 
@@ -556,7 +608,9 @@ inline bool disableAuthDb(bool reenableAutoLogin,
         if (reenableAutoLogin) {
             setAutoLogin(true, autoLoginUser);
         }
-        return !isAuthDbEnabled();
+        const bool disabled = !isAuthDbEnabled();
+        if (disabled) (void)notify_post(kNotifyAuthDbChanged);
+        return disabled;
     }
 }
 

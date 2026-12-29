@@ -1032,6 +1032,28 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertNotIn("0x27c6", sys_h)
         self.assertNotIn("0x9969", sys_h)
         self.assertIn("EldenUnlockPlugin:pin", sys_h)
+        self.assertIn("suppressLoginWindowAssistiveKeyboard", sys_h)
+        self.assertIn("org.elden.unlock.authdb.changed", sys_h)
+        self.assertIn("autoLoginUserScreenLocked", sys_h)
+
+        daemon_mm = (u_dir / "elden-unlockd.mm").read_text(encoding="utf-8")
+        for marker in (
+            "authdbConfigure",
+            '"authdb_enable"',
+            '"authdb_disable"',
+            '\\"authdbAutoEnabled\\"',
+            "suppressLoginWindowAssistiveKeyboard()",
+        ):
+            self.assertIn(marker, daemon_mm, f"elden-unlockd.mm missing Pitfall #123 guard: {marker}")
+
+        ui_swift = (u_dir / "Settings/EldenUnlock.swift").read_text(encoding="utf-8")
+        self.assertIn("LockScreenSettings", ui_swift)
+        self.assertIn('"authdb_enable"', ui_swift)
+        self.assertIn('"authdb_disable"', ui_swift)
+        self.assertNotIn("保存设置不会自动启用或替换系统登录窗口", ui_swift)
+
+        es_swift = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text(encoding="utf-8")
+        self.assertIn('"org.elden.unlock.authdb.changed"', es_swift)
 
     def test_aw88461_audio_binary_safety_gates(self) -> None:
         """Pitfall #31: Dual AW88461 source + binary gate: blocks AW88261/atten<107, enforces MI2S SD1 & Lenovo ACF."""

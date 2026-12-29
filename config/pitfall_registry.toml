@@ -1619,3 +1619,18 @@ guards = [
   "test_on_device_installer.py::test_android_data_confirmation_matches_partition_operation",
   "test_elden_gui_and_bundled_key.py::test_index_html_modern_web_standards_and_accessibility",
 ]
+
+[[pitfalls]]
+id = 123
+workspace_ids = []
+severity = "P1"
+subsystem = "unlock_authdb_enable_and_loginwindow_assistive_keyboard"
+summary = "Installing EldenUnlock and configuring a PIN/pattern in EldenUnlock.app previously left system.login.console on stock loginwindow:login (authdbEnabled=false, autoLoginEnabled=true) with no UI toggle, causing all locks to fall back to native macOS lockscreen; additionally, writing /var/root/Library/Preferences/com.apple.universalaccess by file path bypassed cfprefsd so LoginWindow universalaccessd rewrote virtualKeyboardOnOff=1 and launched Assistive Control over the custom lockscreen. Fix: auto-enable AuthDB on first PIN/pattern setup for admin accounts, add a password-guarded LockScreenSettings toggle (authdb_enable/authdb_disable) with Darwin org.elden.unlock.authdb.changed sync to EldenStatus, clear autoLoginUserScreenLocked, and suppress Assistive Control via CFPreferences + root-only SIGTERM in enableAuthDb and touch_acquire."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenUnlock/EldenUnlockSystem.h::token:suppressLoginWindowAssistiveKeyboard",
+  "tools/EldenUnlock/elden-unlockd.mm::token:authdbConfigure",
+  "tools/EldenUnlock/Settings/EldenUnlock.swift::token:LockScreenSettings",
+  "tools/EldenStatus/EldenStatus.swift::token:org.elden.unlock.authdb.changed",
+  "test_verify_release.py::test_elden_unlock_suite_localization_and_safety",
+]

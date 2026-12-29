@@ -926,6 +926,7 @@ static std::string configureLogin(const std::string &req, const PeerInfo &peer,
             env = VaultEnvelope{};
         }
         if (!env.username.empty() && env.username != user) return errJson("wrong_user");
+        const bool hadLoginMethod = env.pinSlot.enabled || env.patternSlot.enabled;
         const bool hasFace = access(kFacePath,F_OK)==0;
         if (!pin && hasFace) return errJson("remove_face_first");
         std::string password, secret(value.UTF8String);
@@ -941,8 +942,43 @@ static std::string configureLogin(const std::string &req, const PeerInfo &peer,
         auto state = loadLockout();
         recordSuccessfulAuth(state,static_cast<int64_t>(std::time(nullptr)));
         saveLockout(state);
-        return R"({"ok":true})";
+        bool authdbNow = isAuthDbEnabled();
+        bool autoEnabled = false;
+        if (!hadLoginMethod && !authdbNow && access(kPluginBundle, R_OK) == 0 &&
+            elden_admin::account(peer.uid, user)) {
+            std::string authErr;
+            if (enableAuthDb(authErr)) {
+                authdbNow = true;
+                autoEnabled = true;
+            }
+        }
+        return std::string("{\"ok\":true,\"authdbEnabled\":") + jsonBool(authdbNow) +
+               ",\"authdbAutoEnabled\":" + jsonBool(autoEnabled) + "}";
     }
+}
+
+static std::string authdbConfigure(const std::string &cmd, const std::string &req,
+                                   const PeerInfo &peer, const VaultEnvelope &env,
+                                   const std::string &user) {
+    const bool enable = (cmd == "authdb_enable");
+    if (!settingsSession.verify(peer, user, req) || settingsUser(peer) != user) {
+        return errJson("session_expired");
+    }
+    if (!elden_admin::account(peer.uid, user)) {
+        return errJson("admin_required");
+    }
+    if (enable) {
+        if (access(kPluginBundle, R_OK) != 0) return errJson("plugin_missing");
+        if (!(env.pinSlot.enabled || env.patternSlot.enabled) || env.username != user) {
+            return errJson("vault_missing");
+        }
+        std::string err;
+        if (!enableAuthDb(err)) return errJson("authdb_enable_failed", err);
+    } else {
+        std::string err;
+        if (!disableAuthDb(false, err, user)) return errJson("authdb_disable_failed", err);
+    }
+    return std::string("{\"ok\":true,\"authdbEnabled\":") + jsonBool(isAuthDbEnabled()) + "}";
 }
 
 std::string handleRequest(const std::string &req, const PeerInfo &peer) {
@@ -960,6 +996,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     const bool sudoUI=sudoFace || sudoAuth || cmd=="sudo_status" || cmd=="sudo_cancel";
     const bool sudoToggle=sudoFaceToggle || cmd=="sudo_enable" || cmd=="sudo_disable";
     const bool adminToggle=cmd=="admin_enable" || cmd=="admin_disable";
+    const bool authdbToggle=cmd=="authdb_enable" || cmd=="authdb_disable";
     const bool adminAuth=cmd=="admin_pin" || cmd=="admin_pattern";
     const bool adminUI=adminAuth || cmd=="admin_status" || cmd=="admin_scan" || cmd=="admin_cancel";
     if(adminUI && !login)return errJson("unauthorized");
@@ -978,7 +1015,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if(settingsSession.matchesClose(peer,req))settingsSession.clear();
         return R"({"ok":true})";
     }
-    const bool management = cmd=="settings_open" || adminToggle || setup || sudoUI || sudoToggle || cmd=="settings_status" || cmd=="settings_cancel" ||
+    const bool management = cmd=="settings_open" || adminToggle || authdbToggle || setup || sudoUI || sudoToggle || cmd=="settings_status" || cmd=="settings_cancel" ||
                             cmd=="settings_enroll" || cmd=="settings_remove";
     const char *accessError=nullptr;
     const std::string user = management ? settingsUser(peer,&accessError) : std::string();
@@ -1064,11 +1101,15 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return result;
         }
         if(adminToggle)return adminConfigure(cmd,req,peer,current,user);
+        if(authdbToggle)return authdbConfigure(cmd,req,peer,current,user);
         if (cmd=="settings_status") {
             auto result=buildStatusJson();
             result.pop_back();
             auto state=elden_sudo::state();
-            return result+adminState(current)+R"(,"sudoFaceEnabled":)"+jsonBool(faceGrant(current))+
+            return result+adminState(current)+
+                    ",\"authdbPluginInstalled\":"+jsonBool(access(kPluginBundle,R_OK)==0)+
+                    ",\"isAdmin\":"+jsonBool(elden_admin::account(peer.uid,user))+
+                    R"(,"sudoFaceEnabled":)"+jsonBool(faceGrant(current))+
                     ",\"sudoEnabled\":"+jsonBool(state==elden_sudo::State::enabled)+
                     ",\"sudoAvailable\":"+jsonBool(elden_sudo::available())+
                     ",\"sudoConflict\":"+jsonBool(state==elden_sudo::State::foreign)+"}";
@@ -1196,6 +1237,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
     if (cmd == "touch_acquire") {
         if (!peer.isSecurityAgentHelper && !peer.isRoot) return errJson("unauthorized");
+        if (isAuthDbEnabled()) suppressLoginWindowAssistiveKeyboard();
         uint32_t prev = gTouchGuard.acquireDirectTouch();
         gAudioSpinGuard.notifyTouchAcquire();
         return "{\"ok\":true,\"prevMode\":" + std::to_string(prev) + "}";

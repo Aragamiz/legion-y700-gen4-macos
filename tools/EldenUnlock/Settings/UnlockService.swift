@@ -6,7 +6,7 @@ struct Reply: Decodable, Sendable {
     let ok: Bool
     var error: String?
     var pinEnabled, patternEnabled, faceAvailable, faceEnrolled, faceReady: Bool?
-    var authdbEnabled, vaultCorrupt: Bool?
+    var authdbEnabled, authdbAutoEnabled, authdbPluginInstalled, isAdmin, vaultCorrupt: Bool?
     var sudoFaceEnabled, sudoEnabled, sudoAvailable, sudoConflict: Bool?
     var terminal: String?
     var renewSudo, renewAdmin: Bool?
@@ -21,6 +21,11 @@ struct Reply: Decodable, Sendable {
         switch error {
         case "session_expired": return "设置已锁定，请重新验证账户密码。"
         case "admin_config": return "授权配置与预期不一致。请刷新状态，若显示需要恢复，请先关闭对应项目。"
+        case "admin_required": return "此项仅限本机管理员账户更改。"
+        case "plugin_missing": return "未找到登录窗口锁屏插件（EldenUnlockPlugin.bundle），请重新安装解锁工具。"
+        case "vault_missing": return "请先设置数字密码或手势密码。"
+        case "authdb_enable_failed": return "启用登录窗口触控锁屏失败，系统登录配置未更改。"
+        case "authdb_disable_failed": return "恢复系统原生登录窗口失败，请检查原厂备份或刷新重试。"
         case "sudo_config": return "无法安全更新 sudo 配置，已保留原文件。"
         case "face_cleanup": return "无法清除旧的人脸授权。请刷新状态并重试，清除前无法重新启用。"
         case "wrong_password": return "账户密码不正确，请重试。"

@@ -1940,6 +1940,7 @@ final class EldenLockManager: NSObject {
     private nonisolated static let sockPath = "/var/run/org.elden.unlock.sock"
     private static let notifyPrelock = "org.elden.powerkey.prelock"
     private static let notifyCancel = "org.elden.powerkey.cancel"
+    private static let notifyAuthDbChanged = "org.elden.unlock.authdb.changed"
 
     private typealias SACVoidFn = @convention(c) () -> Void
     private static let loginHandle: UnsafeMutableRawPointer? =
@@ -2039,6 +2040,7 @@ final class EldenLockManager: NSObject {
 
     private var prelockNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
     private var cancelNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
+    private var authDbNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
     private var lockKeyMonitor: Any?
     private var workspaceObservers: [NSObjectProtocol] = []
 
@@ -2122,6 +2124,16 @@ final class EldenLockManager: NSObject {
             cancelNotifyToken = tok2
         }
 
+        var tok3: Int32 = NOTIFY_TOKEN_INVALID
+        if notify_register_dispatch(Self.notifyAuthDbChanged, &tok3, DispatchQueue.main, { [weak self] _ in
+            Task { @MainActor in
+                self?.cachedAuthDBEnabled = nil
+                self?.primeCacheAsync(rescueIfNativeLocked: true)
+            }
+        }) == NOTIFY_STATUS_OK {
+            authDbNotifyToken = tok3
+        }
+
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(
             self,
@@ -2160,6 +2172,10 @@ final class EldenLockManager: NSObject {
         if cancelNotifyToken != NOTIFY_TOKEN_INVALID {
             notify_cancel(cancelNotifyToken)
             cancelNotifyToken = NOTIFY_TOKEN_INVALID
+        }
+        if authDbNotifyToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(authDbNotifyToken)
+            authDbNotifyToken = NOTIFY_TOKEN_INVALID
         }
         DistributedNotificationCenter.default().removeObserver(self)
         let wsnc = NSWorkspace.shared.notificationCenter
@@ -2293,7 +2309,7 @@ final class EldenLockManager: NSObject {
     }
 
     private func resolveAuthDBEnabled() -> Bool {
-        if cachedAuthDBEnabled == true { return true }
+        if let cached = cachedAuthDBEnabled { return cached }
         let probed = Self.queryAuthDBEnabledSync() ?? false
         cachedAuthDBEnabled = probed
         return probed
