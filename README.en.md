@@ -134,11 +134,11 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 
 ### Option 2: Let an AI Assistant Guide You
 
-Using **Claude Code / Cursor / Codex / Antigravity / Gemini CLI**? Paste this prompt:
+Using **Claude Code / Cursor / Codex / Antigravity / Gemini CLI**? Point it to [`docs/AI_AGENT_PLAYBOOK.md`](docs/AI_AGENT_PLAYBOOK.md) with this prompt:
 
 ```text
-Help me install or update native macOS (v1.0.0-elden / b80c3c3f) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
-Read docs/FIRST_INSTALL.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, docs/TROUBLESHOOTING.md, and SECURITY.md first; confirm my SKU, A/B slot, Bootloader state (Locked BL / .259-.358 LUN4 re-sign / Unlocked BL), and single vs multi-OS choice, then guide me through `python3 elden.py` while strictly protecting LUN0 sda1..sda15.
+Help me install or update native macOS (v1.0.0-elden / b80c3c3f) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) following https://github.com/chenyuhao0628/legion-y700-gen4-macos/blob/main/docs/AI_AGENT_PLAYBOOK.md.
+Run read-only checks and 9008 backup first; confirm my SKU, A/B slot, Bootloader state (Locked BL / .259-.358 LUN4 re-sign / Unlocked BL), and single vs multi-OS choice, then guide me through `python3 elden.py` while strictly protecting LUN0 sda1..sda15.
 ```
 
 ### Option 3: DIY Prebuilt Assembly / Source Build CLI
