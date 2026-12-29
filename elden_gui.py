@@ -22,6 +22,7 @@ import platform
 import secrets
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -31,6 +32,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 import uuid
 import webbrowser
+import zlib
 
 REPO_ROOT = Path(__file__).resolve().parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -61,6 +63,160 @@ def get_bundled_aosp_key_status() -> dict[str, Any]:
         "path": str(p),
         "sha1_ok": ok,
         "sha1_prefix": wiz.AOSP_TESTKEY_PUB_SHA1[:12] if ok else "",
+    }
+
+
+def classify_boot_image_content(boot_path: Path) -> dict[str, Any]:
+    """Deterministically inspect whether a boot_a/b image holds a stock Android kernel,
+    a previously hooked multi-OS Stage 0 image (with embedded Android), an on-device installer,
+    or a single-OS macOS UEFI shim."""
+    try:
+        raw = boot_path.read_bytes()
+    except OSError as exc:
+        return {
+            "kind": "invalid",
+            "has_android_kernel": False,
+            "label": "无法读取引导文件",
+            "advice": str(exc),
+        }
+
+    if len(raw) < 4096 or raw[:8] != b"ANDROID!":
+        return {
+            "kind": "invalid",
+            "has_android_kernel": False,
+            "label": "非标准 Android boot 镜像",
+            "advice": "文件头缺少 ANDROID! 标识，请确认选中的是 96 MiB 的 boot_a.img / boot_b.img。",
+        }
+
+    ksz = struct.unpack_from("<I", raw, 8)[0]
+    hv = struct.unpack_from("<I", raw, 40)[0]
+    page_size = 4096 if hv >= 3 else (struct.unpack_from("<I", raw, 36)[0] or 4096)
+    cmdline_slice = raw[44:1580] if hv >= 3 else raw[64:576]
+
+    if b"erhai.installer=1" in cmdline_slice or b"erhai.installer=1" in raw[: min(len(raw), 65536)]:
+        return {
+            "kind": "elden_installer",
+            "has_android_kernel": False,
+            "label": "这是平板 3K 触控安装器镜像（非原厂安卓内核）",
+            "advice": "检测到该文件是之前刷入的安装器而非原厂安卓 boot_a。装纯单系统没影响，但装双/三系统保留安卓必须换回最初的原厂 boot_a.img 备份（或官方线刷包里的 boot.img）。",
+        }
+
+    kernel = raw[page_size : page_size + ksz] if (page_size + ksz <= len(raw) and ksz > 0) else b""
+    if kernel[:2] == b"\x1f\x8b":
+        try:
+            kernel = zlib.decompress(kernel, wbits=31)
+        except zlib.error:
+            pass
+
+    if b"-elden-inst" in kernel or b"erhai.installer=1" in kernel:
+        return {
+            "kind": "elden_installer",
+            "has_android_kernel": False,
+            "label": "这是平板 3K 触控安装器镜像（非原厂安卓内核）",
+            "advice": "检测到该文件是之前刷入的安装器而非原厂安卓 boot_a。装双/三系统保留安卓必须换回最初的原厂 boot_a.img 备份（或官方线刷包里的 boot.img）。",
+        }
+
+    try:
+        from multiboot.boot_hook_elden import try_unhook_kernel  # noqa: E402
+        unhooked = try_unhook_kernel(kernel)
+    except Exception:
+        unhooked = None
+
+    if unhooked is not None:
+        if unhooked.get("have_android"):
+            return {
+                "kind": "multiboot_with_android",
+                "has_android_kernel": True,
+                "label": "已装过多系统引导（内部保留了原厂安卓内核）",
+                "advice": "该镜像已包含多系统 Stage 0，且原厂安卓内核仍在其中；继续重装或提取原厂内核都安全。",
+            }
+        return {
+            "kind": "macos_single_uefi",
+            "has_android_kernel": False,
+            "label": "这是单系统 macOS 引导（不含原厂安卓内核）",
+            "advice": "装纯单系统可继续，但若要装双/三系统保留原厂安卓，请换回最初备份的原厂 boot_a.img。",
+        }
+
+    if b"UEFI SHIM armed" in kernel or b"_FVH" in kernel[: min(len(kernel), 2 * 1024 * 1024)]:
+        return {
+            "kind": "macos_single_uefi",
+            "has_android_kernel": False,
+            "label": "这是单系统 macOS UEFI 引导（不含原厂安卓内核）",
+            "advice": "该 boot_a 已经是 macOS 引导，不含原厂安卓内核。若要保留安卓装双/三系统，请改选最初备份的原厂 boot_a.img。",
+        }
+
+    return {
+        "kind": "stock_android",
+        "has_android_kernel": True,
+        "label": "纯原厂安卓引导（完整包含原厂内核）",
+        "advice": "支持单系统、Android+macOS 双系统及 Android+Linux+macOS 三系统。",
+    }
+
+
+def find_local_stock_android_boot(work_dir: Path, *, exclude: Path | None = None) -> Path | None:
+    """Search local backup directories for an intact stock Android boot_a/b.img (~96 MiB)."""
+    excl = exclude.resolve() if exclude and exclude.exists() else None
+    roots = [
+        work_dir / "backups",
+        REPO_ROOT.parent / "elden-9008",
+        REPO_ROOT.parent / "elden-9008/stage2b",
+        Path.home() / "Downloads",
+        Path.home() / "Desktop",
+    ]
+    seen: set[Path] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        patterns = ("boot*.img", "*boot_a*.img", "*boot_b*.img", "*stock*boot*.img")
+        for pat in patterns:
+            for cand in list(root.glob(pat)) + list(root.glob(f"*/{pat}")):
+                if not cand.is_file():
+                    continue
+                rc = cand.resolve()
+                if rc in seen or (excl is not None and rc == excl):
+                    continue
+                seen.add(rc)
+                try:
+                    sz = rc.stat().st_size
+                    if not (32 * 1024 * 1024 <= sz <= 110 * 1024 * 1024):
+                        continue
+                except OSError:
+                    continue
+                cls = classify_boot_image_content(rc)
+                if cls["kind"] == "stock_android":
+                    return rc
+    return None
+
+
+def clean_wizard_cache(work_dir: Path) -> dict[str, Any]:
+    """Remove temporary build/download caches inside work_dir while strictly preserving backups/."""
+    removed: list[str] = []
+    preserved: list[str] = []
+    if not work_dir.is_dir():
+        return {"removed": removed, "preserved": preserved, "freed_mib": 0.0}
+
+    freed_bytes = 0
+    keep_names = {"backups", "wizard_state.json", "keys"}
+    for child in sorted(work_dir.iterdir()):
+        if child.name in keep_names:
+            preserved.append(child.name)
+            continue
+        try:
+            if child.is_dir():
+                for f in child.rglob("*"):
+                    if f.is_file():
+                        freed_bytes += f.stat().st_size
+                shutil.rmtree(child)
+            else:
+                freed_bytes += child.stat().st_size
+                child.unlink(missing_ok=True)
+            removed.append(child.name)
+        except OSError:
+            continue
+    return {
+        "removed": removed,
+        "preserved": preserved,
+        "freed_mib": round(freed_bytes / (1024 * 1024), 1),
     }
 
 
@@ -374,10 +530,20 @@ class WizardController:
             if p.is_file():
                 try:
                     ginfo = wiz.inspect_gpt_sku(p)
+                    parts = ginfo.get("partitions", [])
+                    names = {str(pt.get("name", "")) for pt in parts}
+                    already_carved = ("macos" in names) or ("macos_esp" in names)
+                    existing_systems = ["android"]
+                    if "macos" in names:
+                        existing_systems.append("macos")
+                    if "linux_rootfs" in names:
+                        existing_systems.append("linux")
                     out["gpt"] = {
                         "ok": True,
                         "sku_gb": wiz.sku_gb_from_gpt_info(ginfo),
                         "usable_gib": ginfo.get("usable_after_protected_gib"),
+                        "already_carved": already_carved,
+                        "existing_systems": existing_systems,
                     }
                 except Exception as exc:
                     out["gpt"] = {"ok": False, "error": str(exc)}
@@ -390,9 +556,17 @@ class WizardController:
             if p.is_file():
                 try:
                     rep = wiz.inspect_stock_boot(p)
+                    content = classify_boot_image_content(p)
+                    rescue = None
+                    if not content.get("has_android_kernel"):
+                        found = find_local_stock_android_boot(self.work_dir, exclude=p)
+                        if found:
+                            rescue = str(found)
                     out["boot"] = {
                         "ok": True,
                         "route": wiz.classify_boot_avb_route(rep),
+                        "content": content,
+                        "auto_found_stock_boot": rescue,
                     }
                 except Exception as exc:
                     out["boot"] = {"ok": False, "error": str(exc)}
@@ -1035,6 +1209,16 @@ def create_gui_server(
                 if parsed.path == "/api/open-folder":
                     ok = open_folder_in_os(str(body.get("path", "")))
                     self._send_json({"ok": ok})
+                    return
+                if parsed.path == "/api/clean-cache":
+                    res = clean_wizard_cache(ctrl.work_dir)
+                    # Clear stale cached artifact pointers in WizardState while keeping backups intact
+                    ctrl.state.installer_img_path = ""
+                    ctrl.state.prebuilt_dir = ""
+                    ctrl.state.linux_prebuilt_dir = ""
+                    ctrl.state.upstream_dir = ""
+                    ctrl.state.save()
+                    self._send_json(res)
                     return
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
             except Exception as exc:

@@ -1402,6 +1402,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               </details>
 
               <div id="inspect-result" class="callout ok hidden" style="margin-top: 10px; margin-bottom: 0;"></div>
+              <div id="boot-rescue-box" class="callout warn hidden" style="margin-top: 10px; margin-bottom: 0;"></div>
             </div>
 
             <!-- Update-only inline config (3 steps flat!) -->
@@ -1663,9 +1664,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
   <!-- Native Modal Sheet: Toolbox -->
   <dialog id="dlg-tools" aria-labelledby="dlg-tools-title">
-    <h3 id="dlg-tools-title">配套小工具与排错日志</h3>
+    <h3 id="dlg-tools-title">工具箱、干净清理与排错日志</h3>
     <p style="margin:0 0 12px; font-size:12.5px; color:var(--text-2);">
-      装好 macOS 后可一键同步 EldenStatus（菜单栏切系统）或拉取黑匣子排错日志到桌面。
+      装好 macOS 后可同步配套工具或拉取黑匣子日志；如需干净重来，可一键清空旧下载缓存（自动保护原厂备份）。
     </p>
     <div class="field">
       <label for="inp-tool-ssh">平板 SSH 地址</label>
@@ -1674,6 +1675,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px;">
       <button type="button" class="btn primary sm" id="btn-tool-toolkit">同步配套工具到平板</button>
       <button type="button" class="btn sm" id="btn-tool-blackbox">拉取黑匣子日志到桌面</button>
+      <button type="button" class="btn sm" id="btn-clean-cache">一键清理旧缓存（保留备份）</button>
+    </div>
+    <div id="clean-cache-msg" class="callout ok hidden" style="margin-top:10px; margin-bottom:0;"></div>
+    <div class="callout" style="margin-top:12px; margin-bottom:0; font-size:12px;">
+      <strong>想彻底清理平板再重新装机？</strong><br>
+      ① 已有旧 macOS 分区想<strong>保留安卓数据</strong>：直接走「给新平板装系统」，进平板后选<strong>「重装 macOS」</strong>即可不动安卓；<br>
+      ② 想<strong>彻底推倒重来 / 恢复满容量</strong>：先用首页第 4 项「恢复原厂安卓系统」，再点「给新平板装系统」。
     </div>
     <div class="dialog-actions">
       <button type="button" class="btn" id="btn-tools-close" autofocus>关闭</button>
@@ -2060,6 +2068,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     async function inspectSelectedFiles() {{
       const box = $('inspect-result');
+      const rescueBox = $('boot-rescue-box');
+      rescueBox.classList.add('hidden');
+      rescueBox.innerHTML = '';
       box.classList.remove('hidden', 'ok', 'warn', 'danger');
       box.classList.add('ok');
       box.textContent = '正在体检备份文件…';
@@ -2076,12 +2087,39 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             app.skuGb = res.gpt.sku_gb;
             $('sel-sku').value = String(res.gpt.sku_gb);
             lines.push(`存储体检通过：${{res.gpt.sku_gb}} GB 机型（可用 ${{res.gpt.usable_gib}} GiB，底层保护分区完好）`);
+            if (res.gpt.already_carved) {{
+              lines.push('检测到这台平板之前已分过 macOS 分区：想保留安卓数据只重装 macOS，进平板后选「重装 macOS」；想改比例或彻底重来，选「全新安装」会自动覆盖旧分区（首次改大小需在安卓 Recovery 清一次数据）。');
+            }} else {{
+              lines.push('这是干净的原厂分区表：支持保留安卓系统装双/三系统（首次缩分区前请先备份安卓个人照片和资料）。');
+            }}
           }} else {{ hasWarn = true; lines.push(`分区表异常：${{res.gpt.error}}`); }}
         }}
         if (res.boot) {{
           if (res.boot.ok) {{
-            lines.push(`引导体检：${{res.boot.route.summary}}`);
+            lines.push(`绿锁路线：${{res.boot.route.summary}}`);
             if (res.boot.route.needs_oem_resign) hasWarn = true;
+            const ct = res.boot.content;
+            if (ct) {{
+              lines.push(`引导内核体检：${{ct.label}}`);
+              if (!ct.has_android_kernel) {{
+                hasWarn = true;
+                let rescueHtml = `<strong>注意：当前选中的 boot_a.img 不含原厂安卓内核</strong><br>${{escapeHtml(ct.advice)}}`;
+                if (res.boot.auto_found_stock_boot) {{
+                  rescueHtml += `<div style="margin-top:8px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">` +
+                    `<span>已在本机找到纯原厂备份：<code>${{escapeHtml(res.boot.auto_found_stock_boot)}}</code></span>` +
+                    `<button type="button" class="btn primary sm" id="btn-use-rescue-boot">一键改用这份原厂备份</button></div>`;
+                }}
+                rescueBox.innerHTML = rescueHtml;
+                rescueBox.classList.remove('hidden');
+                const rb = $('btn-use-rescue-boot');
+                if (rb && res.boot.auto_found_stock_boot) {{
+                  rb.addEventListener('click', () => {{
+                    $('inp-stock-boot').value = res.boot.auto_found_stock_boot;
+                    inspectSelectedFiles();
+                  }});
+                }}
+              }}
+            }}
           }} else {{ hasWarn = true; lines.push(`引导文件异常：${{res.boot.error}}`); }}
         }}
         if (res.fw) {{
@@ -2421,6 +2459,22 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('dlg-tools').close();
       goStepIndex(currentFlow().length - 1);
       startJob('blackbox_logs', {{ ssh_host: $('inp-tool-ssh').value.trim(), dry_run: false }});
+    }});
+    $('btn-clean-cache').addEventListener('click', async () => {{
+      const msg = $('clean-cache-msg');
+      msg.classList.remove('hidden', 'ok', 'danger');
+      msg.classList.add('ok');
+      msg.textContent = '正在清理旧下载与组装缓存…';
+      try {{
+        const res = await apiPost('/api/clean-cache', {{}});
+        const cnt = (res.removed || []).length;
+        msg.textContent = cnt > 0
+          ? `清理完成！已移除 ${{cnt}} 个旧缓存项（释放约 ${{res.freed_mib}} MiB），原厂 backups/ 备份已完好保留。`
+          : '当前没有需要清理的旧缓存，原厂备份完好保留。';
+      }} catch (err) {{
+        msg.classList.replace('ok', 'danger');
+        msg.textContent = '清理失败：' + err.message;
+      }}
     }});
 
     // Init

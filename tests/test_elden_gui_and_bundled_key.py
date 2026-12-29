@@ -101,9 +101,57 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn('class="progress-timeline"', html)
         self.assertIn("pointer-events: none;", html)
         self.assertIn('id="btn-top-back"', html)
+        self.assertIn('id="boot-rescue-box"', html)
+        self.assertIn('id="btn-clean-cache"', html)
         self.assertNotIn("step-chip", html)  # Sidebar progress timeline must NOT be clickable jump tabs
         self.assertEqual(html.count('class="action-card'), 4)
         self.assertIn(self.token, html)
+
+    def test_boot_image_classifier_and_cache_cleanup_preserves_backups(self) -> None:
+        import struct
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Synthetic stock Android v4 boot image
+            stock = bytearray(16384)
+            stock[:8] = b"ANDROID!"
+            struct.pack_into("<I", stock, 8, 4096)   # kernel_size
+            struct.pack_into("<I", stock, 40, 4)     # header_version = 4
+            stock[4096:4128] = b"Linux version 6.6.30-android15"
+            p_stock = root / "stock_boot_a.img"
+            p_stock.write_bytes(stock)
+            c_stock = gui.classify_boot_image_content(p_stock)
+            self.assertEqual(c_stock["kind"], "stock_android")
+            self.assertTrue(c_stock["has_android_kernel"])
+
+            # 2. Synthetic on-device installer boot image
+            inst = bytearray(stock)
+            inst[44:62] = b"erhai.installer=1\x00"
+            p_inst = root / "installer_boot.img"
+            p_inst.write_bytes(inst)
+            c_inst = gui.classify_boot_image_content(p_inst)
+            self.assertEqual(c_inst["kind"], "elden_installer")
+            self.assertFalse(c_inst["has_android_kernel"])
+
+            # 3. Synthetic single-OS macOS UEFI boot image
+            uefi = bytearray(stock)
+            uefi[4096:4111] = b"UEFI SHIM armed"
+            p_uefi = root / "macos_single.img"
+            p_uefi.write_bytes(uefi)
+            c_uefi = gui.classify_boot_image_content(p_uefi)
+            self.assertEqual(c_uefi["kind"], "macos_single_uefi")
+            self.assertFalse(c_uefi["has_android_kernel"])
+
+        # 4. /api/clean-cache wipes build caches while strictly preserving backups/
+        (self.work_dir / "backups/20261229").mkdir(parents=True)
+        (self.work_dir / "backups/20261229/boot_a.img").write_bytes(b"precious-backup")
+        (self.work_dir / "installer-img/v1.0.2-elden").mkdir(parents=True)
+        (self.work_dir / "installer-img/v1.0.2-elden/old.img").write_bytes(b"0" * 1024)
+        code, res = self._post("/api/clean-cache", {}, token=self.token)
+        self.assertEqual(code, 200)
+        self.assertIn("installer-img", res["removed"])
+        self.assertIn("backups", res["preserved"])
+        self.assertTrue((self.work_dir / "backups/20261229/boot_a.img").is_file())
+        self.assertFalse((self.work_dir / "installer-img").exists())
 
     def test_native_macos_shell_sources_present_and_clean(self) -> None:
         for rel in (
