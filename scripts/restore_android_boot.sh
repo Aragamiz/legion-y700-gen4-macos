@@ -93,6 +93,16 @@ resolve_firehose "$DRY_RUN"
 
 [[ "$SLOT" == "a" || "$SLOT" == "b" ]] || { echo "ERROR: --slot must be 'a' or 'b' (got '$SLOT')" >&2; exit 2; }
 [[ -f "$STOCK_BOOT" ]] || { echo "ERROR: stock boot.img not found at $STOCK_BOOT" >&2; exit 1; }
+STOCK_BOOT="$(resolve_abs_file "$STOCK_BOOT")"
+if [[ -n "$GPT_MAIN" && -f "$GPT_MAIN" ]]; then
+  GPT_MAIN="$(resolve_abs_file "$GPT_MAIN")"
+fi
+if [[ -n "$GPT_BACKUP" && -f "$GPT_BACKUP" ]]; then
+  GPT_BACKUP="$(resolve_abs_file "$GPT_BACKUP")"
+fi
+if [[ -n "$GPT4" && -f "$GPT4" ]]; then
+  GPT4="$(resolve_abs_file "$GPT4")"
+fi
 
 if [[ -n "$GPT4" ]]; then
   BOOT_START_SECTOR="$(python3 - "$GPT4" "$SLOT" <<'PY'
