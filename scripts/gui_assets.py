@@ -1324,6 +1324,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                   <input type="text" id="inp-firehose" placeholder="点右侧「选取…」选中 prog_firehose_ddr.elf">
                   <button type="button" class="btn" data-pick="inp-firehose" data-kind="file">选取…</button>
                 </div>
+                <div class="hint">
+                  没有这个文件？请到 <strong>QQ 交流群 1139398175 群文件</strong>下载 <code>TB322FC</code> 专用 9008 引导文件（或从联想官方 Software Fix 线刷包解压获取）；已解锁 BL 可展开下方高级选项跳过。
+                </div>
               </div>
 
               <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; padding-top:10px; border-top:1px solid var(--divider); margin-top:10px;">

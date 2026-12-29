@@ -104,6 +104,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn('id="boot-rescue-box"', html)
         self.assertIn('id="btn-clean-cache"', html)
         self.assertIn('id="btn-import-rom-dir"', html)
+        self.assertIn("1139398175", html)
         self.assertNotIn("step-chip", html)  # Sidebar progress timeline must NOT be clickable jump tabs
         self.assertEqual(html.count('class="action-card'), 4)
         self.assertIn(self.token, html)
