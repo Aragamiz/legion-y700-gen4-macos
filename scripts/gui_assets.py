@@ -1380,11 +1380,21 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; padding-top:10px; border-top:1px solid var(--divider); margin-top:10px;">
                 <div>
                   <strong style="font-size:12.5px;">还没有原厂备份？直接点右侧一键只读备份</strong>
-                  <div class="hint">只读不写、零风险，备份好会自动填入下方所有路径。</div>
+                  <div class="hint">纯只读、零风险，备份完成后平板保持在 9008 不重启，路径自动回填。</div>
                 </div>
                 <div style="display:flex; gap:8px;">
                   <button type="button" class="btn primary sm" id="btn-backup-run">一键只读备份</button>
                 </div>
+              </div>
+
+              <!-- Inline Step-2 Backup Progress (NEVER jumps to Step 3!) -->
+              <div id="backup-inline-box" class="hidden" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--divider);">
+                <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:5px;">
+                  <span id="backup-inline-label">正在备份…</span>
+                  <span id="backup-inline-pct" style="color:var(--text-2); font-variant-numeric:tabular-nums;">0%</span>
+                </div>
+                <progress id="backup-inline-prog" max="100" value="0"></progress>
+                <div id="backup-inline-msg" class="callout ok hidden" style="margin-top:8px; margin-bottom:0;"></div>
               </div>
             </div>
 
@@ -1639,21 +1649,18 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             <div id="edl-radar-run" class="edl-radar hidden">
               <div class="edl-radar-main">
                 <span class="radar-dot" aria-hidden="true"></span>
-                <div id="edl-radar-run-text"><strong>等待平板连接高通 9008 模式…</strong> 关机后按住「音量加」直连 USB，检测到 9008 后自动解锁刷入按钮。</div>
+                <div id="edl-radar-run-text"><strong>等待平板连接高通 9008 模式…</strong> 关机后按住「音量加」直连 USB，检测到 9008 后自动解锁右下角刷入按钮。</div>
               </div>
               <button type="button" class="btn sm" id="btn-refresh-edl-run">刷新检测</button>
-            </div>
-
-            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:14px;">
-              <button type="button" class="btn primary ready-pulse" id="btn-run-real">开始正式执行</button>
-              <button type="button" class="btn danger hidden" id="btn-cancel-job">中止任务</button>
-              <button type="button" class="btn hidden" id="btn-open-out">在访达中显示</button>
             </div>
 
             <div id="job-panel" class="card hidden">
               <div class="card-head">
                 <h3 id="job-step-label">准备中…</h3>
-                <span id="job-percent" style="font-size:12px; color:var(--text-2); font-variant-numeric:tabular-nums;">0%</span>
+                <div style="display:flex; align-items:center; gap:8px;">
+                  <button type="button" class="btn sm hidden" id="btn-open-out">在访达中显示</button>
+                  <span id="job-percent" style="font-size:12px; color:var(--text-2); font-variant-numeric:tabular-nums;">0%</span>
+                </div>
               </div>
               <progress id="job-progress" max="100" value="0"></progress>
               <div id="job-banner" class="callout hidden" style="margin-top:10px; margin-bottom:0;"></div>
@@ -1666,11 +1673,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         </div>
       </main>
 
-      <!-- Pinned Bottom Action Bar (hidden Continue on Home since cards advance directly!) -->
+      <!-- Pinned Fixed-Position Bottom Action Bar (Primary button NEVER jumps around!) -->
       <footer class="bottom-bar">
         <button type="button" class="btn hidden" id="btn-prev">← 返回上一步</button>
-        <span id="bottom-hint" class="hint" style="margin:0;">点选上方任意一项直接开始 · 随时可返回</span>
-        <button type="button" class="btn primary hidden" id="btn-next">下一步 →</button>
+        <span id="bottom-hint" class="hint" style="margin:0;">点选上方任意卡片直接开始 · 随时可返回</span>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button type="button" class="btn danger hidden" id="btn-cancel-job">中止任务</button>
+          <button type="button" class="btn primary hidden" id="btn-next">下一步 →</button>
+        </div>
       </footer>
     </div>
   </div>
@@ -1794,6 +1804,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       mirrors: {{}},
       edl: {{ connected: false, details: '', lenovo_normal: false }},
       jobRunning: false,
+      jobMode: 'run', // 'run' | 'inline_backup'
+      jobDone: false,
       activeJobId: null,
       jobNextIdx: 0,
       jobPollTimer: null,
@@ -1890,14 +1902,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
       const isFirst = clamped === 0;
       const isLast = clamped === flow.length - 1;
+      app.jobDone = false;
       $('btn-prev').classList.toggle('hidden', isFirst);
       $('btn-top-back').classList.toggle('hidden', isFirst);
-      $('btn-next').classList.toggle('hidden', isFirst || isLast);
+      $('btn-next').classList.toggle('hidden', isFirst);
+      $('btn-cancel-job').classList.add('hidden');
       if (isFirst) {{
         $('bottom-hint').textContent = '点选上方任意卡片直接进入下一步 · 随时可返回';
-      }} else if (isLast) {{
-        $('bottom-hint').textContent = '写入前会自动通过安全校验与红线门禁';
-      }} else {{
+      }} else if (!isLast) {{
         const nextTitle = flow[clamped + 1].title;
         $('btn-next').textContent = `下一步：${{nextTitle}} →`;
         $('bottom-hint').textContent = '';
@@ -1905,7 +1917,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
       if (pageId === 'prep') {{ refreshPrepVisibility(); updateCoachBanners(); }}
       if (pageId === 'layout') {{ refreshPresetSliders(); updateCoachBanners(); }}
-      if (pageId === 'run') {{ renderReview(); updateRunGate(); }}
+      if (pageId === 'run') {{
+        $('job-panel').classList.add('hidden');
+        renderReview();
+        updateRunGate();
+      }}
       document.querySelector('.scroll-body').scrollTo({{ top: 0, behavior: 'smooth' }});
     }}
 
@@ -1983,12 +1999,16 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           dot.textContent = '1';
           nextBlockReason = '请先选取高通引导文件';
         }} else if (!boot || (needGpt && !gpt0)) {{
-          if (app.edl.connected && fhVal) {{
+          if (app.edl.connected && fhVal && !app.jobRunning) {{
             txt.textContent = '✓ 已连上 9008 平板！点右侧「立即一键备份」自动备份并填齐全部文件。';
             dot.textContent = '✓';
             actBtn.textContent = '立即一键备份';
             actBtn.classList.remove('hidden');
             nextBlockReason = '请先一键备份或选取原厂备份文件';
+          }} else if (app.jobRunning && app.jobMode === 'inline_backup') {{
+            txt.textContent = '正在只读备份原厂引导与分区表，完成后平板仍保持在 9008…';
+            dot.textContent = '…';
+            nextBlockReason = '正在执行只读备份…';
           }} else {{
             txt.textContent = '请先让平板进入 9008 一键备份（或点下方「从线刷包目录导入…」/ 选取已有原厂备份）。';
             dot.textContent = '2';
@@ -2028,9 +2048,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }}
 
       if (curPage === 'prep' || curPage === 'layout') {{
+        const inInlineBackup = app.jobRunning && app.jobMode === 'inline_backup';
+        $('btn-cancel-job').classList.toggle('hidden', !inInlineBackup);
+        $('btn-next').classList.remove('hidden');
         $('btn-next').disabled = !stepReady || app.jobRunning;
-        $('btn-next').classList.toggle('ready-pulse', stepReady);
-        $('bottom-hint').textContent = stepReady ? '✓ 条件已全部满足，可以进入下一步' : nextBlockReason;
+        $('btn-next').classList.toggle('ready-pulse', stepReady && !app.jobRunning);
+        $('bottom-hint').textContent = inInlineBackup
+          ? '正在只读备份原厂分区表与引导，请勿拔线…'
+          : (stepReady ? '✓ 条件已全部满足，可以进入下一步' : nextBlockReason);
       }}
 
       updateRunGate();
@@ -2043,32 +2068,62 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const need9008 = (app.mode === 'tablet_installer' && !unlocked) || app.mode === 'restore_android';
       const radar = $('edl-radar-run');
       const rTxt = $('edl-radar-run-text');
-      const btn = $('btn-run-real');
+      const btn = $('btn-next');
+      const hint = $('bottom-hint');
+
+      // While a job is actively running or just succeeded (tablet rebooting!), freeze 9008 warning radar
+      if (app.jobRunning) {{
+        radar.classList.add('hidden');
+        btn.classList.add('hidden');
+        $('btn-cancel-job').classList.remove('hidden');
+        hint.textContent = '正在执行任务，请保持数据线直连切勿拔线…';
+        return;
+      }}
+      if (app.jobDone) {{
+        radar.classList.add('hidden');
+        $('btn-cancel-job').classList.add('hidden');
+        btn.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = '完成并返回首页';
+        btn.classList.remove('ready-pulse');
+        hint.textContent = '✓ 任务已顺利完成';
+        return;
+      }}
+
+      $('btn-cancel-job').classList.add('hidden');
+      btn.classList.remove('hidden');
+      const btnRealText = {{
+        tablet_installer: '开始 6 秒刷入触控安装器',
+        pc_install: '开始打包并刷入平板',
+        update_macos: '开始 1 分钟无损升级',
+        restore_android: '开始还原原厂安卓',
+      }};
 
       radar.classList.toggle('hidden', !need9008);
       if (!need9008) {{
-        btn.disabled = app.jobRunning;
+        btn.disabled = false;
+        btn.textContent = btnRealText[app.mode] || '开始正式执行';
+        btn.classList.add('ready-pulse');
+        hint.textContent = '✓ 已就绪，点击右下角开始执行';
         return;
       }}
 
       if (app.edl.connected) {{
         radar.classList.add('connected');
         rTxt.innerHTML = `<strong>✓ 平板 9008 已连接（${{escapeHtml(app.edl.details || '05c6:9008')}}）</strong>，现在可以安全开始刷写。`;
-        btn.disabled = app.jobRunning;
-        const btnRealText = {{
-          tablet_installer: '开始 6 秒刷入触控安装器',
-          restore_android: '开始还原原厂安卓',
-        }};
+        btn.disabled = false;
         btn.textContent = btnRealText[app.mode] || '开始正式执行';
         btn.classList.add('ready-pulse');
+        hint.textContent = '✓ 9008 已就绪，点击右下角开始写入';
       }} else {{
         radar.classList.remove('connected');
         rTxt.innerHTML = app.edl.lenovo_normal
           ? '<strong>检测到平板当前在开机/普通模式，未进 9008！</strong>请长按「电源 + 音量减」10 秒彻底关机，再只按住「音量加」重插线。'
-          : '<strong>等待平板连接高通 9008 模式…</strong> 关机后按住「音量加」直连 USB，检测到 9008 后自动解锁刷入按钮。';
+          : '<strong>等待平板连接高通 9008 模式…</strong> 关机后按住「音量加」直连 USB，检测到 9008 后自动解锁右下角刷入按钮。';
         btn.disabled = true;
         btn.textContent = '等待平板连接 9008…';
         btn.classList.remove('ready-pulse');
+        hint.textContent = '请先让平板进入 9008 模式';
       }}
     }}
 
@@ -2182,14 +2237,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('run-desc').textContent = titles[cfg.mode][1];
       $('tablet-next-preview').classList.toggle('hidden', cfg.mode !== 'tablet_installer');
 
-      const btnRealText = {{
-        tablet_installer: '开始 6 秒刷入触控安装器',
-        pc_install: '开始打包并刷入平板',
-        update_macos: '开始 1 分钟无损升级',
-        restore_android: '开始还原原厂安卓',
-      }};
-      $('btn-run-real').textContent = btnRealText[cfg.mode] || '开始正式执行';
-
       const items = [
         ['绿锁签名密钥', cfg.unlocked_bl ? '已解锁 Bootloader' : '内置公开 AOSP 密钥（免下载）'],
       ];
@@ -2297,20 +2344,32 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       updateCoachBanners();
     }}
 
-    async function startJob(action, extraPayload) {{
+    async function startJob(action, extraPayload, {{ inlineBackup = false }} = {{}}) {{
       const cfg = Object.assign(collectConfig(), extraPayload || {{}});
-      $('job-panel').classList.remove('hidden');
-      $('job-log').textContent = '';
-      $('job-banner').classList.add('hidden');
-      $('btn-open-out').classList.add('hidden');
       app.jobRunning = true;
-      $('btn-run-real').disabled = true;
+      app.jobDone = false;
+      app.jobMode = inlineBackup ? 'inline_backup' : 'run';
       $('btn-prev').disabled = true;
       $('btn-top-back').disabled = true;
-      $('btn-cancel-job').classList.remove('hidden');
-      $('job-step-label').textContent = '正在启动任务…';
-      $('job-progress').value = 5;
-      $('job-percent').textContent = '5%';
+
+      if (inlineBackup) {{
+        $('backup-inline-box').classList.remove('hidden');
+        $('backup-inline-msg').classList.add('hidden');
+        $('backup-inline-label').textContent = '正在只读备份原厂分区表与引导…';
+        $('backup-inline-prog').value = 8;
+        $('backup-inline-pct').textContent = '8%';
+        $('btn-backup-run').disabled = true;
+        $('btn-next').disabled = true;
+      }} else {{
+        $('job-panel').classList.remove('hidden');
+        $('job-log').textContent = '';
+        $('job-banner').classList.add('hidden');
+        $('btn-open-out').classList.add('hidden');
+        $('job-step-label').textContent = '正在启动任务…';
+        $('job-progress').value = 5;
+        $('job-percent').textContent = '5%';
+        updateRunGate();
+      }}
 
       try {{
         const res = await apiPost('/api/job/start', {{ action, config: cfg }});
@@ -2323,11 +2382,16 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         app.jobRunning = false;
         $('btn-prev').disabled = false;
         $('btn-top-back').disabled = false;
-        $('btn-cancel-job').classList.add('hidden');
+        if (inlineBackup) {{
+          $('backup-inline-msg').className = 'callout danger';
+          $('backup-inline-msg').classList.remove('hidden');
+          $('backup-inline-msg').textContent = '无法启动备份：' + err.message;
+        }} else {{
+          $('job-banner').className = 'callout danger';
+          $('job-banner').classList.remove('hidden');
+          $('job-banner').textContent = '无法启动任务：' + err.message;
+        }}
         updateCoachBanners();
-        $('job-banner').className = 'callout danger';
-        $('job-banner').classList.remove('hidden');
-        $('job-banner').textContent = '无法启动任务：' + err.message;
       }}
     }}
 
@@ -2335,6 +2399,36 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       if (!app.activeJobId) return;
       try {{
         const data = await apiGet(`/api/job/status?id=${{encodeURIComponent(app.activeJobId)}}&since=${{app.jobNextIdx}}`);
+        if (app.jobMode === 'inline_backup') {{
+          $('backup-inline-label').textContent = data.step_label || '正在备份…';
+          $('backup-inline-prog').value = data.percent || 0;
+          $('backup-inline-pct').textContent = `${{data.percent || 0}}%`;
+          app.jobNextIdx = data.next_idx;
+          if (data.status !== 'running') {{
+            clearInterval(app.jobPollTimer);
+            app.jobPollTimer = null;
+            app.jobRunning = false;
+            $('btn-prev').disabled = false;
+            $('btn-top-back').disabled = false;
+            const msg = $('backup-inline-msg');
+            msg.classList.remove('hidden', 'ok', 'warn', 'danger');
+            if (data.status === 'done') {{
+              msg.classList.add('ok');
+              msg.textContent = '✓ 原厂备份完成并已自动填入下方表单！平板仍保持在 9008，现在直接点右下角「下一步」即可。';
+              await reloadBootstrapQuiet(true);
+              await inspectSelectedFiles();
+            }} else if (data.status === 'cancelled') {{
+              msg.classList.add('warn');
+              msg.textContent = '已中止备份。';
+            }} else {{
+              msg.classList.add('danger');
+              msg.textContent = '备份未完成：' + (data.error || '请确认平板处于 9008 后重试。');
+            }}
+            updateCoachBanners();
+          }}
+          return;
+        }}
+
         if (data.lines && data.lines.length) {{
           const box = $('job-log');
           box.textContent += data.lines.join('\\n') + '\\n';
@@ -2351,12 +2445,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           app.jobRunning = false;
           $('btn-prev').disabled = false;
           $('btn-top-back').disabled = false;
-          $('btn-cancel-job').classList.add('hidden');
-          updateCoachBanners();
 
           const banner = $('job-banner');
           banner.classList.remove('hidden', 'ok', 'warn', 'danger');
           if (data.status === 'done') {{
+            app.jobDone = true;
             banner.classList.add('ok');
             banner.innerHTML = `<strong>执行完成</strong><br>${{escapeHtml(data.summary || '全部步骤已通过校验。')}}`;
             if (data.out_dir) {{
@@ -2372,6 +2465,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             banner.classList.add('danger');
             banner.innerHTML = `<strong>执行未完成</strong><br>${{escapeHtml(data.error || '请展开下方日志查看详情。')}}`;
           }}
+          updateCoachBanners();
         }}
       }} catch (_e) {{}}
     }}
@@ -2383,15 +2477,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('dlg-confirm').showModal();
     }}
 
-    async function reloadBootstrapQuiet() {{
+    async function reloadBootstrapQuiet(forceBackupFields = false) {{
       const data = await apiGet('/api/bootstrap');
       app.env = data.env;
       app.state = data.state;
       app.mirrors = data.mirrors;
-      hydrateFromBootstrap(data);
+      hydrateFromBootstrap(data, forceBackupFields);
     }}
 
-    function hydrateFromBootstrap(data) {{
+    function hydrateFromBootstrap(data, forceBackupFields = false) {{
       const env = data.env;
       const st = data.state;
       $('sidebar-ver').textContent = `TB322FC · ${{data.release_tag}}`;
@@ -2431,11 +2525,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         mBox.classList.add('hidden');
       }}
 
-      if (st.firehose_path && !$('inp-firehose').value) $('inp-firehose').value = st.firehose_path;
-      if (st.stock_boot && !$('inp-stock-boot').value) $('inp-stock-boot').value = st.stock_boot;
-      if (st.gpt_main0 && !$('inp-gpt0').value) $('inp-gpt0').value = st.gpt_main0;
-      if (st.gpt_backup0 && !$('inp-gpt0-bak').value) $('inp-gpt0-bak').value = st.gpt_backup0;
-      if (st.gpt_main4 && !$('inp-gpt4').value) $('inp-gpt4').value = st.gpt_main4;
+      if (st.firehose_path && (forceBackupFields || !$('inp-firehose').value)) $('inp-firehose').value = st.firehose_path;
+      if (st.stock_boot && (forceBackupFields || !$('inp-stock-boot').value)) $('inp-stock-boot').value = st.stock_boot;
+      if (st.gpt_main0 && (forceBackupFields || !$('inp-gpt0').value)) $('inp-gpt0').value = st.gpt_main0;
+      if (st.gpt_backup0 && (forceBackupFields || !$('inp-gpt0-bak').value)) $('inp-gpt0-bak').value = st.gpt_backup0;
+      if (st.gpt_main4 && (forceBackupFields || !$('inp-gpt4').value)) $('inp-gpt4').value = st.gpt_main4;
       if (st.fw_dir) {{
         if (!$('inp-fw-dir').value) $('inp-fw-dir').value = st.fw_dir;
         if (!$('inp-upd-fw').value) $('inp-upd-fw').value = st.fw_dir;
@@ -2492,7 +2586,19 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     $('btn-prev').addEventListener('click', () => goStepIndex(app.stepIdx - 1));
     $('btn-top-back').addEventListener('click', () => goStepIndex(app.stepIdx - 1));
-    $('btn-next').addEventListener('click', () => goStepIndex(app.stepIdx + 1));
+    $('btn-next').addEventListener('click', () => {{
+      const flow = currentFlow();
+      const isLast = app.stepIdx === flow.length - 1;
+      if (isLast) {{
+        if (app.jobDone) {{
+          goStepIndex(0);
+        }} else {{
+          openConfirmDialog(app.mode);
+        }}
+      }} else {{
+        goStepIndex(app.stepIdx + 1);
+      }}
+    }});
 
     document.querySelectorAll('#os-cards .choice-card').forEach((card) => {{
       card.addEventListener('click', () => {{
@@ -2601,13 +2707,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }});
 
     function launchBackup() {{
-      goStepIndex(currentFlow().length - 1);
-      startJob('backup_9008', {{ dry_run: false }});
+      startJob('backup_9008', {{ dry_run: false }}, {{ inlineBackup: true }});
     }}
     $('btn-backup-run').addEventListener('click', launchBackup);
     $('btn-coach-action').addEventListener('click', launchBackup);
-
-    $('btn-run-real').addEventListener('click', () => openConfirmDialog(app.mode));
 
     document.querySelectorAll('.confirm-chk').forEach((chk) => {{
       chk.addEventListener('change', () => {{

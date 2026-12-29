@@ -860,9 +860,9 @@ class WizardController:
                 boot_lba = int(binfo["start_sector"])
                 boot_cnt = int(binfo["num_sectors"])
 
-        job.set_progress(65, f"步骤 2/2：只读备份尾部分区表与原厂 boot_{slot}.img…")
+        job.set_progress(65, f"步骤 2/2：只读备份尾部分区表与原厂 boot_{slot}.img（保持 9008 不重启）…")
         job.run_subproc(
-            [qdl_bin, "-s", "ufs", str(fh), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)],
+            [qdl_bin, "-R", "-s", "ufs", str(fh), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)],
             dry_run=dry_run,
         )
         if not dry_run:

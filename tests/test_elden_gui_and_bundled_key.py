@@ -318,6 +318,12 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             self.assertEqual(final["status"], "done", f"job {action} failed: {final}")
             self.assertEqual(final["percent"], 100)
             self.assertTrue(len(final["lines"]) >= 1, f"job {action} produced no log lines")
+            if action == "backup_9008":
+                # Every read-only backup qdl call MUST pass -R (--skip-reset) so tablet stays in 9008!
+                qdl_lines = [ln for ln in final["lines"] if "qdl" in ln]
+                self.assertEqual(len(qdl_lines), 2)
+                for ln in qdl_lines:
+                    self.assertIn(" -R ", ln, f"Backup qdl command missing -R (--skip-reset): {ln}")
 
 
 if __name__ == "__main__":
