@@ -665,8 +665,10 @@ def build_installer_prep_cmd(
     stock_boot: Path | None = None,
     avb_key: Path | None = None,
     unlocked_bl: bool = False,
+    flash_via_9008: bool = False,
     slot: str = "a",
     gpt4: Path | None = None,
+    seed_inactive_boot: bool = False,
 ) -> list[str]:
     """Construct exact CLI arguments for scripts/elden-installer-prep.py (Plan B 6s host prep)."""
     cmd = [
@@ -676,7 +678,12 @@ def build_installer_prep_cmd(
         "--out", str(out_dir),
     ]
     if unlocked_bl:
-        cmd.append("--inspect-only")
+        if flash_via_9008:
+            cmd.append("--unlocked-9008")
+            if seed_inactive_boot and stock_boot is not None:
+                cmd.extend(["--stock-boot", str(stock_boot)])
+        else:
+            cmd.append("--inspect-only")
     else:
         if stock_boot is not None:
             cmd.extend(["--stock-boot", str(stock_boot)])
@@ -684,8 +691,10 @@ def build_installer_prep_cmd(
             cmd.extend(["--key", str(avb_key)])
     if slot == "b":
         cmd.extend(["--slot", "b"])
-        if gpt4 is not None:
-            cmd.extend(["--gpt4", str(gpt4)])
+    if gpt4 is not None:
+        cmd.extend(["--gpt4", str(gpt4)])
+    if seed_inactive_boot and (not unlocked_bl or flash_via_9008):
+        cmd.append("--seed-inactive-boot")
     return cmd
 
 
@@ -1901,18 +1910,20 @@ def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_r
     avb_key = None if unlocked_bl else ensure_aosp_testkey(state, dry_run=dry_run)
 
     prep_dir = Path(state.work_dir) / f"installer-prep-{slot}"
+    use_9008_unlocked = unlocked_bl and firehose is not None and bool(env_info["tools"].get("qdl"))
     prep_cmd = build_installer_prep_cmd(
         installer_img=installer_img,
         out_dir=prep_dir,
         stock_boot=stock_boot,
         avb_key=avb_key,
         unlocked_bl=unlocked_bl,
+        flash_via_9008=use_9008_unlocked,
         slot=slot,
         gpt4=gpt_main4,
     )
     run_cmd(prep_cmd, dry_run=dry_run)
 
-    if unlocked_bl:
+    if unlocked_bl and not use_9008_unlocked:
         print(c_green("\nPASS 已就绪！已解锁 BL 可在 Fastboot 模式下零写入直接启动："))
         print(c_bold(f"  fastboot boot {installer_img}"))
         return 0

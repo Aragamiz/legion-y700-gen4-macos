@@ -327,6 +327,106 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
                 for ln in qdl_lines:
                     self.assertIn(" -R ", ln, f"Backup qdl command missing -R (--skip-reset): {ln}")
 
+    def _run_job_to_completion(self, action: str, config: dict) -> dict:
+        code, started = self._post("/api/job/start", {"action": action, "config": config}, token=self.token)
+        self.assertEqual(code, 200, f"failed to start {action}: {started}")
+        jid = started["job_id"]
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            sc, body = self._get(f"/api/job/status?id={jid}&since=0")
+            self.assertEqual(sc, 200)
+            st = json.loads(body)
+            if st["status"] != "running":
+                return st
+            time.sleep(0.05)
+        self.fail(f"job {action} timed out")
+
+    def test_unlocked_bl_tablet_installer_with_and_without_firehose(self) -> None:
+        # 1. Unlocked BL + Firehose provided -> MUST use --unlocked-9008 and proceed to qdl dry-run/flash!
+        fake_fh = self.work_dir / "prog_firehose_ddr.elf"
+        fake_fh.write_bytes(b"\x7fELF" + b"\x00" * 60)
+        st_9008 = self._run_job_to_completion(
+            "tablet_installer",
+            {"slot": "a", "unlocked_bl": True, "firehose_path": str(fake_fh), "dry_run": True},
+        )
+        self.assertEqual(st_9008["status"], "done", st_9008)
+        joined_9008 = "\n".join(st_9008["lines"])
+        self.assertIn("--unlocked-9008", joined_9008)
+        self.assertNotIn("--inspect-only", joined_9008)
+        # Ensure qdl dry-run / flash commands are emitted (not early-returned!)
+        if self.ctrl.env["tools"].get("qdl") or Path(gui._resolve_qdl_executable()).is_file():
+            self.assertIn("flash_installer_boot_a.xml", joined_9008)
+
+        # 2. Unlocked BL WITHOUT Firehose and WITHOUT stock_boot -> succeeds cleanly in Fastboot download-only mode
+        st_fb = self._run_job_to_completion(
+            "tablet_installer",
+            {"slot": "a", "unlocked_bl": True, "firehose_path": "", "stock_boot": "", "dry_run": True},
+        )
+        self.assertEqual(st_fb["status"], "done", st_fb)
+        joined_fb = "\n".join(st_fb["lines"])
+        self.assertIn("--inspect-only", joined_fb)
+        self.assertIn("未选取高通 9008 引导文件", st_fb["summary"])
+        self.assertIn("fastboot boot", st_fb["summary"])
+        # out_dir must point to installer image directory, NOT empty installer-prep-a
+        self.assertNotIn("installer-prep-a", st_fb["out_dir"])
+
+    def test_unlocked_9008_prep_emits_exact_96mib_unsigned_gki_v4_and_lun4_only_xml(self) -> None:
+        import importlib.util
+        import struct
+        import tomllib
+        import xml.etree.ElementTree as ET
+
+        prep_spec = importlib.util.spec_from_file_location("elden_installer_prep_t", REPO_ROOT / "scripts/elden-installer-prep.py")
+        prep = importlib.util.module_from_spec(prep_spec)
+        sys.modules["elden_installer_prep_t"] = prep
+        prep_spec.loader.exec_module(prep)
+
+        eng_spec = importlib.util.spec_from_file_location("elden_engine_t", REPO_ROOT / "scripts/installer/elden_on_device_engine.py")
+        eng = importlib.util.module_from_spec(eng_spec)
+        sys.modules["elden_engine_t"] = eng
+        eng_spec.loader.exec_module(eng)
+
+        # Build a minimal valid GKI v4 installer image (header_version=4, header_size=1584, ARMd @ +0x38)
+        kernel = bytearray(8192)
+        kernel[56:60] = b"ARMd"
+        hdr = bytearray(4096)
+        struct.pack_into("<8sIIII16sI", hdr, 0, b"ANDROID!", len(kernel), 0, 0, 1584, b"\x00" * 16, 4)
+        inst_path = self.work_dir / "elden-installer-gki-v4.img"
+        inst_path.write_bytes(bytes(hdr) + bytes(kernel))
+
+        cfg = tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text(encoding="utf-8"))
+        out_dir = self.work_dir / "prep-unlocked-a"
+        res = prep.prepare_unlocked_bl_installer(inst_path, out_dir, cfg=cfg, slot="a")
+        self.assertEqual(res["route"], "unlocked_bl_9008")
+        out_img = Path(res["unsigned_image"])
+        self.assertEqual(out_img.stat().st_size, 100_663_296)
+        # Tail must be zero-padded (no AVB footer) so on-device detect_bootloader_unlocked() returns True
+        self.assertTrue(eng.detect_bootloader_unlocked(self.work_dir / "no-cmdline", boot_dev=out_img, probe_boot_dev=True))
+
+        # XML must strictly target LUN4 boot_a ONLY (zero LUN0 writes)
+        root = ET.parse(res["qdl_xml"]).getroot()
+        progs = list(root.iter("program"))
+        self.assertEqual(len(progs), 1)
+        self.assertEqual(progs[0].attrib["physical_partition_number"], "4")
+        self.assertEqual(progs[0].attrib["label"], "boot_a")
+        self.assertEqual(progs[0].attrib["filename"], "elden-installer-unlocked.img")
+
+        # Also verify build_installer_prep_cmd preserves --gpt4 on Slot A when seeding inactive boot_b
+        cmd_a_seed = wiz.build_installer_prep_cmd(
+            installer_img=inst_path,
+            out_dir=out_dir,
+            stock_boot=self.work_dir / "boot_a.img",
+            unlocked_bl=True,
+            flash_via_9008=True,
+            slot="a",
+            gpt4=self.work_dir / "gpt_main4.bin",
+            seed_inactive_boot=True,
+        )
+        self.assertIn("--unlocked-9008", cmd_a_seed)
+        self.assertIn("--gpt4", cmd_a_seed)
+        self.assertIn("--seed-inactive-boot", cmd_a_seed)
+        self.assertIn("--stock-boot", cmd_a_seed)
+
 
 if __name__ == "__main__":
     unittest.main()

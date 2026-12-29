@@ -1395,13 +1395,28 @@ class WizardController:
     def _exec_tablet_installer(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         slot = cfg.get("slot", "a")
         unlocked = bool(cfg.get("unlocked_bl", False))
-        stock_boot = self._require_path(cfg.get("stock_boot", ""), f"原厂 boot_{slot}.img", dry_run=dry_run)
         gpt4 = Path(cfg["gpt_main4"]).expanduser().resolve() if cfg.get("gpt_main4") else None
-        fh = Path(cfg["firehose_path"]).expanduser().resolve() if cfg.get("firehose_path") else None
+        raw_fh = str(cfg.get("firehose_path", "") or "").strip()
+        fh = self._require_path(raw_fh, "Firehose 引导文件", dry_run=dry_run) if raw_fh else None
+        use_9008_unlocked = unlocked and fh is not None
 
-        # Auto-detect whether inactive LUN4 boot slot was empty (brand-new never-OTA'd factory tablet)
+        raw_boot = str(cfg.get("stock_boot", "") or "").strip()
+        if unlocked and not raw_boot:
+            stock_boot: Path | None = None
+        else:
+            stock_boot = self._require_path(raw_boot, f"原厂 boot_{slot}.img", dry_run=dry_run)
+
+        # Auto-detect whether inactive LUN4 boot slot was empty (brand-new never-OTA'd factory tablet).
+        # Applies to BOTH locked BL and unlocked BL when flashing active boot_{slot} via 9008!
         seed_inactive = False
-        if not dry_run and not unlocked and gpt4 is not None and gpt4.is_file() and stock_boot.is_file():
+        if (
+            not dry_run
+            and (not unlocked or use_9008_unlocked)
+            and gpt4 is not None
+            and gpt4.is_file()
+            and stock_boot is not None
+            and stock_boot.is_file()
+        ):
             meta_p = stock_boot.parent / "backup_meta.json"
             if meta_p.is_file():
                 try:
@@ -1416,14 +1431,18 @@ class WizardController:
         installer_img = wiz.ensure_on_device_installer_image(self.state, dry_run=dry_run)
         job.log(f"安装器镜像就绪：{installer_img}")
 
-        job.set_progress(40, "步骤 2/4：校验内置公开 AOSP 绿锁密钥…")
-        avb_key = None if unlocked else wiz.ensure_aosp_testkey(self.state, dry_run=dry_run)
-        if avb_key:
-            job.log(f"使用公开 AOSP 密钥：{avb_key}")
+        if unlocked:
+            job.set_progress(40, "步骤 2/4：已勾选解锁 Bootloader，跳过绿锁签名校验…")
+            avb_key = None
+        else:
+            job.set_progress(40, "步骤 2/4：校验内置公开 AOSP 绿锁密钥…")
+            avb_key = wiz.ensure_aosp_testkey(self.state, dry_run=dry_run)
+            if avb_key:
+                job.log(f"使用公开 AOSP 密钥：{avb_key}")
 
         prep_dir = self.work_dir / f"installer-prep-{slot}"
         needs_oem_resign = False
-        if not dry_run and not unlocked and stock_boot.is_file():
+        if not dry_run and not unlocked and stock_boot is not None and stock_boot.is_file():
             try:
                 boot_route = wiz.classify_boot_avb_route(wiz.inspect_stock_boot(stock_boot))
                 needs_oem_resign = bool(boot_route.get("needs_oem_resign"))
@@ -1431,6 +1450,7 @@ class WizardController:
                 needs_oem_resign = False
 
         if needs_oem_resign:
+            assert stock_boot is not None
             job.set_progress(55, "步骤 3/4：检测到 ZUXOS .259/.358 联想签名，正在自动生成免降级三分区绿锁替换链…")
             oem_info = inspect_files_oem_resign_helper(
                 stock_boot,
@@ -1491,25 +1511,36 @@ class WizardController:
             job.log(f"免降级三分区绿锁替换链生成并通过核验（含回退清单 restore_stock_lun4.xml）：{prep_dir}")
             job.out_dir = str(prep_dir)
         else:
-            job.set_progress(60, "步骤 3/4：为触控安装器生成绿锁签名与单分区刷机清单…")
+            if use_9008_unlocked:
+                job.set_progress(60, "步骤 3/4：为已解锁 BL 生成免签名 96 MB 安装器与单分区刷机清单…")
+            elif unlocked:
+                job.set_progress(60, "步骤 3/4：校验平板触控安装器镜像（未选 9008 引导，不写入平板）…")
+            else:
+                job.set_progress(60, "步骤 3/4：为触控安装器生成绿锁签名与单分区刷机清单…")
             prep_cmd = wiz.build_installer_prep_cmd(
                 installer_img=installer_img,
                 out_dir=prep_dir,
                 stock_boot=stock_boot,
                 avb_key=avb_key,
                 unlocked_bl=unlocked,
+                flash_via_9008=use_9008_unlocked,
                 slot=slot,
                 gpt4=gpt4 if (slot == "b" or seed_inactive) else None,
+                seed_inactive_boot=seed_inactive,
             )
-            if seed_inactive:
-                prep_cmd.append("--seed-inactive-boot")
             job.run_subproc(prep_cmd, dry_run=dry_run)
-            job.out_dir = str(prep_dir)
 
-            if unlocked:
-                job.summary = f"已解锁 BL 就绪！可在 Fastboot 模式下零写入执行：fastboot boot {installer_img}"
+            if unlocked and not use_9008_unlocked:
+                job.out_dir = str(installer_img.parent)
+                job.summary = (
+                    "未选取高通 9008 引导文件，本次仅完成安装器镜像下载与校验（尚未向平板刷入任何数据）。"
+                    "如需在向导内一键 6 秒直刷，请返回上一步选取 prog_firehose_ddr.elf 并连接 9008；"
+                    f"或手动让平板进入 Fastboot 模式执行：fastboot boot \"{installer_img}\" "
+                    f"（或 fastboot flash boot_{slot} \"{installer_img}\" 后重启）。"
+                )
                 return
 
+            job.out_dir = str(prep_dir)
             xml_name = f"flash_installer_boot_{slot}.xml"
             if not dry_run and not (prep_dir / xml_name).is_file():
                 xml_name = "flash_installer_boot_a.xml"
@@ -1927,7 +1958,14 @@ class WizardController:
         host = cfg.get("ssh_host") or self.state.tablet_ssh_host
         out_dir = Path.home() / "Desktop" / f"elden-blackbox-{time.strftime('%Y%m%d-%H%M%S')}"
         job.set_progress(30, "步骤 1/3：上传日志采集脚本到平板…")
-        job.run_subproc(["scp", "-q", str(SCRIPTS_DIR / "collect_blackbox_logs.sh"), f"{host}:/tmp/collect_blackbox_logs.sh"], dry_run=dry_run)
+        try:
+            job.run_subproc(["scp", "-q", str(SCRIPTS_DIR / "collect_blackbox_logs.sh"), f"{host}:/tmp/collect_blackbox_logs.sh"], dry_run=dry_run)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"无法通过 SSH 连接平板（{host}）。「拉取黑匣子日志」仅用于已装好 macOS 且平板开机连上同一 Wi-Fi 后排错；"
+                "如果你当前正在 9008 刷机或尚未装好 macOS，无需使用此功能，请点左下角「返回上一步」继续刷机。"
+                f"（原始错误：{exc}）"
+            ) from exc
         job.set_progress(65, "步骤 2/3：在平板上打包黑匣子排错日志…")
         job.run_subproc(["ssh", host, "sudo bash /tmp/collect_blackbox_logs.sh /tmp/elden-blackbox.tar.gz"], dry_run=dry_run)
         if not dry_run:

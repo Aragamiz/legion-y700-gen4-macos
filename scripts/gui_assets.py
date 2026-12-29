@@ -1386,7 +1386,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                   <button type="button" class="btn" data-pick="inp-firehose" data-kind="file">选取…</button>
                 </div>
                 <div class="hint">
-                  没有这个文件？请到 <strong>QQ 交流群 1139398175 群文件</strong>下载 <code>TB322FC</code> 专用 9008 引导文件（或从联想官方 Software Fix 线刷包解压获取）；已解锁 BL 可展开下方高级选项跳过。
+                  没有这个文件？请到 <strong>QQ 交流群 1139398175 群文件</strong>下载 <code>TB322FC</code> 专用 9008 引导文件（或从联想官方 Software Fix 线刷包解压获取）；已解锁 BL 同样推荐选取此文件并进 9008 一键免签 6 秒直刷（留空不选则仅下载安装器镜像供手动 Fastboot 启动）。
                 </div>
               </div>
 
@@ -1783,8 +1783,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       <input type="text" id="inp-tool-ssh" value="erhai@Lenovo-Legion-Y700-Gen-4.local">
     </div>
     <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px;">
-      <button type="button" class="btn primary sm" id="btn-tool-toolkit">同步配套工具到平板</button>
-      <button type="button" class="btn sm" id="btn-tool-blackbox">拉取黑匣子日志到桌面</button>
+      <button type="button" class="btn primary sm" id="btn-tool-toolkit">同步配套工具到平板（需已进 macOS）</button>
+      <button type="button" class="btn sm" id="btn-tool-blackbox">拉取 macOS 黑匣子日志（仅已进 macOS 后用）</button>
       <button type="button" class="btn sm" id="btn-clean-cache">一键清理旧缓存（保留备份）</button>
     </div>
     <div id="clean-cache-msg" class="callout ok hidden" style="margin-top:10px; margin-bottom:0;"></div>
@@ -2027,13 +2027,18 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         const boot = $('inp-stock-boot').value.trim();
         const gpt0 = $('inp-gpt0').value.trim();
         const unlocked = $('chk-unlocked-bl').checked;
+        const unlockedFastbootOnly = app.mode === 'tablet_installer' && unlocked && !fhVal;
         const needGpt = app.mode !== 'tablet_installer';
-        const need9008Now = (app.mode === 'tablet_installer' && !unlocked) || app.mode === 'restore_android';
+        const need9008Now = (app.mode === 'tablet_installer' && !unlockedFastbootOnly) || app.mode === 'restore_android';
 
         if (!fhVal && !unlocked) {{
           txt.textContent = '当前只需做这一步：选取 prog_firehose_ddr.elf 高通引导文件（或点下方从线刷包目录导入）。';
           dot.textContent = '1';
           nextBlockReason = '请先选取高通引导文件';
+        }} else if (unlockedFastbootOnly) {{
+          stepReady = true;
+          txt.textContent = '✓ 已勾选「已解锁 BL」且未选 9008 引导：下一步将仅下载安装器镜像（需自行 Fastboot 启动）；如需一键 6 秒直刷，请先在上方选好 prog_firehose_ddr.elf 并连接 9008。';
+          dot.textContent = '✓';
         }} else if (!boot || (needGpt && !gpt0)) {{
           if (app.edl.connected && fhVal && !app.jobRunning) {{
             txt.textContent = '✓ 已连上 9008 平板！点右侧「立即一键备份」自动备份并填齐全部文件。';
@@ -2056,7 +2061,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           nextBlockReason = '等待平板进入 9008 模式…';
         }} else {{
           stepReady = true;
-          txt.textContent = '✓ 9008 连接与原厂备份已全部就绪！点右下角蓝色按钮进入最后一步。';
+          txt.textContent = unlocked
+            ? '✓ 已解锁 BL + 9008 与原厂备份均已就绪！点右下角蓝色按钮进入最后一步免签 6 秒直刷。'
+            : '✓ 9008 连接与原厂备份已全部就绪！点右下角蓝色按钮进入最后一步。';
           dot.textContent = '✓';
         }}
       }}
@@ -2101,7 +2108,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const curPage = currentFlow()[app.stepIdx]?.id;
       if (curPage !== 'run') return;
       const unlocked = $('chk-unlocked-bl').checked;
-      const need9008 = (app.mode === 'tablet_installer' && !unlocked) || app.mode === 'restore_android';
+      const fhVal = $('inp-firehose').value.trim();
+      const unlockedFastbootOnly = app.mode === 'tablet_installer' && unlocked && !fhVal;
+      const need9008 = (app.mode === 'tablet_installer' && !unlockedFastbootOnly) || app.mode === 'restore_android';
       const radar = $('edl-radar-run');
       const rTxt = $('edl-radar-run-text');
       const btn = $('btn-next');
@@ -2129,7 +2138,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('btn-cancel-job').classList.add('hidden');
       btn.classList.remove('hidden');
       const btnRealText = {{
-        tablet_installer: '开始 6 秒刷入触控安装器',
+        tablet_installer: unlockedFastbootOnly ? '仅下载安装器镜像（手动 Fastboot）' : '开始 6 秒刷入触控安装器',
         pc_install: '开始打包并刷入平板',
         update_macos: '开始 1 分钟无损升级',
         restore_android: '开始还原原厂安卓',
@@ -2140,7 +2149,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         btn.disabled = false;
         btn.textContent = btnRealText[app.mode] || '开始正式执行';
         btn.classList.add('ready-pulse');
-        hint.textContent = '✓ 已就绪，点击右下角开始执行';
+        hint.textContent = unlockedFastbootOnly
+          ? '未选 9008 引导，本次仅下载镜像不写机（返回选引导即可一键直刷）'
+          : '✓ 已就绪，点击右下角开始执行';
         return;
       }}
 
@@ -2265,22 +2276,32 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     function renderReview() {{
       const cfg = collectConfig();
+      const unlockedFastbootOnly = cfg.mode === 'tablet_installer' && cfg.unlocked_bl && !cfg.firehose_path;
       const titles = {{
-        tablet_installer: ['准备就绪 · 6 秒送入触控安装器', '只写 1 个引导分区，绝不触碰原厂底层保护区。'],
+        tablet_installer: unlockedFastbootOnly
+          ? ['仅下载触控安装器镜像（手动 Fastboot 模式）', '未选 9008 引导文件，本次仅下载并校验镜像，不会自动向平板写机；如需一键 6 秒直刷请返回上一步选取 prog_firehose_ddr.elf。']
+          : ['准备就绪 · 6 秒送入触控安装器', '只写 1 个引导分区，绝不触碰原厂底层保护区。'],
         pc_install: ['准备就绪 · 电脑端打包并直刷', '将按你设定的空间比例组装全部镜像并通过安全体检。'],
         update_macos: ['准备就绪 · 1 分钟无损升级 macOS', '旧版会自动留存，启动异常自动回滚。'],
         restore_android: ['准备就绪 · 1 分钟还原原厂安卓', '写回后自动逐字节回读核对 SHA-256。'],
       }};
       $('run-title').textContent = titles[cfg.mode][0];
       $('run-desc').textContent = titles[cfg.mode][1];
-      $('tablet-next-preview').classList.toggle('hidden', cfg.mode !== 'tablet_installer');
+      const nextPreview = $('tablet-next-preview');
+      nextPreview.classList.toggle('hidden', cfg.mode !== 'tablet_installer');
+      if (cfg.mode === 'tablet_installer') {{
+        nextPreview.className = 'callout ' + (unlockedFastbootOnly ? 'warn' : 'ok');
+        nextPreview.innerHTML = unlockedFastbootOnly
+          ? '<strong>提示：当前未选 9008 引导文件，点击下方按钮不会给平板刷机！</strong><br>下载完成后需手动让平板进入 Fastboot 执行 <code>fastboot boot</code>；若想直接由本工具一键 6 秒刷入，请点左下角「返回上一步」选好 <code>prog_firehose_ddr.elf</code> 并连接 9008。'
+          : '<strong>6 秒刷入后会发生什么？</strong><br>平板自动重启约 16 秒后，屏幕直接进入 3K 中文触控界面：自动读取本机固件 → 点选双/三/单系统并调比例 → 连 Wi-Fi 全自动装齐！';
+      }}
 
       const items = [
-        ['绿锁签名密钥', cfg.unlocked_bl ? '已解锁 Bootloader' : '内置公开 AOSP 密钥（免下载）'],
+        ['绿锁签名密钥', cfg.unlocked_bl ? (cfg.firehose_path ? '已解锁 Bootloader（9008 免签 6 秒直刷）' : '已解锁 Bootloader（仅下载镜像，手动 Fastboot）') : '内置公开 AOSP 密钥（免下载）'],
       ];
       if (cfg.mode !== 'update_macos') {{
         items.push(['目标槽位', cfg.slot.toUpperCase() + ' 槽']);
-        items.push(['原厂引导备份', cfg.stock_boot || '（未选，请返回上一步）']);
+        items.push(['原厂引导备份', cfg.stock_boot || (unlockedFastbootOnly ? '（未选，仅下载镜像可留空）' : '（未选，请返回上一步）')]);
       }}
       if (cfg.mode === 'pc_install') {{
         const pMap = {{ 'android-macos': 'Android + macOS 双系统', 'android-linux-macos': 'Android + Linux + macOS 三系统', 'macos-only': '纯单系统 macOS' }};
@@ -2684,6 +2705,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       if (isLast) {{
         if (app.jobDone) {{
           goStepIndex(0);
+        }} else if (app.mode === 'tablet_installer' && $('chk-unlocked-bl').checked && !$('inp-firehose').value.trim()) {{
+          startJob('tablet_installer', {{ dry_run: false, confirm_flash: false }});
         }} else {{
           openConfirmDialog(app.mode);
         }}

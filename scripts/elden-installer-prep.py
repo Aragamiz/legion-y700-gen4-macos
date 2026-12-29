@@ -9,8 +9,10 @@ Prepares a TB322FC `elden-installer.img` for EITHER:
       or `rb=1738713600` on .073), verifies the resulting exact 96 MiB (100,663,296 B) image,
       and writes a strict LUN4 `boot_a`-ONLY QDL XML (`flash_installer_boot_a.xml`, zero LUN0 writes).
   - Route 2 (Unlocked Bootloader):
-      Verifies `elden-installer.img` integrity (Android bootimg v2, <= 96 MiB) and prints the
-      zero-write `fastboot boot elden-installer.img` command.
+      Either (a) prepares an exact 96 MiB (100,663,296 B) unsigned GKI v4 image + strict LUN4
+      `boot_{a,b}`-ONLY QDL XML (`--unlocked-9008`) for 6-second 9008 flashing with built-in `qdl`,
+      or (b) verifies `elden-installer.img` integrity (`--inspect-only`) for zero-write
+      `fastboot boot elden-installer.img`.
 """
 from __future__ import annotations
 
@@ -394,6 +396,94 @@ def prepare_locked_bl_installer(
     }
 
 
+def prepare_unlocked_bl_installer(
+    installer_img: Path,
+    out_dir: Path,
+    *,
+    cfg: dict,
+    stock_boot: Path | None = None,
+    expected_sha256: str | None = None,
+    slot: str = "a",
+    gpt4: Path | None = None,
+    rawprogram4: Path | None = None,
+    seed_inactive_boot: bool = False,
+) -> dict:
+    """Pack an exact 96 MiB unsigned GKI v4 installer + strict LUN4 boot_{a,b}-only XML for Unlocked BL 9008 flash."""
+    if expected_sha256:
+        got = sha256_file(installer_img)
+        if got != expected_sha256.lower():
+            raise ValueError(f"Installer SHA-256 mismatch: got {got}, expected {expected_sha256}")
+
+    v4 = inspect_installer_boot_image(installer_img)
+    if v4["header_version"] != 4:
+        raise ValueError(
+            f"Refusing non-GKI-v4 boot image (header_version={v4['header_version']}) for TB322FC boot_{slot}: "
+            "build elden-installer-gki-v4.img as GKI v4 with embedded initramfs & DTB."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_img = out_dir / "elden-installer-unlocked.img"
+    xml_path = out_dir / f"flash_installer_boot_{slot}.xml"
+
+    # Copy exact GKI v4 payload and zero-pad to exact 96 MiB (24,576 x 4096 B sectors) with NO AVB footer.
+    # Zeroing the tail wipes any stale stock AVB footer at the end of boot_{slot} and guarantees the on-device
+    # installer's detect_bootloader_unlocked() recognizes Route 2 even if bootconfig omits androidboot.*.
+    with installer_img.open("rb") as src, out_img.open("wb") as dst:
+        remaining = v4["payload_size"]
+        while remaining > 0:
+            chunk = src.read(min(1 << 20, remaining))
+            if not chunk:
+                raise ValueError("unexpected EOF copying installer payload")
+            dst.write(chunk)
+            remaining -= len(chunk)
+        pad_rem = BOOT_PARTITION_BYTES - v4["payload_size"]
+        zero_chunk = b"\x00" * (1 << 20)
+        while pad_rem > 0:
+            n = min(len(zero_chunk), pad_rem)
+            dst.write(zero_chunk[:n])
+            pad_rem -= n
+
+    if out_img.stat().st_size != BOOT_PARTITION_BYTES:
+        raise ValueError(f"Unlocked installer size mismatch: {out_img.stat().st_size} != {BOOT_PARTITION_BYTES}")
+    verify_v4 = inspect_installer_boot_image(out_img)
+    if verify_v4["header_version"] != 4:
+        raise ValueError(f"Unlocked installer failed GKI v4 self-check: {verify_v4}")
+
+    seed_name: str | None = None
+    if seed_inactive_boot:
+        if stock_boot is None or not stock_boot.is_file():
+            raise ValueError("--seed-inactive-boot requires --stock-boot <backup_boot.img>.")
+        if gpt4 is None and rawprogram4 is None:
+            raise ValueError("--seed-inactive-boot requires --gpt4 or --rawprogram4 for exact inactive boot slot LBA.")
+        if _is_installer_boot_file(stock_boot):
+            raise ValueError("Refusing --seed-inactive-boot: --stock-boot appears to be an installer image, not stock Android.")
+        if stock_boot.stat().st_size != BOOT_PARTITION_BYTES:
+            raise ValueError(f"Refusing --seed-inactive-boot: --stock-boot size {stock_boot.stat().st_size} != {BOOT_PARTITION_BYTES}")
+        other_slot = "b" if slot == "a" else "a"
+        seed_name = f"stock_boot_{other_slot}_seed.img"
+        shutil.copyfile(stock_boot, out_dir / seed_name)
+
+    write_boot_a_only_xml(
+        xml_path,
+        out_img.name,
+        cfg,
+        slot=slot,
+        gpt4=gpt4,
+        rawprogram4=rawprogram4,
+        seed_inactive_boot_filename=seed_name,
+    )
+    return {
+        "route": "unlocked_bl_9008",
+        "slot": slot,
+        "seeded_inactive_boot": seed_name,
+        "installer_v2": v4,
+        "unsigned_image": str(out_img),
+        "unsigned_sha256": sha256_file(out_img),
+        "unsigned_size": out_img.stat().st_size,
+        "qdl_xml": str(xml_path),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Prepare TB322FC Plan B on-device installer (elden-installer.img)")
     ap.add_argument("--installer", type=Path, required=True, help="Path to downloaded elden-installer.img")
@@ -403,6 +493,7 @@ def main() -> int:
     ap.add_argument("--key", type=Path, default=None, help="Path to AOSP testkey_rsa4096.pem (defaults to bundled keys/aosp_testkey_rsa4096.pem)")
     ap.add_argument("--expected-sha256", type=str, default=None, help="Optional expected SHA-256 of elden-installer.img")
     ap.add_argument("--allow-unlocked", action="store_true", help="Allow signing against non-AOSP stock boot on unlocked BL")
+    ap.add_argument("--unlocked-9008", action="store_true", help="Prepare exact 96 MiB unsigned GKI v4 image + LUN4 boot XML for unlocked BL 9008 flash")
     ap.add_argument("--slot", choices=("a", "b"), default="a", help="Active Android A/B boot slot on LUN4 (default: a)")
     ap.add_argument("--gpt4", type=Path, default=None, help="Optional LUN4 gpt_main4.bin to read exact boot_a/boot_b LBA")
     ap.add_argument("--rawprogram4", type=Path, default=None, help="Optional LUN4 rawprogram4.xml to read exact boot_a/boot_b LBA")
@@ -411,6 +502,23 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = tomllib.loads(args.config.read_text(encoding="utf-8"))
+    if args.unlocked_9008 and not args.inspect_only:
+        res = prepare_unlocked_bl_installer(
+            args.installer,
+            args.out,
+            cfg=cfg,
+            stock_boot=args.stock_boot,
+            expected_sha256=args.expected_sha256,
+            slot=args.slot,
+            gpt4=args.gpt4,
+            rawprogram4=args.rawprogram4,
+            seed_inactive_boot=args.seed_inactive_boot,
+        )
+        print(json.dumps(res, indent=2))
+        print(f"\nPASS ✅ Ready for 6-second 9008 boot_{args.slot} flash (unlocked BL, zero LUN0 writes):")
+        print(f"  qdl --storage ufs <firehose.elf> {res['qdl_xml']}")
+        return 0
+
     if args.inspect_only or args.stock_boot is None:
         v2 = inspect_android_boot_v2(args.installer)
         print(json.dumps(v2, indent=2))
