@@ -1342,8 +1342,18 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             <div class="card" id="sec-backups">
               <div class="card-head">
                 <h3>② 确认原厂备份文件（选好自动体检）</h3>
-                <button type="button" class="btn sm" id="btn-inspect-files">立即体检</button>
+                <div style="display:flex; gap:6px;">
+                  <button type="button" class="btn sm" id="btn-import-rom-dir">从线刷包目录导入…</button>
+                  <button type="button" class="btn sm" id="btn-inspect-files">立即体检</button>
+                </div>
               </div>
+
+              <div class="callout" style="font-size:12px; margin-bottom:11px;">
+                <strong>手头有解压好的 9008 线刷包或备份文件夹？</strong>点右上角「从线刷包目录导入…」可一次自动填齐引导与分区表。<br>
+                <span style="color:var(--text-2);">想刷橘子（OriginOS）/ ColorOS + macOS 双系统：请先按移植包教程自行刷好并开机进桌面，再回到这里用「一键只读备份」即可。</span>
+              </div>
+
+              <div id="rom-import-msg" class="callout ok hidden" style="margin-bottom:11px;"></div>
 
               <div class="field" id="fld-stock-boot">
                 <label for="inp-stock-boot">原厂引导备份（boot_a.img，约 96 MB）</label>
@@ -2379,6 +2389,53 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     $('btn-refresh-edl').addEventListener('click', refreshEdl);
     $('btn-inspect-files').addEventListener('click', inspectSelectedFiles);
+
+    $('btn-import-rom-dir').addEventListener('click', async () => {{
+      const btn = $('btn-import-rom-dir');
+      const msg = $('rom-import-msg');
+      btn.disabled = true;
+      try {{
+        const picked = (NATIVE_BRIDGE || WIN_BRIDGE)
+          ? await nativePickPath('dir')
+          : await apiPost('/api/pick-path', {{ kind: 'dir' }});
+        if (!picked || !picked.path) return;
+        msg.classList.remove('hidden', 'ok', 'warn', 'danger');
+        msg.classList.add('ok');
+        msg.textContent = '正在扫描刷机包目录…';
+        const res = await apiPost('/api/scan-rom-dir', {{
+          path: picked.path,
+          slot: $('sel-slot').value,
+        }});
+        const f = res.found || {{}};
+        const labels = [];
+        if (f.firehose_path) {{ $('inp-firehose').value = f.firehose_path; labels.push('Firehose 引导'); }}
+        if (f.stock_boot) {{ $('inp-stock-boot').value = f.stock_boot; labels.push('原厂 boot'); }}
+        if (f.gpt_main0) {{ $('inp-gpt0').value = f.gpt_main0; labels.push('主分区表'); }}
+        if (f.gpt_backup0) {{ $('inp-gpt0-bak').value = f.gpt_backup0; labels.push('尾部分区表'); }}
+        if (f.gpt_main4) {{ $('inp-gpt4').value = f.gpt_main4; labels.push('LUN4 分区表'); }}
+        if (f.fw_dir) {{ $('inp-fw-dir').value = f.fw_dir; labels.push('10 固件目录'); }}
+        if (f.sensors_pack) {{ $('inp-sensors').value = f.sensors_pack; labels.push('传感器包'); }}
+
+        if (res.is_third_party_or_fastboot_rom) {{
+          msg.className = 'callout warn';
+          msg.textContent = res.note;
+        }} else if (labels.length > 0) {{
+          msg.className = 'callout ok';
+          msg.textContent = `已自动导入 ${{labels.length}} 项：${{labels.join('、')}}。`;
+          await inspectSelectedFiles();
+        }} else {{
+          msg.className = 'callout warn';
+          msg.textContent = res.note || '未在该目录中找到 9008 线刷文件。';
+        }}
+        updateCoachBanners();
+      }} catch (err) {{
+        msg.className = 'callout danger';
+        msg.classList.remove('hidden');
+        msg.textContent = '导入目录失败：' + err.message;
+      }} finally {{
+        btn.disabled = false;
+      }}
+    }});
 
     document.querySelectorAll('[data-pick]').forEach((btn) => {{
       btn.addEventListener('click', async () => {{

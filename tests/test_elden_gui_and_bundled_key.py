@@ -103,6 +103,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn('id="btn-top-back"', html)
         self.assertIn('id="boot-rescue-box"', html)
         self.assertIn('id="btn-clean-cache"', html)
+        self.assertIn('id="btn-import-rom-dir"', html)
         self.assertNotIn("step-chip", html)  # Sidebar progress timeline must NOT be clickable jump tabs
         self.assertEqual(html.count('class="action-card'), 4)
         self.assertIn(self.token, html)
@@ -213,6 +214,42 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, f"Pure-Python restore XML failed gate: {res.stdout}\n{res.stderr}")
+
+    def test_scan_rom_directory_auto_imports_9008_and_guides_third_party_ports(self) -> None:
+        import struct
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Case A: Extracted 9008 ROM folder (nested under images/)
+            rom_dir = root / "lenovo_9008_rom"
+            (rom_dir / "images").mkdir(parents=True)
+            (rom_dir / "prog_firehose_ddr.elf").write_bytes(b"\x7fELF" + b"\x00" * 64)
+            stock = bytearray(16384)
+            stock[:8] = b"ANDROID!"
+            struct.pack_into("<I", stock, 8, 4096)
+            struct.pack_into("<I", stock, 40, 4)
+            stock[4096:4128] = b"Linux version 6.6.30-android15"
+            (rom_dir / "images/boot.img").write_bytes(stock)
+            (rom_dir / "images/gpt_main0.bin").write_bytes(b"\x00" * 24576)
+            (rom_dir / "images/gpt_backup0.bin").write_bytes(b"\x00" * 20480)
+            (rom_dir / "images/gpt_main4.bin").write_bytes(b"\x00" * 24576)
+
+            code, res = self._post("/api/scan-rom-dir", {"path": str(rom_dir), "slot": "a"}, token=self.token)
+            self.assertEqual(code, 200)
+            self.assertFalse(res["is_third_party_or_fastboot_rom"])
+            self.assertEqual(res["found_count"], 5)
+            self.assertTrue(res["found"]["firehose_path"].endswith("prog_firehose_ddr.elf"))
+            self.assertTrue(res["found"]["stock_boot"].endswith("boot.img"))
+            self.assertTrue(res["found"]["gpt_main0"].endswith("gpt_main0.bin"))
+
+            # Case B: Third-party OriginOS / ColorOS Fastboot/Recovery port package
+            port_dir = root / "originos_port"
+            port_dir.mkdir()
+            (port_dir / "payload.bin").write_bytes(b"CrAU")
+            (port_dir / "flash_all.bat").write_text("fastboot flash super super.img\n", encoding="utf-8")
+            code2, res2 = self._post("/api/scan-rom-dir", {"path": str(port_dir), "slot": "a"}, token=self.token)
+            self.assertEqual(code2, 200)
+            self.assertTrue(res2["is_third_party_or_fastboot_rom"])
+            self.assertIn("橘子 / ColorOS", res2["note"])
 
     def test_bootstrap_reports_bundled_key_and_mirrors(self) -> None:
         code, body = self._get("/api/bootstrap")

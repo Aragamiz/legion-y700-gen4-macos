@@ -220,6 +220,124 @@ def find_local_stock_android_boot(work_dir: Path, *, exclude: Path | None = None
     return None
 
 
+def scan_rom_directory(dir_path: Path, *, slot: str = "a") -> dict[str, Any]:
+    """Scan an extracted 9008 ROM or backup folder (root + 1 level) and auto-discover wizard inputs.
+
+    Also detects third-party Fastboot/Recovery port packages (e.g. OriginOS / ColorOS) that lack a
+    9008 Firehose loader and returns clear user guidance instead of attempting unsafe third-party flashes.
+    """
+    root = dir_path.expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"找不到文件夹：{root}")
+
+    files: list[Path] = []
+    for p in root.iterdir():
+        if p.is_file():
+            files.append(p)
+        elif p.is_dir() and not p.name.startswith("."):
+            try:
+                for sub in p.iterdir():
+                    if sub.is_file():
+                        files.append(sub)
+            except OSError:
+                continue
+
+    by_lower: dict[str, list[Path]] = {}
+    for f in files:
+        by_lower.setdefault(f.name.lower(), []).append(f)
+
+    def _pick_first(names: tuple[str, ...]) -> Path | None:
+        for nm in names:
+            hits = by_lower.get(nm.lower())
+            if hits:
+                return hits[0]
+        return None
+
+    found: dict[str, str] = {}
+
+    # 1. Firehose loader
+    fh = _pick_first(wiz.FIREHOSE_CANDIDATES)
+    if fh is None:
+        for f in files:
+            ln = f.name.lower()
+            if "firehose" in ln and ln.endswith((".elf", ".melf")):
+                fh = f
+                break
+    if fh is not None:
+        found["firehose_path"] = str(fh)
+
+    # 2. Boot image (prefer stock Android kernel matching active slot)
+    boot_names = (
+        (f"boot_{slot}.img", f"stock_boot_{slot}.img", "boot.img", "boot_a.img", "boot_b.img")
+        if slot in ("a", "b")
+        else ("boot_a.img", "boot.img")
+    )
+    boot_cands: list[Path] = []
+    for nm in boot_names:
+        boot_cands.extend(by_lower.get(nm.lower(), []))
+    chosen_boot: Path | None = None
+    for cand in boot_cands:
+        try:
+            sz = cand.stat().st_size
+            if not (4096 <= sz <= 115 * 1024 * 1024):
+                continue
+        except OSError:
+            continue
+        cls = classify_boot_image_content(cand)
+        if cls["kind"] == "stock_android":
+            chosen_boot = cand
+            break
+        if chosen_boot is None and cls["kind"] != "invalid":
+            chosen_boot = cand
+    if chosen_boot is not None:
+        found["stock_boot"] = str(chosen_boot)
+
+    # 3. GPT backups (LUN0 primary/backup + LUN4 primary)
+    gpt0 = _pick_first(("gpt_main0.bin", "live_gpt0_primary.bin"))
+    if gpt0 is not None:
+        found["gpt_main0"] = str(gpt0)
+    gpt0_bak = _pick_first(("gpt_backup0.bin", "live_gpt0_backup.bin"))
+    if gpt0_bak is not None:
+        found["gpt_backup0"] = str(gpt0_bak)
+    gpt4 = _pick_first(("gpt_main4.bin", "live_gpt4_primary.bin"))
+    if gpt4 is not None:
+        found["gpt_main4"] = str(gpt4)
+
+    # 4. Bonus: firmware dir & sensors pack if present
+    sensors = _pick_first(("erhai-sensors.pack",))
+    if sensors is not None:
+        found["sensors_pack"] = str(sensors)
+    if by_lower.get("gen80000_zap.mbn") and by_lower.get("amss20.bin"):
+        found["fw_dir"] = str(by_lower["gen80000_zap.mbn"][0].parent)
+
+    # 5. Detect third-party Fastboot / Recovery port ROM (e.g. OriginOS / ColorOS)
+    has_payload = bool(by_lower.get("payload.bin"))
+    has_fastboot_script = any(
+        f.name.lower().endswith((".bat", ".sh")) and any(k in f.name.lower() for k in ("flash", "fastboot", "install", "刷"))
+        for f in files
+    )
+    has_meta_inf = (root / "META-INF").is_dir()
+    is_port_or_fastboot = (has_payload or has_meta_inf or has_fastboot_script) and ("firehose_path" not in found)
+
+    note = ""
+    if is_port_or_fastboot:
+        note = (
+            "检测到这更像是一个第三方移植包 / Fastboot 或卡刷包（如橘子 / ColorOS）。"
+            "本向导不代刷第三方安卓包：请先按移植包作者说明刷好并正常开机进桌面，"
+            "然后回到本向导进入 9008 点「一键只读备份」即可自动接管后续 macOS 双系统安装！"
+        )
+    elif not found:
+        note = "该文件夹中未找到常见的 9008 线刷文件（prog_firehose_ddr.elf / boot.img / gpt_main0.bin），请确认是否已先解压压缩包。"
+
+    return {
+        "dir": str(root),
+        "found": found,
+        "found_count": len(found),
+        "is_third_party_or_fastboot_rom": is_port_or_fastboot,
+        "note": note,
+    }
+
+
 def clean_wizard_cache(work_dir: Path) -> dict[str, Any]:
     """Remove temporary build/download caches inside work_dir while strictly preserving backups/."""
     removed: list[str] = []
@@ -1309,6 +1427,15 @@ def create_gui_server(
                     return
                 if parsed.path == "/api/inspect":
                     self._send_json(ctrl.inspect_files(body))
+                    return
+                if parsed.path == "/api/scan-rom-dir":
+                    res = scan_rom_directory(
+                        Path(str(body.get("path", ""))),
+                        slot=str(body.get("slot", ctrl.state.slot or "a")),
+                    )
+                    if res["found"]:
+                        ctrl.update_state(res["found"])
+                    self._send_json(res)
                     return
                 if parsed.path == "/api/layout-preview":
                     res = compute_layout_preview(
