@@ -15,6 +15,7 @@ import argparse
 from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -851,21 +852,47 @@ class WizardController:
         boot_lba = int(file_cfg["partitions"]["allowed_targets"]["boot_a"]["start_sector"])
         boot_cnt = int(file_cfg["partitions"]["allowed_targets"]["boot_a"]["num_sectors"])
         bak_lba = 123871227
+        other_slot = "b" if slot == "a" else "a"
+        other_boot_lba: int | None = None
+        other_head = bdir / f"boot_{other_slot}_head.bin"
         if not dry_run and gpt0.is_file():
             ginfo = wiz.inspect_gpt_sku(gpt0)
             bak_lba = int(ginfo["backup_lba"]) - 4
-            if slot == "b" and gpt4.is_file():
-                import elden_gpt_carve as egc  # noqa: E402
-                binfo = egc.resolve_lun4_boot_target(slot="b", gpt4_path=gpt4)
-                boot_lba = int(binfo["start_sector"])
-                boot_cnt = int(binfo["num_sectors"])
+            if gpt4.is_file():
+                prep_spec = importlib.util.spec_from_file_location("elden_installer_prep_gui", SCRIPTS_DIR / "elden-installer-prep.py")
+                if prep_spec and prep_spec.loader:
+                    prep_mod = importlib.util.module_from_spec(prep_spec)
+                    prep_spec.loader.exec_module(prep_mod)
+                    try:
+                        detected_slot = prep_mod.detect_active_boot_slot_from_gpt4(gpt4)
+                        if detected_slot != slot:
+                            job.log(f"检测到平板当前活动槽位为 _{detected_slot}（而非 _{slot}），已自动切换备份与刷写目标为 boot_{detected_slot}。")
+                            slot = detected_slot
+                            other_slot = "b" if slot == "a" else "a"
+                            boot_dst = bdir / f"boot_{slot}.img"
+                            other_head = bdir / f"boot_{other_slot}_head.bin"
+                        _, _, boot_lba, boot_cnt = prep_mod._resolve_boot_slot_geometry(file_cfg, slot=slot, gpt4=gpt4)
+                        _, _, other_boot_lba, _ = prep_mod._resolve_boot_slot_geometry(file_cfg, slot=other_slot, gpt4=gpt4)
+                    except Exception as exc:
+                        job.log(f"LUN4 槽位自动识别回退至 boot_{slot}：{exc}")
 
         job.set_progress(65, f"步骤 2/2：只读备份尾部分区表与原厂 boot_{slot}.img（保持 9008 不重启）…")
-        job.run_subproc(
-            [qdl_bin, "-R", "-s", "ufs", str(fh), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)],
-            dry_run=dry_run,
-        )
+        read2_cmd = [qdl_bin, "-R", "-s", "ufs", str(fh), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)]
+        if not dry_run and other_boot_lba is not None:
+            read2_cmd.extend(["read", f"4/{other_boot_lba}+1", str(other_head)])
+        job.run_subproc(read2_cmd, dry_run=dry_run)
         if not dry_run:
+            inactive_empty = False
+            if other_head.is_file():
+                hdr = other_head.read_bytes()
+                ksize = struct.unpack_from("<I", hdr, 8)[0] if len(hdr) >= 16 else 0
+                inactive_empty = not (len(hdr) >= 64 and hdr[:8] == b"ANDROID!" and ksize > 0)
+                if inactive_empty:
+                    job.log(f"检测到备用槽位 boot_{other_slot} 为空（全新未 OTA 机型常见）；后续 6 秒刷入将自动补种原厂安卓内核至 boot_{other_slot} 以保障双/三系统。")
+            (bdir / "backup_meta.json").write_text(
+                json.dumps({"active_slot": slot, "other_slot": other_slot, "inactive_boot_empty": inactive_empty}, indent=2) + "\n",
+                encoding="utf-8",
+            )
             self.update_state({
                 "gpt_main0": str(gpt0),
                 "gpt_backup0": str(gpt0_bak),
@@ -882,8 +909,21 @@ class WizardController:
         slot = cfg.get("slot", "a")
         unlocked = bool(cfg.get("unlocked_bl", False))
         stock_boot = self._require_path(cfg.get("stock_boot", ""), f"原厂 boot_{slot}.img", dry_run=dry_run)
-        gpt4 = Path(cfg["gpt_main4"]).expanduser().resolve() if (slot == "b" and cfg.get("gpt_main4")) else None
+        gpt4 = Path(cfg["gpt_main4"]).expanduser().resolve() if cfg.get("gpt_main4") else None
         fh = Path(cfg["firehose_path"]).expanduser().resolve() if cfg.get("firehose_path") else None
+
+        # Auto-detect whether inactive LUN4 boot slot was empty (brand-new never-OTA'd factory tablet)
+        seed_inactive = False
+        if not dry_run and not unlocked and gpt4 is not None and gpt4.is_file() and stock_boot.is_file():
+            meta_p = stock_boot.parent / "backup_meta.json"
+            if meta_p.is_file():
+                try:
+                    bmeta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if bmeta.get("inactive_boot_empty") and classify_boot_image_content(stock_boot).get("kind") == "stock_android":
+                        seed_inactive = True
+                        job.log(f"备用槽位为空，本次 6 秒刷入将同步把原厂安卓内核写入备用槽位 boot_{bmeta.get('other_slot', 'b')}。")
+                except Exception:
+                    pass
 
         job.set_progress(20, "步骤 1/4：获取并校验平板 3K 触控安装器镜像…")
         installer_img = wiz.ensure_on_device_installer_image(self.state, dry_run=dry_run)
@@ -903,8 +943,10 @@ class WizardController:
             avb_key=avb_key,
             unlocked_bl=unlocked,
             slot=slot,
-            gpt4=gpt4,
+            gpt4=gpt4 if (slot == "b" or seed_inactive) else None,
         )
+        if seed_inactive:
+            prep_cmd.append("--seed-inactive-boot")
         job.run_subproc(prep_cmd, dry_run=dry_run)
         job.out_dir = str(prep_dir)
 
