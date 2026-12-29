@@ -1057,6 +1057,47 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     .kv-card .k {{ font-size: 11px; color: var(--text-2); }}
     .kv-card .v {{ font-size: 13px; font-weight: 600; margin-top: 2px; word-break: break-word; }}
 
+    /* Live 9008 Hardware Radar Gate Banner */
+    .edl-radar {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid color-mix(in srgb, var(--orange-dot) 38%, var(--sep));
+      background: var(--orange-bg);
+      margin-bottom: 11px;
+      font-size: 12.5px;
+      transition: background 0.2s ease, border-color 0.2s ease;
+    }}
+
+    .edl-radar.connected {{
+      border-color: color-mix(in srgb, var(--green-dot) 45%, var(--sep));
+      background: var(--green-bg);
+    }}
+
+    .edl-radar-main {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }}
+
+    .radar-dot {{
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--orange-dot);
+      flex-shrink: 0;
+      animation: pulseDot 1.3s ease-in-out infinite;
+    }}
+
+    .edl-radar.connected .radar-dot {{
+      background: var(--green-dot);
+      animation: none;
+    }}
+
     .edl-steps {{
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -1308,8 +1349,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             <!-- 9008 guide & one-click backup -->
             <div class="card" id="sec-firehose">
               <div class="card-head">
-                <h3>① 让平板进入 9008 并选好引导文件</h3>
-                <button type="button" class="btn sm" id="btn-refresh-edl">刷新 9008 检测</button>
+                <h3>① 连接平板（高通 9008 模式）并选好引导文件</h3>
+                <button type="button" class="btn sm" id="btn-refresh-edl">手动刷新</button>
+              </div>
+
+              <div class="edl-radar" id="edl-radar-prep">
+                <div class="edl-radar-main">
+                  <span class="radar-dot" aria-hidden="true"></span>
+                  <div id="edl-radar-prep-text"><strong>正在实时监听高通 9008 连接…</strong> 按下方 3 步插线后会自动亮绿灯解锁。</div>
+                </div>
               </div>
 
               <div class="edl-steps">
@@ -1588,6 +1636,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               </div>
             </div>
 
+            <div id="edl-radar-run" class="edl-radar hidden">
+              <div class="edl-radar-main">
+                <span class="radar-dot" aria-hidden="true"></span>
+                <div id="edl-radar-run-text"><strong>等待平板连接高通 9008 模式…</strong> 关机后按住「音量加」直连 USB，检测到 9008 后自动解锁刷入按钮。</div>
+              </div>
+              <button type="button" class="btn sm" id="btn-refresh-edl-run">刷新检测</button>
+            </div>
+
             <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:14px;">
               <button type="button" class="btn primary ready-pulse" id="btn-run-real">开始正式执行</button>
               <button type="button" class="btn danger hidden" id="btn-cancel-job">中止任务</button>
@@ -1736,7 +1792,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       env: null,
       state: null,
       mirrors: {{}},
-      edl: {{ connected: false, details: '' }},
+      edl: {{ connected: false, details: '', lenovo_normal: false }},
+      jobRunning: false,
       activeJobId: null,
       jobNextIdx: 0,
       jobPollTimer: null,
@@ -1848,7 +1905,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
       if (pageId === 'prep') {{ refreshPrepVisibility(); updateCoachBanners(); }}
       if (pageId === 'layout') {{ refreshPresetSliders(); updateCoachBanners(); }}
-      if (pageId === 'run') {{ renderReview(); }}
+      if (pageId === 'run') {{ renderReview(); updateRunGate(); }}
       document.querySelector('.scroll-body').scrollTo({{ top: 0, behavior: 'smooth' }});
     }}
 
@@ -1874,64 +1931,144 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }}
 
     function updateCoachBanners() {{
-      // Prep coach banner
+      // Update 9008 live radar in Step 2
+      const rPrep = $('edl-radar-prep');
+      const rPrepTxt = $('edl-radar-prep-text');
+      const fhVal = $('inp-firehose').value.trim();
+      if (app.edl.connected) {{
+        rPrep.classList.add('connected');
+        rPrepTxt.innerHTML = `<strong>✓ 已检测到平板（${{escapeHtml(app.edl.details || '高通 9008')}}）</strong>，现在可以直接点「一键只读备份」或继续下一步。`;
+      }} else if (app.edl.lenovo_normal) {{
+        rPrep.classList.remove('connected');
+        rPrepTxt.innerHTML = '<strong>检测到联想平板当前处于开机/普通模式，尚未进 9008！</strong>请先长按「电源 + 音量减」10 秒彻底关机，再只按住「音量加」重插线。';
+      }} else {{
+        rPrep.classList.remove('connected');
+        rPrepTxt.innerHTML = '<strong>正在实时监听高通 9008…</strong> 请按下方 3 步让平板进入 9008（未连上时自动锁定备份与刷机按钮）。';
+      }}
+
+      // Hard-gate One-Click 9008 Backup button: require BOTH live 9008 AND Firehose path!
+      const bakBtn = $('btn-backup-run');
+      const canBackup = Boolean(app.edl.connected && fhVal);
+      bakBtn.disabled = !canBackup || app.jobRunning;
+      bakBtn.textContent = !fhVal ? '请先选引导文件' : (!app.edl.connected ? '等待连上 9008…' : '一键只读备份');
+
+      // Prep coach banner & Next button hard gate
       const bar = $('coach-prep');
       const dot = $('coach-prep-dot');
       const txt = $('coach-prep-text');
       const actBtn = $('btn-coach-action');
       actBtn.classList.add('hidden');
-      let prepReady = false;
+      let stepReady = false;
+      let nextBlockReason = '';
+
+      const curPage = currentFlow()[app.stepIdx]?.id;
 
       if (app.mode === 'update_macos') {{
         const fw = $('inp-upd-fw').value.trim();
         const disk = $('inp-upd-disk').value.trim();
         const inv = $('inp-upd-inv').value.trim();
-        if (!fw) {{ txt.textContent = '第 1 步：请先选取本机 10 个专有固件目录。'; dot.textContent = '1'; }}
-        else if (!disk) {{ txt.textContent = '第 2 步：请选取上次组装缓存的 disk.img。'; dot.textContent = '2'; }}
-        else if (!inv) {{ txt.textContent = '第 3 步：请选取对应的 root-inventory.json。'; dot.textContent = '3'; }}
-        else {{ prepReady = true; txt.textContent = '全部缓存已就绪！点击右下角按钮即可进入最后一步推送升级。'; dot.textContent = '✓'; }}
+        if (!fw) {{ txt.textContent = '第 1 步：请先选取本机 10 个专有固件目录。'; dot.textContent = '1'; nextBlockReason = '请先选取固件目录'; }}
+        else if (!disk) {{ txt.textContent = '第 2 步：请选取上次组装缓存的 disk.img。'; dot.textContent = '2'; nextBlockReason = '请先选取 disk.img'; }}
+        else if (!inv) {{ txt.textContent = '第 3 步：请选取对应的 root-inventory.json。'; dot.textContent = '3'; nextBlockReason = '请先选取 root-inventory.json'; }}
+        else {{ stepReady = true; txt.textContent = '全部缓存已就绪！点击右下角按钮即可进入最后一步推送升级。'; dot.textContent = '✓'; }}
       }} else {{
-        const fh = $('inp-firehose').value.trim();
         const boot = $('inp-stock-boot').value.trim();
         const gpt0 = $('inp-gpt0').value.trim();
+        const unlocked = $('chk-unlocked-bl').checked;
         const needGpt = app.mode !== 'tablet_installer';
-        if (!fh) {{
-          txt.textContent = '当前只需做这一步：点下方「选取…」选中 prog_firehose_ddr.elf 引导文件。';
+        const need9008Now = (app.mode === 'tablet_installer' && !unlocked) || app.mode === 'restore_android';
+
+        if (!fhVal && !unlocked) {{
+          txt.textContent = '当前只需做这一步：选取 prog_firehose_ddr.elf 高通引导文件（或点下方从线刷包目录导入）。';
           dot.textContent = '1';
+          nextBlockReason = '请先选取高通引导文件';
         }} else if (!boot || (needGpt && !gpt0)) {{
-          if (app.edl.connected) {{
-            txt.textContent = '已检测到 9008 平板！直接点右侧「一键只读备份」即可自动备份并填好全部文件。';
-            dot.textContent = '!';
+          if (app.edl.connected && fhVal) {{
+            txt.textContent = '✓ 已连上 9008 平板！点右侧「立即一键备份」自动备份并填齐全部文件。';
+            dot.textContent = '✓';
             actBtn.textContent = '立即一键备份';
             actBtn.classList.remove('hidden');
+            nextBlockReason = '请先一键备份或选取原厂备份文件';
           }} else {{
-            txt.textContent = '已有原厂备份请直接下方「选取…」；还没备份请按图示 3 步让平板进入 9008 后一键只读备份。';
+            txt.textContent = '请先让平板进入 9008 一键备份（或点下方「从线刷包目录导入…」/ 选取已有原厂备份）。';
             dot.textContent = '2';
+            nextBlockReason = '请先备齐原厂 boot 备份';
           }}
+        }} else if (need9008Now && !app.edl.connected) {{
+          txt.textContent = '原厂备份已就绪！现在按下方 3 步让平板进入 9008（亮绿灯后自动解锁「下一步」）。';
+          dot.textContent = '3';
+          nextBlockReason = '等待平板进入 9008 模式…';
         }} else {{
-          prepReady = true;
-          txt.textContent = '备份与引导文件已全部就绪！点右下角蓝色按钮进入下一步。';
+          stepReady = true;
+          txt.textContent = '✓ 9008 连接与原厂备份已全部就绪！点右下角蓝色按钮进入最后一步。';
           dot.textContent = '✓';
         }}
       }}
-      bar.classList.toggle('ready', prepReady);
-      $('btn-next').classList.toggle('ready-pulse', prepReady);
+      bar.classList.toggle('ready', stepReady);
 
-      // Layout coach banner (pc_install)
-      if (app.mode === 'pc_install') {{
+      // Layout step (pc_install) hard gate
+      if (curPage === 'layout' && app.mode === 'pc_install') {{
         const fwDir = $('inp-fw-dir').value.trim();
         const lBar = $('coach-layout');
         const lDot = $('coach-layout-dot');
         const lTxt = $('coach-layout-text');
         if (!fwDir) {{
+          stepReady = false;
+          nextBlockReason = '请先选取本机 10 个专有固件目录';
           lBar.classList.remove('ready');
           lDot.textContent = '!';
           lTxt.textContent = '调好比例后，请选取下方本机提取的 10 个专有固件目录。';
         }} else {{
+          stepReady = true;
+          nextBlockReason = '';
           lBar.classList.add('ready');
           lDot.textContent = '✓';
           lTxt.textContent = '空间比例与固件目录均已就绪！点右下角进入最后一步打包与刷入。';
         }}
+      }}
+
+      if (curPage === 'prep' || curPage === 'layout') {{
+        $('btn-next').disabled = !stepReady || app.jobRunning;
+        $('btn-next').classList.toggle('ready-pulse', stepReady);
+        $('bottom-hint').textContent = stepReady ? '✓ 条件已全部满足，可以进入下一步' : nextBlockReason;
+      }}
+
+      updateRunGate();
+    }}
+
+    function updateRunGate() {{
+      const curPage = currentFlow()[app.stepIdx]?.id;
+      if (curPage !== 'run') return;
+      const unlocked = $('chk-unlocked-bl').checked;
+      const need9008 = (app.mode === 'tablet_installer' && !unlocked) || app.mode === 'restore_android';
+      const radar = $('edl-radar-run');
+      const rTxt = $('edl-radar-run-text');
+      const btn = $('btn-run-real');
+
+      radar.classList.toggle('hidden', !need9008);
+      if (!need9008) {{
+        btn.disabled = app.jobRunning;
+        return;
+      }}
+
+      if (app.edl.connected) {{
+        radar.classList.add('connected');
+        rTxt.innerHTML = `<strong>✓ 平板 9008 已连接（${{escapeHtml(app.edl.details || '05c6:9008')}}）</strong>，现在可以安全开始刷写。`;
+        btn.disabled = app.jobRunning;
+        const btnRealText = {{
+          tablet_installer: '开始 6 秒刷入触控安装器',
+          restore_android: '开始还原原厂安卓',
+        }};
+        btn.textContent = btnRealText[app.mode] || '开始正式执行';
+        btn.classList.add('ready-pulse');
+      }} else {{
+        radar.classList.remove('connected');
+        rTxt.innerHTML = app.edl.lenovo_normal
+          ? '<strong>检测到平板当前在开机/普通模式，未进 9008！</strong>请长按「电源 + 音量减」10 秒彻底关机，再只按住「音量加」重插线。'
+          : '<strong>等待平板连接高通 9008 模式…</strong> 关机后按住「音量加」直连 USB，检测到 9008 后自动解锁刷入按钮。';
+        btn.disabled = true;
+        btn.textContent = '等待平板连接 9008…';
+        btn.classList.remove('ready-pulse');
       }}
     }}
 
@@ -2166,6 +2303,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('job-log').textContent = '';
       $('job-banner').classList.add('hidden');
       $('btn-open-out').classList.add('hidden');
+      app.jobRunning = true;
       $('btn-run-real').disabled = true;
       $('btn-prev').disabled = true;
       $('btn-top-back').disabled = true;
@@ -2182,10 +2320,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         app.jobPollTimer = setInterval(pollJob, 450);
         pollJob();
       }} catch (err) {{
-        $('btn-run-real').disabled = false;
+        app.jobRunning = false;
         $('btn-prev').disabled = false;
         $('btn-top-back').disabled = false;
         $('btn-cancel-job').classList.add('hidden');
+        updateCoachBanners();
         $('job-banner').className = 'callout danger';
         $('job-banner').classList.remove('hidden');
         $('job-banner').textContent = '无法启动任务：' + err.message;
@@ -2209,10 +2348,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         if (data.status !== 'running') {{
           clearInterval(app.jobPollTimer);
           app.jobPollTimer = null;
-          $('btn-run-real').disabled = false;
+          app.jobRunning = false;
           $('btn-prev').disabled = false;
           $('btn-top-back').disabled = false;
           $('btn-cancel-job').classList.add('hidden');
+          updateCoachBanners();
 
           const banner = $('job-banner');
           banner.classList.remove('hidden', 'ok', 'warn', 'danger');
@@ -2387,7 +2527,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('fld-ssh-host').classList.toggle('hidden', $('sel-ota-channel').value !== 'ssh');
     }});
 
+    $('chk-unlocked-bl').addEventListener('change', updateCoachBanners);
     $('btn-refresh-edl').addEventListener('click', refreshEdl);
+    $('btn-refresh-edl-run').addEventListener('click', refreshEdl);
 
     $('btn-import-rom-dir').addEventListener('click', async () => {{
       const btn = $('btn-import-rom-dir');
@@ -2565,7 +2707,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       try {{
         await reloadBootstrapQuiet();
         await refreshEdl();
-        setInterval(refreshEdl, 4500);
+        setInterval(refreshEdl, 1500);
       }} catch (err) {{
         $('host-summary').textContent = '初始化失败：' + err.message;
       }}

@@ -371,8 +371,9 @@ def clean_wizard_cache(work_dir: Path) -> dict[str, Any]:
 
 
 def detect_9008_device() -> dict[str, Any]:
-    """Read-only check whether a Qualcomm 9008 (VID 0x05c6, PID 0x9008) USB device is attached."""
+    """Read-only per-device check for Qualcomm 9008 (05c6:9008) and Lenovo normal USB (17ef:*)."""
     sys_name = platform.system()
+    lenovo_normal = False
     try:
         if sys_name == "Darwin":
             res = subprocess.run(
@@ -381,12 +382,15 @@ def detect_9008_device() -> dict[str, Any]:
                 text=True,
                 timeout=3,
             )
-            out = res.stdout
-            has_vid = ("0x5c6" in out.lower()) or ("\"idvendor\" = 1478" in out.lower())
-            has_pid = ("0x9008" in out.lower()) or ("\"idproduct\" = 36872" in out.lower())
-            if has_vid and has_pid:
-                return {"connected": True, "details": "Qualcomm EDL 05c6:9008 (macOS IOUSB)"}
-            return {"connected": False, "details": ""}
+            for block in res.stdout.split("+-o "):
+                bl = block.lower()
+                is_qcom_vid = ('"idvendor" = 1478' in bl) or ("0x5c6" in bl)
+                is_9008_pid = ('"idproduct" = 36872' in bl) or ("0x9008" in bl)
+                if is_qcom_vid and is_9008_pid:
+                    return {"connected": True, "details": "Qualcomm EDL 05c6:9008", "lenovo_normal": False}
+                if '"idvendor" = 6127' in bl or "0x17ef" in bl:
+                    lenovo_normal = True
+            return {"connected": False, "details": "", "lenovo_normal": lenovo_normal}
 
         if sys_name == "Linux":
             usb_root = Path("/sys/bus/usb/devices")
@@ -398,8 +402,10 @@ def detect_9008_device() -> dict[str, Any]:
                         vid = vid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
                         pid = pid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
                         if vid == "05c6" and pid == "9008":
-                            return {"connected": True, "details": f"Qualcomm EDL 05c6:9008 ({dev.name})"}
-            return {"connected": False, "details": ""}
+                            return {"connected": True, "details": f"Qualcomm EDL 05c6:9008 ({dev.name})", "lenovo_normal": False}
+                        if vid == "17ef":
+                            lenovo_normal = True
+            return {"connected": False, "details": "", "lenovo_normal": lenovo_normal}
 
         if sys_name == "Windows":
             res = subprocess.run(
@@ -407,19 +413,24 @@ def detect_9008_device() -> dict[str, Any]:
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_05C6&PID_9008' } | Select-Object -First 1 -ExpandProperty FriendlyName",
+                    "$d = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_05C6&PID_9008' } | Select-Object -First 1 -ExpandProperty FriendlyName; "
+                    "if ($d) { Write-Output ('EDL:' + $d) } else { "
+                    "$l = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_17EF' } | Select-Object -First 1; "
+                    "if ($l) { Write-Output 'LENOVO' } }",
                 ],
                 capture_output=True,
                 text=True,
                 timeout=4,
             )
-            name = res.stdout.strip()
-            if name:
-                return {"connected": True, "details": name}
-            return {"connected": False, "details": ""}
+            out = res.stdout.strip()
+            if out.startswith("EDL:"):
+                return {"connected": True, "details": out[4:].strip() or "Qualcomm EDL 05c6:9008", "lenovo_normal": False}
+            if out == "LENOVO":
+                lenovo_normal = True
+            return {"connected": False, "details": "", "lenovo_normal": lenovo_normal}
     except Exception:
         pass
-    return {"connected": False, "details": ""}
+    return {"connected": False, "details": "", "lenovo_normal": False}
 
 
 def compute_layout_preview(
