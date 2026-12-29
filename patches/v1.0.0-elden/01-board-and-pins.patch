@@ -381,6 +381,15 @@ index dd4eadd1..269ea6ea 100644
  
  # The identity of that macOS (image/macos_release.py system_code), which tells an update whether the tablet already has it.
  # The desktop build checks it and prints the one it finds.
+diff --git a/pins/turnipmetal.lock.toml b/pins/turnipmetal.lock.toml
+index dc46afd..0f27b5c 100644
+--- a/pins/turnipmetal.lock.toml
++++ b/pins/turnipmetal.lock.toml
+@@ -5,3 +5,3 @@
+ [source]
+ url = "https://github.com/yzddmr6/TurnipMetal.git"
+-commit = "ccfdb6065efaf92800ea349ca9f4d16937202f92"
++commit = "20f51840c8c2849e208c6e60def9065c5ec51d14"
 diff --git a/pins/vendor-firmware.lock.toml b/pins/vendor-firmware.lock.toml
 index 982f953c..737f0b60 100644
 --- a/pins/vendor-firmware.lock.toml

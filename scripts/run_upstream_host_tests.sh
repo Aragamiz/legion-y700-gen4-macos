@@ -219,6 +219,30 @@ subprocess.run(["git", "-C", sys.argv[1], "fetch", "--depth=1", pin["url"], pin[
 PYTM
 fi
 TURNIPMETAL_SOURCE="$(python3 tools/build-support/turnipmetal.py "$WORKDIR")"
+# Exercise the release overlays against the actual pin. A local development
+# override can deliberately contain changes that fail the release digests.
+if [ -z "${TURNIPMETAL_DIR:-}" ]; then
+  python3 -B - "$REPO_ROOT" "$TURNIPMETAL_SOURCE" "$OUT" <<'PYTM'
+import hashlib
+from pathlib import Path
+import sys
+import tomllib
+
+sys.path.insert(0, sys.argv[1])
+from tools.EldenMetalNPU.native import stage
+from tools.EldenMetalNPU.runtime import air, driver
+
+source, out = map(Path, sys.argv[2:])
+pin = tomllib.loads(Path("pins/turnipmetal.lock.toml").read_text())["source"]["commit"]
+if not pin == stage.METAL == driver.PIN:
+    sys.exit("TurnipMetal board, kernel and driver pins disagree")
+if hashlib.sha256((source / "tools/metal_driver.py").read_bytes()).hexdigest() != driver.BUILDER:
+    sys.exit("unexpected TurnipMetal driver build helper")
+driver.stage(source, out / "driver-stage", isolated=False, trial=True)
+air.stage(source, out / "air-stage")
+print(f"  TurnipMetal {pin[:8]} driver and AIR patches applied cleanly.")
+PYTM
+fi
 python3 - "$TURNIPMETAL_SOURCE" <<'PYTM'
 from pathlib import Path
 import sys

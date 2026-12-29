@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 # Start from the same clean Git commit as scripts/run_upstream_host_tests.sh.
 ELDEN = HERE.parents[2]
 BASE = "4c19514fc7847b5dd0d81e6828c0347e28923fb3"
-METAL = "ccfdb6065efaf92800ea349ca9f4d16937202f92"
+METAL = "20f51840c8c2849e208c6e60def9065c5ec51d14"
 # snwct, yzddmr6/onepluspad-2pro-macos#510, 53c686a6b673e1479d9b1296edbf9a1bf57986ce.
 UPSTREAM = "8f2c1ea8f94b10b6b0ba2e23e86227a986da725690dba858022eaef9a8864ef8"
 SUPPORT = "6fe4ccf7023ea537ea66ff22785fe0badea11fe16c5dd24c9376a050d79e73d5"

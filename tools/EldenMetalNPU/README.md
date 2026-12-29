@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Y700 Gen 4 的 TurnipMetal 统一计算实验
 
-本目录适配 `main` 分支中 v1.0.0-elden 使用的独立 TurnipMetal 源码。Elden 上游 `4c19514fc7847b5dd0d81e6828c0347e28923fb3` 在 `pins/turnipmetal.lock.toml` 固定 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal/tree/ccfdb6065efaf92800ea349ca9f4d16937202f92) 的 `ccfdb6065efaf92800ea349ca9f4d16937202f92`，Mesa 为 `410402205e4a54f6b596f30afbfa48903b2a574b`。常规诊断构建只在单个进程中加载。发布版通过独立出包命令同时更新内核与系统驱动，保留默认板级补丁和应用二进制。
+本目录适配 `main` 分支中 v1.0.0-elden 使用的独立 TurnipMetal 源码。一加基线仍为 `4c19514fc7847b5dd0d81e6828c0347e28923fb3`。应用 [Elden 板级补丁](../../patches/v1.0.0-elden/01-board-and-pins.patch) 后，`pins/turnipmetal.lock.toml` 与一加 v1.0.1 一致，固定 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal/tree/20f51840c8c2849e208c6e60def9065c5ec51d14) 的 `20f51840c8c2849e208c6e60def9065c5ec51d14`，Mesa 为 `410402205e4a54f6b596f30afbfa48903b2a574b`。常规诊断构建只在单个进程中加载。发布版通过独立出包命令同时更新内核与系统驱动，保留默认板级补丁和应用二进制。
 
 ## 随 v1 发布的实验开关
 
@@ -20,6 +20,8 @@
 ### 出包与回归
 
 在仓库根目录执行。使用与上面固定版本相符的原始 v1 预编译目录、上游源码、TurnipMetal、Mesa 头文件及 arm64e 后端。另需 IOHIDFamily 提交 `777ccd9698845aadf711e32d843c8c9b777431d9`、macOS 26.5 内核头、macOS 27 SDK、支持 Hexagon V79 的 LLVM 和 lld。目标目录必须是新路径。
+
+请用新版 TurnipMetal 的 `tools/metal_backend.py` 从同一份打过补丁的 Mesa 源码重建 `libadreno.a` 和 `libturnip.a`。Mesa 基线提交未变，但新增的 0057 至 0059 号补丁需要重新编译才能生效。
 
 编译器还需要以下两项本机构建输入。
 
