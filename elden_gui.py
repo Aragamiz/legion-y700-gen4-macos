@@ -371,6 +371,128 @@ def clean_wizard_cache(work_dir: Path) -> dict[str, Any]:
     }
 
 
+def _load_script_mod(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / filename)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"Cannot load {filename}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _find_local_testkey_abl(search_dirs: list[Path]) -> Path | None:
+    """Locate a verified AOSP-testkey abl.elf (pubkey 2597c218...) in common user folders."""
+    try:
+        diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
+    except Exception:
+        return None
+    seen: set[Path] = set()
+    for base in search_dirs:
+        if not base or not base.is_dir():
+            continue
+        for pat in ("abl.elf", "abl_a.elf", "abl_testkey.elf", "*abl*testkey*.elf"):
+            for cand in sorted(base.glob(pat)):
+                if not cand.is_file() or cand in seen:
+                    continue
+                seen.add(cand)
+                try:
+                    info = diag_mod.inspect_abl_image(cand)
+                    if info.get("linuxloader_found") and info.get("avb_key_sha1") == wiz.AOSP_TESTKEY_PUB_SHA1:
+                        return cand
+                except Exception:
+                    continue
+    return None
+
+
+def _extract_lun4_part_lba(gpt4: Path, label: str, sector_bytes: int = 4096) -> tuple[int, int] | None:
+    """Look up (start_sector, num_sectors) for a LUN4 partition label from gpt_main4.bin."""
+    try:
+        data = gpt4.read_bytes()
+        if len(data) < sector_bytes * 2 or data[sector_bytes : sector_bytes + 8] != b"EFI PART":
+            return None
+        num_entries, entry_sz = struct.unpack_from("<II", data, sector_bytes + 80)
+        entries_lba = struct.unpack_from("<Q", data, sector_bytes + 72)[0]
+        base = entries_lba * sector_bytes
+        for i in range(num_entries):
+            off = base + i * entry_sz
+            if off + 128 > len(data):
+                break
+            if data[off : off + 16] == b"\x00" * 16:
+                continue
+            name = data[off + 56 : off + 128].decode("utf-16-le", "replace").rstrip("\x00")
+            if name == label:
+                first_lba, last_lba = struct.unpack_from("<QQ", data, off + 32)
+                return first_lba, last_lba - first_lba + 1
+    except OSError:
+        return None
+    return None
+
+
+def inspect_files_oem_resign_helper(
+    stock_boot: Path,
+    *,
+    slot: str,
+    work_dir: Path,
+    firehose_path: str = "",
+    stock_vbmeta_raw: str = "",
+    testkey_abl_raw: str = "",
+) -> dict[str, Any]:
+    """Resolve and validate vbmeta_{slot} and AOSP-testkey abl.elf for .259/.358 zero-downgrade resign."""
+    vb_path = Path(stock_vbmeta_raw).expanduser() if stock_vbmeta_raw else None
+    if not (vb_path and vb_path.is_file()):
+        meta_p = stock_boot.parent / "backup_meta.json"
+        if meta_p.is_file():
+            try:
+                m = json.loads(meta_p.read_text(encoding="utf-8"))
+                cand = Path(m.get("stock_vbmeta", ""))
+                if cand.is_file():
+                    vb_path = cand
+            except Exception:
+                pass
+        if not (vb_path and vb_path.is_file()):
+            for nm in (f"vbmeta_{slot}.img", "vbmeta_a.img", "vbmeta.img"):
+                c = stock_boot.parent / nm
+                if c.is_file():
+                    vb_path = c
+                    break
+
+    abl_path = Path(testkey_abl_raw).expanduser() if testkey_abl_raw else None
+    auto_abl: Path | None = None
+    if not (abl_path and abl_path.is_file()):
+        dirs = [stock_boot.parent, work_dir]
+        if firehose_path:
+            dirs.insert(0, Path(firehose_path).expanduser().parent)
+        auto_abl = _find_local_testkey_abl(dirs)
+        if auto_abl is not None:
+            abl_path = auto_abl
+
+    abl_ok = False
+    abl_msg = ""
+    if abl_path and abl_path.is_file():
+        try:
+            diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
+            info = diag_mod.inspect_abl_image(abl_path)
+            if info.get("linuxloader_found") and info.get("avb_key_sha1") == wiz.AOSP_TESTKEY_PUB_SHA1:
+                abl_ok = True
+                abl_msg = f"绿锁 abl.elf 核验通过（AOSP testkey {wiz.AOSP_TESTKEY_PUB_SHA1[:12]}…）"
+            else:
+                abl_msg = (
+                    f"所选 abl.elf 不是旧版绿锁引导（公钥={info.get('avb_key_sha1') or '未知'}，"
+                    f"需要 .073/.096/.138 的 AOSP testkey 版 abl.elf）"
+                )
+        except Exception as exc:
+            abl_msg = f"abl.elf 校验失败：{exc}"
+
+    return {
+        "needed": True,
+        "stock_vbmeta": str(vb_path) if (vb_path and vb_path.is_file()) else "",
+        "testkey_abl": str(abl_path) if (abl_path and abl_path.is_file()) else "",
+        "auto_found_abl": str(auto_abl) if auto_abl else "",
+        "abl_ok": abl_ok,
+        "abl_msg": abl_msg,
+    }
+
+
 def detect_9008_device() -> dict[str, Any]:
     """Read-only per-device check for Qualcomm 9008 (05c6:9008) and Lenovo normal USB (17ef:*)."""
     sys_name = platform.system()
@@ -730,6 +852,15 @@ class WizardController:
                         "content": content,
                         "auto_found_stock_boot": rescue,
                     }
+                    if out["boot"]["route"].get("needs_oem_resign"):
+                        out["oem_resign"] = inspect_files_oem_resign_helper(
+                            p,
+                            slot=str(payload.get("slot") or self.state.slot or "a"),
+                            work_dir=self.work_dir,
+                            firehose_path=str(payload.get("firehose_path") or self.state.firehose_path or ""),
+                            stock_vbmeta_raw=str(payload.get("stock_vbmeta") or ""),
+                            testkey_abl_raw=str(payload.get("testkey_abl") or ""),
+                        )
                 except Exception as exc:
                     out["boot"] = {"ok": False, "error": str(exc)}
             else:
@@ -855,6 +986,10 @@ class WizardController:
         other_slot = "b" if slot == "a" else "a"
         other_boot_lba: int | None = None
         other_head = bdir / f"boot_{other_slot}_head.bin"
+        vbmeta_geom: tuple[int, int] | None = None
+        abl_geom: tuple[int, int] | None = None
+        vbmeta_dst = bdir / f"vbmeta_{slot}.img"
+        abl_dst = bdir / f"stock_abl_{slot}.elf"
         if not dry_run and gpt0.is_file():
             ginfo = wiz.inspect_gpt_sku(gpt0)
             bak_lba = int(ginfo["backup_lba"]) - 4
@@ -871,15 +1006,23 @@ class WizardController:
                             other_slot = "b" if slot == "a" else "a"
                             boot_dst = bdir / f"boot_{slot}.img"
                             other_head = bdir / f"boot_{other_slot}_head.bin"
+                            vbmeta_dst = bdir / f"vbmeta_{slot}.img"
+                            abl_dst = bdir / f"stock_abl_{slot}.elf"
                         _, _, boot_lba, boot_cnt = prep_mod._resolve_boot_slot_geometry(file_cfg, slot=slot, gpt4=gpt4)
                         _, _, other_boot_lba, _ = prep_mod._resolve_boot_slot_geometry(file_cfg, slot=other_slot, gpt4=gpt4)
                     except Exception as exc:
                         job.log(f"LUN4 槽位自动识别回退至 boot_{slot}：{exc}")
+                vbmeta_geom = _extract_lun4_part_lba(gpt4, f"vbmeta_{slot}")
+                abl_geom = _extract_lun4_part_lba(gpt4, f"abl_{slot}")
 
-        job.set_progress(65, f"步骤 2/2：只读备份尾部分区表与原厂 boot_{slot}.img（保持 9008 不重启）…")
+        job.set_progress(65, f"步骤 2/2：只读备份尾部分区表、boot_{slot}.img 与校验分区（保持 9008 不重启）…")
         read2_cmd = [qdl_bin, "-R", "-s", "ufs", str(fh), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)]
         if not dry_run and other_boot_lba is not None:
             read2_cmd.extend(["read", f"4/{other_boot_lba}+1", str(other_head)])
+        if not dry_run and vbmeta_geom is not None:
+            read2_cmd.extend(["read", f"4/{vbmeta_geom[0]}+{vbmeta_geom[1]}", str(vbmeta_dst)])
+        if not dry_run and abl_geom is not None:
+            read2_cmd.extend(["read", f"4/{abl_geom[0]}+{abl_geom[1]}", str(abl_dst)])
         job.run_subproc(read2_cmd, dry_run=dry_run)
         if not dry_run:
             inactive_empty = False
@@ -890,7 +1033,17 @@ class WizardController:
                 if inactive_empty:
                     job.log(f"检测到备用槽位 boot_{other_slot} 为空（全新未 OTA 机型常见）；后续 6 秒刷入将自动补种原厂安卓内核至 boot_{other_slot} 以保障双/三系统。")
             (bdir / "backup_meta.json").write_text(
-                json.dumps({"active_slot": slot, "other_slot": other_slot, "inactive_boot_empty": inactive_empty}, indent=2) + "\n",
+                json.dumps(
+                    {
+                        "active_slot": slot,
+                        "other_slot": other_slot,
+                        "inactive_boot_empty": inactive_empty,
+                        "stock_vbmeta": str(vbmeta_dst) if vbmeta_dst.is_file() else "",
+                        "stock_abl": str(abl_dst) if abl_dst.is_file() else "",
+                    },
+                    indent=2,
+                )
+                + "\n",
                 encoding="utf-8",
             )
             self.update_state({
@@ -935,28 +1088,97 @@ class WizardController:
             job.log(f"使用公开 AOSP 密钥：{avb_key}")
 
         prep_dir = self.work_dir / f"installer-prep-{slot}"
-        job.set_progress(60, "步骤 3/4：为触控安装器生成绿锁签名与单分区刷机清单…")
-        prep_cmd = wiz.build_installer_prep_cmd(
-            installer_img=installer_img,
-            out_dir=prep_dir,
-            stock_boot=stock_boot,
-            avb_key=avb_key,
-            unlocked_bl=unlocked,
-            slot=slot,
-            gpt4=gpt4 if (slot == "b" or seed_inactive) else None,
-        )
-        if seed_inactive:
-            prep_cmd.append("--seed-inactive-boot")
-        job.run_subproc(prep_cmd, dry_run=dry_run)
-        job.out_dir = str(prep_dir)
+        needs_oem_resign = False
+        if not dry_run and not unlocked and stock_boot.is_file():
+            try:
+                boot_route = wiz.classify_boot_avb_route(wiz.inspect_stock_boot(stock_boot))
+                needs_oem_resign = bool(boot_route.get("needs_oem_resign"))
+            except Exception:
+                needs_oem_resign = False
 
-        if unlocked:
-            job.summary = f"已解锁 BL 就绪！可在 Fastboot 模式下零写入执行：fastboot boot {installer_img}"
-            return
+        if needs_oem_resign:
+            job.set_progress(55, "步骤 3/4：检测到 ZUXOS .259/.358 联想签名，正在自动生成免降级三分区绿锁替换链…")
+            oem_info = inspect_files_oem_resign_helper(
+                stock_boot,
+                slot=slot,
+                work_dir=self.work_dir,
+                firehose_path=str(fh) if fh else "",
+                stock_vbmeta_raw=str(cfg.get("stock_vbmeta") or ""),
+                testkey_abl_raw=str(cfg.get("testkey_abl") or ""),
+            )
+            if not oem_info["stock_vbmeta"]:
+                raise ValueError("未找到本机 vbmeta 备份（请先在步骤 2 执行一次「一键只读备份」，或手动选取 vbmeta_a.img）。")
+            if not oem_info["testkey_abl"] or not oem_info["abl_ok"]:
+                raise ValueError(oem_info["abl_msg"] or "请先在步骤 2 选取旧版绿锁引导 abl.elf（来自 .073/.096/.138，QQ 群文件可下）。")
+            if gpt4 is None or not gpt4.is_file():
+                raise ValueError("免降级替换签名链需要 gpt_main4.bin（步骤 2 一键备份会自动生成）。")
+            resign_mod = _load_script_mod("elden_resign_chain_gui", "elden_resign_testkey_chain.py")
+            prep_dir.mkdir(parents=True, exist_ok=True)
+            manifest = resign_mod.build_testkey_chain_bundle(
+                stock_vbmeta=Path(oem_info["stock_vbmeta"]),
+                stock_boot=stock_boot,
+                testkey_abl=Path(oem_info["testkey_abl"]),
+                avb_key=avb_key,
+                out_dir=prep_dir,
+                raw_esp_boot=installer_img,
+                gpt4=gpt4,
+                slot=slot,
+            )
+            # Stage original backups beside restore_stock_lun4.xml for instant 1-click rollback
+            shutil.copyfile(stock_boot, prep_dir / f"stock_boot_{slot}.img")
+            shutil.copyfile(Path(oem_info["stock_vbmeta"]), prep_dir / f"stock_vbmeta_{slot}.img")
+            meta_p = stock_boot.parent / "backup_meta.json"
+            if meta_p.is_file():
+                try:
+                    s_abl = Path(json.loads(meta_p.read_text(encoding="utf-8")).get("stock_abl", ""))
+                    if s_abl.is_file():
+                        shutil.copyfile(s_abl, prep_dir / f"stock_abl_{slot}.elf")
+                except Exception:
+                    pass
+            xml_name = manifest["qdl_xml"]["flash_xml"]
+            # If inactive slot was blank, also seed stock Android kernel into inactive slot before abl_{slot}
+            if seed_inactive:
+                other_slot = "b" if slot == "a" else "a"
+                o_geom = _extract_lun4_part_lba(gpt4, f"boot_{other_slot}")
+                if o_geom is not None and o_geom[1] == 24576:
+                    seed_fn = f"stock_boot_{other_slot}_seed.img"
+                    shutil.copyfile(stock_boot, prep_dir / seed_fn)
+                    xml_p = prep_dir / xml_name
+                    seed_line = (
+                        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" '
+                        f'filename="{seed_fn}" label="boot_{other_slot}" num_partition_sectors="24576" '
+                        f'physical_partition_number="4" sparse="false" start_sector="{o_geom[0]}"/>\n'
+                    )
+                    txt = xml_p.read_text(encoding="utf-8")
+                    idx = txt.find(f'label="abl_{slot}"')
+                    if idx > 0:
+                        line_start = txt.rfind("\n", 0, idx) + 1
+                        xml_p.write_text(txt[:line_start] + seed_line + txt[line_start:], encoding="utf-8")
+            job.log(f"免降级三分区绿锁替换链生成并通过核验（含回退清单 restore_stock_lun4.xml）：{prep_dir}")
+            job.out_dir = str(prep_dir)
+        else:
+            job.set_progress(60, "步骤 3/4：为触控安装器生成绿锁签名与单分区刷机清单…")
+            prep_cmd = wiz.build_installer_prep_cmd(
+                installer_img=installer_img,
+                out_dir=prep_dir,
+                stock_boot=stock_boot,
+                avb_key=avb_key,
+                unlocked_bl=unlocked,
+                slot=slot,
+                gpt4=gpt4 if (slot == "b" or seed_inactive) else None,
+            )
+            if seed_inactive:
+                prep_cmd.append("--seed-inactive-boot")
+            job.run_subproc(prep_cmd, dry_run=dry_run)
+            job.out_dir = str(prep_dir)
 
-        xml_name = f"flash_installer_boot_{slot}.xml"
-        if not dry_run and not (prep_dir / xml_name).is_file():
-            xml_name = "flash_installer_boot_a.xml"
+            if unlocked:
+                job.summary = f"已解锁 BL 就绪！可在 Fastboot 模式下零写入执行：fastboot boot {installer_img}"
+                return
+
+            xml_name = f"flash_installer_boot_{slot}.xml"
+            if not dry_run and not (prep_dir / xml_name).is_file():
+                xml_name = "flash_installer_boot_a.xml"
 
         qdl_bin = _resolve_qdl_executable()
         if fh is None or (not self.env["tools"].get("qdl") and not Path(qdl_bin).is_file()):

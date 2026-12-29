@@ -1470,6 +1470,29 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
               <div id="inspect-result" class="callout ok hidden" style="margin-top: 10px; margin-bottom: 0;"></div>
               <div id="boot-rescue-box" class="callout warn hidden" style="margin-top: 10px; margin-bottom: 0;"></div>
+
+              <!-- Auto-revealed ONLY when ZUXOS .259/.358 Lenovo OEM key is detected on locked BL -->
+              <div id="oem-resign-card" class="callout warn hidden" style="margin-top: 10px; margin-bottom: 0;">
+                <div style="font-weight:600; margin-bottom:6px;">检测到 ZUXOS .259 / .358 联想正式签名：已自动切换「免降级替换签名链」</div>
+                <div style="font-size:12px; color:var(--text-2); margin-bottom:9px;">
+                  无需降级整机、不碰安卓数据！一键备份已自动保存本机 <code>vbmeta</code> 与 <code>abl</code>（随时可回退）。只需选一份旧版绿锁引导 <code>abl.elf</code>（QQ 群 <strong>1139398175</strong> 群文件下载），下一步 6 秒刷入将自动完成 LUN4 三分区绿锁替换并直接进入 3K 安装器。
+                </div>
+                <div class="field" style="margin-bottom:8px;">
+                  <label for="inp-testkey-abl">旧版绿锁引导（abl.elf，来自 .073 / .096 / .138）</label>
+                  <div class="input-row">
+                    <input type="text" id="inp-testkey-abl" placeholder="选取旧版绿锁 abl.elf">
+                    <button type="button" class="btn" data-pick="inp-testkey-abl" data-kind="file">选取…</button>
+                  </div>
+                </div>
+                <div class="field" style="margin-bottom:4px;">
+                  <label for="inp-stock-vbmeta">本机校验分区备份（vbmeta_a.img，一键备份已自动填入）</label>
+                  <div class="input-row">
+                    <input type="text" id="inp-stock-vbmeta" placeholder="自动填入或选取 vbmeta_a.img">
+                    <button type="button" class="btn" data-pick="inp-stock-vbmeta" data-kind="file">选取…</button>
+                  </div>
+                </div>
+                <div id="oem-abl-status" style="font-size:12px; margin-top:6px;"></div>
+              </div>
             </div>
 
             <!-- Update-only inline config (3 steps flat!) -->
@@ -2201,6 +2224,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         gpt_main0: $('inp-gpt0').value.trim(),
         gpt_backup0: $('inp-gpt0-bak').value.trim(),
         gpt_main4: $('inp-gpt4').value.trim(),
+        testkey_abl: $('inp-testkey-abl') ? $('inp-testkey-abl').value.trim() : '',
+        stock_vbmeta: $('inp-stock-vbmeta') ? $('inp-stock-vbmeta').value.trim() : '',
         preset: app.preset,
         sku_gb: parseInt($('sel-sku').value, 10) || 512,
         android_gib: parseInt($('rng-android').value, 10) || 128,
@@ -2285,6 +2310,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           gpt_main0: $('inp-gpt0').value.trim(),
           stock_boot: $('inp-stock-boot').value.trim(),
           fw_dir: $('inp-fw-dir').value.trim(),
+          slot: $('sel-slot').value,
+          firehose_path: $('inp-firehose').value.trim(),
+          stock_vbmeta: $('inp-stock-vbmeta') ? $('inp-stock-vbmeta').value.trim() : '',
+          testkey_abl: $('inp-testkey-abl') ? $('inp-testkey-abl').value.trim() : '',
         }});
         const lines = [];
         let hasWarn = false;
@@ -2327,6 +2356,31 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               }}
             }}
           }} else {{ hasWarn = true; lines.push(`引导文件异常：${{res.boot.error}}`); }}
+        }}
+        const oemCard = $('oem-resign-card');
+        if (oemCard) {{
+          const oem = res.oem_resign;
+          const showOem = Boolean(oem && oem.needed && !$('chk-unlocked-bl').checked);
+          oemCard.classList.toggle('hidden', !showOem);
+          if (showOem) {{
+            if (oem.stock_vbmeta && !$('inp-stock-vbmeta').value.trim()) $('inp-stock-vbmeta').value = oem.stock_vbmeta;
+            if (oem.testkey_abl && !$('inp-testkey-abl').value.trim()) $('inp-testkey-abl').value = oem.testkey_abl;
+            const st = $('oem-abl-status');
+            if (st) {{
+              if (oem.abl_ok) {{
+                st.style.color = 'var(--green)';
+                st.textContent = '✓ ' + oem.abl_msg + ' — 现在可直接点右下角「下一步」执行免降级 6 秒刷入！';
+                hasWarn = false;
+              }} else if (oem.abl_msg) {{
+                st.style.color = 'var(--red)';
+                st.textContent = '✗ ' + oem.abl_msg;
+                hasWarn = true;
+              }} else {{
+                st.style.color = 'var(--text-2)';
+                st.textContent = '请选取旧版绿锁 abl.elf（选好会自动核验 AOSP testkey 公钥）。';
+              }}
+            }}
+          }}
         }}
         if (res.fw) {{
           if (res.fw.ok) {{
@@ -2618,11 +2672,12 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $(id).addEventListener('change', () => updateLayoutPreview());
     }});
 
-    ['inp-firehose', 'inp-stock-boot', 'inp-gpt0', 'inp-fw-dir', 'inp-upd-fw', 'inp-upd-disk', 'inp-upd-inv'].forEach((id) => {{
+    ['inp-firehose', 'inp-stock-boot', 'inp-gpt0', 'inp-fw-dir', 'inp-upd-fw', 'inp-upd-disk', 'inp-upd-inv', 'inp-testkey-abl', 'inp-stock-vbmeta'].forEach((id) => {{
+      if (!$(id)) return;
       $(id).addEventListener('input', updateCoachBanners);
       $(id).addEventListener('change', () => {{
         updateCoachBanners();
-        if (['inp-gpt0', 'inp-stock-boot', 'inp-fw-dir'].includes(id) && $(id).value.trim()) {{
+        if (['inp-gpt0', 'inp-stock-boot', 'inp-fw-dir', 'inp-testkey-abl', 'inp-stock-vbmeta'].includes(id) && $(id).value.trim()) {{
           inspectSelectedFiles();
         }}
       }});
@@ -2633,7 +2688,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('fld-ssh-host').classList.toggle('hidden', $('sel-ota-channel').value !== 'ssh');
     }});
 
-    $('chk-unlocked-bl').addEventListener('change', updateCoachBanners);
+    $('chk-unlocked-bl').addEventListener('change', () => {{
+      updateCoachBanners();
+      if ($('inp-stock-boot').value.trim()) inspectSelectedFiles();
+    }});
     $('btn-refresh-edl').addEventListener('click', refreshEdl);
     $('btn-refresh-edl-run').addEventListener('click', refreshEdl);
 
