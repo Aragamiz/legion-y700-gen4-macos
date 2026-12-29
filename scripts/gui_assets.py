@@ -1475,12 +1475,12 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <div id="oem-resign-card" class="callout warn hidden" style="margin-top: 10px; margin-bottom: 0;">
                 <div style="font-weight:600; margin-bottom:6px;">检测到 ZUXOS .259 / .358 联想正式签名：已自动切换「免降级替换签名链」</div>
                 <div style="font-size:12px; color:var(--text-2); margin-bottom:9px;">
-                  无需降级整机、不碰安卓数据！一键备份已自动保存本机 <code>vbmeta</code> 与 <code>abl</code>（随时可回退）。只需选一份旧版绿锁引导 <code>abl.elf</code>（QQ 群 <strong>1139398175</strong> 群文件下载），下一步 6 秒刷入将自动完成 LUN4 三分区绿锁替换并直接进入 3K 安装器。
+                  无需降级整机、不碰安卓数据！一键备份已自动保存本机 <code>vbmeta</code> 与 <code>abl</code>（随时可回退）。把旧版绿锁 <code>abl.elf</code> / <code>abl.img</code>（约 1 MB，QQ 群 <strong>1139398175</strong> 群文件下载）和 9008 引导放同一文件夹会自动识别，也可手动选取（注意：它不是上面的 <code>prog_firehose_ddr.elf</code>）。
                 </div>
                 <div class="field" style="margin-bottom:8px;">
-                  <label for="inp-testkey-abl">旧版绿锁引导（abl.elf，来自 .073 / .096 / .138）</label>
+                  <label for="inp-testkey-abl">旧版绿锁开机引导（abl.elf 或 abl.img，约 1 MB，来自 .073 / .096 / .138）</label>
                   <div class="input-row">
-                    <input type="text" id="inp-testkey-abl" placeholder="选取旧版绿锁 abl.elf">
+                    <input type="text" id="inp-testkey-abl" placeholder="同目录自动识别，或手动选取 abl.elf / abl.img">
                     <button type="button" class="btn" data-pick="inp-testkey-abl" data-kind="file">选取…</button>
                   </div>
                 </div>
@@ -2679,7 +2679,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $(id).addEventListener('input', updateCoachBanners);
       $(id).addEventListener('change', () => {{
         updateCoachBanners();
-        if (['inp-gpt0', 'inp-stock-boot', 'inp-fw-dir', 'inp-testkey-abl', 'inp-stock-vbmeta'].includes(id) && $(id).value.trim()) {{
+        if (['inp-firehose', 'inp-gpt0', 'inp-stock-boot', 'inp-fw-dir', 'inp-testkey-abl', 'inp-stock-vbmeta'].includes(id) && $(id).value.trim()) {{
           inspectSelectedFiles();
         }}
       }});
@@ -2720,6 +2720,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         if (f.gpt_main0) {{ $('inp-gpt0').value = f.gpt_main0; labels.push('主分区表'); }}
         if (f.gpt_backup0) {{ $('inp-gpt0-bak').value = f.gpt_backup0; labels.push('尾部分区表'); }}
         if (f.gpt_main4) {{ $('inp-gpt4').value = f.gpt_main4; labels.push('LUN4 分区表'); }}
+        if (f.stock_vbmeta && $('inp-stock-vbmeta')) {{ $('inp-stock-vbmeta').value = f.stock_vbmeta; labels.push('vbmeta 校验分区'); }}
+        if (f.testkey_abl && $('inp-testkey-abl')) {{ $('inp-testkey-abl').value = f.testkey_abl; labels.push('旧版绿锁 abl'); }}
         if (f.fw_dir) {{ $('inp-fw-dir').value = f.fw_dir; labels.push('10 固件目录'); }}
         if (f.sensors_pack) {{ $('inp-sensors').value = f.sensors_pack; labels.push('传感器包'); }}
 

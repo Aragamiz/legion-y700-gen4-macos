@@ -304,7 +304,13 @@ def scan_rom_directory(dir_path: Path, *, slot: str = "a") -> dict[str, Any]:
     if gpt4 is not None:
         found["gpt_main4"] = str(gpt4)
 
-    # 4. Bonus: firmware dir & sensors pack if present
+    # 4. Bonus: vbmeta, verified AOSP-testkey abl, firmware dir & sensors pack if present
+    vb = _pick_first((f"vbmeta_{slot}.img", "vbmeta_a.img", "vbmeta.img"))
+    if vb is not None:
+        found["stock_vbmeta"] = str(vb)
+    testkey_abl = _find_local_testkey_abl([root])
+    if testkey_abl is not None:
+        found["testkey_abl"] = str(testkey_abl)
     sensors = _pick_first(("erhai-sensors.pack",))
     if sensors is not None:
         found["sensors_pack"] = str(sensors)
@@ -381,26 +387,67 @@ def _load_script_mod(name: str, filename: str):
 
 
 def _find_local_testkey_abl(search_dirs: list[Path]) -> Path | None:
-    """Locate a verified AOSP-testkey abl.elf (pubkey 2597c218...) in common user folders."""
+    """Locate a verified AOSP-testkey abl (pubkey 2597c218...) in common user folders, regardless of filename."""
     try:
         diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
     except Exception:
         return None
     seen: set[Path] = set()
+    skip_tokens = ("firehose", "devprg", "xbl", "vbmeta", "dtbo", "boot", "recovery", "persist", "gpt_")
+
+    def _iter_candidates(base: Path) -> list[Path]:
+        raw_files: list[Path] = []
+        try:
+            for item in sorted(base.iterdir()):
+                if item.is_file():
+                    raw_files.append(item)
+                elif item.is_dir() and not item.name.startswith("."):
+                    try:
+                        for sub in sorted(item.iterdir()):
+                            if sub.is_file():
+                                raw_files.append(sub)
+                    except OSError:
+                        continue
+        except OSError:
+            return []
+        preferred: list[Path] = []
+        fallback: list[Path] = []
+        for f in raw_files:
+            ln = f.name.lower()
+            if ln.endswith(".x") or any(tok in ln for tok in skip_tokens):
+                continue
+            if not ln.endswith((".elf", ".img", ".bin", ".mbn", ".melf")):
+                continue
+            try:
+                sz = f.stat().st_size
+                if not (64 * 1024 <= sz <= 8 * 1024 * 1024):
+                    continue
+                with f.open("rb") as fh:
+                    magic = fh.read(4)
+                if magic != b"\x7fELF" and magic[:2] != b"MZ":
+                    continue
+            except OSError:
+                continue
+            if "abl" in ln:
+                preferred.append(f)
+            else:
+                fallback.append(f)
+        return preferred + fallback
+
     for base in search_dirs:
         if not base or not base.is_dir():
             continue
-        for pat in ("abl.elf", "abl_a.elf", "abl_testkey.elf", "*abl*testkey*.elf"):
-            for cand in sorted(base.glob(pat)):
-                if not cand.is_file() or cand in seen:
-                    continue
-                seen.add(cand)
-                try:
-                    info = diag_mod.inspect_abl_image(cand)
-                    if info.get("linuxloader_found") and info.get("avb_key_sha1") == wiz.AOSP_TESTKEY_PUB_SHA1:
-                        return cand
-                except Exception:
-                    continue
+        for cand in _iter_candidates(base):
+            rc = cand.resolve()
+            if rc in seen:
+                continue
+            seen.add(rc)
+            try:
+                info = diag_mod.inspect_abl_image(cand)
+                if info.get("linuxloader_found") and info.get("avb_key_sha1") == wiz.AOSP_TESTKEY_PUB_SHA1:
+                    return cand
+            except Exception:
+                continue
     return None
 
 
@@ -472,16 +519,43 @@ def inspect_files_oem_resign_helper(
         try:
             diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
             info = diag_mod.inspect_abl_image(abl_path)
-            if info.get("linuxloader_found") and info.get("avb_key_sha1") == wiz.AOSP_TESTKEY_PUB_SHA1:
+            key_sha1 = info.get("avb_key_sha1")
+            ln = abl_path.name.lower()
+            if info.get("linuxloader_found") and key_sha1 == wiz.AOSP_TESTKEY_PUB_SHA1:
                 abl_ok = True
-                abl_msg = f"绿锁 abl.elf 核验通过（AOSP testkey {wiz.AOSP_TESTKEY_PUB_SHA1[:12]}…）"
+                abl_msg = f"绿锁引导核验通过（{abl_path.name} · AOSP testkey {wiz.AOSP_TESTKEY_PUB_SHA1[:12]}…）"
+            elif ln.endswith(".x"):
+                abl_msg = (
+                    "所选文件是联想加密的 .x 固件，不能直接改名使用；"
+                    "请选用未加密的旧版 .073/.096/.138 绿锁 abl.elf / abl.img（约 1 MB）。"
+                )
+            elif not info.get("linuxloader_found"):
+                if (
+                    "firehose" in ln
+                    or "devprg" in ln
+                    or str(info.get("sha256") or "").startswith("a3899380")
+                ):
+                    abl_msg = (
+                        "你选成了 9008 线刷协议引导（prog_firehose_ddr.elf / xbl_s_devprg_ns.melf），它不是开机引导 abl！"
+                        "请改选旧版 .073/.096/.138 的 1 MB 绿锁 abl.elf / abl.img。"
+                    )
+                else:
+                    abl_msg = (
+                        f"所选文件（{abl_path.name}）不是有效的安卓启动引导（未找到 LinuxLoader，"
+                        "可能选成了 9008 Firehose 或加密文件）；请改选旧版 .073/.096/.138 的 1 MB abl.elf / abl.img。"
+                    )
+            elif key_sha1 == getattr(diag_mod, "LENOVO_OEM_KEY_SHA1", "8fcb864f11f53ed11284615fb67685522085d3a2"):
+                abl_msg = (
+                    f"所选 {abl_path.name} 是新版 .259/.358 联想正式签名 abl（公钥 {key_sha1[:12]}…），"
+                    "不能用于绿锁替换；请改选旧版 .073/.096/.138 的 AOSP testkey 版 abl.elf / abl.img。"
+                )
             else:
                 abl_msg = (
-                    f"所选 abl.elf 不是旧版绿锁引导（公钥={info.get('avb_key_sha1') or '未知'}，"
-                    f"需要 .073/.096/.138 的 AOSP testkey 版 abl.elf）"
+                    f"所选 {abl_path.name} 不是旧版绿锁引导（公钥={key_sha1 or '未知'}，"
+                    f"需要 .073/.096/.138 的 AOSP testkey 版 abl.elf / abl.img）"
                 )
         except Exception as exc:
-            abl_msg = f"abl.elf 校验失败：{exc}"
+            abl_msg = f"abl 校验失败：{exc}"
 
     return {
         "needed": True,
