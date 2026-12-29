@@ -488,6 +488,57 @@ class TestEldenWizardCore(unittest.TestCase):
             )
             self.assertEqual(res_sb.returncode, 0, res_sb.stderr)
 
+    def test_installer_image_cache_auto_refreshes_on_remote_sha256_change(self) -> None:
+        """Online ensure_on_device_installer_image() must re-download a stale cached image when
+        the remote .sha256 changes, reuse an up-to-date cache without re-downloading, and
+        preserve offline mode + external user-supplied paths."""
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "work"
+            st = wiz.WizardState.load(wd)
+            st.mirror_mode = "direct"
+
+            old_bytes = b"OLD_INSTALLER_V1"
+            new_bytes = b"NEW_INSTALLER_V2_FIXED"
+            new_sha = hashlib.sha256(new_bytes).hexdigest()
+
+            cache_dir = wd / "installer-img" / wiz.DEFAULT_RELEASE_TAG
+            cache_dir.mkdir(parents=True)
+            img_dst = cache_dir / wiz.INSTALLER_IMG_NAME
+            img_dst.write_bytes(old_bytes)
+            # Simulate a previous wizard run that saved the cached image path
+            st.installer_img_path = str(img_dst.resolve())
+
+            downloaded: list[str] = []
+
+            def fake_dl(url: str, dst: Path, *, state=None):
+                downloaded.append(dst.name)
+                if dst.name == wiz.INSTALLER_SHA_NAME:
+                    dst.write_text(f"{new_sha}  {wiz.INSTALLER_IMG_NAME}\n", encoding="utf-8")
+                else:
+                    dst.write_bytes(new_bytes)
+
+            with mock.patch.object(wiz, "_download_with_progress", side_effect=fake_dl):
+                # 1. Stale cached image must be refreshed automatically
+                out1 = wiz.ensure_on_device_installer_image(st, dry_run=False)
+                self.assertEqual(out1, img_dst.resolve())
+                self.assertEqual(img_dst.read_bytes(), new_bytes)
+                self.assertEqual(downloaded, [wiz.INSTALLER_SHA_NAME, wiz.INSTALLER_IMG_NAME])
+
+                # 2. Second run with matching SHA-256 reuses cache without re-downloading the .img
+                downloaded.clear()
+                out2 = wiz.ensure_on_device_installer_image(st, dry_run=False)
+                self.assertEqual(out2, img_dst.resolve())
+                self.assertEqual(downloaded, [wiz.INSTALLER_SHA_NAME])
+
+                # 3. Offline mode returns cached image without touching network
+                downloaded.clear()
+                st.mirror_mode = "offline"
+                out3 = wiz.ensure_on_device_installer_image(st, dry_run=False)
+                self.assertEqual(out3, img_dst.resolve())
+                self.assertEqual(downloaded, [])
+
 
 if __name__ == "__main__":
     unittest.main()

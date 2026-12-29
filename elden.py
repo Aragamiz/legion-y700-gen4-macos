@@ -1019,20 +1019,31 @@ def ensure_linux_prebuilt_archive(state: WizardState, *, dry_run: bool = False) 
 
 
 def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = False) -> Path:
-    """Download & SHA-256 verify TB322FC zero-FW GKI v4 on-device touch installer image."""
+    """Download & SHA-256 verify TB322FC zero-FW GKI v4 on-device touch installer image.
+
+    When online, always checks the latest remote `elden-installer-gki-v4.sha256` against any
+    cached image under `work_dir/installer-img/` so hotfix Release refreshes replace stale local
+    caches automatically; custom external paths or offline mode continue to work as expected.
+    """
     tag = state.prebuilt_tag or "latest"
-    dest_dir = Path(state.work_dir) / "installer-img" / (tag if tag != "latest" else DEFAULT_RELEASE_TAG)
+    cache_root = (Path(state.work_dir) / "installer-img").resolve()
+    dest_dir = cache_root / (tag if tag != "latest" else DEFAULT_RELEASE_TAG)
     img_dst = dest_dir / INSTALLER_IMG_NAME
     sha_dst = dest_dir / INSTALLER_SHA_NAME
-    if state.installer_img_path and Path(state.installer_img_path).is_file() and not dry_run:
-        return Path(state.installer_img_path).resolve()
+
+    saved_path = Path(state.installer_img_path).resolve() if state.installer_img_path else None
     if dry_run:
         print(c_cyan(f"  [DRY-RUN] 将通过 {mirror_status_label(state)} 获取并校验机内触控安装器 {INSTALLER_IMG_NAME} -> {img_dst}"))
         return img_dst
     if state.mirror_mode == "offline":
-        if not img_dst.is_file():
-            raise RuntimeError(f"当前处于纯离线模式，请将 {INSTALLER_IMG_NAME} 放入：{dest_dir}")
-        return img_dst
+        if saved_path and saved_path.is_file():
+            return saved_path
+        if img_dst.is_file():
+            return img_dst.resolve()
+        raise RuntimeError(f"当前处于纯离线模式，请将 {INSTALLER_IMG_NAME} 放入：{dest_dir}")
+    # Preserve an explicitly user-supplied external image outside the wizard download cache
+    if saved_path and saved_path.is_file() and not saved_path.is_relative_to(cache_root):
+        return saved_path
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     sha_url = rewrite_github_url(_release_download_url(tag, INSTALLER_SHA_NAME), state.mirror_mode, state.custom_mirror_prefix)
@@ -1041,13 +1052,17 @@ def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = Fals
     want_sha = sha_dst.read_text(encoding="utf-8").strip().split()[0].lower()
     if len(want_sha) != 64:
         raise RuntimeError(f"无效的 {INSTALLER_SHA_NAME} 校验内容")
-    if not (img_dst.is_file() and _sha256_file(img_dst) == want_sha):
+    if img_dst.is_file() and _sha256_file(img_dst) == want_sha:
+        print(c_green(f"  PASS 机内触控安装器本地缓存已是最新（{want_sha[:12]}...）：{img_dst}"))
+    else:
+        if img_dst.is_file():
+            print(c_yellow("  检测到远端安装器镜像已更新，正在重新下载最新镜像..."))
         _download_with_progress(img_url, img_dst, state=state)
         if _sha256_file(img_dst) != want_sha:
             raise RuntimeError(f"{INSTALLER_IMG_NAME} SHA-256 校验失败，请切换镜像源后重试。")
+        print(c_green(f"  PASS 机内触控安装器校验通过（{want_sha[:12]}...）：{img_dst}"))
     state.installer_img_path = str(img_dst.resolve())
     state.save()
-    print(c_green(f"  PASS 机内触控安装器校验通过（{want_sha[:12]}...）：{img_dst}"))
     return img_dst.resolve()
 
 
