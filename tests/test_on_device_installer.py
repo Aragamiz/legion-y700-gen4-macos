@@ -1557,6 +1557,51 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                 ("4", "boot_a", "113318"),
             ])
 
+    def test_multi_extent_vendor_dm_ioctl_serialization_and_ram_reassembly(self) -> None:
+        """Multi-extent ColorOS/OTA super vendor_a must serialize valid Linux dm-linear tables and reassemble byte-identically without dmsetup."""
+        self.assertEqual(FW_EXT._DM_IOCTL_SIZE, 312)
+        self.assertEqual(FW_EXT._DM_TARGET_SPEC_SIZE, 40)
+        extents = (
+            FW_EXT.LpExtent(offset_bytes=4096, size_bytes=8192),
+            FW_EXT.LpExtent(offset_bytes=32768, size_bytes=4096),
+            FW_EXT.LpExtent(offset_bytes=16384, size_bytes=8192),
+            FW_EXT.LpExtent(offset_bytes=49152, size_bytes=4096),
+        )
+        payload = FW_EXT._build_dm_linear_table_payload(8, 15, extents)
+        self.assertEqual(len(payload) % 8, 0)
+        # Walk all 4 serialized dm_target_spec entries and verify offsets/lengths/params
+        pos = 0
+        parsed = []
+        for _ in range(4):
+            sec_start, length, status, nxt, ttype = struct.unpack_from(FW_EXT._DM_TARGET_SPEC_FMT, payload, pos)
+            self.assertEqual(status, 0)
+            self.assertEqual(ttype.split(b"\x00", 1)[0], b"linear")
+            self.assertEqual(nxt % 8, 0)
+            params = payload[pos + 40 : pos + nxt].split(b"\x00", 1)[0].decode("ascii")
+            parsed.append((sec_start, length, params))
+            pos += nxt
+        self.assertEqual(pos, len(payload))
+        self.assertEqual(parsed, [
+            (0, 16, "8:15 8"),
+            (16, 8, "8:15 64"),
+            (24, 16, "8:15 32"),
+            (40, 8, "8:15 96"),
+        ])
+        # Verify Linux huge_encode_dev decoding
+        self.assertEqual(FW_EXT._decode_linux_dm_dev((253 << 8) | 3), (253, 3))
+
+        # Verify RAM extent reassembly produces byte-identical 4-extent image
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            super_img = root / "super.bin"
+            raw = bytearray(65536)
+            chunks = [b"A" * 8192, b"B" * 4096, b"C" * 8192, b"D" * 4096]
+            for ext, ch in zip(extents, chunks):
+                raw[ext.offset_bytes : ext.offset_bytes + ext.size_bytes] = ch
+            super_img.write_bytes(raw)
+            out_img = FW_EXT._reassemble_extents_to_file(super_img, extents, root / "vendor_a.img")
+            self.assertEqual(out_img.read_bytes(), b"".join(chunks))
+
 
 if __name__ == "__main__":
     unittest.main()

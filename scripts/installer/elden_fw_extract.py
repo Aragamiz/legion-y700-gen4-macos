@@ -26,10 +26,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 LP_GEOM_MAGIC = 0x616C4467  # LpMetadataGeometry ("gDla")
@@ -544,6 +546,198 @@ def _set_ro(dev: Path) -> None:
     subprocess.run(["blockdev", "--setro", str(dev)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# Linux UAPI <linux/dm-ioctl.h> v4.0.0 ABI (verified against arm64/x86_64 kernel headers)
+_DM_IOCTL_FMT = "<3IIIIiIIIQ128s129s7s"
+_DM_IOCTL_SIZE = struct.calcsize(_DM_IOCTL_FMT)  # 312 bytes
+_DM_TARGET_SPEC_FMT = "<QQiI16s"
+_DM_TARGET_SPEC_SIZE = struct.calcsize(_DM_TARGET_SPEC_FMT)  # 40 bytes
+_DM_DEV_CREATE = 0xC138FD03
+_DM_DEV_REMOVE = 0xC138FD04
+_DM_DEV_SUSPEND = 0xC138FD06
+_DM_TABLE_LOAD = 0xC138FD09
+_DM_READONLY_FLAG = 0x1
+
+
+def _pack_dm_ioctl(
+    name: str,
+    *,
+    data_size: int = _DM_IOCTL_SIZE,
+    target_count: int = 0,
+    flags: int = 0,
+    payload: bytes = b"",
+) -> bytearray:
+    name_b = name.encode("ascii")[:127]
+    total = max(data_size, _DM_IOCTL_SIZE + len(payload))
+    buf = bytearray(total)
+    struct.pack_into(
+        _DM_IOCTL_FMT,
+        buf,
+        0,
+        4,
+        0,
+        0,
+        total,
+        _DM_IOCTL_SIZE,
+        target_count,
+        0,
+        flags,
+        0,
+        0,
+        0,
+        name_b,
+        b"",
+        b"",
+    )
+    if payload:
+        buf[_DM_IOCTL_SIZE : _DM_IOCTL_SIZE + len(payload)] = payload
+    return buf
+
+
+def _build_dm_linear_table_payload(major: int, minor: int, extents: tuple[LpExtent, ...]) -> bytes:
+    """Serialize Linux dm-linear target_spec entries (8-byte aligned) for multi-extent logical partitions."""
+    out = bytearray()
+    logical_sec = 0
+    for ext in extents:
+        n_sec = ext.size_bytes // LP_SECTOR
+        p_sec = ext.offset_bytes // LP_SECTOR
+        params = f"{major}:{minor} {p_sec}\x00".encode("ascii")
+        entry_len = (_DM_TARGET_SPEC_SIZE + len(params) + 7) & ~7
+        pad = entry_len - _DM_TARGET_SPEC_SIZE - len(params)
+        spec = struct.pack(_DM_TARGET_SPEC_FMT, logical_sec, n_sec, 0, entry_len, b"linear")
+        out.extend(spec)
+        out.extend(params)
+        if pad:
+            out.extend(b"\x00" * pad)
+        logical_sec += n_sec
+    return bytes(out)
+
+
+def _decode_linux_dm_dev(dev: int) -> tuple[int, int]:
+    """Decode Linux huge_encode_dev() 64-bit dev_t returned in struct dm_ioctl.dev."""
+    major = ((dev >> 8) & 0xFFF) | ((dev >> 32) & ~0xFFF)
+    minor = (dev & 0xFF) | ((dev >> 12) & ~0xFF)
+    return major, minor
+
+
+def _ensure_dm_control_node() -> Path:
+    ctrl = Path("/dev/mapper/control")
+    if ctrl.exists():
+        return ctrl
+    sys_dev = Path("/sys/class/misc/device-mapper/dev")
+    if sys_dev.is_file():
+        raw = sys_dev.read_text(encoding="utf-8", errors="ignore").strip()
+        if ":" in raw:
+            maj_s, min_s = raw.split(":", 1)
+            ctrl.parent.mkdir(parents=True, exist_ok=True)
+            os.mknod(str(ctrl), stat.S_IFCHR | 0o600, os.makedev(int(maj_s), int(min_s)))
+            return ctrl
+    raise FileNotFoundError("/dev/mapper/control unavailable")
+
+
+def _dm_remove_device(dm_name: str) -> None:
+    try:
+        import fcntl
+
+        ctrl = Path("/dev/mapper/control")
+        if not ctrl.exists():
+            return
+        buf = _pack_dm_ioctl(dm_name)
+        fd = os.open(str(ctrl), os.O_RDWR)
+        try:
+            fcntl.ioctl(fd, _DM_DEV_REMOVE, buf, True)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _dm_create_readonly_linear(
+    dm_name: str,
+    backing_dev: Path,
+    extents: tuple[LpExtent, ...],
+    tmp_dir: Path,
+) -> Path:
+    """Create a read-only dm-linear block device directly via Linux /dev/mapper/control ioctl (no dmsetup binary needed)."""
+    import fcntl
+
+    st = os.stat(backing_dev)
+    if not stat.S_ISBLK(st.st_mode):
+        raise OSError(f"{backing_dev} is not a block device")
+    major, minor = os.major(st.st_rdev), os.minor(st.st_rdev)
+    ctrl = _ensure_dm_control_node()
+    payload = _build_dm_linear_table_payload(major, minor, extents)
+
+    fd = os.open(str(ctrl), os.O_RDWR)
+    created = False
+    try:
+        buf_create = _pack_dm_ioctl(dm_name, flags=_DM_READONLY_FLAG)
+        fcntl.ioctl(fd, _DM_DEV_CREATE, buf_create, True)
+        created = True
+
+        buf_load = _pack_dm_ioctl(
+            dm_name,
+            target_count=len(extents),
+            flags=_DM_READONLY_FLAG,
+            payload=payload,
+        )
+        fcntl.ioctl(fd, _DM_TABLE_LOAD, buf_load, True)
+
+        buf_resume = _pack_dm_ioctl(dm_name, flags=0)
+        fcntl.ioctl(fd, _DM_DEV_SUSPEND, buf_resume, True)
+        dev_num = struct.unpack_from("<Q", buf_resume, 40)[0]
+        dm_maj, dm_min = _decode_linux_dm_dev(dev_num)
+    except Exception:
+        if created:
+            try:
+                fcntl.ioctl(fd, _DM_DEV_REMOVE, _pack_dm_ioctl(dm_name), True)
+            except Exception:
+                pass
+        raise
+    finally:
+        os.close(fd)
+
+    dev_node = Path(f"/dev/dm-{dm_min}")
+    for _ in range(10):
+        if dev_node.exists():
+            return dev_node
+        time.sleep(0.05)
+    fallback_node = tmp_dir / f"{dm_name}.blk"
+    os.mknod(str(fallback_node), stat.S_IFBLK | 0o600, os.makedev(dm_maj, dm_min))
+    return fallback_node
+
+
+def _reassemble_extents_to_file(super_dev: Path, extents: tuple[LpExtent, ...], out_path: Path) -> Path:
+    """Universal read-only fallback: copy multi-extent logical partition sequentially into a temp file."""
+    total_written = 0
+    chunk_sz = 4 * 1024 * 1024
+    with super_dev.open("rb") as src, out_path.open("wb") as dst:
+        for ext in extents:
+            src.seek(ext.offset_bytes)
+            rem = ext.size_bytes
+            while rem > 0:
+                buf = src.read(min(rem, chunk_sz))
+                if not buf:
+                    raise EOFError(f"short read on {super_dev} at offset {ext.offset_bytes + (ext.size_bytes - rem)}")
+                dst.write(buf)
+                rem -= len(buf)
+                total_written += len(buf)
+    expected = sum(e.size_bytes for e in extents)
+    if total_written != expected:
+        raise IOError(f"reassembled size {total_written} != expected {expected}")
+    return out_path
+
+
+def _mount_vendor_block(dev_path: Path, mount_point: Path, offset_bytes: int = 0) -> None:
+    fstype = detect_fs_type(dev_path, offset_bytes)
+    mount_point.mkdir(parents=True, exist_ok=True)
+    mopts = "ro,noload" if fstype == "ext4" else "ro"
+    mcmd = ["mount", "-o", mopts]
+    if fstype in ("erofs", "ext4"):
+        mcmd += ["-t", fstype]
+    mcmd += [str(dev_path), str(mount_point)]
+    subprocess.run(mcmd, check=True)
+
+
 def mount_and_extract_devices(
     super_dev: Path | None,
     modem_dev: Path | None,
@@ -561,81 +755,109 @@ def mount_and_extract_devices(
 ) -> dict:
     """Mount TB322FC super/vendor_{a,b}, modem_{a,b}, optional bluetooth_{a,b}, and optional persist (sda6) strictly read-only, extract, and unmount cleanly."""
     slot_idx = 0 if slot == "a" else 1
-    cleanups: list[list[str]] = []
+    cleanups: list[object] = []
     tmp = Path(tempfile.mkdtemp(prefix="elden-fw-mnt-"))
     vendor_mnt: Path | None = None
     modem_mnt: Path | None = None
     persist_mnt: Path | None = None
     bluetooth_mnt: Path | None = None
     persist_mount_warn: str | None = None
+    mount_warnings: list[str] = []
     try:
         if super_dev and super_dev.exists():
-            _set_ro(super_dev)
-            _geom, parts = parse_lp_partitions(super_dev, slot=slot_idx)
-            vname = f"vendor_{slot}"
-            part = parts.get(vname) or parts.get("vendor_a") or parts.get("vendor")
-            if part and part.extents:
-                if len(part.extents) == 1:
-                    ext = part.extents[0]
-                    fstype = detect_fs_type(super_dev, ext.offset_bytes)
-                    loop_dev = subprocess.check_output(
-                        [
-                            "losetup",
-                            "--find",
-                            "--show",
-                            "--read-only",
-                            "--offset",
-                            str(ext.offset_bytes),
-                            "--sizelimit",
-                            str(ext.size_bytes),
-                            str(super_dev),
-                        ],
-                        text=True,
-                    ).strip()
-                    cleanups.append(["losetup", "-d", loop_dev])
-                    vendor_mnt = tmp / "vendor"
-                    vendor_mnt.mkdir()
-                    mopts = "ro,noload" if fstype == "ext4" else "ro"
-                    mcmd = ["mount", "-o", mopts]
-                    if fstype in ("erofs", "ext4"):
-                        mcmd += ["-t", fstype]
-                    mcmd += [loop_dev, str(vendor_mnt)]
-                    subprocess.run(mcmd, check=True)
-                    cleanups.append(["umount", str(vendor_mnt)])
-                else:
-                    # Multi-extent vendor_a: create read-only dm-linear map if dmsetup is present
-                    dm_name = f"elden_ro_{part.name}_{os.getpid()}"
-                    table_lines = []
-                    logical_sec = 0
-                    for ext in part.extents:
-                        n_sec = ext.size_bytes // LP_SECTOR
-                        p_sec = ext.offset_bytes // LP_SECTOR
-                        table_lines.append(f"{logical_sec} {n_sec} linear {super_dev} {p_sec}")
-                        logical_sec += n_sec
-                    subprocess.run(
-                        ["dmsetup", "create", "--readonly", dm_name],
-                        input=("\n".join(table_lines) + "\n").encode(),
-                        check=True,
-                    )
-                    cleanups.append(["dmsetup", "remove", dm_name])
-                    dm_path = Path(f"/dev/mapper/{dm_name}")
-                    fstype = detect_fs_type(dm_path, 0)
-                    vendor_mnt = tmp / "vendor"
-                    vendor_mnt.mkdir()
-                    mopts = "ro,noload" if fstype == "ext4" else "ro"
-                    mcmd = ["mount", "-o", mopts]
-                    if fstype in ("erofs", "ext4"):
-                        mcmd += ["-t", fstype]
-                    mcmd += [str(dm_path), str(vendor_mnt)]
-                    subprocess.run(mcmd, check=True)
-                    cleanups.append(["umount", str(vendor_mnt)])
+            try:
+                _set_ro(super_dev)
+                _geom, parts = parse_lp_partitions(super_dev, slot=slot_idx)
+                vname = f"vendor_{slot}"
+                part = parts.get(vname) or parts.get("vendor_a") or parts.get("vendor")
+                if part and part.extents:
+                    vmnt = tmp / "vendor"
+                    if len(part.extents) == 1:
+                        ext = part.extents[0]
+                        loop_dev = subprocess.check_output(
+                            [
+                                "losetup",
+                                "--find",
+                                "--show",
+                                "--read-only",
+                                "--offset",
+                                str(ext.offset_bytes),
+                                "--sizelimit",
+                                str(ext.size_bytes),
+                                str(super_dev),
+                            ],
+                            text=True,
+                        ).strip()
+                        cleanups.append(["losetup", "-d", loop_dev])
+                        _mount_vendor_block(Path(loop_dev), vmnt, offset_bytes=0)
+                        cleanups.append(["umount", str(vmnt)])
+                        vendor_mnt = vmnt
+                    else:
+                        # Multi-extent vendor_{a,b} (common on ColorOS & OTA-fragmented super):
+                        # Tier 1: zero-copy pure-Python Linux DM ioctl (/dev/mapper/control)
+                        # Tier 2: dmsetup CLI if installed
+                        # Tier 3: universal RAM extent reassembly + losetup --read-only
+                        dm_name = f"elden_ro_{part.name}_{os.getpid()}"
+                        mounted_multi = False
+                        dm_err: Exception | None = None
+                        try:
+                            dm_node = _dm_create_readonly_linear(dm_name, super_dev, part.extents, tmp)
+                            cleanups.append(lambda n=dm_name: _dm_remove_device(n))
+                            _mount_vendor_block(dm_node, vmnt, offset_bytes=0)
+                            cleanups.append(["umount", str(vmnt)])
+                            vendor_mnt = vmnt
+                            mounted_multi = True
+                        except Exception as exc:
+                            dm_err = exc
+
+                        if not mounted_multi and shutil.which("dmsetup"):
+                            try:
+                                table_lines = []
+                                logical_sec = 0
+                                for ext in part.extents:
+                                    n_sec = ext.size_bytes // LP_SECTOR
+                                    p_sec = ext.offset_bytes // LP_SECTOR
+                                    table_lines.append(f"{logical_sec} {n_sec} linear {super_dev} {p_sec}")
+                                    logical_sec += n_sec
+                                subprocess.run(
+                                    ["dmsetup", "create", "--readonly", dm_name],
+                                    input=("\n".join(table_lines) + "\n").encode(),
+                                    check=True,
+                                )
+                                cleanups.append(["dmsetup", "remove", dm_name])
+                                _mount_vendor_block(Path(f"/dev/mapper/{dm_name}"), vmnt, offset_bytes=0)
+                                cleanups.append(["umount", str(vmnt)])
+                                vendor_mnt = vmnt
+                                mounted_multi = True
+                            except Exception as exc:
+                                dm_err = exc
+
+                        if not mounted_multi:
+                            mount_warnings.append(
+                                f"multi-extent {part.name} ({len(part.extents)} extents): DM unavailable ({dm_err}); using RAM reassembly fallback"
+                            )
+                            reasm = _reassemble_extents_to_file(super_dev, part.extents, tmp / f"{part.name}.img")
+                            loop_dev = subprocess.check_output(
+                                ["losetup", "--find", "--show", "--read-only", str(reasm)],
+                                text=True,
+                            ).strip()
+                            cleanups.append(["losetup", "-d", loop_dev])
+                            _mount_vendor_block(Path(loop_dev), vmnt, offset_bytes=0)
+                            cleanups.append(["umount", str(vmnt)])
+                            vendor_mnt = vmnt
+            except Exception as exc:
+                mount_warnings.append(f"vendor_{slot} mount failed: {exc}")
 
         if modem_dev and modem_dev.exists():
-            _set_ro(modem_dev)
-            modem_mnt = tmp / "modem"
-            modem_mnt.mkdir()
-            subprocess.run(["mount", "-t", "vfat", "-o", "ro,shortname=lower", str(modem_dev), str(modem_mnt)], check=True)
-            cleanups.append(["umount", str(modem_mnt)])
+            try:
+                _set_ro(modem_dev)
+                mmnt = tmp / "modem"
+                mmnt.mkdir()
+                subprocess.run(["mount", "-t", "vfat", "-o", "ro,shortname=lower", str(modem_dev), str(mmnt)], check=True)
+                cleanups.append(["umount", str(mmnt)])
+                modem_mnt = mmnt
+            except Exception as exc:
+                mount_warnings.append(f"modem_{slot} mount failed: {exc}")
 
         if persist_dev and persist_dev.exists():
             # Strictly read-only mount of protected partition sda6 (`persist`) for factory IMU calibration
@@ -682,12 +904,20 @@ def mount_and_extract_devices(
             sensors_pack_out=sensors_pack_out,
             build_sensors_pack=build_sensors_pack,
         )
+        if mount_warnings:
+            rep["mount_warnings"] = mount_warnings
         if persist_mount_warn and isinstance(rep.get("sensors_pack"), dict):
             rep["sensors_pack"].setdefault("warning", persist_mount_warn)
         return rep
     finally:
-        for cmd in reversed(cleanups):
-            subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for item in reversed(cleanups):
+            if callable(item):
+                try:
+                    item()
+                except Exception:
+                    pass
+            else:
+                subprocess.run(item, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
