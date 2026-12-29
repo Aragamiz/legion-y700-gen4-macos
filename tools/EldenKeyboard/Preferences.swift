@@ -148,8 +148,8 @@ struct Preferences: Codable, Equatable {
     @Published var shortcutNotice: String?
     @Published var settingsTab = 0
     @Published var editing: Shortcut?
-    var shortcutDown: ((Shortcut) -> Void)?
-    var shortcutUp: ((String) -> Void)?
+    let shortcutPress = ShortcutPress()
+    var shortcutDown: ((Shortcut, ShortcutPress.Owner?) -> Void)?
     var showPad: ((Bool) -> Void)?
     @Published var spellings = [String]()
     @Published var spelling: String?

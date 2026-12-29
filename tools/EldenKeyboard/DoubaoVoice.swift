@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 import Carbon
 import Foundation
+import Observation
 
 // Only an explicit voice shortcut may change the input source. Doubao owns audio.
 @MainActor
@@ -45,17 +46,24 @@ enum DoubaoVoice {
     }
 }
 
-// Own one press until finger-up. Cancellation must release an already posted
-// key immediately, even if an input source switch or a keepalive is pending.
-@MainActor
+// Own one press until finger-up or the next accessibility activation.
+// Release a posted key immediately on cancellation, even during an input
+// source switch or a keepalive.
+@MainActor @Observable
 final class ShortcutPress {
+    // One action may be pinned in the toolbar as well as shown in the grid.
+    // Only the initiating button and input method may release a held key.
+    enum Owner: Equatable {
+        case gesture(UUID), accessibility(UUID)
+    }
     struct Output {
         var refresh: (() -> Bool)?
         let release: () -> Void
     }
-    private var task: Task<Void, Never>?
-    private var output: Output?
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var output: Output?
     private(set) var id: String?
+    private(set) var owner: Owner?
 
     func stop() {
         task?.cancel()
@@ -63,13 +71,15 @@ final class ShortcutPress {
         output?.release()
         output = nil
         id = nil
+        owner = nil
     }
 
-    func begin(_ shortcut: Shortcut, valid: @escaping () -> Bool, current: @escaping () -> String,
+    func begin(_ shortcut: Shortcut, owner: Owner? = nil, valid: @escaping () -> Bool, current: @escaping () -> String,
                select: @escaping () throws -> Void, press: @escaping () -> Output?,
                message: @escaping (String) -> Void) {
         stop()
         id = shortcut.id
+        self.owner = owner
         task = Task { [weak self] in
             defer { if !Task.isCancelled { self?.stop() } }
             do {

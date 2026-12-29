@@ -1346,7 +1346,7 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private func pointerDown(token: Int, point: CGPoint) {
-        model.shortcutUp?("")
+        model.shortcutPress.stop()
         if model.strip != .normal { model.strip = .normal }
         if let prev = activeSlots.removeValue(forKey: token) {
             prev.stopRepeat()
@@ -1750,7 +1750,7 @@ private extension FullKeyboardCanvasView {
             injector?.tapKey(CGKeyCode(code), flags: selecting && move ? flags.union(.maskShift) : flags)
             if !move && selecting { selecting = false; layoutRows = rows(); recomputeRects(); needsDisplay = true }
         } else if let item = model.prefs.shortcuts.first(where: { $0.id == id }) {
-            if !item.isHold { model.shortcutDown?(item) }
+            if !item.isHold { model.shortcutDown?(item, nil) }
         } else if model.panel != "表情" || model.strip == .layouts, let layout = Board(rawValue: id) {
             model.panel = ""
             if layout == model.board { switchPage() } else { model.prefs.board = layout }
@@ -2258,7 +2258,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private let model = KeyboardState()
     private var settings: NSWindow?
     private var lastEditor: AXUIElement?
-    private let shortcutPress = ShortcutPress()
+    private var shortcutPress: ShortcutPress { model.shortcutPress }
     private var noticeTask: Task<Void, Never>?
 
     private func shortcutNotice(_ text: String) {
@@ -2270,7 +2270,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
     }
 
-    private func runShortcut(_ item: Shortcut) {
+    private func runShortcut(_ item: Shortcut, owner: ShortcutPress.Owner?) {
         guard !model.secure, model.raw.isEmpty, let code = model.keys[item.key] else { return }
         if model.previewText != nil {
             shortcutNotice((item.isVoice ? "仅预览 " : "试打 ") + item.description)
@@ -2282,7 +2282,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             shortcutNotice("请先点输入框")
             return
         }
-        shortcutPress.begin(item, valid: { [weak self] in
+        shortcutPress.begin(item, owner: owner, valid: { [weak self] in
             guard let self, panel.isVisible, !sleeping, !screenLocked, !model.secure, model.raw.isEmpty,
                   !Self.isLoginWindowOrLockedSession(), !IsSecureEventInputEnabled(),
                   NSWorkspace.shared.frontmostApplication == app else { return false }
@@ -2808,10 +2808,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             cv?.isHidden = visible
             pad?.isHidden = !visible
         }
-        model.shortcutDown = { [weak self] in self?.runShortcut($0) }
-        model.shortcutUp = { [weak self] id in
-            if id.isEmpty || self?.shortcutPress.id == id { self?.shortcutPress.stop() }
-        }
+        model.shortcutDown = { [weak self] in self?.runShortcut($0, owner: $1) }
         if preview {
             let result = NSHostingView(rootView: PreviewResult(model: model))
             result.frame = NSRect(x: 0, y: hb.frame.maxY, width: sz.width, height: resultH)

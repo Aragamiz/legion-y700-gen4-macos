@@ -42,6 +42,7 @@ cd tools/EldenKeyboard
 
 - 点「添加」，选择 Ctrl、Option、Shift、Command 的任意组合和一个主键。也可只选主键，例如 F5、方向键或 Esc。按钮名称可以留空，默认显示组合键。选择「点按一次」或「按住，松开结束」后保存。
 - 点「配置」可以编辑、排序、删除，勾选常用按钮可固定到顶栏。顶栏顺序在「键盘设置 → 快捷栏」调整。快捷键面板和顶栏共用同一条定义，删除会同时移除两处按钮。
+- 使用 macOS 旁白（VoiceOver）时，对「按住」型快捷键激活一次开始，再次激活同一个按钮结束。「按住说」也支持这种操作。直接用手指或鼠标按住时，松开即结束。
 - 试打模式仅显示组合键，不会操作其他应用，配置只在这次试打有效。关闭设置窗口可回到试打面板。要长期保存配置请用普通版。
 
 ## 豆包语音
@@ -94,4 +95,5 @@ Codex、VS Code 等基于 Chromium 的编辑器可能报告写入成功却没有
 - `Lexicon.swift` 的 `NineKey.groups` 同时决定字母键标签和数字编码。词库按数字索引拼音读音，优先完整词组，再给出可单独确认的前缀。九宫格按精确拼音匹配，不使用全拼模糊音规则。
 - `Preferences.swift` 管理布局、读音筛选和候选栏。安全输入仍回到完整键盘。
 - `EldenFullKeyboard.swift` 的 `rows()`、`emitKeyAction`、`refreshChoices` 和 `choose` 分别管理布局、按键、查词和上屏。两种模式都由 `EldenKeyboardAppDelegate.buildPanel()` 创建原版浮窗。`--preview-t9` 额外显示 `PreviewResult`，不创建 `KeyInjector`。
-- 运行 `bash tests/run.sh` 验证词库、焦点策略和布局偏好。Y700 上的多点触控、振动、应用间上屏和安全输入需要另做实机验证。EldenUnlock 的锁屏 PIN 面板独立于此键盘。
+- 运行 `bash tests/run.sh` 验证词库、焦点策略、布局偏好和快捷键。在 Mac 图形会话中加上 `--ui` 可通过辅助功能接口激活独立测试窗口内的语音按钮。测试不会切换输入法或录音。
+- Y700 上的多点触控、振动、应用间上屏和安全输入需要另做实机验证。EldenUnlock 的锁屏 PIN 面板独立于此键盘。

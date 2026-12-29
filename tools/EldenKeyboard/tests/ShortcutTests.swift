@@ -76,10 +76,11 @@ func checkShortcuts() async throws {
     precondition(!restored.order.contains(voice.id) && custom.description == "⌥⇧F4")
 
     // In-memory events only. Never select a real IME or post to the desktop.
-    let runner = ShortcutPress()
+    let model = KeyboardState()
+    let runner = model.shortcutPress
     var source = "ABC", valid = true, events: [String] = []
-    func start(_ key: Shortcut) {
-        runner.begin(key, valid: { valid }, current: { source }, select: {
+    func start(_ key: Shortcut, owner: ShortcutPress.Owner? = nil) {
+        runner.begin(key, owner: owner, valid: { valid }, current: { source }, select: {
             events.append("select")
             source = DoubaoVoice.sourceID
         }, press: {
@@ -123,4 +124,51 @@ func checkShortcuts() async throws {
         preconditionFailure("missing input source")
     } catch DoubaoVoice.Failure.missing {}
     print("PASS shortcut migration, configuration, tap, hold, release, focus loss and simulated Doubao switching")
+
+    model.shortcutDown = { start($0, owner: $1) }
+    let mic = UUID(), grid = UUID(), pinned = UUID()
+    source = DoubaoVoice.sourceID
+    events = []
+    model.handleHold(.voice, button: mic, event: .activate)
+    try await Task.sleep(for: .milliseconds(240))
+    precondition(runner.owner == .accessibility(mic) && events == ["down"])
+    model.handleHold(.voice, button: mic, event: .gesture(true))
+    model.handleHold(.voice, button: mic, event: .gesture(false))
+    model.handleHold(custom, button: pinned, event: .gesture(true))
+    model.handleHold(custom, button: pinned, event: .gesture(false))
+    precondition(runner.owner == .accessibility(mic) && events == ["down"])
+    model.handleHold(.voice, button: mic, event: .activate)
+    precondition(runner.owner == nil && events == ["down", "up"])
+
+    events = []
+    model.handleHold(custom, button: grid, event: .gesture(true))
+    model.handleHold(custom, button: pinned, event: .gesture(true))
+    model.handleHold(custom, button: pinned, event: .gesture(false))
+    model.handleHold(custom, button: grid, event: .activate)
+    model.handleHold(custom, button: pinned, event: .disappear)
+    try await Task.sleep(for: .milliseconds(240))
+    precondition(runner.owner == .gesture(grid) && events == ["down"])
+    model.handleHold(custom, button: grid, event: .gesture(false))
+    precondition(runner.owner == nil && events == ["down", "up"])
+
+    events = []
+    model.handleHold(custom, button: pinned, event: .activate)
+    try await Task.sleep(for: .milliseconds(240))
+    model.handleHold(custom, button: grid, event: .disappear)
+    precondition(runner.owner == .accessibility(pinned) && events == ["down"])
+    model.handleHold(custom, button: pinned, event: .disappear)
+    model.handleHold(custom, button: pinned, event: .disappear)
+    precondition(runner.owner == nil && events == ["down", "up"])
+
+    events = []
+    model.handleHold(.voice, button: mic, event: .activate)
+    model.handleHold(.voice, button: mic, event: .activate)
+    try await Task.sleep(for: .milliseconds(200))
+    precondition(events.isEmpty && runner.owner == nil)
+    model.handleHold(.voice, button: mic, event: .activate)
+    try await Task.sleep(for: .milliseconds(240))
+    valid = false
+    try await Task.sleep(for: .milliseconds(180))
+    precondition(runner.owner == nil && events == ["down", "up"])
+    print("PASS accessibility hold toggle, gesture isolation, early release, duplicate views, disappearance and focus loss")
 }

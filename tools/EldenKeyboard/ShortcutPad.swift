@@ -1,32 +1,75 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 import SwiftUI
 
+extension KeyboardState {
+    enum HoldEvent { case gesture(Bool), activate, disappear }
+
+    func handleHold(_ shortcut: Shortcut, button: UUID, event: HoldEvent) {
+        let owner = shortcutPress.owner
+        switch event {
+        case .activate:
+            if owner == .accessibility(button) {
+                shortcutPress.stop()
+            } else if case .gesture = owner {
+                return
+            } else {
+                shortcutDown?(shortcut, .accessibility(button))
+            }
+        case .gesture(true):
+            guard owner == nil else { return }
+            shortcutDown?(shortcut, .gesture(button))
+        case .gesture(false):
+            if owner == .gesture(button) { shortcutPress.stop() }
+        case .disappear:
+            if owner == .gesture(button) || owner == .accessibility(button) { shortcutPress.stop() }
+        }
+    }
+}
+
 struct ShortcutButton<Content: View>: View {
     @ObservedObject var model: KeyboardState
     let shortcut: Shortcut
     @ViewBuilder let content: () -> Content
+    @State private var buttonID = UUID()
     @GestureState private var holding = false
+
+    private var helpText: String {
+        (shortcut.isVoice ? "豆包语音" : shortcut.name) + " · " + (shortcut.isHold ? "按住 " : "点按 ") + shortcut.description
+    }
+
+    private var holdButton: some View {
+        let activated = model.shortcutPress.owner == .accessibility(buttonID)
+        let fill: Color = holding || activated ? Color.accentColor.opacity(0.28) : .clear
+        let drag = DragGesture(minimumDistance: 0).updating($holding) { value, held, _ in
+            held = hypot(value.translation.width, value.translation.height) < 20
+        }
+        return content().contentShape(Rectangle())
+            .background(fill, in: RoundedRectangle(cornerRadius: 9))
+            .simultaneousGesture(drag)
+            .onChange(of: holding) { _, pressed in
+                model.handleHold(shortcut, button: buttonID, event: .gesture(pressed))
+            }
+            .onDisappear { model.handleHold(shortcut, button: buttonID, event: .disappear) }
+            .help(helpText)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityValue(Text(activated ? "已按住" : "已松开"))
+            .accessibilityHint(Text(activated ? "再次激活以松开" : "激活以按住，再次激活以松开"))
+            .accessibilityAction {
+                model.handleHold(shortcut, button: buttonID, event: .activate)
+            }
+    }
 
     var body: some View {
         Group {
             if shortcut.isHold {
-                content().contentShape(Rectangle())
-                    .background(holding ? Color.accentColor.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 9))
-                    .simultaneousGesture(DragGesture(minimumDistance: 0).updating($holding) { value, held, _ in
-                        held = hypot(value.translation.width, value.translation.height) < 20
-                    })
-                    .onChange(of: holding) { _, pressed in
-                        if pressed { model.shortcutDown?(shortcut) }
-                        else { model.shortcutUp?(shortcut.id) }
-                    }
-                    .onDisappear { model.shortcutUp?(shortcut.id) }
-                    .accessibilityAddTraits(.isButton)
+                holdButton
             } else {
-                Button { model.shortcutDown?(shortcut) } label: { content().contentShape(Rectangle()) }
+                Button { model.shortcutDown?(shortcut, nil) } label: { content().contentShape(Rectangle()) }
+                    .help(helpText)
             }
         }
         .buttonStyle(.plain)
-        .help((shortcut.isVoice ? "豆包语音" : shortcut.name) + " · " + (shortcut.isHold ? "按住 " : "点按 ") + shortcut.description)
         .accessibilityLabel((shortcut.isHold ? "按住" : "") + shortcut.name)
     }
 }
