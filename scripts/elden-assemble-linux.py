@@ -612,6 +612,7 @@ def main(argv: list[str] | None = None) -> int:
         disk_json = vol_work / "disk.json"
         scratch_disk = vol_work / "scratch-disk.img"
         layout = sysdisk_mod.volumes(disk_img, apfs_tools.mkapfs())
+        layout["size_mib"] = disk_img.stat().st_size // MIB
         disk_json.write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
         sysdisk_mod.empty_seed(scratch_disk, disk_img.stat().st_size)
     else:
@@ -634,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
             False,
             tmp=disk_tmp,
         )
+        layout["size_mib"] = args.disk_size_mib
         disk_json.write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
         sysdisk_mod.empty_seed(scratch_disk, args.disk_size_mib * MIB)
         apfsck_work = vol_work / "apfsck-work"

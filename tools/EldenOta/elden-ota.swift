@@ -1326,6 +1326,22 @@ func cmdExportScan(_ outDirPath: String) throws {
     print("PASS: exported \(copied.count) file(s) from macos_esp (RO) -> \(outDir.path): \(copied.joined(separator: ", "))")
 }
 
+func scanDiskBytes(_ scan: [String: Any]) -> UInt64? {
+    let mib: UInt64 = 1 << 20
+    if let count = scan["size_mib"] as? NSNumber {
+        guard let size = UInt64(exactly: count), size > 0, size <= UInt64.max / mib else { return nil }
+        return size * mib
+    }
+    // Older Linux scans store only the APFS extent. The backup GPT occupies the final MiB.
+    guard let main = scan["main"] as? [String: Any],
+          let offsetNumber = main["offset"] as? NSNumber,
+          let sizeNumber = main["size"] as? NSNumber,
+          let offset = UInt64(exactly: offsetNumber),
+          let size = UInt64(exactly: sizeNumber), size > 0,
+          offset <= UInt64.max - mib, size <= UInt64.max - mib - offset else { return nil }
+    return offset + size + mib
+}
+
 func cmdSaveScan(_ srcDirPath: String, forceBattery: Bool) throws {
     guard geteuid() == 0 else { throw OtaError.rootRequired }
     try checkBatterySafe(forceBattery: forceBattery)
@@ -1343,22 +1359,14 @@ func cmdSaveScan(_ srcDirPath: String, forceBattery: Bool) throws {
               let obj = (try? JSONSerialization.jsonObject(with: djData)) as? [String: Any] else {
             throw OtaError.safetyCheckFailed("Invalid or unreadable JSON: \(djUrl.path)")
         }
-        var jsonBytes: UInt64? = nil
-        if let mibNum = obj["size_mib"] as? NSNumber {
-            jsonBytes = mibNum.uint64Value * (1 << 20)
-        } else if let mainObj = obj["main"] as? [String: Any],
-                  let offNum = mainObj["offset"] as? NSNumber,
-                  let szNum = mainObj["size"] as? NSNumber {
-            jsonBytes = offNum.uint64Value + szNum.uint64Value
-        }
-        guard let parsedBytes = jsonBytes, parsedBytes > 0 else {
+        guard let parsedBytes = scanDiskBytes(obj) else {
             throw OtaError.safetyCheckFailed("Cannot determine logical disk size from \(djUrl.path)")
         }
         if parsedBytes != liveBytes {
             throw OtaError.safetyCheckFailed(
                 "SCAN DISK-SIZE MISMATCH: \(djUrl.path) targets \(parsedBytes >> 20) MiB (seed \(shngSeed2Prefix(parsedBytes))) "
                 + "but this tablet's live sda19 system disk is \(liveBytes >> 20) MiB (seed \(shngSeed2Prefix(liveBytes)))! "
-                + "Set size_mib=\(liveBytes >> 20) in disk.json before saving."
+                + "Use the scan from this tablet's matching system disk."
             )
         }
     }

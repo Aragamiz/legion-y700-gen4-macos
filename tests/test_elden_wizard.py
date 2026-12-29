@@ -339,7 +339,7 @@ class TestEldenWizardCore(unittest.TestCase):
                     {
                         "main": {
                             "offset": 1074790400,
-                            "size": (142290 << 20) - 1074790400,
+                            "size": (142289 << 20) - 1074790400,
                             "volumes": [{"role": 1, "uuid": "A1F403C5-3F35-493E-9265-223E2549ECF9"}],
                         }
                     }
@@ -358,7 +358,7 @@ class TestEldenWizardCore(unittest.TestCase):
             )
             cal_json = json.loads((cal_dir / "disk.json").read_text(encoding="utf-8"))
             self.assertEqual(cal_json["size_mib"], 458472)
-            self.assertEqual(cal_json["main"]["offset"] + cal_json["main"]["size"], 458472 << 20)
+            self.assertEqual(cal_json["main"]["offset"] + cal_json["main"]["size"], 458471 << 20)
             with self.assertRaises(ValueError):
                 su.calibrate_scan_dir_for_live_tablet(
                     scan_dir,
@@ -370,6 +370,32 @@ class TestEldenWizardCore(unittest.TestCase):
                         "seed": "2cf08905",
                     },
                 )
+
+    def test_pitfall120_legacy_scan_and_old_calibration_keep_backup_gpt(self):
+        import runpy
+        from elden_gpt_carve import scan_disk_bytes
+
+        updater = runpy.run_path(str(REPO_ROOT / "tools/EldenOta/elden-self-update.py"))
+        calibrate = updater["calibrate_scan_dir_for_live_tablet"]
+        disk_bytes = 197353 << 20
+        main = {"offset": 1074790400, "size": 205863780352}
+        live = {"total_bytes": disk_bytes, "size_mib": 197353, "root_uuid": "", "seed": "5bb7dfa7"}
+        self.assertEqual(scan_disk_bytes({"main": main}), disk_bytes)
+        self.assertEqual(updater["shngseed2_prefix"](disk_bytes), live["seed"])
+        expected = {"size_mib": 197353, "main": main}
+        overgrown = {**main, "size": main["size"] + (1 << 20)}
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "scan"
+            out = Path(td) / "calibrated"
+            src.mkdir()
+            for idx, layout in enumerate(({"main": main}, {"size_mib": 197353, "main": overgrown})):
+                (src / "disk.json").write_text(json.dumps(layout))
+                (src / "root-inventory.json").write_text(json.dumps({"id": idx}))
+                self.assertEqual(calibrate(src, out, live), out)
+                self.assertEqual(json.loads((src / "disk.json").read_text()), layout)
+                self.assertEqual(json.loads((out / "disk.json").read_text()), expected)
+                self.assertEqual(json.loads((out / "root-inventory.json").read_text()), {"id": idx})
+                self.assertEqual(calibrate(out, Path(td) / "unused", live), out)
 
     def test_builtin_runtime_zstd_and_zero_clang_zero_git_fallbacks(self):
         import importlib.util

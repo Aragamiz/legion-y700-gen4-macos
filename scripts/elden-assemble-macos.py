@@ -2065,15 +2065,14 @@ def main() -> int:
 
     scanner = compile_native_macho_inventory(upstream, work, prebuilt_hint=args.macho_inventory)
     if args.existing_disk_json:
+        from elden_gpt_carve import scan_disk_bytes, set_scan_disk_size
+
         disk_json = vol_work / "disk.json"
         scratch_disk = vol_work / "scratch-disk.img"
         layout = json.loads(args.existing_disk_json.read_text(encoding="utf-8"))
+        logical_bytes = scan_disk_bytes(layout)
+        set_scan_disk_size(layout, logical_bytes)
         disk_json.write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
-        logical_bytes = (
-            int(layout["size_mib"]) * MIB
-            if "size_mib" in layout
-            else int(layout["main"]["offset"]) + int(layout["main"]["size"])
-        )
         sysdisk_mod.empty_seed(scratch_disk, logical_bytes)
         disk_img = disk_json
         trust_ext_root = True

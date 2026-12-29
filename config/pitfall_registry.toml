@@ -1527,7 +1527,7 @@ id = 116
 workspace_ids = []
 severity = "P0"
 subsystem = "ota_diskless_data_seed_size_match"
-summary = "Diskless on-tablet BOOT.BIN assembly (--existing-disk-json) derives the UniXNU persistent store SHNGSEED2 identity from disk.json's logical size (size_mib or main.offset + main.size). Seeding EFI/DARWIN/scan/disk.json from a different-sized builder disk (e.g. 142290 MiB seed d300e221 vs live 512 GB sda19 458472 MiB seed 2cf08905) causes NativeRamBlock to refuse mounting the real Data store (state 7: kept untouched, falling back to an empty volatile RAM disk -> rootvnode not set -> progress-bar hang until BOOT.PREV.BIN auto-rollback). Fix: elden-ota save-scan and apply query NativeRamBlock IOMedia Whole Size via IOKit and hard-refuse any disk.json or BOOT.BIN whose embedded DBRDISK1 SHNGSEED2 seed mismatches the live tablet; elden-self-update.py also verifies '/' VolumeUUID and auto-calibrates disk.json logical size before assembly."
+summary = "Diskless on-tablet BOOT.BIN assembly (--existing-disk-json) derives the UniXNU persistent store SHNGSEED2 identity from disk.json's logical size (size_mib or main.offset + main.size plus the 1 MiB GPT reservation). Seeding EFI/DARWIN/scan/disk.json from a different-sized builder disk (e.g. 142290 MiB seed d300e221 vs live 512 GB sda19 458472 MiB seed 2cf08905) causes NativeRamBlock to refuse mounting the real Data store (state 7: kept untouched, falling back to an empty volatile RAM disk -> rootvnode not set -> progress-bar hang until BOOT.PREV.BIN auto-rollback). Fix: elden-ota save-scan and apply query NativeRamBlock IOMedia Whole Size via IOKit and hard-refuse any disk.json or BOOT.BIN whose embedded DBRDISK1 SHNGSEED2 seed mismatches the live tablet; elden-self-update.py also verifies '/' VolumeUUID and auto-calibrates disk.json logical size before assembly."
 enforcement = "automated_guard"
 guards = [
   "tools/EldenOta/elden-ota.swift::token:findLiveRootDiskTotalBytes",
@@ -1577,4 +1577,18 @@ guards = [
   "tools/EldenOta/elden-self-update.py::init_self_update_state",
   "elden.py::_download_github_with_fallback",
   "test_elden_wizard.py::test_pitfall119_self_update_default_mirror_and_download_fallback",
+]
+
+[[pitfalls]]
+id = 120
+workspace_ids = []
+severity = "P0"
+subsystem = "ota_scan_backup_gpt_geometry"
+summary = "Linux scans that lack size_mib end the main APFS container one MiB before the logical disk ends. Include the backup GPT reservation in the seed length and exclude it from main.size, including when a previous calibration extended the container to the disk boundary."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden_gpt_carve.py::scan_disk_bytes",
+  "scripts/elden_gpt_carve.py::set_scan_disk_size",
+  "tools/EldenOta/elden-ota.swift::token:scanDiskBytes(obj)",
+  "test_elden_wizard.py::test_pitfall120_legacy_scan_and_old_calibration_keep_backup_gpt",
 ]

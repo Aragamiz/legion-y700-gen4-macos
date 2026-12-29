@@ -98,6 +98,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import elden as wiz  # noqa: E402
+from scripts.elden_gpt_carve import set_scan_disk_size  # noqa: E402
 
 DEFAULT_CACHE_ROOT = Path.home() / "Library/Caches/EldenSelfUpdate"
 TABLET_FIRMWARE_ROOT = Path("/Library/Firmware")
@@ -185,33 +186,22 @@ def calibrate_scan_dir_for_live_tablet(
         )
 
     want_bytes = int(live_disk["total_bytes"])
-    want_mib = int(live_disk["size_mib"])
-    if "size_mib" in layout:
-        got_bytes = int(layout["size_mib"]) << 20
-    else:
-        main_obj = layout.get("main", {})
-        got_bytes = int(main_obj.get("offset", 0)) + int(main_obj.get("size", 0))
-    got_mib = got_bytes >> 20
-    if got_bytes == want_bytes:
+    # Also repair scans written by the old updater with main ending at the disk boundary.
+    if not set_scan_disk_size(layout, want_bytes):
         return scan_dir
 
-    print(
-        wiz.c_yellow(
-            f"  [自动校准] 检测到 scan/disk.json size_mib={got_mib} (seed={shngseed2_prefix(got_bytes)}) "
-            f"与本机实盘 {want_mib} MiB (seed={live_disk['seed']}) 不一致，已自动按本机实盘容量校准！"
-        )
-    )
+    print(wiz.c_yellow(f"  [自动校准] 已按本机磁盘布局更新扫描记录，整盘 {want_bytes >> 20} MiB。"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    layout["size_mib"] = want_mib
-    if isinstance(layout.get("main"), dict) and "offset" in layout["main"]:
-        layout["main"]["size"] = want_bytes - int(layout["main"]["offset"])
     (out_dir / "disk.json").write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
     for fname in ("root-inventory.json", "apple.trustcache"):
         src_f = scan_dir / fname
+        dst_f = out_dir / fname
+        if src_f.resolve() == dst_f.resolve():
+            continue
         if src_f.is_file():
-            dst_f = out_dir / fname
-            if not dst_f.is_file() or dst_f.stat().st_size != src_f.stat().st_size:
-                shutil.copy2(src_f, dst_f)
+            shutil.copy2(src_f, dst_f)
+        else:
+            dst_f.unlink(missing_ok=True)
     return out_dir
 
 
