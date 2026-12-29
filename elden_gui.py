@@ -26,6 +26,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -593,6 +594,7 @@ def _detect_9008_windows_setupapi() -> dict[str, Any] | None:
     DIGCF_PRESENT = 0x00000002
     DIGCF_ALLCLASSES = 0x00000004
     SPDRP_DEVICEDESC = 0x00000000
+    SPDRP_SERVICE = 0x00000004
     SPDRP_FRIENDLYNAME = 0x0000000C
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
@@ -664,10 +666,27 @@ def _detect_9008_windows_setupapi() -> dict[str, Any] | None:
                         if val:
                             label = val
                             break
+                svc = ""
+                if setupapi.SetupDiGetDeviceRegistryPropertyW(
+                    hdev,
+                    ctypes.byref(info),
+                    SPDRP_SERVICE,
+                    None,
+                    prop_buf,
+                    ctypes.sizeof(prop_buf),
+                    None,
+                ):
+                    svc = prop_buf.value.strip()
+                svc_l = svc.lower()
+                is_winusb = svc_l in ("winusb", "libusbk", "libusb0", "usbdk")
+                is_com_label = "(com" in label.lower()
+                needs_winusb = (not is_winusb) if svc_l else is_com_label
                 return {
                     "connected": True,
                     "details": label or "Qualcomm EDL 05c6:9008",
                     "lenovo_normal": False,
+                    "driver_service": svc,
+                    "needs_winusb": needs_winusb,
                 }
             if "VID_17EF" in inst:
                 lenovo_normal = True
@@ -785,99 +804,345 @@ def _find_bundled_windows_qcom_driver() -> Path | None:
 
 
 def detect_windows_qcom_driver() -> dict[str, Any]:
-    """Fast (<2ms) read-only check for Qualcomm 9008 WinUSB (qcserlib.inf) or QUD COM (qcwdfser.inf) driver on Windows."""
+    """Fast (<2ms) read-only check for Qualcomm 9008 WinUSB (qcserlib.inf) driver on Windows.
+
+    Note: qdl.exe uses libusb/WinUSB (`qcserlib.inf` or Zadig WinUSB) and CANNOT open a 9008 device
+    bound to legacy Qualcomm COM serial port drivers (`qcwdfser.inf` / `qcusbser.sys`).
+    """
     if platform.system() != "Windows":
-        return {"applicable": False, "installed": True, "infs": [], "bundled_installer": ""}
+        return {"applicable": False, "installed": True, "infs": [], "legacy_com_infs": [], "bundled_installer": ""}
     bundled = _find_bundled_windows_qcom_driver()
     found_infs: list[str] = []
+    legacy_infs: list[str] = []
     sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
     repo_dir = sys_root / "System32" / "DriverStore" / "FileRepository"
     if repo_dir.is_dir():
-        for inf in ("qcserlib.inf", "qcwdfser.inf"):
+        try:
+            if any(repo_dir.glob("qcserlib.inf_*")):
+                found_infs.append("qcserlib.inf")
+        except OSError:
+            pass
+        for inf in ("qcwdfser.inf", "qcser.inf", "qcusbser.inf"):
             try:
                 if any(repo_dir.glob(f"{inf}_*")):
-                    found_infs.append(inf)
+                    legacy_infs.append(inf)
             except OSError:
                 continue
     return {
         "applicable": True,
         "installed": bool(found_infs),
         "infs": found_infs,
+        "legacy_com_infs": legacy_infs,
+        "can_revert_to_com": bool(found_infs and legacy_infs),
         "bundled_installer": str(bundled) if bundled else "",
     }
 
 
+def _build_windows_winusb_switch_ps1(exe_path: Path | None, log_path: Path) -> str:
+    """Generate a single-UAC elevated PowerShell script that installs Qualcomm WHQL qcserlib.inf
+    (if missing) and force-binds any live USB\\VID_05C6&PID_9008 device from legacy COM (qcusbser/qcwdfser)
+    to WinUSB via official Win32 newdev.dll::UpdateDriverForPlugAndPlayDevicesW(INSTALLFLAG_FORCE).
+    """
+    exe_s = str(exe_path).replace("'", "''") if exe_path else ""
+    log_s = str(log_path).replace("'", "''")
+    return f"""$ErrorActionPreference = 'Continue'
+$exe = '{exe_s}'
+$logPath = '{log_s}'
+function Write-Log([string]$m) {{ Add-Content -Path $logPath -Value $m -Encoding UTF8 }}
+
+function Find-QcSerLibInf {{
+  $repo = Join-Path $env:SystemRoot 'System32\\DriverStore\\FileRepository'
+  $hit = Get-ChildItem -Path $repo -Directory -Filter 'qcserlib.inf_*' -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending |
+    ForEach-Object {{ Join-Path $_.FullName 'qcserlib.inf' }} |
+    Where-Object {{ Test-Path $_ }} |
+    Select-Object -First 1
+  if ($hit) {{ return $hit }}
+  $qRoot = Join-Path $env:ProgramFiles 'Qualcomm'
+  if (Test-Path $qRoot) {{
+    $pfHit = Get-ChildItem -Path $qRoot -Recurse -File -Filter 'qcserlib.inf' -ErrorAction SilentlyContinue |
+      Sort-Object LastWriteTime -Descending |
+      Select-Object -First 1
+    if ($pfHit) {{ return $pfHit.FullName }}
+  }}
+  return $null
+}}
+
+$inf = Find-QcSerLibInf
+if (-not $inf -and $exe -and (Test-Path $exe)) {{
+  Write-Log 'Installing bundled Qualcomm WHQL WinUSB 9008 driver...'
+  $p = Start-Process -FilePath $exe -Wait -PassThru
+  Write-Log ("Installer exit=" + $p.ExitCode)
+  $inf = Find-QcSerLibInf
+  if (-not $inf) {{
+    $qRoot = Join-Path $env:ProgramFiles 'Qualcomm'
+    $pfHit = if (Test-Path $qRoot) {{ Get-ChildItem -Path $qRoot -Recurse -File -Filter 'qcserlib.inf' -ErrorAction SilentlyContinue | Select-Object -First 1 }} else {{ $null }}
+    if ($pfHit) {{
+      Write-Log ("Fallback pnputil /add-driver " + $pfHit.FullName)
+      & pnputil.exe /add-driver "$($pfHit.FullName)" /install 2>&1 | ForEach-Object {{ Write-Log $_ }}
+      $inf = Find-QcSerLibInf
+    }}
+  }}
+}}
+
+if (-not $inf) {{
+  Write-Log 'ERROR: qcserlib.inf not found after installation'
+  exit 3
+}}
+
+if ($inf -notlike '*DriverStore*') {{
+  & pnputil.exe /add-driver "$inf" /install 2>&1 | ForEach-Object {{ Write-Log $_ }}
+  $ds = Find-QcSerLibInf
+  if ($ds) {{ $inf = $ds }}
+}}
+Write-Log ("Using INF: " + $inf)
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class EldenNewDev {{
+    [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool UpdateDriverForPlugAndPlayDevicesW(
+        IntPtr hwndParent,
+        string HardwareId,
+        string FullInfPath,
+        uint InstallFlags,
+        out bool bRebootRequired
+    );
+}}
+"@
+
+$reboot = $false
+$ok = [EldenNewDev]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, 'USB\\VID_05C6&PID_9008', $inf, 1, [ref]$reboot)
+$err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+$errHex = ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$err), 0)).ToString('X8')
+Write-Log ("ForceBind USB\\VID_05C6&PID_9008 ok=$ok err=0x$errHex reboot=$reboot")
+
+if (-not $ok -and $errHex -ne 'E000020B') {{
+  $dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.InstanceId -match 'VID_05C6&PID_9008' }} |
+    Select-Object -First 1
+  if ($dev) {{
+    $hwids = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
+    foreach ($hid in @($hwids)) {{
+      if ($hid -and ($hid -match 'VID_05C6&PID_9008')) {{
+        $ok2 = [EldenNewDev]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, [string]$hid, $inf, 1, [ref]$reboot)
+        $err2 = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $err2Hex = ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$err2), 0)).ToString('X8')
+        Write-Log ("Retry HWID=$hid ok=$ok2 err=0x$err2Hex")
+        if ($ok2) {{ $ok = $true; break }}
+      }}
+    }}
+  }}
+}}
+exit 0
+"""
+
+
+def _build_windows_com_revert_ps1(log_path: Path) -> str:
+    """Generate a single-UAC elevated PowerShell script that reverts USB\\VID_05C6&PID_9008 from WinUSB
+    (qcserlib.inf) back to the user's existing legacy COM 9008 driver (qcwdfser.inf / qcusbser.inf).
+
+    Uses locale-independent blank-line block matching on `pnputil /enum-drivers` (never hardcodes oemXX.inf
+    or English-only labels) and removes ONLY qcserlib.inf from DriverStore so even if the tablet has already
+    rebooted/disconnected, the next 9008 connection automatically binds the original COM driver.
+    """
+    log_s = str(log_path).replace("'", "''")
+    return f"""$ErrorActionPreference = 'Continue'
+$logPath = '{log_s}'
+function Write-Log([string]$m) {{ Add-Content -Path $logPath -Value $m -Encoding UTF8 }}
+
+function Find-LegacyComInf {{
+  $repo = Join-Path $env:SystemRoot 'System32\\DriverStore\\FileRepository'
+  foreach ($pat in @('qcwdfser.inf_*', 'qcser.inf_*', 'qcusbser.inf_*')) {{
+    $hit = Get-ChildItem -Path $repo -Directory -Filter $pat -ErrorAction SilentlyContinue |
+      Sort-Object LastWriteTime -Descending |
+      ForEach-Object {{ Get-ChildItem -Path $_.FullName -File -Filter '*.inf' -ErrorAction SilentlyContinue }} |
+      Select-Object -First 1
+    if ($hit) {{ return $hit.FullName }}
+  }}
+  return $null
+}}
+
+$comInf = Find-LegacyComInf
+if ($comInf) {{
+  Write-Log ("Found legacy COM INF: " + $comInf)
+}} else {{
+  Write-Log 'No named qc*ser INF matched; will remove qcserlib.inf and trigger pnputil /scan-devices for OS re-bind'
+}}
+
+# 1. Locale-independently locate all published oemXX.inf entries for qcserlib.inf and remove them
+$enumText = (& pnputil.exe /enum-drivers 2>&1 | Out-String)
+$blocks = ($enumText -replace "`r`n", "`n") -split "`n`n+"
+$removed = 0
+foreach ($blk in $blocks) {{
+  if ($blk -match '(?i)\\bqcserlib\\.inf\\b' -and $blk -match '(?i)\\b(oem\\d+\\.inf)\\b') {{
+    $oemName = $Matches[1]
+    Write-Log ("Deleting published WinUSB driver: " + $oemName)
+    & pnputil.exe /delete-driver $oemName /uninstall /force 2>&1 | ForEach-Object {{ Write-Log $_ }}
+    $removed++
+  }}
+}}
+Write-Log ("Removed qcserlib published count=" + $removed)
+
+# 2. If a 9008 tablet is currently plugged in and legacy COM INF was located, force-bind it immediately
+if ($comInf) {{
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class EldenRevertNewDev {{
+    [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool UpdateDriverForPlugAndPlayDevicesW(
+        IntPtr hwndParent,
+        string HardwareId,
+        string FullInfPath,
+        uint InstallFlags,
+        out bool bRebootRequired
+    );
+}}
+"@
+  $reboot = $false
+  $ok = [EldenRevertNewDev]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, 'USB\\VID_05C6&PID_9008', $comInf, 1, [ref]$reboot)
+  $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+  $errHex = ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$err), 0)).ToString('X8')
+  Write-Log ("ForceBind COM ok=$ok err=0x$errHex reboot=$reboot")
+}}
+
+& pnputil.exe /scan-devices 2>&1 | ForEach-Object {{ Write-Log $_ }}
+exit 0
+"""
+
+
+def revert_windows_qcom_driver(*, allow_without_named_inf: bool = False) -> dict[str, Any]:
+    """One-click revert 9008 WinUSB (qcserlib.inf) back to the PC's existing Qualcomm COM driver (for 刷机匣/QFIL)."""
+    if platform.system() != "Windows":
+        raise RuntimeError("仅 Windows 系统需要切换 9008 驱动。")
+    drv_before = detect_windows_qcom_driver()
+    if not drv_before.get("legacy_com_infs") and not allow_without_named_inf:
+        raise RuntimeError("未在本机检测到原有 COM 串口 9008 驱动（qcwdfser/qcser/qcusbser），无需回退。")
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    with tempfile.TemporaryDirectory(prefix="elden-win-revert-") as td:
+        td_p = Path(td)
+        ps1 = td_p / "revert_9008_com.ps1"
+        log_p = td_p / "revert_9008_com.log"
+        ps1.write_text(_build_windows_com_revert_ps1(log_p), encoding="utf-8-sig")
+        ps1_s = str(ps1).replace("'", "''")
+        run_ps = (
+            f"$p = Start-Process -FilePath 'powershell.exe' "
+            f"-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{ps1_s}' "
+            f"-Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", run_ps],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=120,
+            creationflags=no_win,
+        )
+        diag_log = log_p.read_text(encoding="utf-8", errors="replace").strip() if log_p.is_file() else ""
+
+    if res.returncode == 1223 or "canceled by the user" in (res.stderr or "").lower():
+        raise RuntimeError("已取消管理员授权，保留当前 WinUSB 驱动。")
+    if res.returncode != 0:
+        detail = diag_log.splitlines()[-1] if diag_log else res.stderr.strip()
+        raise RuntimeError(f"切回 COM 9008 驱动未成功（退出码 {res.returncode}）。{detail}")
+
+    status = detect_windows_qcom_driver()
+    edl_after = detect_9008_device()
+    return {
+        "ok": True,
+        "driver": status,
+        "edl": edl_after,
+        "diag": diag_log,
+        "message": "已切回原传统 COM 9008 驱动！即使平板已重启拔线，下次进入 9008 时刷机匣/QFIL 等工具也会自动识别 COM 口。",
+    }
+
+
 def install_windows_qcom_driver() -> dict[str, Any]:
-    """Run bundled Qualcomm WHQL-signed WinUSB 9008 driver installer with Windows UAC elevation (no manual Zadig)."""
+    """One-click install Qualcomm WHQL WinUSB 9008 driver AND force-switch any live COM 9008 device to WinUSB in one UAC prompt."""
     if platform.system() != "Windows":
         raise RuntimeError("仅 Windows 系统需要安装高通 9008 驱动。")
+    status_before = detect_windows_qcom_driver()
+    edl_before = detect_9008_device()
+    had_com_before = (
+        bool(edl_before.get("connected") and edl_before.get("needs_winusb"))
+        or (bool(status_before.get("legacy_com_infs")) and not status_before.get("installed"))
+    )
     exe = _find_bundled_windows_qcom_driver()
-    if exe is None or not exe.is_file():
+    if not status_before["installed"] and (exe is None or not exe.is_file()):
         raise FileNotFoundError(
             "未找到内置的高通官方 9008 驱动安装包（drivers/qcom_usb_userspace_drivers_x64.exe）。"
             "请下载最新版 EldenWizard-Windows-x64.zip 完整解压后重试。"
         )
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    exe_s = str(exe).replace("'", "''")
-    # 1. Verify Qualcomm Authenticode signature before UAC elevation
-    sig_ps = (
-        f"$s = Get-AuthenticodeSignature -FilePath '{exe_s}'; "
-        "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'Qualcomm') { "
-        "Write-Error ('Invalid signature: ' + $s.Status); exit 2 }"
-    )
-    chk = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", sig_ps],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=15,
-        creationflags=no_win,
-    )
-    if chk.returncode != 0:
-        raise RuntimeError(f"高通驱动数字签名校验未通过：{chk.stderr.strip() or chk.stdout.strip()}")
+    # 1. Verify Qualcomm Authenticode signature whenever installer will be used
+    if not status_before["installed"] and exe is not None:
+        exe_s = str(exe).replace("'", "''")
+        sig_ps = (
+            f"$s = Get-AuthenticodeSignature -FilePath '{exe_s}'; "
+            "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'Qualcomm') { "
+            "Write-Error ('Invalid signature: ' + $s.Status); exit 2 }"
+        )
+        chk = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", sig_ps],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=15,
+            creationflags=no_win,
+        )
+        if chk.returncode != 0:
+            raise RuntimeError(f"高通驱动数字签名校验未通过：{chk.stderr.strip() or chk.stdout.strip()}")
 
-    # 2. Launch Qualcomm WHQL installer elevated via UAC and wait for completion
-    run_ps = (
-        f"$p = Start-Process -FilePath '{exe_s}' -Verb RunAs -Wait -PassThru; "
-        "exit $p.ExitCode"
-    )
-    res = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", run_ps],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=180,
-        creationflags=no_win,
-    )
+    # 2. Run single-UAC elevated script: install qcserlib.inf (if needed) + force-bind live 9008 to WinUSB
+    with tempfile.TemporaryDirectory(prefix="elden-win-drv-") as td:
+        td_p = Path(td)
+        ps1 = td_p / "switch_9008_winusb.ps1"
+        log_p = td_p / "switch_9008_winusb.log"
+        ps1.write_text(_build_windows_winusb_switch_ps1(exe, log_p), encoding="utf-8-sig")
+        ps1_s = str(ps1).replace("'", "''")
+        run_ps = (
+            f"$p = Start-Process -FilePath 'powershell.exe' "
+            f"-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{ps1_s}' "
+            f"-Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", run_ps],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=180,
+            creationflags=no_win,
+        )
+        diag_log = log_p.read_text(encoding="utf-8", errors="replace").strip() if log_p.is_file() else ""
+
     if res.returncode == 1223 or "canceled by the user" in (res.stderr or "").lower():
-        raise RuntimeError("已取消管理员授权，未安装驱动。")
+        raise RuntimeError("已取消管理员授权，未切换驱动。")
 
-    # 3. Older Windows 10 pnputil rejects /force inside qdinstall.exe (exit 1); finish via elevated pnputil /add-driver
     status = detect_windows_qcom_driver()
-    if not status["installed"] and res.returncode == 1:
-        qud_inf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files") / "Qualcomm" / "Qualcomm USB Drivers" / "qcserlib.inf"
-        if qud_inf.is_file():
-            inf_s = str(qud_inf).replace("'", "''")
-            fb_ps = (
-                f"$p = Start-Process -FilePath 'pnputil.exe' -ArgumentList '/add-driver', '\"{inf_s}\"', '/install' "
-                "-Verb RunAs -Wait -PassThru; exit $p.ExitCode"
-            )
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command", fb_ps],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=90,
-                creationflags=no_win,
-            )
-            status = detect_windows_qcom_driver()
+    edl_after = detect_9008_device()
+    if not status["installed"]:
+        detail = diag_log.splitlines()[-1] if diag_log else res.stderr.strip()
+        raise RuntimeError(f"高通官方 WinUSB 驱动安装未成功（退出码 {res.returncode}）。{detail}")
 
-    if res.returncode != 0 and not status["installed"]:
-        raise RuntimeError(f"高通官方驱动安装未成功（退出码 {res.returncode}）。{res.stderr.strip()}")
+    if edl_after.get("connected") and not edl_after.get("needs_winusb"):
+        msg = "一键切换成功！平板 9008 已切换为高通官方 WinUSB 驱动（未删除原刷机匣驱动，无需拔线），现在直接继续刷入即可！"
+    elif edl_after.get("connected") and edl_after.get("needs_winusb"):
+        svc = edl_after.get("driver_service") or "COM"
+        msg = (
+            f"高通 WinUSB 驱动已就绪，但当前 9008 设备仍被系统锁定在 {svc} 驱动。"
+            "请先关闭刷机匣/QFIL 等软件，拔掉数据线重进一次 9008 再点本按钮即可完成切换。"
+        )
+    else:
+        msg = "高通官方 WHQL WinUSB 9008 驱动已安装完成！让平板进入 9008 连线后即可直接备份和刷入。"
     return {
         "ok": True,
         "driver": status,
-        "message": "高通官方 WHQL 9008 驱动已安装完成！请重新插拔一次数据线或直接点击下方按钮继续。",
+        "edl": edl_after,
+        "switched_from_com": had_com_before,
+        "diag": diag_log,
+        "message": msg,
     }
 
 
@@ -1015,6 +1280,31 @@ def open_folder_in_os(path_str: str) -> bool:
 # Background Job Runner (streams real CLI output cleanly to the GUI)
 # ---------------------------------------------------------------------------
 
+def _decode_subproc_line(raw: bytes) -> str:
+    """Decode subprocess output line safely across UTF-8 and Windows GBK/GB18030 locales."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    for enc in ("gb18030", "mbcs"):
+        try:
+            return raw.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _stage_firehose_for_qdl(fh: Path, stage_dir: Path, *, dry_run: bool) -> str:
+    """Copy Firehose loader to a pure-ASCII filename inside `stage_dir` so native qdl.exe never hits Chinese/ANSI path bugs."""
+    if dry_run:
+        return str(fh)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged = stage_dir / "prog_firehose_staged.elf"
+    if fh.resolve() != staged.resolve():
+        shutil.copyfile(fh, staged)
+    return staged.name
+
+
 class JobRecord:
     def __init__(self, job_id: str, action: str) -> None:
         self.job_id = job_id
@@ -1062,27 +1352,35 @@ class JobRecord:
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
         )
         with self.lock:
             self.proc = proc
         assert proc.stdout is not None
-        for line in proc.stdout:
-            self.log(line)
-        rc = proc.wait()
-        with self.lock:
-            self.proc = None
+        try:
+            for raw_line in iter(proc.stdout.readline, b""):
+                self.log(_decode_subproc_line(raw_line))
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            rc = proc.wait()
+            with self.lock:
+                self.proc = None
         if self.cancelled:
             raise InterruptedError("任务已中止")
         if rc != 0:
             if platform.system() == "Windows" and "qdl" in Path(str(cmd[0])).name.lower():
                 with self.lock:
                     recent = "\n".join(self.lines[-30:]).lower()
-                if "unable to open usb device" in recent or "failed to claim usb interface" in recent:
+                if (
+                    "unable to open usb device" in recent
+                    or "failed to claim usb interface" in recent
+                    or "cannot open usb" in recent
+                ):
                     raise RuntimeError(
-                        "Windows 无法打开高通 9008 USB 设备（通常是因为未安装高通 9008 驱动，或被其它 9008 工具占用）。"
-                        "请返回步骤 2 点「一键安装内置高通 9008 驱动」（无需手动下载 Zadig），并关闭其它刷机软件后重试！"
+                        "Windows 无法通过 WinUSB 打开高通 9008 设备（通常是因为电脑装过刷机匣/QFIL 等传统 9008 串口 COM 驱动，或被其它刷机软件占用）。"
+                        "请先关闭刷机匣/QFIL 等软件，直接点上方「一键切换 WinUSB 驱动」（单次授权自动切到高通官方 WinUSB，不删原驱动、免 Zadig）后再点刷入！"
                     )
             raise RuntimeError(f"命令执行失败（退出码 {rc}）：{cmd[0]}")
 
@@ -1110,13 +1408,16 @@ class WizardController:
                 self.state.firehose_path = str(fh)
         self.jobs: dict[str, JobRecord] = {}
         self.active_job_id: str | None = None
+        self.win_driver_switched_from_com: bool = False
         self.lock = threading.Lock()
 
     def bootstrap_payload(self) -> dict[str, Any]:
         self.env = wiz.detect_host_environment()
+        win_drv = detect_windows_qcom_driver()
+        win_drv["switched_from_com"] = self.win_driver_switched_from_com
         return {
             "env": self.env,
-            "win_driver": detect_windows_qcom_driver(),
+            "win_driver": win_drv,
             "state": asdict(self.state),
             "bundled_key": get_bundled_aosp_key_status(),
             "mirrors": wiz.MIRROR_PRESETS,
@@ -1307,57 +1608,68 @@ class WizardController:
         boot_dst = bdir / f"boot_{slot}.img"
 
         qdl_bin = _resolve_qdl_executable()
+        fh_arg = _stage_firehose_for_qdl(fh, bdir, dry_run=dry_run)
+        qdl_cwd = None if dry_run else bdir
         job.set_progress(25, "步骤 1/2：只读备份 LUN0 与 LUN4 主分区表…")
-        job.run_subproc(
-            [qdl_bin, "-R", "-s", "ufs", str(fh), "read", "0/0+6", str(gpt0), "read", "4/0+6", str(gpt4)],
-            dry_run=dry_run,
-        )
+        try:
+            job.run_subproc(
+                [qdl_bin, "-R", "-s", "ufs", fh_arg, "read", "0/0+6", gpt0.name if qdl_cwd else str(gpt0), "read", "4/0+6", gpt4.name if qdl_cwd else str(gpt4)],
+                cwd=qdl_cwd,
+                dry_run=dry_run,
+            )
 
-        file_cfg = tomllib.loads(wiz.DEFAULT_CONFIG.read_text(encoding="utf-8"))
-        boot_lba = int(file_cfg["partitions"]["allowed_targets"]["boot_a"]["start_sector"])
-        boot_cnt = int(file_cfg["partitions"]["allowed_targets"]["boot_a"]["num_sectors"])
-        bak_lba = 123871227
-        other_slot = "b" if slot == "a" else "a"
-        other_boot_lba: int | None = None
-        other_head = bdir / f"boot_{other_slot}_head.bin"
-        vbmeta_geom: tuple[int, int] | None = None
-        abl_geom: tuple[int, int] | None = None
-        vbmeta_dst = bdir / f"vbmeta_{slot}.img"
-        abl_dst = bdir / f"stock_abl_{slot}.elf"
-        if not dry_run and gpt0.is_file():
-            ginfo = wiz.inspect_gpt_sku(gpt0)
-            bak_lba = int(ginfo["backup_lba"]) - 4
-            if gpt4.is_file():
-                prep_spec = importlib.util.spec_from_file_location("elden_installer_prep_gui", SCRIPTS_DIR / "elden-installer-prep.py")
-                if prep_spec and prep_spec.loader:
-                    prep_mod = importlib.util.module_from_spec(prep_spec)
-                    prep_spec.loader.exec_module(prep_mod)
-                    try:
-                        detected_slot = prep_mod.detect_active_boot_slot_from_gpt4(gpt4)
-                        if detected_slot != slot:
-                            job.log(f"检测到平板当前活动槽位为 _{detected_slot}（而非 _{slot}），已自动切换备份与刷写目标为 boot_{detected_slot}。")
-                            slot = detected_slot
-                            other_slot = "b" if slot == "a" else "a"
-                            boot_dst = bdir / f"boot_{slot}.img"
-                            other_head = bdir / f"boot_{other_slot}_head.bin"
-                            vbmeta_dst = bdir / f"vbmeta_{slot}.img"
-                            abl_dst = bdir / f"stock_abl_{slot}.elf"
-                        _, _, boot_lba, boot_cnt = prep_mod._resolve_boot_slot_geometry(file_cfg, slot=slot, gpt4=gpt4)
-                        _, _, other_boot_lba, _ = prep_mod._resolve_boot_slot_geometry(file_cfg, slot=other_slot, gpt4=gpt4)
-                    except Exception as exc:
-                        job.log(f"LUN4 槽位自动识别回退至 boot_{slot}：{exc}")
-                vbmeta_geom = _extract_lun4_part_lba(gpt4, f"vbmeta_{slot}")
-                abl_geom = _extract_lun4_part_lba(gpt4, f"abl_{slot}")
+            file_cfg = tomllib.loads(wiz.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+            boot_lba = int(file_cfg["partitions"]["allowed_targets"]["boot_a"]["start_sector"])
+            boot_cnt = int(file_cfg["partitions"]["allowed_targets"]["boot_a"]["num_sectors"])
+            bak_lba = 123871227
+            other_slot = "b" if slot == "a" else "a"
+            other_boot_lba: int | None = None
+            other_head = bdir / f"boot_{other_slot}_head.bin"
+            vbmeta_geom: tuple[int, int] | None = None
+            abl_geom: tuple[int, int] | None = None
+            vbmeta_dst = bdir / f"vbmeta_{slot}.img"
+            abl_dst = bdir / f"stock_abl_{slot}.elf"
+            if not dry_run and gpt0.is_file():
+                ginfo = wiz.inspect_gpt_sku(gpt0)
+                bak_lba = int(ginfo["backup_lba"]) - 4
+                if gpt4.is_file():
+                    prep_spec = importlib.util.spec_from_file_location("elden_installer_prep_gui", SCRIPTS_DIR / "elden-installer-prep.py")
+                    if prep_spec and prep_spec.loader:
+                        prep_mod = importlib.util.module_from_spec(prep_spec)
+                        prep_spec.loader.exec_module(prep_mod)
+                        try:
+                            detected_slot = prep_mod.detect_active_boot_slot_from_gpt4(gpt4)
+                            if detected_slot != slot:
+                                job.log(f"检测到平板当前活动槽位为 _{detected_slot}（而非 _{slot}），已自动切换备份与刷写目标为 boot_{detected_slot}。")
+                                slot = detected_slot
+                                other_slot = "b" if slot == "a" else "a"
+                                boot_dst = bdir / f"boot_{slot}.img"
+                                other_head = bdir / f"boot_{other_slot}_head.bin"
+                                vbmeta_dst = bdir / f"vbmeta_{slot}.img"
+                                abl_dst = bdir / f"stock_abl_{slot}.elf"
+                            _, _, boot_lba, boot_cnt = prep_mod._resolve_boot_slot_geometry(file_cfg, slot=slot, gpt4=gpt4)
+                            _, _, other_boot_lba, _ = prep_mod._resolve_boot_slot_geometry(file_cfg, slot=other_slot, gpt4=gpt4)
+                        except Exception as exc:
+                            job.log(f"LUN4 槽位自动识别回退至 boot_{slot}：{exc}")
+                    vbmeta_geom = _extract_lun4_part_lba(gpt4, f"vbmeta_{slot}")
+                    abl_geom = _extract_lun4_part_lba(gpt4, f"abl_{slot}")
 
-        job.set_progress(65, f"步骤 2/2：只读备份尾部分区表、boot_{slot}.img 与校验分区（保持 9008 不重启）…")
-        read2_cmd = [qdl_bin, "-R", "-s", "ufs", str(fh), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)]
-        if not dry_run and other_boot_lba is not None:
-            read2_cmd.extend(["read", f"4/{other_boot_lba}+1", str(other_head)])
-        if not dry_run and vbmeta_geom is not None:
-            read2_cmd.extend(["read", f"4/{vbmeta_geom[0]}+{vbmeta_geom[1]}", str(vbmeta_dst)])
-        if not dry_run and abl_geom is not None:
-            read2_cmd.extend(["read", f"4/{abl_geom[0]}+{abl_geom[1]}", str(abl_dst)])
-        job.run_subproc(read2_cmd, dry_run=dry_run)
+            job.set_progress(65, f"步骤 2/2：只读备份尾部分区表、boot_{slot}.img 与校验分区（保持 9008 不重启）…")
+            read2_cmd = [
+                qdl_bin, "-R", "-s", "ufs", fh_arg,
+                "read", f"0/{bak_lba}+5", gpt0_bak.name if qdl_cwd else str(gpt0_bak),
+                "read", f"4/{boot_lba}+{boot_cnt}", boot_dst.name if qdl_cwd else str(boot_dst),
+            ]
+            if not dry_run and other_boot_lba is not None:
+                read2_cmd.extend(["read", f"4/{other_boot_lba}+1", other_head.name])
+            if not dry_run and vbmeta_geom is not None:
+                read2_cmd.extend(["read", f"4/{vbmeta_geom[0]}+{vbmeta_geom[1]}", vbmeta_dst.name])
+            if not dry_run and abl_geom is not None:
+                read2_cmd.extend(["read", f"4/{abl_geom[0]}+{abl_geom[1]}", abl_dst.name])
+            job.run_subproc(read2_cmd, cwd=qdl_cwd, dry_run=dry_run)
+        finally:
+            if not dry_run:
+                (bdir / "prog_firehose_staged.elf").unlink(missing_ok=True)
         if not dry_run:
             inactive_empty = False
             if other_head.is_file():
@@ -1551,17 +1863,18 @@ class WizardController:
             return
 
         job.set_progress(80, "步骤 4/4：执行 9008 模拟干跑（qdl -n）与 6 秒刷入…")
-        job.run_subproc([qdl_bin, "-n", "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=dry_run)
+        fh_arg = _stage_firehose_for_qdl(fh, prep_dir, dry_run=dry_run)
+        job.run_subproc([qdl_bin, "-n", "-s", "ufs", fh_arg, xml_name], cwd=prep_dir, dry_run=dry_run)
         if dry_run:
-            job.run_subproc([qdl_bin, "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=True)
+            job.run_subproc([qdl_bin, "-s", "ufs", fh_arg, xml_name], cwd=prep_dir, dry_run=True)
             job.summary = "[预演完成] 全流程参数与命令校验通过，未对平板写入任何数据。"
             return
 
         if not cfg.get("confirm_flash"):
-            job.summary = f"模拟干跑通过！已签名的触控安装器保存在：{prep_dir}"
+            job.summary = f"模拟干跑通过！触控安装器与刷机清单保存在：{prep_dir}"
             return
 
-        job.run_subproc([qdl_bin, "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=False)
+        job.run_subproc([qdl_bin, "-s", "ufs", fh_arg, xml_name], cwd=prep_dir, dry_run=False)
         job.summary = "刷入完成！平板重启约 16 秒后将直接进入 3K 触控安装界面，在屏幕上选择系统组合与比例、连 Wi-Fi 即可全自动完成安装。"
 
     def _exec_pc_install(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
@@ -1920,21 +2233,22 @@ class WizardController:
             )
 
         job.set_progress(55, "步骤 2/3：执行 9008 模拟干跑（qdl -n）…")
-        job.run_subproc([qdl_bin, "-n", "-s", "ufs", str(fh), str(xml_path.name)], cwd=stage_dir, dry_run=dry_run)
+        fh_arg = _stage_firehose_for_qdl(fh, stage_dir, dry_run=dry_run)
+        job.run_subproc([qdl_bin, "-n", "-s", "ufs", fh_arg, str(xml_path.name)], cwd=stage_dir, dry_run=dry_run)
         if dry_run or not confirm_flash:
             job.summary = "[预演完成] Windows 纯 Python 原厂还原校验与模拟干跑通过，未写入平板。"
             return
 
         job.set_progress(80, "步骤 3/3：写回原厂引导与分区表并逐字节回读校验…")
         rb_boot = stage_dir / "readback_boot.img"
-        qdl_ops = ["write", f"4/{boot_start}", str(stage_dir / f"boot_{slot}.img"), "read", f"4/{boot_start}+24576", str(rb_boot)]
+        qdl_ops = ["write", f"4/{boot_start}", f"boot_{slot}.img", "read", f"4/{boot_start}+24576", rb_boot.name]
         rb_gpt_main = stage_dir / "readback_gpt_main0.bin"
         rb_gpt_bak = stage_dir / "readback_gpt_backup0.bin"
         if restore_gpt and gpt_main0 is not None:
-            qdl_ops.extend(["write", "0/0", str(stage_dir / "gpt_main0.bin"), "read", "0/0+6", str(rb_gpt_main)])
+            qdl_ops.extend(["write", "0/0", "gpt_main0.bin", "read", "0/0+6", rb_gpt_main.name])
             if bak_start_lba is not None:
-                qdl_ops.extend(["write", f"0/{bak_start_lba}", str(stage_dir / "gpt_backup0.bin"), "read", f"0/{bak_start_lba}+5", str(rb_gpt_bak)])
-        job.run_subproc([qdl_bin, "-s", "ufs", str(fh), *qdl_ops], cwd=stage_dir, dry_run=False)
+                qdl_ops.extend(["write", f"0/{bak_start_lba}", "gpt_backup0.bin", "read", f"0/{bak_start_lba}+5", rb_gpt_bak.name])
+        job.run_subproc([qdl_bin, "-s", "ufs", fh_arg, *qdl_ops], cwd=stage_dir, dry_run=False)
         if wiz._sha256_file(rb_boot) != wiz._sha256_file(stage_dir / f"boot_{slot}.img"):
             raise RuntimeError("写回 boot 回读 SHA-256 校验不一致！")
         if restore_gpt and gpt_main0 is not None and wiz._sha256_file(rb_gpt_main) != wiz._sha256_file(stage_dir / "gpt_main0.bin"):
@@ -2124,7 +2438,15 @@ def create_gui_server(
                     self._send_json({"ok": ok})
                     return
                 if parsed.path == "/api/install-win-driver":
-                    self._send_json(install_windows_qcom_driver())
+                    res = install_windows_qcom_driver()
+                    if res.get("switched_from_com"):
+                        ctrl.win_driver_switched_from_com = True
+                    self._send_json(res)
+                    return
+                if parsed.path == "/api/revert-win-driver":
+                    res = revert_windows_qcom_driver(allow_without_named_inf=ctrl.win_driver_switched_from_com)
+                    ctrl.win_driver_switched_from_com = False
+                    self._send_json(res)
                     return
                 if parsed.path == "/api/clean-cache":
                     res = clean_wizard_cache(ctrl.work_dir)

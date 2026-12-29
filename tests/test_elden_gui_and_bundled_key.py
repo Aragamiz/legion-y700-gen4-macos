@@ -427,6 +427,63 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("--seed-inactive-boot", cmd_a_seed)
         self.assertIn("--stock-boot", cmd_a_seed)
 
+    def test_subproc_decodes_gbk_chinese_output_and_stages_ascii_firehose(self) -> None:
+        # 1. Regression for Chinese Windows GBK path output ('刷机匣高通资源包-2025.11.9' has 0xbb in '机')
+        gbk_line = "qdl: open C:\\Users\\Administrator\\Downloads\\Y700\\刷机匣高通资源包-2025.11.9\\devprg\n".encode("gbk")
+        decoded = gui._decode_subproc_line(gbk_line)
+        self.assertIn("刷机匣高通资源包-2025.11.9", decoded)
+        self.assertEqual(gui._decode_subproc_line(b"\xff\xfe\xbb"), "\ufffd\ufffd\ufffd")
+
+        # 2. Live subprocess emitting raw GBK bytes must NEVER crash run_subproc with UnicodeDecodeError
+        job = gui.JobRecord("gbk-test", "tablet_installer")
+        py_code = (
+            "import sys; "
+            "sys.stdout.buffer.write(b'WARN: qdl: unable to open USB device\\n'); "
+            "sys.stdout.buffer.write('path=刷机匣高通资源包-2025.11.9\\n'.encode('gbk')); "
+            "sys.stdout.buffer.flush()"
+        )
+        job.run_subproc([sys.executable, "-c", py_code])
+        joined = "\n".join(job.lines)
+        self.assertIn("unable to open USB device", joined)
+        self.assertIn("刷机匣高通资源包-2025.11.9", joined)
+
+        # 3. Firehose loader inside a Chinese directory must be staged to an ASCII relative name
+        cn_dir = self.work_dir / "刷机匣高通资源包-2025.11.9"
+        cn_dir.mkdir(parents=True, exist_ok=True)
+        cn_fh = cn_dir / "Legion_Y700-4_devprg"
+        cn_fh.write_bytes(b"\x7fELF_TEST_LOADER")
+        stage_dir = self.work_dir / "qdl-stage"
+        rel_name = gui._stage_firehose_for_qdl(cn_fh, stage_dir, dry_run=False)
+        self.assertTrue(rel_name.isascii())
+        self.assertEqual((stage_dir / rel_name).read_bytes(), b"\x7fELF_TEST_LOADER")
+
+        # 4. One-click WinUSB switch script must invoke official newdev.dll UpdateDriverForPlugAndPlayDevicesW
+        ps1 = gui._build_windows_winusb_switch_ps1(
+            self.work_dir / "qcom_usb_userspace_drivers_x64.exe",
+            self.work_dir / "switch.log",
+        )
+        self.assertIn("newdev.dll", ps1)
+        self.assertIn("UpdateDriverForPlugAndPlayDevicesW", ps1)
+        self.assertIn("USB\\VID_05C6&PID_9008", ps1)
+        self.assertIn("qcserlib.inf", ps1)
+        self.assertIn("DEVPKEY_Device_HardwareIds", ps1)
+
+        # 5. One-click COM revert script must be locale-independent (no hardcoded oemXX.inf) & handle offline tablet
+        rev_ps1 = gui._build_windows_com_revert_ps1(self.work_dir / "revert.log")
+        self.assertIn("qcwdfser.inf_*", rev_ps1)
+        self.assertIn("qcusbser.inf_*", rev_ps1)
+        self.assertIn("pnputil.exe /enum-drivers", rev_ps1)
+        self.assertIn("pnputil.exe /delete-driver", rev_ps1)
+        self.assertIn("pnputil.exe /scan-devices", rev_ps1)
+        self.assertIn("UpdateDriverForPlugAndPlayDevicesW", rev_ps1)
+        self.assertNotIn("Published Name", rev_ps1)  # Must NOT rely on English-only pnputil labels
+
+        # 6. Windows WebView2 shell must prompt to revert COM driver on exit ONLY when switchedFromCom is true
+        win_cs = (REPO_ROOT / "tools/EldenWizardWin/Program.cs").read_text(encoding="utf-8")
+        self.assertIn("winDriverState", win_cs)
+        self.assertIn("/api/revert-win-driver", win_cs)
+        self.assertIn("OnWizardFormClosing", win_cs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1687,7 +1687,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                 <span class="radar-dot" aria-hidden="true"></span>
                 <div id="edl-radar-run-text"><strong>等待平板连接高通 9008 模式…</strong> 关机后按住「音量加」直连 USB，检测到 9008 后自动解锁右下角刷入按钮。</div>
               </div>
-              <button type="button" class="btn sm" id="btn-refresh-edl-run">刷新检测</button>
+              <div style="display:flex; gap:6px; align-items:center; flex-shrink:0;">
+                <button type="button" class="btn primary sm hidden" id="btn-install-win-drv-run">一键切换 WinUSB 驱动</button>
+                <button type="button" class="btn sm" id="btn-refresh-edl-run">刷新检测</button>
+              </div>
             </div>
 
             <div id="job-panel" class="card hidden">
@@ -1786,6 +1789,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       <button type="button" class="btn primary sm" id="btn-tool-toolkit">同步配套工具到平板（需已进 macOS）</button>
       <button type="button" class="btn sm" id="btn-tool-blackbox">拉取 macOS 黑匣子日志（仅已进 macOS 后用）</button>
       <button type="button" class="btn sm" id="btn-clean-cache">一键清理旧缓存（保留备份）</button>
+      <button type="button" class="btn sm hidden" id="btn-tool-revert-com">一键切回原 COM 9008 驱动（给刷机匣/QFIL用）</button>
     </div>
     <div id="clean-cache-msg" class="callout ok hidden" style="margin-top:10px; margin-bottom:0;"></div>
     <div class="callout" style="margin-top:12px; margin-bottom:0; font-size:12px;">
@@ -1988,8 +1992,21 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const rPrepTxt = $('edl-radar-prep-text');
       const fhVal = $('inp-firehose').value.trim();
       if (app.edl.connected) {{
-        rPrep.classList.add('connected');
-        rPrepTxt.innerHTML = `<strong>✓ 已检测到平板（${{escapeHtml(app.edl.details || '高通 9008')}}）</strong>，现在可以直接点「一键只读备份」或继续下一步。`;
+        rPrep.classList.toggle('connected', !app.edl.needs_winusb);
+        if (app.edl.needs_winusb) {{
+          const svc = app.edl.driver_service || '传统 COM 串口驱动';
+          rPrepTxt.innerHTML = `<strong>⚠️ 检测到 9008 平板（${{escapeHtml(app.edl.details || '05c6:9008')}}），当前挂在传统串口驱动（${{escapeHtml(svc)}}）！</strong>点上方「一键切换 WinUSB 驱动」即可自动切换（免 Zadig、免拔线、不删原驱动）。`;
+          const drvBox = $('win-driver-box');
+          const drvMsg = $('win-driver-msg');
+          const drvBtn = $('btn-install-win-drv');
+          if (drvBox && drvMsg) {{
+            drvBox.className = 'callout warn';
+            drvMsg.textContent = `检测到 9008 平板当前使用传统串口驱动（${{svc}}，常见于刷机匣/QFIL），点右侧按钮即可一键自动切换为高通官方 WinUSB 驱动（不删原驱动、无需手动打开设备管理器或 Zadig）。`;
+            if (drvBtn) drvBtn.textContent = '一键切换 WinUSB 驱动';
+          }}
+        }} else {{
+          rPrepTxt.innerHTML = `<strong>✓ 已检测到平板（${{escapeHtml(app.edl.details || '高通 9008')}}）</strong>，现在可以直接点「一键只读备份」或继续下一步。`;
+        }}
       }} else if (app.edl.lenovo_normal) {{
         rPrep.classList.remove('connected');
         rPrepTxt.innerHTML = '<strong>检测到联想平板当前处于开机/普通模式，尚未进 9008！</strong>请先长按「电源 + 音量减」10 秒彻底关机，再只按住「音量加」重插线。';
@@ -2156,13 +2173,24 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }}
 
       if (app.edl.connected) {{
-        radar.classList.add('connected');
-        rTxt.innerHTML = `<strong>✓ 平板 9008 已连接（${{escapeHtml(app.edl.details || '05c6:9008')}}）</strong>，现在可以安全开始刷写。`;
+        radar.classList.toggle('connected', !app.edl.needs_winusb);
+        const runDrvBtn = $('btn-install-win-drv-run');
+        if (runDrvBtn) runDrvBtn.classList.toggle('hidden', !app.edl.needs_winusb);
+        if (app.edl.needs_winusb) {{
+          const svc = app.edl.driver_service || '传统 COM 串口驱动';
+          rTxt.innerHTML = `<strong>⚠️ 平板 9008 当前挂在传统串口驱动（${{escapeHtml(svc)}}），请点右侧「一键切换 WinUSB 驱动」</strong>（单次授权自动切换，免 Zadig、不删原驱动，切完即可 6 秒刷入）。`;
+        }} else {{
+          rTxt.innerHTML = `<strong>✓ 平板 9008 已连接（${{escapeHtml(app.edl.details || '05c6:9008')}}）</strong>，现在可以安全开始刷写。`;
+        }}
         btn.disabled = false;
         btn.textContent = btnRealText[app.mode] || '开始正式执行';
         btn.classList.add('ready-pulse');
-        hint.textContent = '✓ 9008 已就绪，点击右下角开始写入';
+        hint.textContent = app.edl.needs_winusb
+          ? '⚠️ 请先点上方「一键切换 WinUSB 驱动」，切换成功后直接点右下角刷入'
+          : '✓ 9008 已就绪，点击右下角开始写入';
       }} else {{
+        const runDrvBtn = $('btn-install-win-drv-run');
+        if (runDrvBtn) runDrvBtn.classList.add('hidden');
         radar.classList.remove('connected');
         rTxt.innerHTML = app.edl.lenovo_normal
           ? '<strong>检测到平板当前在开机/普通模式，未进 9008！</strong>请长按「电源 + 音量减」10 秒彻底关机，再只按住「音量加」重插线。'
@@ -2627,6 +2655,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const winDrv = data.win_driver || {{}};
       const drvBox = $('win-driver-box');
       const drvHdrBtn = $('btn-install-win-drv-hdr');
+      const revBtn = $('btn-tool-revert-com');
+      if (revBtn) {{
+        revBtn.classList.toggle('hidden', !(isWin && (winDrv.can_revert_to_com || winDrv.switched_from_com)));
+      }}
+      if (WIN_BRIDGE) {{
+        WIN_BRIDGE.postMessage({{ type: 'winDriverState', switchedFromCom: Boolean(winDrv.switched_from_com), token: TOKEN }});
+      }}
       if (drvBox && drvHdrBtn) {{
         if (isWin && winDrv.applicable) {{
           drvHdrBtn.classList.remove('hidden');
@@ -2761,27 +2796,37 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const msg = $('win-driver-msg');
       const btn = $('btn-install-win-drv');
       const hdrBtn = $('btn-install-win-drv-hdr');
+      const runBtn = $('btn-install-win-drv-run');
+      const rRunTxt = $('edl-radar-run-text');
       if (box) box.classList.remove('hidden', 'ok', 'danger');
       if (box) box.classList.add('warn');
-      if (msg) msg.textContent = '正在弹出 Windows 管理员授权并安装高通官方 WHQL 9008 驱动（约 5～15 秒）…';
+      if (msg) msg.textContent = '正在弹出 Windows 管理员授权并一键安装/切换高通官方 WHQL WinUSB 驱动（约 2～15 秒）…';
+      if (rRunTxt && app.edl.needs_winusb) rRunTxt.innerHTML = '<strong>正在一键切换 9008 到高通官方 WinUSB 驱动…</strong> 请在弹出的 Windows 授权窗口点「是」。';
       if (btn) btn.disabled = true;
       if (hdrBtn) hdrBtn.disabled = true;
+      if (runBtn) runBtn.disabled = true;
       try {{
         const res = await apiPost('/api/install-win-driver', {{}});
+        if (WIN_BRIDGE && res.switched_from_com) {{
+          WIN_BRIDGE.postMessage({{ type: 'winDriverState', switchedFromCom: true, token: TOKEN }});
+        }}
         if (box) box.className = 'callout ok';
-        if (msg) msg.textContent = '✓ ' + (res.message || '高通官方 9008 驱动安装成功！');
+        if (msg) msg.textContent = '✓ ' + (res.message || '高通官方 WinUSB 9008 驱动已切换完成！');
         await reloadBootstrapQuiet(false);
         await refreshEdl();
       }} catch (err) {{
         if (box) box.className = 'callout danger';
-        if (msg) msg.textContent = '驱动安装未完成：' + err.message;
+        if (msg) msg.textContent = '驱动切换未完成：' + err.message;
+        if (rRunTxt && app.edl.needs_winusb) rRunTxt.innerHTML = `<strong>驱动切换未完成：</strong>${{escapeHtml(err.message)}}`;
       }} finally {{
         if (btn) btn.disabled = false;
         if (hdrBtn) hdrBtn.disabled = false;
+        if (runBtn) runBtn.disabled = false;
       }}
     }}
     if ($('btn-install-win-drv')) $('btn-install-win-drv').addEventListener('click', runInstallWinDriver);
     if ($('btn-install-win-drv-hdr')) $('btn-install-win-drv-hdr').addEventListener('click', runInstallWinDriver);
+    if ($('btn-install-win-drv-run')) $('btn-install-win-drv-run').addEventListener('click', runInstallWinDriver);
 
     $('btn-import-rom-dir').addEventListener('click', async () => {{
       const btn = $('btn-import-rom-dir');
@@ -2935,6 +2980,31 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       goStepIndex(currentFlow().length - 1);
       startJob('blackbox_logs', {{ ssh_host: $('inp-tool-ssh').value.trim(), dry_run: false }});
     }});
+    if ($('btn-tool-revert-com')) {{
+      $('btn-tool-revert-com').addEventListener('click', async () => {{
+        const btn = $('btn-tool-revert-com');
+        const msg = $('clean-cache-msg');
+        msg.className = 'callout warn';
+        msg.classList.remove('hidden');
+        msg.textContent = '正在弹出管理员授权并切回原 COM 9008 驱动…';
+        btn.disabled = true;
+        try {{
+          const res = await apiPost('/api/revert-win-driver', {{}});
+          if (WIN_BRIDGE) {{
+            WIN_BRIDGE.postMessage({{ type: 'winDriverState', switchedFromCom: false, token: TOKEN }});
+          }}
+          msg.className = 'callout ok';
+          msg.textContent = '✓ ' + (res.message || '已切回原 COM 9008 驱动！');
+          await reloadBootstrapQuiet(false);
+          await refreshEdl();
+        }} catch (err) {{
+          msg.className = 'callout danger';
+          msg.textContent = '切回未完成：' + err.message;
+        }} finally {{
+          btn.disabled = false;
+        }}
+      }});
+    }}
     $('btn-clean-cache').addEventListener('click', async () => {{
       const msg = $('clean-cache-msg');
       msg.classList.remove('hidden', 'ok', 'danger');

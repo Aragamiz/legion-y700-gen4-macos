@@ -4,6 +4,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -30,6 +31,9 @@ internal sealed class WizardForm : Form
     private readonly WebView2 _webView = new() { Dock = DockStyle.Fill };
     private Process? _backend;
     private string? _readyUrl;
+    private bool _switchedFromCom;
+    private string _sessionToken = "";
+    private bool _closingHandled;
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -45,7 +49,73 @@ internal sealed class WizardForm : Form
         Controls.Add(_webView);
         HandleCreated += (_, _) => ApplyTitlebarTheme();
         Shown += async (_, _) => await InitializeAsync();
-        FormClosing += (_, _) => StopBackend();
+        FormClosing += OnWizardFormClosing;
+    }
+
+    private async void OnWizardFormClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (_closingHandled || !_switchedFromCom || string.IsNullOrEmpty(_readyUrl) || string.IsNullOrEmpty(_sessionToken))
+        {
+            StopBackend();
+            return;
+        }
+
+        var choice = MessageBox.Show(
+            this,
+            "本次曾将高通 9008 从传统串口 COM 驱动切换为 WinUSB 驱动。\n\n" +
+            "是否现在一键切回原 COM 9008 驱动，方便刷机匣 / QFIL 等工具继续使用？\n\n" +
+            "• 点「是」：弹出 1 次管理员授权后自动还原并退出（平板已重启拔线也生效）\n" +
+            "• 点「否」：保留 WinUSB 驱动，下次使用本向导免切换",
+            "Y700 四代安装向导",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question
+        );
+
+        _closingHandled = true;
+        if (choice != DialogResult.Yes)
+        {
+            StopBackend();
+            return;
+        }
+
+        e.Cancel = true;
+        Enabled = false;
+        Cursor = Cursors.WaitCursor;
+        Text = "Y700 四代安装向导 — 正在切回原 COM 9008 驱动…";
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+            using var req = new HttpRequestMessage(HttpMethod.Post, _readyUrl.TrimEnd('/') + "/api/revert-win-driver");
+            req.Headers.Add("X-Elden-Token", _sessionToken);
+            req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = await http.SendAsync(req);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var body = await resp.Content.ReadAsStringAsync();
+                MessageBox.Show(
+                    this,
+                    $"切回原 COM 9008 驱动未完成（下次打开向导可在「工具与日志」里重试）：\n{body}",
+                    "Y700 四代安装向导",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                this,
+                $"切回原 COM 9008 驱动时出错：{ex.Message}",
+                "Y700 四代安装向导",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning
+            );
+        }
+        finally
+        {
+            StopBackend();
+            Close();
+        }
     }
 
     private static bool IsWindowsDarkMode()
@@ -294,6 +364,12 @@ internal sealed class WizardForm : Form
                     var target = Directory.Exists(path) ? path : Path.GetDirectoryName(path) ?? path;
                     Process.Start(new ProcessStartInfo("explorer.exe", $"\"{target}\"") { UseShellExecute = true });
                 }
+            }
+            else if (type == "winDriverState")
+            {
+                _switchedFromCom = root.TryGetProperty("switchedFromCom", out var sw) && sw.ValueKind == JsonValueKind.True;
+                if (root.TryGetProperty("token", out var tok) && tok.ValueKind == JsonValueKind.String)
+                    _sessionToken = tok.GetString() ?? "";
             }
         }
         catch { }
