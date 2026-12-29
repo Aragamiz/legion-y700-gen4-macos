@@ -42,9 +42,10 @@ jobs:
           curl -fSL -o "$RUNNER_TEMP/qdl-mac.zip" \
             "https://github.com/qualcomm/qdl/releases/download/${QDL_VERSION}/qdl-binary-macos-15-arm64-${QDL_VERSION}.zip"
           unzip -q -o "$RUNNER_TEMP/qdl-mac.zip" -d "$RUNNER_TEMP/qdl-mac"
-          QDL_BIN="$(find "$RUNNER_TEMP/qdl-mac" -type f -name qdl | head -n 1)"
-          cp "$QDL_BIN" "$BIN_DST/qdl"
+          QDL_DIR="$(dirname "$(find "$RUNNER_TEMP/qdl-mac" -type f -name qdl | head -n 1)")"
+          cp -a "$QDL_DIR"/* "$BIN_DST/"
           chmod +x "$BIN_DST/qdl"
+          "$BIN_DST/qdl" --version || true
 
           codesign --force --deep --sign - "$APP"
           mkdir -p "$RUNNER_TEMP/out"
