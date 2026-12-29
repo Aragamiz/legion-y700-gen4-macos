@@ -256,6 +256,12 @@ class TestEldenSafetyGates(unittest.TestCase):
             if ".git" in path.parts or not path.is_file():
                 continue
             rel = path.relative_to(REPO_ROOT)
+            # Skip gitignored local build outputs (.build/ and tools/*/build/)
+            if rel.parts and (
+                rel.parts[0] == ".build"
+                or (len(rel.parts) >= 3 and rel.parts[0] == "tools" and rel.parts[2] == "build")
+            ):
+                continue
             if rel == allowed_public_pem:
                 found_allowed_pem = True
                 # Cryptographically enforce that the ONLY allowed .pem is the exact public AOSP testkey

@@ -741,10 +741,16 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     for fpath in repo_root.rglob("*"):
         if ".git" in fpath.parts or "__pycache__" in fpath.parts or not fpath.is_file():
             continue
+        rel_f = fpath.relative_to(repo_root)
+        # Skip gitignored local build outputs (.build/ and tools/*/build/)
+        if rel_f.parts and (
+            rel_f.parts[0] == ".build"
+            or (len(rel_f.parts) >= 3 and rel_f.parts[0] == "tools" and rel_f.parts[2] == "build")
+        ):
+            continue
         if fpath.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf"}:
             continue
         txt = fpath.read_text(errors="replace")
-        rel_f = fpath.relative_to(repo_root)
         for pat, desc in PRIVACY_GENERIC_PATTERNS:
             for m in pat.finditer(txt):
                 val = m.group(0)
