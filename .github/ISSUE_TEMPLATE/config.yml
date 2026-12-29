@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Elden Spec Task Board (Kanban) / 可视化 Spec 任务看板
+    url: https://github.com/users/chenyuhao0628/projects/1
+    about: View all open, claimed, and hardware-test tasks on the Kanban board before starting to avoid duplicate work / 开工前先看看板全貌，避免重复工作
+  - name: Open to Claim Pool / 直接筛选可认领任务 (status: ready)
+    url: https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues?q=is%3Aissue+is%3Aopen+label%3Aspec-task+label%3A%22status%3A+ready%22
+    about: Browse tasks ready to claim right now — comment /claim to lock / 浏览当前可直接认领的任务，评论 /claim 即可防撞车锁定
+  - name: Structured Roadmap / 完整路线图 (config/roadmap.toml)
+    url: https://github.com/chenyuhao0628/legion-y700-gen4-macos/blob/main/config/roadmap.toml
+    about: Machine-checked tracks, safety gates, and acceptance criteria / 机器校验的路线图、硬件安全红线与验收标准

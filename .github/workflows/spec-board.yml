@@ -1,0 +1,413 @@
+name: Spec Task Board Automation
+
+on:
+  issues:
+    types: [opened, closed, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+
+jobs:
+  spec-board:
+    runs-on: ubuntu-latest
+    if: github.event.sender.type != 'Bot'
+    steps:
+      - name: Handle Spec Task intake and claim commands
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue = context.payload.issue;
+            if (!issue) return;
+
+            // Ignore pull request comments
+            if (context.eventName === 'issue_comment' && issue.pull_request) {
+              return;
+            }
+
+            const STATUS_LABELS = [
+              'status: needs-spec',
+              'status: ready',
+              'status: claimed',
+              'status: needs-hw-test',
+            ];
+            const MAINTAINER_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+            const getLabelNames = (iss) => (iss.labels || []).map((l) => (typeof l === 'string' ? l : l.name));
+
+            async function ensureLabelsRemoved(issueNumber, currentLabels, toRemove) {
+              for (const name of toRemove) {
+                if (currentLabels.includes(name)) {
+                  try {
+                    await github.rest.issues.removeLabel({ owner, repo, issue_number: issueNumber, name });
+                  } catch (err) {
+                    if (err.status !== 404) throw err;
+                  }
+                }
+              }
+            }
+
+            async function setStatusLabel(issueNumber, currentLabels, targetStatus) {
+              const removeList = STATUS_LABELS.filter((l) => l !== targetStatus);
+              await ensureLabelsRemoved(issueNumber, currentLabels, removeList);
+              if (targetStatus && !currentLabels.includes(targetStatus)) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  labels: [targetStatus],
+                });
+              }
+            }
+
+            async function findTrackedClaimer(issueObj) {
+              const assignees = (issueObj.assignees || []).map((a) => a.login);
+              if (assignees.length > 0) {
+                return assignees[0];
+              }
+              // Fallback: scan bot comments for explicit claim/unclaim marker in case GitHub ignored non-commenter assignee on issue creation
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: issueObj.number,
+                per_page: 100,
+              });
+              let markerClaimer = null;
+              for (const c of comments) {
+                if (!c.body) continue;
+                const claimMatch = c.body.match(/<!--\s*spec-board-claimer:\s*([A-Za-z0-9-]+)\s*-->/);
+                const unclaimMatch = c.body.match(/<!--\s*spec-board-unclaimed\s*-->/);
+                if (claimMatch) markerClaimer = claimMatch[1];
+                if (unclaimMatch) markerClaimer = null;
+              }
+              return markerClaimer;
+            }
+
+            function extractFormField(body, headingRegex) {
+              if (!body) return '';
+              const match = body.match(new RegExp(`###\\s*${headingRegex}[^\\n]*\\n+([\\s\\S]*?)(?:\\n###\\s|$)`, 'i'));
+              return match ? match[1].trim() : '';
+            }
+
+            const currentLabels = getLabelNames(issue);
+            const isSpecTask = currentLabels.includes('spec-task');
+
+            // ----------------------------------------------------------------
+            // 1. Issue lifecycle: opened / closed / reopened
+            // ----------------------------------------------------------------
+            if (context.eventName === 'issues') {
+              const action = context.payload.action;
+
+              if (!isSpecTask) return;
+
+              if (action === 'closed') {
+                await ensureLabelsRemoved(issue.number, currentLabels, STATUS_LABELS);
+                return;
+              }
+
+              if (action === 'reopened') {
+                const claimer = await findTrackedClaimer(issue);
+                await setStatusLabel(issue.number, currentLabels, claimer ? 'status: claimed' : 'status: ready');
+                return;
+              }
+
+              if (action === 'opened') {
+                const body = issue.body || '';
+                const author = issue.user.login;
+                const isMaintainer = MAINTAINER_ASSOC.has(issue.author_association);
+                const labelsToAdd = [];
+
+                // Map Scope dropdown -> scope:* label
+                const scopeField = extractFormField(body, '任务类型\\s*/\\s*Scope');
+                const scopeMap = [
+                  ['kernel', 'scope: kernel'],
+                  ['userspace', 'scope: userspace'],
+                  ['installer', 'scope: installer'],
+                  ['hw-test', 'scope: hw-test'],
+                  ['cross-gen', 'scope: cross-gen'],
+                  ['docs', 'scope: docs'],
+                ];
+                for (const [prefix, label] of scopeMap) {
+                  if (scopeField.toLowerCase().startsWith(prefix)) {
+                    labelsToAdd.push(label);
+                    break;
+                  }
+                }
+
+                // Map Hardware dropdown -> hw:* label
+                const hwField = extractFormField(body, '所需硬件\\s*/\\s*Hardware Required');
+                if (hwField.toLowerCase().startsWith('no hardware')) {
+                  labelsToAdd.push('hw: none');
+                } else if (hwField.toLowerCase().startsWith('tb322fc')) {
+                  labelsToAdd.push('hw: tb322fc');
+                } else if (hwField.toLowerCase().startsWith('other y700')) {
+                  labelsToAdd.push('hw: other-gen');
+                }
+
+                // Tag external contributor proposals for visibility without blocking intake
+                if (!isMaintainer) {
+                  labelsToAdd.push('community-proposal');
+                }
+
+                // Parse Claim Intention dropdown
+                const claimField = extractFormField(body, '认领意向\\s*/\\s*Claim Intention').toLowerCase();
+                let targetStatus = 'status: ready';
+                let reply = '';
+
+                if (claimField.startsWith('self-claim')) {
+                  targetStatus = 'status: claimed';
+                  let assignedInSidebar = false;
+                  try {
+                    const res = await github.rest.issues.addAssignees({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      assignees: [author],
+                    });
+                    assignedInSidebar = (res.data.assignees || []).some((a) => a.login === author);
+                  } catch (err) {
+                    core.info(`Could not directly assign issue author ${author}: ${err.message}`);
+                  }
+                  const sidebarTip = assignedInSidebar
+                    ? ''
+                    : '\n- 💡 提示：如需同时显示在右侧 **Assignees** 栏，在本帖下方补一句 `/claim` 即可自动同步。';
+                  reply = [
+                    `<!-- spec-board-claimer: ${author} -->`,
+                    `✅ 已登记到 **Spec 任务看板**，并由 @${author} **自动认领（防撞车锁定中）**！`,
+                    '',
+                    '- 其他贡献者如需协作，请先在下方留言沟通，避免重复开发。',
+                    `- 完成后提交 PR 请在正文写 \`Closes #${issue.number}\`；若中途暂缓可评论 \`/unclaim\` 释放回公共池；若补丁就绪需他人实机测可评论 \`/needs-hw-test\`。${sidebarTip}`,
+                  ].join('\n');
+                } else if (claimField.startsWith('needs spec')) {
+                  targetStatus = 'status: needs-spec';
+                  reply = [
+                    `📝 感谢 @${author} 向 **Spec 任务看板** 提交任务提案！当前状态为 \`status: needs-spec\`（待完善 Spec 与验收标准）。`,
+                    '',
+                    '- 欢迎大家在下方补充设计思路、风险红线与验收清单。',
+                    '- Spec 明确后，作者或维护者可评论 `/ready` 放入可认领池，或直接评论 `/claim` 开始推进。',
+                  ].join('\n');
+                } else {
+                  targetStatus = 'status: ready';
+                  reply = [
+                    `📋 感谢 @${author} 将任务发布到 **Spec 任务看板**！当前状态为 \`status: ready\`（开放认领）。`,
+                    '',
+                    '- 想接手此任务的贡献者，请直接在本帖评论 **`/claim`** 锁定防撞车；',
+                    '- 如需释放请评论 **`/unclaim`**，补丁就绪需他人实机验证请评论 **`/needs-hw-test`**。',
+                  ].join('\n');
+                }
+
+                // Respect any manually pre-applied status label when created via CLI/API without form body
+                const existingStatus = STATUS_LABELS.find((l) => currentLabels.includes(l));
+                if (!body.includes('认领意向 / Claim Intention') && existingStatus) {
+                  targetStatus = existingStatus;
+                  reply = '';
+                }
+
+                const dedupLabels = [...new Set([...labelsToAdd, targetStatus])].filter(
+                  (l) => !currentLabels.includes(l)
+                );
+                if (dedupLabels.length > 0) {
+                  await github.rest.issues.addLabels({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    labels: dedupLabels,
+                  });
+                }
+
+                if (reply) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: reply,
+                  });
+                }
+                return;
+              }
+            }
+
+            // ----------------------------------------------------------------
+            // 2. Comment slash commands: /claim, /unclaim, /ready, /needs-hw-test
+            // ----------------------------------------------------------------
+            if (context.eventName === 'issue_comment') {
+              const comment = context.payload.comment;
+              if (!comment || !comment.body) return;
+
+              // Only process issues tagged spec-task or help wanted
+              if (!isSpecTask && !currentLabels.includes('help wanted')) {
+                return;
+              }
+
+              // Extract standalone slash command on any line (ignores casual prose)
+              const lines = comment.body.split(/\r?\n/).map((l) => l.trim());
+              let cmd = null;
+              for (const line of lines) {
+                const m = line.match(/^\/(claim|take|unclaim|release|ready|needs-hw-test)(?:\s|$)/i);
+                if (m) {
+                  cmd = m[1].toLowerCase();
+                  break;
+                }
+              }
+              if (!cmd) return;
+
+              const actor = comment.user.login;
+              const isMaintainer = MAINTAINER_ASSOC.has(comment.author_association);
+              const isAuthor = issue.user && issue.user.login === actor;
+
+              if (issue.state !== 'open') {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body: `@${actor} 该任务当前已关闭，无法执行 \`/${cmd}\`。如需继续推进请先重新打开或新建 Spec 任务。`,
+                });
+                return;
+              }
+
+              const currentClaimer = await findTrackedClaimer(issue);
+
+              if (cmd === 'claim' || cmd === 'take') {
+                if (currentClaimer && currentClaimer.toLowerCase() !== actor.toLowerCase()) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: `⚠️ @${actor} 该任务目前已被 @${currentClaimer} 认领中（\`status: claimed\`）。为避免重复工作，请先在下方与 @${currentClaimer} 沟通协作，或前往 [可认领任务池](https://github.com/${owner}/${repo}/issues?q=is%3Aissue+is%3Aopen+label%3Aspec-task+label%3A%22status%3A+ready%22) 挑选其他任务。`,
+                  });
+                  return;
+                }
+
+                // Assign commenter (GitHub allows assigning any public repo user who commented on the issue)
+                try {
+                  await github.rest.issues.addAssignees({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    assignees: [actor],
+                  });
+                } catch (err) {
+                  core.info(`addAssignees note for ${actor}: ${err.message}`);
+                }
+
+                await setStatusLabel(issue.number, currentLabels, 'status: claimed');
+                if (!currentLabels.includes('spec-task')) {
+                  await github.rest.issues.addLabels({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    labels: ['spec-task'],
+                  });
+                }
+
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body: [
+                    `<!-- spec-board-claimer: ${actor} -->`,
+                    `✅ 已由 @${actor} 成功认领！`,
+                    '',
+                    `- 提交 PR 时请在描述中加上 \`Closes #${issue.number}\` 自动联动关闭；`,
+                    '- 如果中途暂缓，请评论 `/unclaim` 释放给其他同学；如果代码已完成但缺真机实测，可评论 `/needs-hw-test`。',
+                  ].join('\n'),
+                });
+                return;
+              }
+
+              if (cmd === 'unclaim' || cmd === 'release') {
+                if (!currentClaimer) {
+                  await setStatusLabel(issue.number, currentLabels, 'status: ready');
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: `ℹ️ @${actor} 该任务当前无人认领，已确保状态为 \`status: ready\`。`,
+                  });
+                  return;
+                }
+
+                if (currentClaimer.toLowerCase() !== actor.toLowerCase() && !isMaintainer) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: `⚠️ @${actor} 仅当前认领人 @${currentClaimer} 或仓库维护者可以释放该任务。`,
+                  });
+                  return;
+                }
+
+                const existingAssignees = (issue.assignees || []).map((a) => a.login);
+                if (existingAssignees.length > 0) {
+                  await github.rest.issues.removeAssignees({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    assignees: existingAssignees,
+                  });
+                }
+
+                await setStatusLabel(issue.number, currentLabels, 'status: ready');
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body: [
+                    '<!-- spec-board-unclaimed -->',
+                    `🔄 已由 @${actor} 释放该任务，现已重新放回 **可认领池**（\`status: ready\`），欢迎其他贡献者评论 \`/claim\` 接力！`,
+                  ].join('\n'),
+                });
+                return;
+              }
+
+              if (cmd === 'ready') {
+                if (!isMaintainer && !isAuthor) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: `⚠️ @${actor} 仅任务发起人或仓库维护者可将任务标记为 \`status: ready\`。`,
+                  });
+                  return;
+                }
+                if (currentClaimer) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: `ℹ️ 该任务已被 @${currentClaimer} 认领，如需重新开放请先执行 \`/unclaim\`。`,
+                  });
+                  return;
+                }
+                await setStatusLabel(issue.number, currentLabels, 'status: ready');
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body: `🟢 已标记为 \`status: ready\`（开放认领），欢迎社区同学评论 \`/claim\` 接手！`,
+                });
+                return;
+              }
+
+              if (cmd === 'needs-hw-test') {
+                const isClaimer = currentClaimer && currentClaimer.toLowerCase() === actor.toLowerCase();
+                if (!isMaintainer && !isAuthor && !isClaimer) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: `⚠️ @${actor} 仅当前认领人、任务发起人或仓库维护者可切换为 \`status: needs-hw-test\`。`,
+                  });
+                  return;
+                }
+                await setStatusLabel(issue.number, currentLabels, 'status: needs-hw-test');
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body: `🧪 已切换为 \`status: needs-hw-test\`（待实机验证）！手里有对应硬件的同学欢迎按验收清单实测并在下方贴脱敏日志。`,
+                });
+              }
+            }

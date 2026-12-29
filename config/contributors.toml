@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Structured Contributors Registry for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+# Single source of truth rendered into CONTRIBUTORS.md by scripts/update_contributors.py.
+#
+# Supported roles:
+# - code     : Code, kernel drivers, patches & companion tools
+# - hw-test  : Real-hardware verification, soak & regression testing
+# - dossier  : SKU / ZUXOS / cross-gen read-only hardware dossiers
+# - docs     : Documentation, installation guides & community troubleshooting
+# - security : Safety gates, compliance checks & release hardening
+#
+# Maintainers can append entries automatically from any Issue/PR via:
+#   /credit @username <role> <short summary>
+
+[meta]
+schema_version = 1
+repo = "chenyuhao0628/legion-y700-gen4-macos"
+
+[[contributors]]
+github = "chenyuhao0628"
+roles = ["code", "hw-test", "dossier", "docs", "security"]
+highlights = [
+  { summary = "项目发起人与 TB322FC 原生 macOS 主维护者 / Project creator & TB322FC bare-metal macOS maintainer", ref = "" },
+]
+
+[[contributors]]
+github = "MeowLynxSea"
+roles = ["code", "hw-test"]
+highlights = [
+  { summary = "引入实验性 Hexagon NPU 加速、HVX 量化矩阵计算与 GPU/HVX/HMX 异构调度", ref = "#23" },
+  { summary = "同步上游 v1.0.1 TurnipMetal 并修复纹理缓冲崩溃、顶点偏移与大型着色器编译内存问题", ref = "#33" },
+  { summary = "修复触控键盘自动显隐、连续管理员授权卡死及息屏唤醒重复锁屏/黑屏问题", ref = "#20" },
+]
+
+[[contributors]]
+github = "YueZh-Sec"
+roles = ["code", "hw-test"]
+highlights = [
+  { summary = "适配 iDroid 着色器预热/预加载、EldenPad 速度调节与软键盘加固", ref = "#26" },
+  { summary = "修复 250% HiDPI UBWC 5.0 缺口、WindowServer/DPU 刷新率同步与着色器崩溃隔离", ref = "#18" },
+  { summary = "对齐 AW86937/AP501U/AW88461/NT36536 原厂固件参数及 macOS 4K FAT32 ESP 组装修复", ref = "#12" },
+]
+
+[[contributors]]
+github = "John962-65"
+roles = ["code"]
+highlights = [
+  { summary = "优化 WCN7861 蓝牙 HCI 等待并保留休眠前接收数据", ref = "#28" },
+  { summary = "加固安装器逐阶段系统盘元数据校验，写入不完整时安全中止", ref = "#29" },
+]
+
+[[contributors]]
+github = "NANYUA"
+roles = ["code"]
+highlights = [
+  { summary = "移植 SDCC2 内置 microSD 卡槽读写与介质恢复补丁至 Elden v1.0.0", ref = "#19" },
+]

@@ -8,7 +8,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 **No Bootloader Unlock Needed · Keeps Stock Green Lock · Multi-ZUXOS Ready · Lossless Return to Android**
 
-[中文](README.md) · [Highlights](#why-run-it) · [Feature Matrix](#support-status-by-module) · [Companion Tools](#companion-desktop-tools) · [Get Started](#how-to-get-started) · [First-Time Install](docs/FIRST_INSTALL.md) · [Multi-OS](docs/MULTI_OS_COEXISTENCE_SPEC.md) · [Gen 2 / 3 / 5](#other-y700-generations) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [QQ Group: 1139398175](#community--credits)
+[中文](README.md) · [Highlights](#why-run-it) · [Feature Matrix](#support-status-by-module) · [Companion Tools](#companion-desktop-tools) · [Get Started](#how-to-get-started) · [First-Time Install](docs/FIRST_INSTALL.md) · [Multi-OS](docs/MULTI_OS_COEXISTENCE_SPEC.md) · [Gen 2 / 3 / 5](#other-y700-generations) · [Spec Board](https://github.com/users/chenyuhao0628/projects/1) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [QQ Group: 1139398175](#community--credits)
 
 <table>
   <tr>
@@ -218,6 +218,7 @@ Read docs/FIRST_INSTALL.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, docs/TROUBLESHOOT
 ## Community & Credits
 
 - **QQ Group**: **`1139398175`** (community discussion, build help & troubleshooting)
+- **Spec Task Board (Claim or Post Tasks)**: [Open Kanban Board](https://github.com/users/chenyuhao0628/projects/1) · [Post / Self-Claim a Task](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/new?template=spec_task.yml) · [Contributors](CONTRIBUTORS.md) (see [CONTRIBUTING.md](CONTRIBUTING.md))
 - **Issues & Device Reports**: Open an issue on [GitHub Issues](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues)
 - **Developer Docs**: [First-Time Install](docs/FIRST_INSTALL.md) · [Developer Guide](docs/DEVELOPERS.md) · [Safety Redlines](SECURITY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [USB Debug Spec](docs/USB_HOST_DEBUG_SPEC.md)
 - Built on the shoulders of **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** and the UniXNU / Snapdragon SM8750 community. Original scripts, companion tools, and patches are licensed under **BSD-2-Clause-Patent** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).

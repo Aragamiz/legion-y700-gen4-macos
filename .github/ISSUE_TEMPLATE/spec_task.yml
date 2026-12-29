@@ -1,0 +1,100 @@
+name: Spec Task / 任务提案（发布或自认领防撞车）
+description: Propose a new task for the Spec Board or register what you are working on to avoid duplicate work / 向 Spec 任务看板提交新任务，或登记自己准备开干的方向防止撞车
+title: "[Spec] "
+labels: ["spec-task"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 如何使用 Spec 任务看板 / How the Spec Task Board Works
+        - **外部贡献者可直接发布新任务**：无论你是想提出一个新需求给社区领取，还是自己准备开干、先登记占坑避免和别人撞车，都可以直接提交此表单。
+        - **自动防撞车认领**：在下方选择「我准备直接开干」会在提交后自动锁定认领；对于别人发布的开放任务，在评论区回复 `/claim` 即可认领，回复 `/unclaim` 可释放。
+        - **提交前先扫一眼**：请先查看 [Elden Spec 任务看板](https://github.com/users/chenyuhao0628/projects/1)，确认没有重复条目。
+
+  - type: dropdown
+    id: claim_mode
+    attributes:
+      label: 认领意向 / Claim Intention
+      description: Decide whether to lock this task for yourself immediately or open it to the community / 选择立即自认领（防撞车）或放入公共池给社区领取
+      options:
+        - "Open to claim — 开放给社区认领（暂不自己做）"
+        - "Self-claim — 我准备直接开干（自动认领，防止重复工作）"
+        - "Needs spec review — 只是初步想法，欢迎先讨论完善 Spec"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: task_scope
+    attributes:
+      label: 任务类型 / Scope
+      description: Pick the primary area this task belongs to / 选择该任务所属的主要模块
+      options:
+        - "kernel — 内核 / 驱动 / 补丁 (DPU, GPU, Wi-Fi, USB, Storage, Audio...)"
+        - "userspace — 配套工具 (EldenStatus, EldenKeyboard, EldenOta, EldenUnlock...)"
+        - "installer — 向导 / 预编译组装 / 机内安装器 / 多系统"
+        - "hw-test — 实机验证 / 压力测试 / 机型体检"
+        - "cross-gen — 跨代适配与硬件档案 (Y700 二代/三代/五代)"
+        - "docs — 文档 / 教程 / 翻译"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: hardware_needed
+    attributes:
+      label: 所需硬件 / Hardware Required
+      description: Helps contributors know whether they can pick this up without specific hardware / 方便贡献者按手头设备筛选任务
+      options:
+        - "No hardware needed — 无需真机（纯代码、测试、CI 或文档）"
+        - "TB322FC (Y700 Gen 4) — 需要四代真机"
+        - "TB322FC + accessory — 四代真机 + 特定外设（TF 卡 / DP 显示器 / 压感笔等）"
+        - "Other Y700 Gen — 其他代数真机（二代 / 三代 / 五代）"
+    validations:
+      required: true
+
+  - type: input
+    id: spec_ref
+    attributes:
+      label: 关联 Spec 或 Roadmap Track（可选）/ Related Spec or Track
+      description: Link an existing spec file, roadmap track ID, or related issue if any / 如有对应文档、roadmap track ID 或前置 Issue 请填写
+      placeholder: "e.g. config/roadmap.toml (microsd_tf_reader) / docs/PERFORMANCE_OPTIMIZATION_SPEC.md / #7"
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与范围 / Goal & Scope
+      description: Clearly state what should be done — and what is out of scope — so anyone can pick it up cleanly / 清晰说明要做什么、不做什么，避免范围蔓延
+      placeholder: |
+        - 背景与要解决的问题：
+        - 本任务包含的范围（In Scope）：
+        - 明确不包含的范围（Out of Scope）：
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准 / Acceptance Criteria
+      description: Use a checklist so reviewers and testers know exactly when this task is Done / 用可勾选清单写明什么算完成
+      value: |
+        - [ ] 实现或实测结果可复现，并附脱敏日志或自检输出
+        - [ ] 通过本地门禁与单元测试（如涉及代码改动）
+        - [ ] 对应文档 / `config/experiments.jsonl` 已同步（如适用）
+    validations:
+      required: true
+
+  - type: textarea
+    id: safety_gates
+    attributes:
+      label: 硬件安全红线与风险提示（可选）/ Safety Gates & Risks
+      description: Call out any partition, thermal, firmware, or regression redlines / 说明需要注意的分区红线、固件合规或回归风险
+      placeholder: "例如：严禁触碰 LUN0 sda1..sda15；严禁上传原厂固件/二进制；写卡测试前先备份数据"
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: 提交前确认 / Pre-submission Checklist
+      options:
+        - label: 我已浏览当前 Spec 任务看板，确认没有重复任务 / I checked the existing Spec Board to avoid duplicate work
+          required: true
+        - label: 我确认不会在 Issue/PR 中上传专有固件二进制或个人序列号、局域网 IP 等隐私信息 / No proprietary binaries or private serials/IPs will be uploaded
+          required: true

@@ -1,0 +1,199 @@
+name: Credit Contributor Hall of Fame
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  credit:
+    runs-on: ubuntu-latest
+    if: github.event.sender.type != 'Bot' && contains(github.event.comment.body, '/credit')
+    steps:
+      - name: Parse /credit command and verify maintainer permission
+        id: parse
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue = context.payload.issue;
+            const comment = context.payload.comment;
+            if (!issue || !comment || !comment.body) {
+              core.setOutput('should_run', 'false');
+              return;
+            }
+
+            const lines = comment.body.split(/\r?\n/).map((l) => l.trim());
+            const cmdLine = lines.find((l) => /^\/credit(?:\s|$)/i.test(l));
+            if (!cmdLine) {
+              core.setOutput('should_run', 'false');
+              return;
+            }
+
+            const actor = comment.user.login;
+            const allowedAssoc = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            if (!allowedAssoc.has(comment.author_association)) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issue.number,
+                body: `⚠️ @${actor} 仅仓库维护者可以执行 \`/credit\` 自动写入荣誉墙。也欢迎直接提交 PR 更新 \`config/contributors.toml\`！`,
+              });
+              core.setOutput('should_run', 'false');
+              return;
+            }
+
+            const usage = [
+              `⚠️ @${actor} \`/credit\` 格式有误。正确用法：`,
+              '```text',
+              '/credit @GitHub用户名 <role> <简短贡献说明>',
+              '```',
+              '可用 `<role>`：`code` · `hw-test` · `dossier` · `docs` · `security`',
+              '示例：`/credit @alice hw-test 完成 v1.0.0 microSD 持续读写与休眠验证`',
+            ].join('\n');
+
+            const m = cmdLine.match(/^\/credit\s+@?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\s+([a-z-]+)\s+(.+)$/i);
+            const validRoles = new Set(['code', 'hw-test', 'dossier', 'docs', 'security']);
+            if (!m || !validRoles.has(m[2].toLowerCase())) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issue.number,
+                body: usage,
+              });
+              core.setOutput('should_run', 'false');
+              return;
+            }
+
+            const targetUser = m[1];
+            const role = m[2].toLowerCase();
+            const summary = m[3].trim().slice(0, 240);
+
+            core.setOutput('should_run', 'true');
+            core.setOutput('target_user', targetUser);
+            core.setOutput('role', role);
+            core.setOutput('summary', summary);
+            core.setOutput('issue_number', String(issue.number));
+            core.setOutput('branch_name', `chore/credit-${targetUser.toLowerCase()}-${issue.number}`);
+
+      - name: Checkout repository
+        if: steps.parse.outputs.should_run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python 3.12
+        if: steps.parse.outputs.should_run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Update config/contributors.toml and render CONTRIBUTORS.md
+        id: update
+        if: steps.parse.outputs.should_run == 'true'
+        env:
+          CREDIT_USER: ${{ steps.parse.outputs.target_user }}
+          CREDIT_ROLE: ${{ steps.parse.outputs.role }}
+          CREDIT_SUMMARY: ${{ steps.parse.outputs.summary }}
+          CREDIT_REF: "#${{ steps.parse.outputs.issue_number }}"
+          BRANCH_NAME: ${{ steps.parse.outputs.branch_name }}
+        run: |
+          python3 scripts/update_contributors.py --add \
+            --github "$CREDIT_USER" \
+            --role "$CREDIT_ROLE" \
+            --summary "$CREDIT_SUMMARY" \
+            --ref "$CREDIT_REF"
+          python3 scripts/update_contributors.py --check
+          if git diff --quiet config/contributors.toml CONTRIBUTORS.md; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH_NAME"
+          git add config/contributors.toml CONTRIBUTORS.md
+          git commit -m "docs(contributors): credit @${CREDIT_USER} (${CREDIT_ROLE}, ${CREDIT_REF})"
+          git push --force-with-lease origin "HEAD:${BRANCH_NAME}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open PR and notify issue
+        if: steps.parse.outputs.should_run == 'true'
+        uses: actions/github-script@v7
+        env:
+          CHANGED: ${{ steps.update.outputs.changed }}
+          CREDIT_USER: ${{ steps.parse.outputs.target_user }}
+          CREDIT_ROLE: ${{ steps.parse.outputs.role }}
+          CREDIT_SUMMARY: ${{ steps.parse.outputs.summary }}
+          ISSUE_NUMBER: ${{ steps.parse.outputs.issue_number }}
+          BRANCH_NAME: ${{ steps.parse.outputs.branch_name }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = Number(process.env.ISSUE_NUMBER);
+            const targetUser = process.env.CREDIT_USER;
+            const role = process.env.CREDIT_ROLE;
+            const summary = process.env.CREDIT_SUMMARY;
+            const branchName = process.env.BRANCH_NAME;
+
+            if (process.env.CHANGED !== 'true') {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: `ℹ️ @${targetUser} 的该条荣誉记录已存在于 \`CONTRIBUTORS.md\`，无需重复提交。`,
+              });
+              return;
+            }
+
+            let prUrl = '';
+            try {
+              const existing = await github.rest.pulls.list({
+                owner,
+                repo,
+                head: `${owner}:${branchName}`,
+                state: 'open',
+              });
+              if (existing.data.length > 0) {
+                prUrl = existing.data[0].html_url;
+              } else {
+                const pr = await github.rest.pulls.create({
+                  owner,
+                  repo,
+                  title: `docs(contributors): credit @${targetUser} (${role}, #${issueNumber})`,
+                  head: branchName,
+                  base: 'main',
+                  body: [
+                    `Automatically generated via \`/credit\` from #${issueNumber}.`,
+                    '',
+                    `- **Contributor**: @${targetUser}`,
+                    `- **Role**: \`${role}\``,
+                    `- **Highlight**: ${summary}`,
+                    `- **Source**: #${issueNumber}`,
+                  ].join('\n'),
+                });
+                prUrl = pr.data.html_url;
+              }
+            } catch (err) {
+              const compareUrl = `https://github.com/${owner}/${repo}/compare/main...${encodeURIComponent(branchName)}?expand=1`;
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: [
+                  `🏆 已为 @${targetUser} 生成荣誉墙分支 \`${branchName}\`！`,
+                  `（仓库尚未开启 Actions 自动创建 PR 权限，点击此链接即可一键建 PR 合并：[创建 PR](${compareUrl})；如需全自动建 PR，可在 Settings → Actions → General 勾选 **Allow GitHub Actions to create and approve pull requests**。）`,
+                ].join('\n'),
+              });
+              return;
+            }
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body: `🏆 感谢 @${targetUser} 的贡献！已自动发起荣誉墙更新 PR：${prUrl}（合并后即展示在 \`CONTRIBUTORS.md\`）。`,
+            });
