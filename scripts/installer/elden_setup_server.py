@@ -93,10 +93,9 @@ def probe_tb322fc_device(
     if not systems:
         systems = ["android"]
 
-    unlocked = False
-    if cmdline_path.is_file():
-        txt = cmdline_path.read_text(errors="ignore")
-        unlocked = ("androidboot.verifiedbootstate=orange" in txt) or ("androidboot.flash.locked=0" in txt)
+    active_slot = engine.detect_active_slot(cmdline_path, partlabel_dir=partlabel_dir)
+    active_boot_dev = partlabel_dir / f"boot_{active_slot}"
+    unlocked = engine.detect_bootloader_unlocked(cmdline_path, boot_dev=active_boot_dev)
 
     pwr = ti.read_linux_power_status(power_sysfs)
     battery = pwr.battery_pct if pwr.battery_pct is not None else -1

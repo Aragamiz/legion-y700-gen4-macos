@@ -1602,6 +1602,49 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             out_img = FW_EXT._reassemble_extents_to_file(super_img, extents, root / "vendor_a.img")
             self.assertEqual(out_img.read_bytes(), b"".join(chunks))
 
+    def test_detect_active_slot_and_unlocked_bl_without_bootconfig(self) -> None:
+        """GKI v4 installer must detect active slot_b via LUN4 GPT / installer partition and unlocked BL on OEM .259 boot even when bootargs omit androidboot.*."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_cmd = root / "abl-cmdline"
+            empty_cmd.write_text("console=tty0\n", encoding="utf-8")
+
+            # 1. LUN4 GPT with boot_b active (0x7F) and boot_a inactive (0x3B)
+            gpt4 = root / "sde"
+            buf = bytearray(6 * 4096)
+            buf[4096 : 4096 + 8] = b"EFI PART"
+            struct.pack_into("<Q", buf, 4096 + 72, 2)
+            struct.pack_into("<II", buf, 4096 + 80, 128, 128)
+            for idx, (name, lba, attr_b) in enumerate([("boot_a", 113318, 0x3B), ("boot_b", 213318, 0x7F)]):
+                off = 2 * 4096 + idx * 128
+                buf[off : off + 16] = b"\x01" * 16
+                struct.pack_into("<QQQ", buf, off + 32, lba, lba + 24575, attr_b << 48)
+                nm = name.encode("utf-16-le")
+                buf[off + 56 : off + 56 + len(nm)] = nm
+            gpt4.write_bytes(buf)
+            self.assertEqual(ENG.detect_active_slot(empty_cmd, lun4_dev=gpt4), "b")
+
+            # 2. Installer kernel living in boot_b while boot_a has stock Android
+            pdir = root / "by-partlabel"
+            pdir.mkdir()
+            def _make_gki_v4_dummy(payload: bytes) -> bytes:
+                hdr = bytearray(4096)
+                hdr[:8] = b"ANDROID!"
+                struct.pack_into("<I", hdr, 8, len(payload))
+                struct.pack_into("<I", hdr, 40, 4)
+                return bytes(hdr) + payload
+            (pdir / "boot_a").write_bytes(_make_gki_v4_dummy(b"\x00" * 56 + b"ARMd" + b"Linux version 6.6.56-android15".ljust(4096, b"\x00")))
+            (pdir / "boot_b").write_bytes(_make_gki_v4_dummy(b"\x00" * 56 + b"ARMd" + b"Linux version 7.4.0-rc6-elden-inst erhai.installer=1".ljust(4096, b"\x00")))
+            self.assertEqual(ENG.detect_active_slot(empty_cmd, partlabel_dir=pdir), "b")
+
+            # 3. Unlocked BL probe: unsigned/OEM boot on active slot when abl-cmdline has no verifiedbootstate
+            self.assertTrue(ENG.detect_bootloader_unlocked(empty_cmd, boot_dev=pdir / "boot_a", probe_boot_dev=True))
+            # Explicit green lock in cmdline must stay locked
+            green_cmd = root / "abl-cmdline-green"
+            green_cmd.write_text("androidboot.verifiedbootstate=green androidboot.slot_suffix=_b\n", encoding="utf-8")
+            self.assertFalse(ENG.detect_bootloader_unlocked(green_cmd, boot_dev=pdir / "boot_a", probe_boot_dev=True))
+            self.assertEqual(ENG.detect_active_slot(green_cmd), "b")
+
 
 if __name__ == "__main__":
     unittest.main()

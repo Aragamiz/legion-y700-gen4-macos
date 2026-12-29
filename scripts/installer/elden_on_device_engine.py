@@ -200,21 +200,113 @@ def resolve_android_boot_source(
     return None, "missing"
 
 
-def detect_active_slot(cmdline_path: Path = DEFAULT_ABL_CMDLINE) -> str:
-    """Detect active Android A/B slot ('a' or 'b') from ABL cmdline (supports OTA-updated _b tablets)."""
-    if cmdline_path.is_file():
-        txt = cmdline_path.read_text(errors="ignore")
-        m = re.search(r"(?:^|\s)androidboot\.slot_suffix=_([ab])(?:\s|$)", txt)
-        if m:
-            return m.group(1)
+def _detect_slot_from_lun4_gpt(lun4_dev: Path, sector_size: int = 4096) -> str | None:
+    """Read LUN4 GPT boot_a / boot_b A/B attribute bits (48..55) to determine active hardware slot."""
+    try:
+        with lun4_dev.open("rb") as f:
+            data = f.read(6 * sector_size)
+    except OSError:
+        return None
+    if len(data) < 2 * sector_size or data[sector_size : sector_size + 8] != b"EFI PART":
+        return None
+    entries_lba = struct.unpack_from("<Q", data, sector_size + 72)[0]
+    num_entries, entry_sz = struct.unpack_from("<II", data, sector_size + 80)
+    base = entries_lba * sector_size
+    if base + entry_sz > len(data):
+        return None
+    scores: dict[str, tuple[int, int]] = {}
+    for i in range(min(num_entries, 128)):
+        off = base + i * entry_sz
+        if off + 128 > len(data):
+            break
+        if data[off : off + 16] == b"\x00" * 16:
+            continue
+        name = data[off + 56 : off + 128].decode("utf-16-le", "replace").rstrip("\x00")
+        if name in ("boot_a", "boot_b"):
+            attrs = struct.unpack_from("<Q", data, off + 48)[0]
+            slot_byte = (attrs >> 48) & 0xFF
+            # Qualcomm GPT A/B flags: bits 48..49 priority (0..3), bit 50 active, bit 54 successful
+            prio = slot_byte & 0x03
+            active = 1 if (slot_byte & 0x04) else 0
+            scores[name[-1]] = (active, prio)
+    if "a" in scores and "b" in scores and scores["a"] != scores["b"]:
+        return "b" if scores["b"] > scores["a"] else "a"
+    return None
+
+
+def detect_active_slot(
+    cmdline_path: Path = DEFAULT_ABL_CMDLINE,
+    *,
+    partlabel_dir: Path | None = None,
+    lun4_dev: Path | None = None,
+) -> str:
+    """Detect active Android A/B slot ('a' or 'b') from ABL cmdline, bootconfig, installer partition, or LUN4 GPT."""
+    sources = [cmdline_path]
+    if cmdline_path == DEFAULT_ABL_CMDLINE:
+        sources.append(Path("/proc/bootconfig"))
+    for src in sources:
+        if src.is_file():
+            txt = src.read_text(errors="ignore")
+            m = re.search(r"(?:^|[\s,])androidboot\.slot_suffix\s*=\s*\"?_([ab])\"?(?:[\s,]|$)", txt)
+            if m:
+                return m.group(1)
+
+    pdir = partlabel_dir if partlabel_dir is not None else (Path("/dev/disk/by-partlabel") if cmdline_path == DEFAULT_ABL_CMDLINE else None)
+    if pdir is not None and pdir.is_dir():
+        ba = pdir / "boot_a"
+        bb = pdir / "boot_b"
+        if ba.exists() and bb.exists():
+            a_inst = is_installer_boot_image(ba)
+            b_inst = is_installer_boot_image(bb)
+            if b_inst and not a_inst:
+                return "b"
+            if a_inst and not b_inst:
+                return "a"
+
+    l4 = lun4_dev if lun4_dev is not None else (Path("/dev/sde") if cmdline_path == DEFAULT_ABL_CMDLINE else None)
+    if l4 is not None and l4.exists():
+        gpt_slot = _detect_slot_from_lun4_gpt(l4)
+        if gpt_slot in ("a", "b"):
+            return gpt_slot
     return "a"
 
 
-def detect_bootloader_unlocked(cmdline_path: Path = DEFAULT_ABL_CMDLINE) -> bool:
-    """Return True when booted on an unlocked Bootloader (Route 2)."""
-    if cmdline_path.is_file():
-        txt = cmdline_path.read_text(errors="ignore")
-        return ("androidboot.verifiedbootstate=orange" in txt) or ("androidboot.flash.locked=0" in txt)
+def detect_bootloader_unlocked(
+    cmdline_path: Path = DEFAULT_ABL_CMDLINE,
+    *,
+    boot_dev: Path | None = None,
+    probe_boot_dev: bool = False,
+) -> bool:
+    """Return True when booted on an unlocked Bootloader (Route 2).
+
+    Handles Android 15/16 GKI v4 tablets where ABL places `androidboot.verifiedbootstate=orange`
+    in bootconfig rather than `/chosen/bootargs`: on live hardware, if active `boot_{slot}` does
+    not carry a valid AOSP-testkey signature (e.g. `fastboot boot` over stock .259 OEM boot or
+    unsigned installer flash), the running installer is mathematical proof of an unlocked BL.
+    """
+    sources = [cmdline_path]
+    if cmdline_path == DEFAULT_ABL_CMDLINE:
+        sources.append(Path("/proc/bootconfig"))
+    for src in sources:
+        if src.is_file():
+            txt = src.read_text(errors="ignore")
+            if re.search(r"androidboot\.verifiedbootstate\s*=\s*\"?orange\"?", txt) or re.search(
+                r"androidboot\.flash\.locked\s*=\s*\"?0\"?", txt
+            ):
+                return True
+            if re.search(r"androidboot\.verifiedbootstate\s*=\s*\"?green\"?", txt) or re.search(
+                r"androidboot\.flash\.locked\s*=\s*\"?1\"?", txt
+            ):
+                return False
+
+    if boot_dev is not None and boot_dev.exists() and (probe_boot_dev or boot_dev.is_block_device()):
+        try:
+            sign_mod = _load_mod("elden_sign_boot_probe", REPO_ROOT / "scripts/elden-sign-boot.py")
+            info = sign_mod.inspect_avb_boot(boot_dev, expected_rollback_index=None)
+            if not info.get("passed"):
+                return True
+        except Exception:
+            pass
     return False
 
 
@@ -639,10 +731,14 @@ class EngineConfig:
     installer_active_path: Path = DEFAULT_INSTALLER_ACTIVE
 
     def resolved_slot(self) -> str:
-        return self.slot if self.slot in ("a", "b") else detect_active_slot(self.cmdline_path)
+        if self.slot in ("a", "b"):
+            return self.slot
+        return detect_active_slot(self.cmdline_path, partlabel_dir=self.partlabel_dir)
 
     def resolved_unlocked(self) -> bool:
-        return self.unlocked if self.unlocked is not None else detect_bootloader_unlocked(self.cmdline_path)
+        if self.unlocked is not None:
+            return self.unlocked
+        return detect_bootloader_unlocked(self.cmdline_path, boot_dev=self.resolved_boot_dev())
 
     def resolved_boot_dev(self) -> Path:
         if self.boot_a_dev is not None:
