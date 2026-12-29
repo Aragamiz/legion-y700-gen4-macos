@@ -164,7 +164,7 @@ Read docs/FIRST_INSTALL.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, docs/TROUBLESHOOT
      ```
    - **Path A2 (Linux / WSL2-KVM · Zero-Docker / Zero-Xcode / Zero-KDK `v1.0.0-elden` prebuilt assembly)**:
      ```bash
-     # Ubuntu/Debian deps: sudo apt install -y qemu-system-x86 busybox-static build-essential git zstd liblzfse1 python3-cryptography
+     sudo apt install -y qemu-system-x86 busybox-static cpio build-essential git zstd liblzfse1 python3-cryptography mtools dosfstools
      python3 <this-repo>/scripts/elden-assemble-linux.py \
        --prebuilt <prebuilt-dir> --upstream . --fw-dir <local-fw-dir> --work /tmp/elden-linux-work --disk-size-mib 458472
      ```

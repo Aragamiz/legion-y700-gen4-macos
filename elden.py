@@ -332,12 +332,12 @@ def detect_host_environment() -> dict[str, Any]:
         "ssh": shutil.which("ssh"),
         "scp": shutil.which("scp"),
     }
+    missing_assemble = [t for t in ("git", "zstd") if not tools.get(t)]
     if sys_name == "Linux":
-        tools["qemu-system-x86_64"] = shutil.which("qemu-system-x86_64")
-
-    missing_assemble = [t for t in ("git", "zstd", "clang") if not tools.get(t)]
-    if sys_name == "Linux" and not tools.get("qemu-system-x86_64"):
-        missing_assemble.append("qemu-system-x86_64")
+        for tool in ("gcc", "make", "qemu-system-x86_64", "busybox", "cpio"):
+            tools[tool] = shutil.which(tool)
+            if not tools[tool]:
+                missing_assemble.append(tool)
     missing_pack = [t for t in ("mmd", "mcopy") if not tools.get(t)]
     missing_flash = [t for t in ("qdl",) if not tools.get(t)]
 
@@ -347,8 +347,8 @@ def detect_host_environment() -> dict[str, Any]:
     elif sys_name == "Linux":
         assembler_script = SCRIPTS_DIR / "elden-assemble-linux.py"
         install_hint = (
-            "sudo apt install -y git zstd mtools qemu-system-x86 busybox-static "
-            "build-essential clang liblzfse1 python3-cryptography"
+            "sudo apt install -y git zstd mtools dosfstools qemu-system-x86 busybox-static cpio "
+            "build-essential liblzfse1 python3-cryptography"
         )
     else:
         assembler_script = None
@@ -1443,8 +1443,9 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
             return flow_tablet_installer(state, env_info, dry_run=dry_run)
         print(c_red("已取消。也可在 WSL2(KVM) 中运行本向导。"))
         return 1
-    if env_info["missing_assemble"]:
-        print(c_red(f"缺少必要组装依赖：{', '.join(env_info['missing_assemble'])}"))
+    missing = env_info["missing_assemble"] + env_info["missing_pack"]
+    if missing:
+        print(c_red(f"缺少组装或打包工具：{', '.join(missing)}"))
         print(f"请先执行：{c_bold(env_info['install_hint'])}")
         return 1
 

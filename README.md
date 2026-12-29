@@ -164,7 +164,7 @@
      ```
    - **路线 A2（Linux / WSL2-KVM · 用 Releases `v1.0.0-elden` 预编译包免 Docker/Xcode/KDK/源码编译本地组装）**：
      ```bash
-     # 依赖: sudo apt install -y qemu-system-x86 busybox-static build-essential git zstd liblzfse1 python3-cryptography
+     sudo apt install -y qemu-system-x86 busybox-static cpio build-essential git zstd liblzfse1 python3-cryptography mtools dosfstools
      python3 <本仓库>/scripts/elden-assemble-linux.py \
        --prebuilt <预编译包目录> --upstream . --fw-dir <本地固件目录> --work /tmp/elden-linux-work --disk-size-mib 458472
      ```

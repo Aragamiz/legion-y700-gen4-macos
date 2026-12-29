@@ -1592,3 +1592,16 @@ guards = [
   "tools/EldenOta/elden-ota.swift::token:scanDiskBytes(obj)",
   "test_elden_wizard.py::test_pitfall120_legacy_scan_and_old_calibration_keep_backup_gpt",
 ]
+
+[[pitfalls]]
+id = 121
+workspace_ids = []
+severity = "P1"
+subsystem = "linux_kvm_initramfs_prerequisites"
+summary = "The APFS guest uses cpio to create its initramfs even with prebuilt guest tools. Check it before downloading assembly inputs on Linux and WSL2. Host APFS mode runs without a guest."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden-assemble-linux.py::check_linux_host_prerequisites",
+  "test_linux_prebuilt_assembly.py::test_kvm_prerequisite_check_reports_missing_tools_and_apt_hint",
+  "test_elden_wizard.py::test_linux_wizard_detects_missing_cpio",
+]

@@ -153,6 +153,9 @@ def check_linux_host_prerequisites(
         if not shutil.which("busybox"):
             issues.append("Missing 'busybox' (KVM APFS guest initramfs shell).")
             apt_pkgs.append("busybox-static")
+        if not shutil.which("cpio"):
+            issues.append("Missing 'cpio' (needed to build the KVM APFS guest initramfs).")
+            apt_pkgs.append("cpio")
         kvm = Path("/dev/kvm")
         if not kvm.exists() or not os.access(kvm, os.R_OK | os.W_OK):
             issues.append(

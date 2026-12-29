@@ -1202,6 +1202,11 @@ class WizardController:
     def _exec_pc_install(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         if not self.env["supported_host"] and not dry_run:
             raise RuntimeError("电脑端全量组装仅支持 Mac 或 Linux/WSL2；Windows 用户请回到第 1 步选择「平板 3K 触控安装器（6 秒刷入）」。")
+        missing = list(self.env["missing_pack"])
+        if self.env["os"] == "Linux":
+            missing.extend(self.env["missing_assemble"])
+        if missing and not dry_run:
+            raise RuntimeError(f"缺少组装或打包工具 {', '.join(missing)}。请先执行 {self.env['install_hint']}")
 
         preset = cfg.get("preset", "android-macos")
         is_mb = preset != "macos-only"

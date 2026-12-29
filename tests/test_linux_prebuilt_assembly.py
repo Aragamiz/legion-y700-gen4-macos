@@ -56,6 +56,8 @@ class TestLinuxPrebuiltAssembler(unittest.TestCase):
         self.assertIn("cryptography", joined)
         self.assertIn("qemu-system-x86_64", joined)
         self.assertIn("busybox", joined)
+        self.assertIn("Missing 'cpio'", joined)
+        self.assertIn("cpio", issues[-1].split())
         self.assertIn("/dev/kvm", joined)
         self.assertIn("sudo apt install", joined)
 
@@ -65,7 +67,7 @@ class TestLinuxPrebuiltAssembler(unittest.TestCase):
             (pdir / "host-tools.json").write_text("{}\n", encoding="utf-8")
             (pdir / "macho-inventory").write_bytes(b"\x7fELF")
             with (
-                mock.patch.object(LINUX_ASM.shutil, "which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("zstd", "qemu-system-x86_64", "busybox") else None),
+                mock.patch.object(LINUX_ASM.shutil, "which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("zstd", "qemu-system-x86_64", "busybox", "cpio") else None),
                 mock.patch.object(LINUX_ASM, "_has_liblzfse", return_value=True),
                 mock.patch.object(LINUX_ASM, "_has_cryptography", return_value=True),
                 mock.patch.object(LINUX_ASM.Path, "exists", return_value=True),
@@ -104,7 +106,7 @@ class TestLinuxPrebuiltAssembler(unittest.TestCase):
 
             with (
                 mock.patch.object(LINUX_ASM.os, "geteuid", return_value=0),
-                mock.patch.object(LINUX_ASM.shutil, "which", return_value="/usr/bin/ok"),
+                mock.patch.object(LINUX_ASM.shutil, "which", side_effect=lambda x: None if x == "cpio" else "/usr/bin/ok"),
                 mock.patch.object(LINUX_ASM, "_has_liblzfse", return_value=True),
                 mock.patch.object(LINUX_ASM, "_has_cryptography", return_value=True),
             ):

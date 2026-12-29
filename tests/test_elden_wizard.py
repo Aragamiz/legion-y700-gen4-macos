@@ -397,6 +397,14 @@ class TestEldenWizardCore(unittest.TestCase):
                 self.assertEqual(json.loads((out / "root-inventory.json").read_text()), {"id": idx})
                 self.assertEqual(calibrate(out, Path(td) / "unused", live), out)
 
+    def test_linux_wizard_detects_missing_cpio(self):
+        with mock.patch.object(wiz.platform, "system", return_value="Linux"), mock.patch.object(
+            wiz.shutil, "which", side_effect=lambda tool: None if tool == "cpio" else "/usr/bin/" + tool
+        ):
+            env = wiz.detect_host_environment()
+        self.assertEqual(env["missing_assemble"], ["cpio"])
+        self.assertIn("cpio", env["install_hint"].split())
+
     def test_builtin_runtime_zstd_and_zero_clang_zero_git_fallbacks(self):
         import importlib.util
         import struct

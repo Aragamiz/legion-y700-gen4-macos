@@ -179,7 +179,7 @@ sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
 ```bash
 # 1. 安装基础依赖（Ubuntu/Debian x86_64，确保当前用户在 kvm 组且 /dev/kvm 可读写）：
 sudo apt update && sudo apt install -y \
-  qemu-system-x86 busybox-static build-essential git zstd liblzfse1 python3-cryptography
+  qemu-system-x86 busybox-static cpio build-essential git zstd liblzfse1 python3-cryptography mtools dosfstools
 
 # 2. 拉取上游 v1.0.0 源码并打入 elden 补丁（无需编译）
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
