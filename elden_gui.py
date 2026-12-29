@@ -1331,10 +1331,9 @@ class WizardController:
                 lang="zh",
                 build_esp_fat=True,
             )
-            job.run_subproc(mb_cmd, dry_run=dry_run)
             if not dry_run:
-                for sp in ("disk.sparse", "disk-header.sparse"):
-                    shutil.copy2(sparse_dir / sp, bundle_dir / sp)
+                wiz.copy_multiboot_store(sparse_dir, bundle_dir)
+            job.run_subproc(mb_cmd, dry_run=dry_run)
             flash_xmls = ["flash_gpt0_multiboot.xml", "flash_stage2b_multiboot.xml"]
             if preset == "android-linux-macos" and cfg.get("include_linux_rootfs", True):
                 job.set_progress(80, "步骤 5/6：注入本机固件并打包 Linux 直刷镜像…")

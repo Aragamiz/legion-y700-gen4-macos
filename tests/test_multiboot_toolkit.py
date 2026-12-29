@@ -309,6 +309,53 @@ class TestMenuBuilder(unittest.TestCase):
 
 
 class TestBootHookAndDoctorE2E(unittest.TestCase):
+    def test_pitfall118_doctor_audits_existing_sparse_pair(self):
+        import prepare_stage2b as stage
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = root / "bundle"
+            gpt = root / "gpt.bin"
+            gpt.write_bytes(make_synthetic_stock_lun0_gpt())
+            boot = root / "BOOT.BIN"
+            boot.write_bytes(b"fixture")
+            rc = elden_multiboot.main([
+                "stage", "--preset", "android-macos", "--android-gib", "256", "--shared-gib", "0",
+                "--gpt-main", str(gpt), "--out-dir", str(bundle), "--boot-bin", str(boot),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(audit_multiboot_bundle(bundle)["passed"])
+            strict = audit_multiboot_bundle(bundle, require_user_payloads=True)
+            self.assertTrue(any("missing disk.sparse" in err for err in strict["errors"]))
+
+            layout = json.loads((bundle / "layout_summary.json").read_text())
+            sectors = layout["by_name"]["macos"]["num_sectors"]
+            raw, body, header = root / "disk.img", bundle / "disk.sparse", bundle / "disk-header.sparse"
+            raw.write_bytes(bytes(4096))
+            stage.write_android_sparse_pair(raw, body, header, partition_sectors=sectors)
+            valid = audit_multiboot_bundle(bundle, require_user_payloads=True)
+            self.assertTrue(valid["passed"], valid["errors"])
+            for key in ("body_max_dont_care_blocks", "header_max_dont_care_blocks"):
+                self.assertEqual(valid["store_sparse"][key], stage.MAX_DONT_CARE_PAGES)
+
+            # Reproduce the old writer by merging the trailing holes after the leading RAW chunk.
+            for path in (body, header):
+                original = path.read_bytes()
+                raw_blocks, raw_size = struct.unpack_from("<II", original, 32)
+                legacy = bytearray(original[:28 + raw_size])
+                struct.pack_into("<I", legacy, 20, 2)
+                legacy.extend(struct.pack("<HHII", stage.CHUNK_TYPE_DONT_CARE, 0, sectors - raw_blocks, 12))
+                path.write_bytes(legacy)
+                errors = audit_multiboot_bundle(bundle)["errors"]
+                self.assertTrue(any("#118" in err and path.name in err for err in errors), errors)
+                path.write_bytes(original)
+
+            header.unlink()
+            self.assertFalse(audit_multiboot_bundle(bundle)["passed"])
+            stage.write_android_sparse_pair(raw, body, header, partition_sectors=sectors - 1)
+            errors = audit_multiboot_bundle(bundle)["errors"]
+            self.assertTrue(any("target macos partition" in err for err in errors), errors)
+
     def test_hook_unhook_roundtrip_and_pitfall71_blocking(self):
         stage0 = make_synthetic_stage0()
         good_shim = make_synthetic_bootshim(poison_erhai=False)

@@ -188,7 +188,8 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
   - 用新版 `scripts/prepare_stage2b.py` 重新打包 `disk.sparse` + `disk-header.sparse`（会自动封装为 `SHNGDATA` store 并在打包前通过 `verify_release.py --disk-sparse ... --disk-header-sparse ...` 硬门禁，不通过直接拦停）。
 - **补充场景（`NativeRamBlock` 显示 `resumed`，但随后 APFS checkpoint / OMAP 校验失败并报 `rootvnode is not set`，Pitfall #118）**：
   - 若你在 Windows 上使用 QFIL / `fh_loader` 刷写了旧版未拆段的大容量 `disk.sparse`，部分 `fh_loader` 在计算超过 `4 GiB` 的单个 `DONT_CARE` 空洞字节数时会发生 32 位整数溢出，导致镜像尾部的 APFS Object Map 与备份 GPT 被写到提前数十/上百 GiB 的错误偏移。
-  - 解决：优先改用推荐工具 `qdl`；若仍需使用 QFIL/`fh_loader`，请用包含 `<= 1 GiB` 空洞自动拆段的新版 `scripts/prepare_stage2b.py` 重新打包（并通过 `verify_release.py` 门禁）后再刷写。
+  - 对照刷写日志中的 `needed at location` 和镜像分段表。先减去本机 macOS 分区起点，再比较每段的相对位置。若某个大空洞之后的几段都提前了相同的整倍数 4 GiB，可据此定位错位。
+  - 用本机原来的 `disk.img` 重新运行新版 `scripts/prepare_stage2b.py`，同时替换两个 sparse 文件。多系统包执行 `python3 scripts/elden_multiboot.py doctor --bundle <刷机包目录> --require-user-payloads`，单系统包按[首次安装指南](FIRST_INSTALL.md)校验。检查通过后用 `qdl` 刷写。
 
 ### 7.2 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75）
 - **症状**：开机过绿锁后没有正常清晰文字或菜单，而是竖屏出现数条水平白灰噪点带，或全屏密布横向条纹在滚动（类似花屏滚代码）。

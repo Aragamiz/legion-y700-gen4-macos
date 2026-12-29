@@ -1560,6 +1560,8 @@ guards = [
   "scripts/prepare_stage2b.py::token:MAX_DONT_CARE_PAGES",
   "scripts/multiboot/linux_packager.py::token:MAX_DONT_CARE_CHUNK_BLOCKS",
   "verify_release.py::check_store_sparse_pair",
+  "scripts/multiboot/doctor.py::audit_multiboot_bundle",
+  "test_multiboot_toolkit.py::test_pitfall118_doctor_audits_existing_sparse_pair",
   "test_first_install_tools.py::test_pitfall118_dont_care_chunk_splitting_and_fh_loader_u32_compat",
   "test_multiboot_linux_and_custom_installer.py::test_pitfall118_linux_sparse_splits_large_dont_care_chunks",
 ]

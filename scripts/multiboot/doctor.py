@@ -23,6 +23,11 @@ import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+if __package__ == "multiboot":
+    from verify_release import check_store_sparse_pair
+else:
+    from ..verify_release import check_store_sparse_pair
+
 from .boot_hook_elden import DEFAULT_BOARD_TOML, inspect_elden_boot_image
 from .esp_packager import MIN_LENOVO_TOUCH_FW_BYTES, OPLUS_TOUCH_FW_SHA256_BANNED
 from .gpt_planner import (
@@ -64,6 +69,13 @@ def _audit_qdl_xml(xml_path: Path, layout: dict) -> list[str]:
     progs = root.findall("program")
     if not progs:
         return [f"{xml_path.name}: contains no <program> elements"]
+
+    store = [p for p in progs if p.get("label") == "macos"]
+    if store and (
+        [p.get("filename") for p in store] != ["disk.sparse", "disk-header.sparse"]
+        or any(p.get("sparse") != "true" for p in store)
+    ):
+        errs.append(f"{xml_path.name}: expected disk.sparse followed by disk-header.sparse in sparse mode")
 
     for idx, elem in enumerate(progs, 1):
         a = elem.attrib
@@ -218,6 +230,23 @@ def audit_multiboot_bundle(
         else:
             record("qdl_xmls", True, f"{len(xmls)} XML files verified against protected redlines & layout LBAs")
 
+    # A template can precede copying the store. Once either file exists, always audit both.
+    store_stats = {}
+    macos = layout.get("by_name", {}).get("macos") if layout else None
+    if macos:
+        body = bundle_dir / "disk.sparse"
+        header = bundle_dir / "disk-header.sparse"
+        if require_user_payloads or body.exists() or header.exists():
+            store_errors, store_stats = check_store_sparse_pair(
+                body, header, expected_partition_sectors=macos["num_sectors"]
+            )
+            for error in store_errors:
+                record("macos_store", False, error)
+            if not store_errors:
+                record("macos_store", True, "Verified sparse pair, store geometry and chunk sizes")
+        else:
+            warnings.append("Pending disk.sparse and disk-header.sparse. Run doctor --require-user-payloads before a full install.")
+
     # 4. unixnu.toml & ESP files
     esp_root = bundle_dir / "esp_root"
     toml_path = esp_root / "EFI/UniXNU/unixnu.toml"
@@ -311,4 +340,5 @@ def audit_multiboot_bundle(
         "errors": errors,
         "warnings": warnings,
         "checks": checks,
+        "store_sparse": store_stats,
     }

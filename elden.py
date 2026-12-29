@@ -567,6 +567,13 @@ def build_stage2b_cmd(
     return cmd
 
 
+def copy_multiboot_store(sparse_dir: Path, bundle_dir: Path) -> None:
+    """Replace a previous run's store before stage audits the bundle."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("disk.sparse", "disk-header.sparse"):
+        shutil.copy2(sparse_dir / name, bundle_dir / name)
+
+
 def build_multiboot_stage_cmd(
     *,
     preset: str,
@@ -1318,7 +1325,7 @@ def run_9008_readonly_backup(state: WizardState, firehose: Path, *, slot: str = 
 
     gpt0_bak = bdir / "gpt_backup0.bin"
     run_cmd(
-        ["qdl", "-s", "ufs", str(firehose), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)],
+        ["qdl", "-R", "-s", "ufs", str(firehose), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)],
         dry_run=dry_run,
     )
 
@@ -1640,10 +1647,9 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
             allow_research=allow_res,
             build_esp_fat=True,
         )
-        run_cmd(mb_cmd, dry_run=dry_run)
         if not dry_run:
-            for sp in ("disk.sparse", "disk-header.sparse"):
-                shutil.copy2(sparse_dir / sp, bundle_dir / sp)
+            copy_multiboot_store(sparse_dir, bundle_dir)
+        run_cmd(mb_cmd, dry_run=dry_run)
         flash_xmls = ["flash_gpt0_multiboot.xml", "flash_stage2b_multiboot.xml"]
         if include_linux_rootfs:
             print_banner("正在准备 Mainline Linux 系统镜像（注入本机原厂固件 + 自动启用 Boot Guard）")

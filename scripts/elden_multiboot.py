@@ -468,7 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--bundle", type=Path, required=True, help="Staged multi-OS bundle directory")
     p_doc.add_argument("--board-toml", type=Path, default=DEFAULT_BOARD_TOML)
     p_doc.add_argument("--gop-toml", type=Path, default=None)
-    p_doc.add_argument("--require-user-payloads", action="store_true", help="Fail if user-supplied BOOT.BIN/iPadOS/Windows files are missing")
+    p_doc.add_argument("--require-user-payloads", action="store_true", help="Require the macOS sparse pair and all user-supplied boot files for a full install")
     p_doc.set_defaults(func=cmd_doctor)
 
     return ap

@@ -277,6 +277,8 @@ python3 scripts/prepare_stage2b.py \
 python3 scripts/verify_release.py \
   --config /tmp/elden_my_config.toml \
   --xml /tmp/elden-stage2b/flash_stage2b_full.xml \
+  --disk-sparse /tmp/elden-stage2b/disk.sparse \
+  --disk-header-sparse /tmp/elden-stage2b/disk-header.sparse \
   --allow-boot-a \
   --custom-gpt
 ```
@@ -284,6 +286,8 @@ python3 scripts/verify_release.py \
 ---
 
 ## 6. 分步安全刷写（先 Stage 2A 验证引导，再 Stage 2B 写盘）
+
+Windows 上部分 QFIL / `fh_loader` 版本会把旧镜像的尾部数据写错位置，界面仍显示成功。复用旧包时，先用新版工具按上一步检查两个 sparse 文件。若提示 `oversized DONT_CARE`，用原来的 `disk.img` 和本机分区参数重新打包，成对替换后再检查。
 
 1. **所有 XML 先跑 `qdl -n` 空跑（Dry-Run）**，确认零报错、**直连电脑主板原生 USB 口（禁用 USB Hub/扩展坞）**且电量 **≥ 50%**（`disk.sparse` 写入约 20 分钟，9008 下无 PD 快充，低电量易中途欠压重启）：
    > **关于 Firehose 文件名**：SM8750 原厂 9008 引导在官方包中常名为 `xbl_s_devprg_ns.melf`，部分线刷包/工具箱将其改名为 `prog_firehose_ddr.elf` 或 `prog_firehose_y700g4.melf`；只要 SHA-256 与本机原厂引导一致（`a3899380...`），三者即为同一份文件，`qdl` 以及本仓库 `scripts/flash_esp.sh` / `scripts/restore_android_boot.sh`（支持自动识别及 `--firehose <路径>`）均直接兼容，无需手工改名。

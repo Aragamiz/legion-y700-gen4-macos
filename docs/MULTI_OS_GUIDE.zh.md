@@ -150,6 +150,8 @@ cp /tmp/elden-mb-sparse/disk.sparse /tmp/elden-mb-sparse/disk-header.sparse /tmp
 
 ## 6. 刷前体检、`qdl -n` 空跑与单会话一次性刷写
 
+旧刷机包也要用新版 `doctor` 重新检查。部分 Windows QFIL / `fh_loader` 会写错大空洞之后的数据。若出现 `oversized DONT_CARE`，回到第 4 步用原 `disk.img` 重新打包，按第 5 步替换两个 sparse 文件后再检查。
+
 ```bash
 # 1. 多系统安全红线体检（必须 0 errors）：
 python3 scripts/elden_multiboot.py doctor --bundle /tmp/elden-multiboot-bundle --require-user-payloads
