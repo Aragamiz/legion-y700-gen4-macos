@@ -1423,6 +1423,55 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertEqual(raw[:4096], b"\x00" * 4096)
             self.assertEqual(raw[4096:], b"\xCD" * 4096)
 
+    def test_resolve_android_boot_source_skips_installer_and_uses_inactive_boot_b(self) -> None:
+        """When Plan B installer sits on boot_a, Stage 0 hooking MUST skip installer and pull stock Android from boot_b."""
+        def _make_gki_v4(path: Path, payload_tag: bytes) -> None:
+            k = bytearray(16384)
+            k[56:60] = b"ARMd"
+            k[128 : 128 + len(payload_tag)] = payload_tag
+            hdr = bytearray(4096)
+            struct.pack_into("<8sIIII16sI", hdr, 0, b"ANDROID!", len(k), 0, 0, 1584, b"\x00" * 16, 4)
+            path.write_bytes(bytes(hdr) + bytes(k))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pl = root / "by-partlabel"
+            pl.mkdir()
+            ram = root / "ram"
+            ram.mkdir()
+            boot_a = pl / "boot_a"
+            boot_b = pl / "boot_b"
+            _make_gki_v4(boot_a, b"Linux version 7.4.0-rc6-elden-inst")
+            _make_gki_v4(boot_b, b"Linux version 6.6.82-android15-coloros")
+
+            self.assertTrue(ENG.is_installer_boot_image(boot_a))
+            self.assertFalse(ENG.is_installer_boot_image(boot_b))
+
+            resolved, src = ENG.resolve_android_boot_source(
+                active_slot="a",
+                active_boot_ref=boot_a,
+                active_boot_dev=boot_a,
+                partlabel_dir=pl,
+                ram_backup_dir=ram,
+                esp_backup_ref=None,
+            )
+            self.assertEqual(src, "boot_b")
+            self.assertIsNotNone(resolved)
+            self.assertIn(b"android15-coloros", resolved.read_bytes())
+
+            # If boot_b is blank/zeroed as well, MUST fail closed (return None, never hook installer!)
+            boot_b.write_bytes(b"\x00" * 16384)
+            resolved_none, src_none = ENG.resolve_android_boot_source(
+                active_slot="a",
+                active_boot_ref=boot_a,
+                active_boot_dev=boot_a,
+                partlabel_dir=pl,
+                ram_backup_dir=ram,
+                esp_backup_ref=None,
+            )
+            self.assertIsNone(resolved_none)
+            self.assertEqual(src_none, "missing")
+
 
 if __name__ == "__main__":
     unittest.main()

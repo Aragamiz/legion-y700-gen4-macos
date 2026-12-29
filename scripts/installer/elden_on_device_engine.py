@@ -97,6 +97,109 @@ ADRENO_MICROCODE_SPECS = (
 )
 
 
+INSTALLER_BOOT_MARKERS = (b"erhai.installer=1", b"-elden-inst")
+
+
+def is_installer_boot_image(path: Path) -> bool:
+    """Return True if `path` is an Elden on-device installer boot image (raw v2/v4 or Stage-0-hooked installer)."""
+    if not (path.is_file() or path.is_block_device()):
+        return False
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(4096)
+            if len(hdr) < 64 or hdr[:8] != b"ANDROID!":
+                return False
+            if b"erhai.installer=1" in hdr[64:576]:
+                return True
+            ksize = struct.unpack_from("<I", hdr, 8)[0]
+            scan_limit = min(max(ksize, 0), 96 * 1024 * 1024)
+            rem = scan_limit
+            tail = b""
+            while rem > 0:
+                chunk = f.read(min(2 * 1024 * 1024, rem))
+                if not chunk:
+                    break
+                rem -= len(chunk)
+                buf = tail + chunk
+                for marker in INSTALLER_BOOT_MARKERS:
+                    if marker in buf:
+                        return True
+                tail = buf[-64:]
+    except OSError:
+        return False
+    return False
+
+
+def _is_valid_android_gki_boot(path: Path) -> bool:
+    """Return True if `path` holds a genuine non-installer Android GKI v4 boot image with an ARM64 kernel."""
+    if not (path.is_file() or path.is_block_device()):
+        return False
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(4096)
+            if len(hdr) < 64 or hdr[:8] != b"ANDROID!":
+                return False
+            ksize = struct.unpack_from("<I", hdr, 8)[0]
+            hver = struct.unpack_from("<I", hdr, 40)[0]
+            if hver != 4 or ksize < 4096 or ksize > 96 * 1024 * 1024:
+                return False
+            khead = f.read(64)
+            if len(khead) < 64 or (khead[56:60] != b"ARMd" and khead[:2] != b"\x1f\x8b"):
+                return False
+    except OSError:
+        return False
+    return not is_installer_boot_image(path)
+
+
+def _copy_boot_image_bounded(src: Path, dst: Path, max_bytes: int = ti.BOOT_PARTITION_BYTES) -> Path:
+    """Copy a boot partition or file (up to 96 MiB) into RAM work storage."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    copied = 0
+    with src.open("rb") as fin, tmp.open("wb") as fout:
+        while copied < max_bytes:
+            chunk = fin.read(min(1 << 20, max_bytes - copied))
+            if not chunk:
+                break
+            fout.write(chunk)
+            copied += len(chunk)
+    os.replace(tmp, dst)
+    return dst
+
+
+def resolve_android_boot_source(
+    *,
+    active_slot: str,
+    active_boot_ref: Path | None,
+    active_boot_dev: Path,
+    partlabel_dir: Path,
+    ram_backup_dir: Path,
+    esp_backup_ref: Path | None = None,
+) -> tuple[Path | None, str]:
+    """Locate a genuine non-installer stock Android GKI v4 boot image for Stage 0 hooking.
+
+    When booted via Plan B (6-second 9008 flash of `elden-installer-gki-v4.img` onto active
+    `boot_{slot}`), active `boot_{slot}` contains the installer kernel — NEVER hook it as Android!
+    Precedence:
+      1. Saved `macos_esp/EFI/elden-installer/backup/boot_a_ref.img` (if valid & non-installer)
+      2. Active slot `active_boot_ref` / `active_boot_dev` (if valid & non-installer)
+      3. Inactive A/B slot `boot_{other_slot}` (e.g. `boot_b` when active is `a`)
+    """
+    if esp_backup_ref is not None and _is_valid_android_gki_boot(esp_backup_ref):
+        return esp_backup_ref, "esp_backup"
+    if active_boot_ref is not None and _is_valid_android_gki_boot(active_boot_ref):
+        return active_boot_ref, f"boot_{active_slot}_ref"
+    if _is_valid_android_gki_boot(active_boot_dev):
+        dst = ram_backup_dir / f"android_boot_{active_slot}.img"
+        return _copy_boot_image_bounded(active_boot_dev, dst), f"boot_{active_slot}_dev"
+    other_slot = "b" if active_slot == "a" else "a"
+    other_dev = partlabel_dir / f"boot_{other_slot}"
+    if _is_valid_android_gki_boot(other_dev):
+        dst = ram_backup_dir / f"android_boot_{other_slot}.img"
+        return _copy_boot_image_bounded(other_dev, dst), f"boot_{other_slot}"
+    return None, "missing"
+
+
 def detect_active_slot(cmdline_path: Path = DEFAULT_ABL_CMDLINE) -> str:
     """Detect active Android A/B slot ('a' or 'b') from ABL cmdline (supports OTA-updated _b tablets)."""
     if cmdline_path.is_file():
@@ -1218,7 +1321,7 @@ def run_on_device_install(
                     bdir = esp_root / BACKUP_REL
                     bdir.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(ram_backup_dir / "gpt_primary_orig.bin", bdir / "gpt_primary_orig.bin")
-                    if ref_boot is not None:
+                    if ref_boot is not None and not is_installer_boot_image(ref_boot):
                         shutil.copyfile(ref_boot, bdir / "boot_a_ref.img")
                     ti.save_resumable_state(
                         esp_root,
@@ -1319,7 +1422,27 @@ def run_on_device_install(
         recipe_toml.write_text(render_user_recipe_toml(cfg.region, cfg.account), encoding="utf-8")
 
         esp_scan_copy: Path | None = None
-        if cfg.mode == "update":
+        esp_backup_ref: Path | None = None
+        if cfg.mode in ("update", "reinstall-macos") and not cfg.dry_run:
+            with ops.mount_esp(writable=False) as esp_ro:
+                if (esp_ro / BACKUP_REL / "boot_a_ref.img").is_file():
+                    cand_esp_ref = ram_backup_dir / "esp_boot_a_ref.img"
+                    shutil.copyfile(esp_ro / BACKUP_REL / "boot_a_ref.img", cand_esp_ref)
+                    if not is_installer_boot_image(cand_esp_ref):
+                        esp_backup_ref = cand_esp_ref
+                if cfg.mode == "update":
+                    esp_scan_copy = cfg.work_root / "esp-scan-ro"
+                    if esp_scan_copy.exists():
+                        shutil.rmtree(esp_scan_copy)
+                    if (esp_ro / SCAN_REL).is_dir():
+                        shutil.copytree(esp_ro / SCAN_REL, esp_scan_copy)
+                    if (esp_ro / "EFI/DARWIN/VERSION").is_file():
+                        shutil.copyfile(esp_ro / "EFI/DARWIN/VERSION", esp_scan_copy.parent / "VERSION")
+                    if esp_backup_ref is not None and (ref_boot is None or is_installer_boot_image(ref_boot)):
+                        if ref_boot is None:
+                            ref_boot = ram_backup_dir / "boot_a_ref.img"
+                        shutil.copyfile(esp_backup_ref, ref_boot)
+        elif cfg.mode == "update":
             esp_scan_copy = cfg.work_root / "esp-scan-ro"
             if esp_scan_copy.exists():
                 shutil.rmtree(esp_scan_copy)
@@ -1329,9 +1452,14 @@ def run_on_device_install(
                 if (esp_ro / "EFI/DARWIN/VERSION").is_file():
                     shutil.copyfile(esp_ro / "EFI/DARWIN/VERSION", esp_scan_copy.parent / "VERSION")
                 if (esp_ro / BACKUP_REL / "boot_a_ref.img").is_file():
+                    cand_esp_ref = ram_backup_dir / "esp_boot_a_ref.img"
+                    shutil.copyfile(esp_ro / BACKUP_REL / "boot_a_ref.img", cand_esp_ref)
+                    if not is_installer_boot_image(cand_esp_ref):
+                        esp_backup_ref = cand_esp_ref
                     if ref_boot is None:
                         ref_boot = ram_backup_dir / "boot_a_ref.img"
-                    shutil.copyfile(esp_ro / BACKUP_REL / "boot_a_ref.img", ref_boot)
+                    if not is_installer_boot_image(cand_esp_ref):
+                        shutil.copyfile(cand_esp_ref, ref_boot)
 
         assembled = ops.build_project_and_system(
             mode=cfg.mode,
@@ -1391,14 +1519,30 @@ def run_on_device_install(
         stage0_bin = hydrated_out / "stage0.bin"
         esp_shim_bin = hydrated_out / "boot-inputs/esp-shim.bin"
         esp_fd_bin = hydrated_out / "erhai-esp.fd"
+        android_boot_for_hook: Path | None = None
+        android_boot_source = "none"
         can_hook_stage0 = (
             "android" in target_systems
-            and ref_boot is not None
             and stage0_bin.is_file()
             and esp_shim_bin.is_file()
             and esp_fd_bin.is_file()
+            and (ref_boot is not None or unlocked)
         )
         if can_hook_stage0:
+            android_boot_for_hook, android_boot_source = resolve_android_boot_source(
+                active_slot=active_slot,
+                active_boot_ref=ref_boot,
+                active_boot_dev=boot_dev,
+                partlabel_dir=cfg.partlabel_dir,
+                ram_backup_dir=ram_backup_dir,
+                esp_backup_ref=esp_backup_ref,
+            )
+            if android_boot_for_hook is None:
+                other_slot = "b" if active_slot == "a" else "a"
+                raise RuntimeError(
+                    f"未找到原厂安卓内核（当前 boot_{active_slot} 为安装器镜像，且备用槽位 boot_{other_slot} "
+                    f"与 ESP 备份中均无有效 Android GKI v4 内核）。请先用电脑向导恢复原厂 boot 或改选纯 macOS 方案。"
+                )
             scripts_dir = str(cfg.elden_repo / "scripts")
             if scripts_dir not in sys.path:
                 sys.path.insert(0, scripts_dir)
@@ -1412,10 +1556,10 @@ def run_on_device_install(
                 stage0_bytes=stage0_bin.read_bytes(),
                 bootshim_uefi_bytes=compose_bootshim_uefi(esp_shim_bin.read_bytes(), esp_fd_bin.read_bytes()),
                 out_path=final_boot,
-                android_boot_path=ref_boot,
+                android_boot_path=android_boot_for_hook,
                 board_toml=board_toml,
                 avb_key_path=use_avb_key,
-                reference_boot_path=ref_boot,
+                reference_boot_path=ref_boot or android_boot_for_hook,
                 match_reference_rollback=True,
                 unsigned_avb=(use_avb_key is None and unlocked),
                 raw_only=False,
@@ -1450,8 +1594,13 @@ def run_on_device_install(
                 _atomic_write_esp_payload(esp_rw, assembled)
                 bdir = esp_rw / BACKUP_REL
                 bdir.mkdir(parents=True, exist_ok=True)
-                if ref_boot is not None and not (bdir / "boot_a_ref.img").is_file():
-                    shutil.copyfile(ref_boot, bdir / "boot_a_ref.img")
+                esp_ref_dst = bdir / "boot_a_ref.img"
+                best_ref = android_boot_for_hook if android_boot_for_hook is not None else ref_boot
+                if best_ref is not None and (not esp_ref_dst.is_file() or is_installer_boot_image(esp_ref_dst)):
+                    if not is_installer_boot_image(best_ref):
+                        shutil.copyfile(best_ref, esp_ref_dst)
+                    elif not esp_ref_dst.is_file():
+                        shutil.copyfile(best_ref, esp_ref_dst)
 
         boot_sha = ti.flash_boot_a_with_readback(boot_dev, final_boot, dry_run=cfg.dry_run)
         slot_marked = False
@@ -1489,6 +1638,7 @@ def run_on_device_install(
             "sensors_pack_installed": bool(sensors_pack_sha),
             "sensors_pack_sha256": sensors_pack_sha,
             "multiboot_stage0_used": multiboot_stage0_used,
+            "android_boot_source": android_boot_source,
             "linux_installed": bool(linux_result and linux_result.get("ok")),
             "linux_result": linux_result,
             "touch_fw_staged": bool(assembled.get("touch_fw")),
