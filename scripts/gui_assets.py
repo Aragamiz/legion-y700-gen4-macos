@@ -2287,6 +2287,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }}
 
     async function refreshEdl() {{
+      if (app.edlInFlight) return;
+      app.edlInFlight = true;
       try {{
         const edl = await apiGet('/api/edl');
         app.edl = edl;
@@ -2294,7 +2296,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         pill.className = 'status-pill ' + (edl.connected ? 'ok' : 'warn');
         pill.innerHTML = `<span class="dot"></span> ${{edl.connected ? '已连上' : '待接入'}}`;
         updateCoachBanners();
-      }} catch (_e) {{}}
+      }} catch (_e) {{}} finally {{
+        app.edlInFlight = false;
+      }}
     }}
 
     async function inspectSelectedFiles() {{
@@ -2572,11 +2576,16 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }}
       $('btn-open-out').textContent = env.os === 'Darwin' ? '在访达中显示' : '打开输出目录';
 
-      const missing = [].concat(env.missing_flash || [], env.missing_pack || []);
+      const missing = isWin
+        ? [].concat(env.missing_flash || [])
+        : [].concat(env.missing_flash || [], env.missing_pack || []);
       const mBox = $('env-missing-box');
       if (missing.length) {{
         mBox.classList.remove('hidden');
-        mBox.innerHTML = `<strong>本机缺少工具：${{escapeHtml(missing.join(', '))}}</strong><br>安装建议：<code>${{escapeHtml(env.install_hint)}}</code>`;
+        const hint = isWin
+          ? '推荐直接解压 EldenWizard-Windows-x64.zip 并双击 EldenWizard.exe（已内置 qdl.exe，无需手动装工具），或将 qdl.exe 加入系统 PATH。'
+          : env.install_hint;
+        mBox.innerHTML = `<strong>本机缺少工具：${{escapeHtml(missing.join(', '))}}</strong><br>安装建议：<code>${{escapeHtml(hint)}}</code>`;
       }} else {{
         mBox.classList.add('hidden');
       }}

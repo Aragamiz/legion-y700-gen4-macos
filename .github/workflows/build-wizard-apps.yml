@@ -123,8 +123,8 @@ jobs:
           }
           Get-ChildItem -Path $appDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 
-          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + qdl)
-          & "$pyDir\python.exe" -c "import cryptography, sys; sys.path.insert(0, r'$appDir'); import elden_gui as g; st=g.get_bundled_aosp_key_status(); assert st['sha1_ok'], st; print('WIN_BUNDLE_SMOKE_OK', st)"
+          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + Win32 SetupAPI 9008 probe + qdl)
+          & "$pyDir\python.exe" -c "import cryptography, sys, time; sys.path.insert(0, r'$appDir'); import elden_gui as g; st=g.get_bundled_aosp_key_status(); assert st['sha1_ok'], st; t0=time.monotonic(); edl=g._detect_9008_windows_setupapi(); dt_ms=(time.monotonic()-t0)*1000; assert isinstance(edl, dict) and 'connected' in edl, edl; print(f'WIN_BUNDLE_SMOKE_OK setupapi={dt_ms:.1f}ms', st, edl)"
           if ($LASTEXITCODE -ne 0) { throw "Embedded Python smoke check failed" }
           & "$binDir\qdl.exe" --version
 

@@ -316,6 +316,22 @@ def detect_host_environment() -> dict[str, Any]:
             pass
     has_kvm = os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK)
 
+    qdl_path = shutil.which("qdl")
+    if not qdl_path:
+        qdl_names = ("qdl.exe", "qdl") if sys_name == "Windows" else ("qdl",)
+        for base in (
+            REPO_ROOT.parent / "bin",
+            REPO_ROOT / "bin",
+            Path(sys.executable).resolve().parent.parent / "bin",
+        ):
+            for name in qdl_names:
+                cand = base / name
+                if cand.is_file():
+                    qdl_path = str(cand)
+                    break
+            if qdl_path:
+                break
+
     tools = {
         "git": shutil.which("git"),
         "zstd": shutil.which("zstd"),
@@ -327,7 +343,7 @@ def detect_host_environment() -> dict[str, Any]:
             or ("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs" if Path("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs").is_file() else None)
             or ("/usr/local/opt/e2fsprogs/sbin/mke2fs" if Path("/usr/local/opt/e2fsprogs/sbin/mke2fs").is_file() else None)
         ),
-        "qdl": shutil.which("qdl"),
+        "qdl": qdl_path,
         "clang": shutil.which("clang"),
         "ssh": shutil.which("ssh"),
         "scp": shutil.which("scp"),

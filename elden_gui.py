@@ -567,6 +567,115 @@ def inspect_files_oem_resign_helper(
     }
 
 
+def _parse_windows_usb_enum_text(text: str) -> dict[str, Any]:
+    """Parse Windows pnputil / PowerShell USB enumeration output for 05c6:9008 and Lenovo 17ef:*."""
+    upper = text.upper()
+    if "VID_05C6&PID_9008" in upper or "VID_05C6&amp;PID_9008" in upper:
+        details = "Qualcomm EDL 05c6:9008"
+        for line in text.splitlines():
+            ls = line.strip()
+            if "9008" in ls or "QDLoader" in ls or "QUSB_BULK" in ls:
+                if ":" in ls and "VID_05C6" not in ls.upper():
+                    val = ls.split(":", 1)[1].strip()
+                    if val:
+                        details = val
+                        break
+        return {"connected": True, "details": details, "lenovo_normal": False}
+    lenovo = "VID_17EF" in upper
+    return {"connected": False, "details": "", "lenovo_normal": lenovo}
+
+
+def _detect_9008_windows_setupapi() -> dict[str, Any] | None:
+    """Fast (<2ms), zero-subprocess Win32 SetupAPI USB check (works with WinUSB/Zadig, libusbK, and Qualcomm COM)."""
+    import ctypes
+    from ctypes import wintypes
+
+    DIGCF_PRESENT = 0x00000002
+    DIGCF_ALLCLASSES = 0x00000004
+    SPDRP_DEVICEDESC = 0x00000000
+    SPDRP_FRIENDLYNAME = 0x0000000C
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class SP_DEVINFO_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_uint32),
+            ("ClassGuid", ctypes.c_ubyte * 16),
+            ("DevInst", ctypes.c_uint32),
+            ("Reserved", ctypes.c_size_t),
+        ]
+
+    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+    setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
+    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(SP_DEVINFO_DATA)]
+    setupapi.SetupDiEnumDeviceInfo.restype = wintypes.BOOL
+    setupapi.SetupDiGetDeviceInstanceIdW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(SP_DEVINFO_DATA),
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    setupapi.SetupDiGetDeviceInstanceIdW.restype = wintypes.BOOL
+    setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(SP_DEVINFO_DATA),
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    setupapi.SetupDiGetDeviceRegistryPropertyW.restype = wintypes.BOOL
+    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
+
+    hdev = setupapi.SetupDiGetClassDevsW(None, "USB", None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
+    if not hdev or hdev == INVALID_HANDLE_VALUE:
+        return None
+
+    lenovo_normal = False
+    try:
+        idx = 0
+        id_buf = ctypes.create_unicode_buffer(512)
+        prop_buf = ctypes.create_unicode_buffer(512)
+        while True:
+            info = SP_DEVINFO_DATA()
+            info.cbSize = ctypes.sizeof(info)
+            if not setupapi.SetupDiEnumDeviceInfo(hdev, idx, ctypes.byref(info)):
+                break
+            idx += 1
+            if not setupapi.SetupDiGetDeviceInstanceIdW(hdev, ctypes.byref(info), id_buf, len(id_buf), None):
+                continue
+            inst = id_buf.value.upper()
+            if "VID_05C6&PID_9008" in inst:
+                label = ""
+                for prop_id in (SPDRP_FRIENDLYNAME, SPDRP_DEVICEDESC):
+                    if setupapi.SetupDiGetDeviceRegistryPropertyW(
+                        hdev,
+                        ctypes.byref(info),
+                        prop_id,
+                        None,
+                        prop_buf,
+                        ctypes.sizeof(prop_buf),
+                        None,
+                    ):
+                        val = prop_buf.value.strip()
+                        if val:
+                            label = val
+                            break
+                return {
+                    "connected": True,
+                    "details": label or "Qualcomm EDL 05c6:9008",
+                    "lenovo_normal": False,
+                }
+            if "VID_17EF" in inst:
+                lenovo_normal = True
+    finally:
+        setupapi.SetupDiDestroyDeviceInfoList(hdev)
+    return {"connected": False, "details": "", "lenovo_normal": lenovo_normal}
+
+
 def detect_9008_device() -> dict[str, Any]:
     """Read-only per-device check for Qualcomm 9008 (05c6:9008) and Lenovo normal USB (17ef:*)."""
     sys_name = platform.system()
@@ -605,19 +714,47 @@ def detect_9008_device() -> dict[str, Any]:
             return {"connected": False, "details": "", "lenovo_normal": lenovo_normal}
 
         if sys_name == "Windows":
+            # 1. Primary: native Win32 SetupAPI (<2ms, zero subprocess, works with WinUSB/Zadig & Qualcomm COM)
+            try:
+                api_res = _detect_9008_windows_setupapi()
+                if api_res is not None:
+                    return api_res
+            except Exception:
+                pass
+
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            # 2. Fallback 1: native pnputil.exe (~80ms, no PowerShell cold start)
+            try:
+                res = subprocess.run(
+                    ["pnputil", "/enum-devices", "/connected"],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=6,
+                    creationflags=no_win,
+                )
+                if res.returncode == 0 and res.stdout:
+                    return _parse_windows_usb_enum_text(res.stdout)
+            except Exception:
+                pass
+
+            # 3. Fallback 2: PowerShell (checks InstanceId directly; never fails on null FriendlyName)
             res = subprocess.run(
                 [
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "$d = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_05C6&PID_9008' } | Select-Object -First 1 -ExpandProperty FriendlyName; "
-                    "if ($d) { Write-Output ('EDL:' + $d) } else { "
+                    "$d = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_05C6&PID_9008' } | Select-Object -First 1; "
+                    "if ($d) { $n = if ($d.FriendlyName) { $d.FriendlyName } elseif ($d.Name) { $d.Name } else { $d.InstanceId }; Write-Output ('EDL:' + $n) } else { "
                     "$l = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_17EF' } | Select-Object -First 1; "
                     "if ($l) { Write-Output 'LENOVO' } }",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=4,
+                errors="replace",
+                timeout=8,
+                creationflags=no_win,
             )
             out = res.stdout.strip()
             if out.startswith("EDL:"):
