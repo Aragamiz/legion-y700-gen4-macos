@@ -165,6 +165,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             "tools/EldenWizard/EldenWizard.swift",
             "tools/EldenWizard/WizardIcon.swift",
             "tools/EldenWizard/build_elden_wizard.sh",
+            "Elden一键向导.command",
         ):
             p = REPO_ROOT / rel
             self.assertTrue(p.is_file(), f"Missing native shell file: {rel}")
@@ -174,6 +175,24 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("NSVisualEffectView", swift_txt)
         self.assertIn("WKWebView", swift_txt)
         self.assertIn("ELDEN_GUI_READY ", swift_txt)
+        # Regression guard: macOS EldenWizard.app must prioritize bundled Python 3.14 and probe `import tomllib`
+        # so Apple CLT /usr/bin/python3 (3.9.6) can never crash elden_gui.py with ModuleNotFoundError: tomllib.
+        self.assertIn("python/bin/python3", swift_txt)
+        self.assertIn("import tomllib", swift_txt)
+        self.assertIn("pythonSupportsTomllib", swift_txt)
+        self.assertIn("PYTHONNOUSERSITE", swift_txt)
+        self.assertIn("未找到 Python 3.11+ 运行环境", swift_txt)
+
+        wf_txt = (REPO_ROOT / ".github/workflows/build-wizard-apps.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/elden_runtime.py ensure", wf_txt)
+        self.assertIn("Contents/Resources/python", wf_txt)
+        self.assertIn("MAC_BUNDLE_SMOKE_OK", wf_txt)
+        self.assertIn("codesign --verify --deep --strict", wf_txt)
+
+        cmd_txt = (REPO_ROOT / "Elden一键向导.command").read_text(encoding="utf-8")
+        self.assertIn("resolve_python311", cmd_txt)
+        self.assertIn("import tomllib", cmd_txt)
+        self.assertIn("scripts/elden_runtime.py", cmd_txt)
 
     def test_windows_webview2_shell_icon_and_pure_python_restore_xml(self) -> None:
         for rel in (

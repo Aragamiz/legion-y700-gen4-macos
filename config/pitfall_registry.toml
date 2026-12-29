@@ -1634,3 +1634,17 @@ guards = [
   "tools/EldenStatus/EldenStatus.swift::token:org.elden.unlock.authdb.changed",
   "test_verify_release.py::test_elden_unlock_suite_localization_and_safety",
 ]
+
+[[pitfalls]]
+id = 124
+workspace_ids = []
+severity = "P1"
+subsystem = "macos_wizard_python_runtime"
+summary = "EldenWizard.app previously shipped without a bundled Python runtime and blindly selected /usr/bin/python3 (Apple CLT 3.9.6) without checking `import tomllib`, crashing on Macs without Homebrew Python with ModuleNotFoundError: No module named 'tomllib'. Bundle pinned arm64 Python 3.14 + cryptography inside Contents/Resources/python, verify `import tomllib` in EldenWizard.swift and Elden一键向导.command before selecting any Python candidate, and gate macOS CI releases with codesign verify and MAC_BUNDLE_SMOKE_OK."
+enforcement = "automated_guard"
+guards = [
+  "test_elden_gui_and_bundled_key.py::test_native_macos_shell_sources_present_and_clean",
+  "tools/EldenWizard/EldenWizard.swift::token:pythonSupportsTomllib",
+  ".github/workflows/build-wizard-apps.yml::token:MAC_BUNDLE_SMOKE_OK",
+  "Elden一键向导.command::token:resolve_python311",
+]

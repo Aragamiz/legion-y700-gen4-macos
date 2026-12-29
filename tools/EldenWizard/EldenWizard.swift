@@ -180,23 +180,70 @@ final class WizardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return nil
     }
 
-    private func findPython3(envPath: String) -> String {
-        let candidates = [
-            "/opt/homebrew/bin/python3",
-            "/usr/local/bin/python3",
-            "/usr/bin/python3",
-        ]
+    private func pythonSupportsTomllib(_ path: String, isBundled: Bool) -> Bool {
         let fm = FileManager.default
-        for c in candidates where fm.isExecutableFile(atPath: c) {
-            return c
+        guard fm.isExecutableFile(atPath: path) else { return false }
+        // Avoid triggering the macOS Xcode CLT install popup when /usr/bin/python3 is an uninstalled stub
+        if path == "/usr/bin/python3" &&
+           !fm.isExecutableFile(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3") {
+            return false
         }
-        for dir in envPath.split(separator: ":") {
-            let p = String(dir) + "/python3"
-            if fm.isExecutableFile(atPath: p) {
-                return p
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: path)
+        probe.arguments = ["-c", "import tomllib"]
+        if isBundled {
+            var penv = ProcessInfo.processInfo.environment
+            penv["PYTHONNOUSERSITE"] = "1"
+            probe.environment = penv
+        }
+        probe.standardOutput = FileHandle.nullDevice
+        probe.standardError = FileHandle.nullDevice
+        do {
+            try probe.run()
+            probe.waitUntilExit()
+            return probe.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    private func findPython3(envPath: String) -> (path: String, isBundled: Bool)? {
+        let fm = FileManager.default
+        var candidates: [(String, Bool)] = []
+        if let resURL = Bundle.main.resourceURL {
+            candidates.append((resURL.appendingPathComponent("python/bin/python3").path, true))
+        }
+        let homeDir = fm.homeDirectoryForCurrentUser.path
+        candidates.append(("/opt/elden/python/bin/python3", false))
+        candidates.append((homeDir + "/Library/Application Support/Elden/runtime/python/bin/python3", false))
+
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            for bin in ["python3.14", "python3.13", "python3.12", "python3.11", "python3"] {
+                candidates.append(("\(dir)/\(bin)", false))
             }
         }
-        return "/usr/bin/python3"
+        for ver in ["3.14", "3.13", "3.12", "3.11"] {
+            candidates.append(("/Library/Frameworks/Python.framework/Versions/\(ver)/bin/python3", false))
+        }
+        for dir in envPath.split(separator: ":") {
+            let d = String(dir)
+            if d.isEmpty { continue }
+            for bin in ["python3.14", "python3.13", "python3.12", "python3.11", "python3"] {
+                candidates.append(("\(d)/\(bin)", false))
+            }
+        }
+
+        var seen = Set<String>()
+        for (raw, isBundled) in candidates {
+            guard fm.isExecutableFile(atPath: raw) else { continue }
+            let resolved = URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
+            if seen.contains(resolved) { continue }
+            seen.insert(resolved)
+            if pythonSupportsTomllib(raw, isBundled: isBundled) {
+                return (raw, isBundled)
+            }
+        }
+        return nil
     }
 
     private func launchBackendAndLoad() {
@@ -219,10 +266,23 @@ final class WizardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             pathParts.append(existing)
         }
         let mergedPath = pathParts.joined(separator: ":")
-        env["PATH"] = mergedPath
-        env["PYTHONUNBUFFERED"] = "1"
 
-        let py = findPython3(envPath: mergedPath)
+        guard let (py, isBundled) = findPython3(envPath: mergedPath) else {
+            showFatalAlert(
+                title: "未找到 Python 3.11+ 运行环境",
+                detail: "Y700 四代安装向导需要 Python 3.11 或更高版本（内置 tomllib 标准库），当前 Mac 仅检测到旧版系统 Python（3.9）。\n\n推荐以下任一方式解决：\n1. 从 GitHub Releases 重新下载最新版 EldenWizard-macOS-arm64.zip（已内置独立 Python 3.14，开箱即用）\n2. 在终端执行：brew install python\n3. 或在仓库目录执行：python3 scripts/elden_runtime.py ensure"
+            )
+            return
+        }
+
+        let pyBinDir = URL(fileURLWithPath: py).deletingLastPathComponent().path
+        env["PATH"] = "\(pyBinDir):\(mergedPath)"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if isBundled {
+            env["PYTHONNOUSERSITE"] = "1"
+        }
+
         proc.executableURL = URL(fileURLWithPath: py)
         proc.arguments = [
             repoRoot.appendingPathComponent("elden_gui.py").path,

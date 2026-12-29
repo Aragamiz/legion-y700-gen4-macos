@@ -30,17 +30,29 @@ jobs:
       - name: Build native EldenWizard.app (arm64)
         run: bash tools/EldenWizard/build_elden_wizard.sh
 
-      - name: Bundle standalone runtime & official qualcomm/qdl inside EldenWizard.app
+      - name: Bundle standalone Python 3.14 + cryptography + official qualcomm/qdl inside EldenWizard.app
         run: |
           APP="tools/EldenWizard/build/EldenWizard.app"
           REPO_DST="$APP/Contents/Resources/elden-repo"
           BIN_DST="$APP/Contents/Resources/bin"
+          PY_DST="$APP/Contents/Resources/python"
           mkdir -p "$REPO_DST" "$BIN_DST"
 
+          # 1. Stage standalone wizard scripts + bundled public AOSP testkey
           cp elden.py elden_gui.py "$REPO_DST/"
           cp -R keys config boards scripts templates "$REPO_DST/"
           find "$REPO_DST" -name "__pycache__" -type d -exec rm -rf {} +
 
+          # 2. Bundle SHA-256-verified standalone arm64 Python 3.14 (stdlib tomllib + compression.zstd)
+          #    so Macs with only Apple CLT Python 3.9 never fail with ModuleNotFoundError: tomllib.
+          python3 scripts/elden_runtime.py ensure \
+            --dest "$PY_DST" \
+            --mirror direct \
+            --cache-dir "$RUNNER_TEMP/py-cache"
+          "$PY_DST/bin/python3" -m pip install --no-cache-dir --only-binary=:all: cryptography
+          find "$PY_DST" -name "__pycache__" -type d -exec rm -rf {} +
+
+          # 3. Official qualcomm/qdl macOS arm64 binary
           curl -fSL -o "$RUNNER_TEMP/qdl-mac.zip" \
             "https://github.com/qualcomm/qdl/releases/download/${QDL_VERSION}/qdl-binary-macos-15-arm64-${QDL_VERSION}.zip"
           unzip -q -o "$RUNNER_TEMP/qdl-mac.zip" -d "$RUNNER_TEMP/qdl-mac"
@@ -49,7 +61,26 @@ jobs:
           chmod +x "$BIN_DST/qdl"
           "$BIN_DST/qdl" --version || true
 
+          # 4. Ad-hoc sign bundled Mach-O binaries + .app bundle cleanly
+          find "$PY_DST" "$BIN_DST" -type f \( -name "*.dylib" -o -name "*.so" -o -perm -111 \) | while IFS= read -r f; do
+            if file -b "$f" | grep -q "Mach-O"; then
+              codesign --force --sign - "$f"
+            fi
+          done
           codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          # 5. Automated smoke check inside the self-contained macOS bundle (no Homebrew on PATH, zero .pyc writes)
+          PATH="/usr/bin:/bin" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$PY_DST/bin/python3" -B -I -c "
+          import compression.zstd, cryptography, sys, tomllib
+          sys.path.insert(0, '$REPO_DST')
+          import elden_gui as g
+          st = g.get_bundled_aosp_key_status()
+          assert st['sha1_ok'], st
+          print('MAC_BUNDLE_SMOKE_OK', sys.version.split()[0], cryptography.__version__, st)
+          "
+          codesign --verify --deep --strict "$APP"
+
           mkdir -p "$RUNNER_TEMP/out"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$RUNNER_TEMP/out/EldenWizard-macOS-arm64.zip"
           ls -lh "$RUNNER_TEMP/out/EldenWizard-macOS-arm64.zip"
