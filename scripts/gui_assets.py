@@ -1335,7 +1335,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                   <div class="hint">只读不写、零风险，备份好会自动填入下方所有路径。</div>
                 </div>
                 <div style="display:flex; gap:8px;">
-                  <button type="button" class="btn sm" id="btn-backup-dry">预演备份</button>
                   <button type="button" class="btn primary sm" id="btn-backup-run">一键只读备份</button>
                 </div>
               </div>
@@ -1344,11 +1343,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             <!-- Backup file pickers -->
             <div class="card" id="sec-backups">
               <div class="card-head">
-                <h3>② 确认原厂备份文件（选好自动体检）</h3>
-                <div style="display:flex; gap:6px;">
-                  <button type="button" class="btn sm" id="btn-import-rom-dir">从线刷包目录导入…</button>
-                  <button type="button" class="btn sm" id="btn-inspect-files">立即体检</button>
-                </div>
+                <h3>② 确认原厂备份文件（选好自动核验）</h3>
+                <button type="button" class="btn sm" id="btn-import-rom-dir">从线刷包目录导入…</button>
               </div>
 
               <div class="callout" style="font-size:12px; margin-bottom:11px;">
@@ -1576,7 +1572,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           <section id="page-run" class="step-stage hidden">
             <div class="panel-head">
               <h2 id="run-title">最后核对，点一下开始</h2>
-              <p id="run-desc">不确定可以先点「预演试跑」验证流程，确认无误再点蓝色按钮正式执行。</p>
+              <p id="run-desc">点击下方按钮后会自动先完成安全模拟校验，确认无误后再写入平板。</p>
             </div>
 
             <div id="tablet-next-preview" class="callout ok hidden">
@@ -1593,7 +1589,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             </div>
 
             <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:14px;">
-              <button type="button" class="btn" id="btn-run-dry">仅预演试跑（不写平板）</button>
               <button type="button" class="btn primary ready-pulse" id="btn-run-real">开始正式执行</button>
               <button type="button" class="btn danger hidden" id="btn-cancel-job">中止任务</button>
               <button type="button" class="btn hidden" id="btn-open-out">在访达中显示</button>
@@ -1844,7 +1839,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       if (isFirst) {{
         $('bottom-hint').textContent = '点选上方任意卡片直接进入下一步 · 随时可返回';
       }} else if (isLast) {{
-        $('bottom-hint').textContent = '支持先「预演试跑」验证，确认无误再正式执行';
+        $('bottom-hint').textContent = '写入前会自动通过安全校验与红线门禁';
       }} else {{
         const nextTitle = flow[clamped + 1].title;
         $('btn-next').textContent = `下一步：${{nextTitle}} →`;
@@ -2171,7 +2166,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('job-log').textContent = '';
       $('job-banner').classList.add('hidden');
       $('btn-open-out').classList.add('hidden');
-      $('btn-run-dry').disabled = true;
       $('btn-run-real').disabled = true;
       $('btn-prev').disabled = true;
       $('btn-top-back').disabled = true;
@@ -2188,7 +2182,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         app.jobPollTimer = setInterval(pollJob, 450);
         pollJob();
       }} catch (err) {{
-        $('btn-run-dry').disabled = false;
         $('btn-run-real').disabled = false;
         $('btn-prev').disabled = false;
         $('btn-top-back').disabled = false;
@@ -2216,7 +2209,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         if (data.status !== 'running') {{
           clearInterval(app.jobPollTimer);
           app.jobPollTimer = null;
-          $('btn-run-dry').disabled = false;
           $('btn-run-real').disabled = false;
           $('btn-prev').disabled = false;
           $('btn-top-back').disabled = false;
@@ -2382,7 +2374,12 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     ['inp-firehose', 'inp-stock-boot', 'inp-gpt0', 'inp-fw-dir', 'inp-upd-fw', 'inp-upd-disk', 'inp-upd-inv'].forEach((id) => {{
       $(id).addEventListener('input', updateCoachBanners);
-      $(id).addEventListener('change', updateCoachBanners);
+      $(id).addEventListener('change', () => {{
+        updateCoachBanners();
+        if (['inp-gpt0', 'inp-stock-boot', 'inp-fw-dir'].includes(id) && $(id).value.trim()) {{
+          inspectSelectedFiles();
+        }}
+      }});
     }});
 
     $('sel-slot').addEventListener('change', refreshPrepVisibility);
@@ -2391,7 +2388,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }});
 
     $('btn-refresh-edl').addEventListener('click', refreshEdl);
-    $('btn-inspect-files').addEventListener('click', inspectSelectedFiles);
 
     $('btn-import-rom-dir').addEventListener('click', async () => {{
       const btn = $('btn-import-rom-dir');
@@ -2462,15 +2458,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }});
     }});
 
-    function launchBackup(dry) {{
+    function launchBackup() {{
       goStepIndex(currentFlow().length - 1);
-      startJob('backup_9008', {{ dry_run: dry }});
+      startJob('backup_9008', {{ dry_run: false }});
     }}
-    $('btn-backup-dry').addEventListener('click', () => launchBackup(true));
-    $('btn-backup-run').addEventListener('click', () => launchBackup(false));
-    $('btn-coach-action').addEventListener('click', () => launchBackup(false));
+    $('btn-backup-run').addEventListener('click', launchBackup);
+    $('btn-coach-action').addEventListener('click', launchBackup);
 
-    $('btn-run-dry').addEventListener('click', () => startJob(app.mode, {{ dry_run: true }}));
     $('btn-run-real').addEventListener('click', () => openConfirmDialog(app.mode));
 
     document.querySelectorAll('.confirm-chk').forEach((chk) => {{
