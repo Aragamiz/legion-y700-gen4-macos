@@ -49,6 +49,38 @@ from gui_assets import render_gui_html  # noqa: E402
 # Pure helper functions (unit-tested offline)
 # ---------------------------------------------------------------------------
 
+def _resolve_qdl_executable() -> str:
+    """Locate bundled qdl/qdl.exe beside portable bundle or on PATH."""
+    exe_names = ("qdl.exe", "qdl") if platform.system() == "Windows" else ("qdl",)
+    for base in (REPO_ROOT.parent / "bin", REPO_ROOT / "bin"):
+        for name in exe_names:
+            cand = base / name
+            if cand.is_file():
+                return str(cand)
+    return shutil.which("qdl") or ("qdl.exe" if platform.system() == "Windows" else "qdl")
+
+
+def _write_pure_python_restore_boot_xml(
+    xml_path: Path,
+    *,
+    boot_filename: str,
+    boot_start_sector: int,
+    slot: str,
+) -> Path:
+    """Emit a boot-only QDL XML (LUN4 boot_a/boot_b) for verify_release.py + qdl -n gate."""
+    xml_path.write_text(
+        '<?xml version="1.0" ?>\n'
+        "<data>\n"
+        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" '
+        f'filename="{boot_filename}" label="boot_{slot}" '
+        f'num_partition_sectors="24576" physical_partition_number="4" '
+        f'start_sector="{boot_start_sector}"/>\n'
+        "</data>\n",
+        encoding="utf-8",
+    )
+    return xml_path
+
+
 def get_bundled_aosp_key_status() -> dict[str, Any]:
     """Verify the bundled public AOSP testkey_rsa4096.pem inside keys/."""
     p = wiz.BUNDLED_AOSP_TESTKEY
@@ -679,9 +711,10 @@ class WizardController:
         gpt0_bak = bdir / "gpt_backup0.bin"
         boot_dst = bdir / f"boot_{slot}.img"
 
+        qdl_bin = _resolve_qdl_executable()
         job.set_progress(25, "步骤 1/2：只读备份 LUN0 与 LUN4 主分区表…")
         job.run_subproc(
-            ["qdl", "-R", "-s", "ufs", str(fh), "read", "0/0+6", str(gpt0), "read", "4/0+6", str(gpt4)],
+            [qdl_bin, "-R", "-s", "ufs", str(fh), "read", "0/0+6", str(gpt0), "read", "4/0+6", str(gpt4)],
             dry_run=dry_run,
         )
 
@@ -700,7 +733,7 @@ class WizardController:
 
         job.set_progress(65, f"步骤 2/2：只读备份尾部分区表与原厂 boot_{slot}.img…")
         job.run_subproc(
-            ["qdl", "-s", "ufs", str(fh), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)],
+            [qdl_bin, "-s", "ufs", str(fh), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)],
             dry_run=dry_run,
         )
         if not dry_run:
@@ -754,14 +787,15 @@ class WizardController:
         if not dry_run and not (prep_dir / xml_name).is_file():
             xml_name = "flash_installer_boot_a.xml"
 
-        if fh is None or not self.env["tools"].get("qdl"):
+        qdl_bin = _resolve_qdl_executable()
+        if fh is None or (not self.env["tools"].get("qdl") and not Path(qdl_bin).is_file()):
             job.summary = f"安装器与刷机 XML 已备妥在 {prep_dir}（本机未检测到 qdl 或 Firehose，未执行刷写）。"
             return
 
         job.set_progress(80, "步骤 4/4：执行 9008 模拟干跑（qdl -n）与 6 秒刷入…")
-        job.run_subproc(["qdl", "-n", "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=dry_run)
+        job.run_subproc([qdl_bin, "-n", "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=dry_run)
         if dry_run:
-            job.run_subproc(["qdl", "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=True)
+            job.run_subproc([qdl_bin, "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=True)
             job.summary = "[预演完成] 全流程参数与命令校验通过，未对平板写入任何数据。"
             return
 
@@ -769,7 +803,7 @@ class WizardController:
             job.summary = f"模拟干跑通过！已签名的触控安装器保存在：{prep_dir}"
             return
 
-        job.run_subproc(["qdl", "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=False)
+        job.run_subproc([qdl_bin, "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=False)
         job.summary = "刷入完成！平板重启约 16 秒后将直接进入 3K 触控安装界面，在屏幕上选择系统组合与比例、连 Wi-Fi 即可全自动完成安装。"
 
     def _exec_pc_install(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
@@ -1012,6 +1046,21 @@ class WizardController:
         gpt4 = Path(cfg["gpt_main4"]).expanduser().resolve() if (slot == "b" and cfg.get("gpt_main4")) else None
         fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=dry_run)
 
+        if platform.system() == "Windows" or not shutil.which("bash"):
+            self._exec_restore_android_python(
+                job,
+                slot=slot,
+                stock_boot=stock_boot,
+                restore_gpt=restore_gpt,
+                gpt_main0=gpt_main0,
+                gpt_bak0=gpt_bak0,
+                gpt4=gpt4,
+                fh=fh,
+                dry_run=dry_run,
+                confirm_flash=bool(cfg.get("confirm_flash")),
+            )
+            return
+
         allow_oem = False
         if not dry_run and stock_boot.is_file():
             route = wiz.classify_boot_avb_route(wiz.inspect_stock_boot(stock_boot))
@@ -1046,6 +1095,90 @@ class WizardController:
         )
         job.run_subproc(cmd_real, dry_run=False)
         job.summary = "原厂安卓引导与分区表已逐字节回读校验恢复成功！平板将重启回到原厂系统。"
+
+    def _exec_restore_android_python(
+        self,
+        job: JobRecord,
+        *,
+        slot: str,
+        stock_boot: Path,
+        restore_gpt: bool,
+        gpt_main0: Path | None,
+        gpt_bak0: Path | None,
+        gpt4: Path | None,
+        fh: Path,
+        dry_run: bool,
+        confirm_flash: bool,
+    ) -> None:
+        """Pure-Python + qdl cross-platform stock Android restore (zero bash dependency for Windows)."""
+        qdl_bin = _resolve_qdl_executable()
+        stage_dir = self.work_dir / f"restore-stage-{slot}"
+        if not dry_run:
+            stage_dir.mkdir(parents=True, exist_ok=True)
+
+        boot_start = 113318
+        if slot == "b":
+            if gpt4 is None or (not dry_run and not gpt4.is_file()):
+                raise ValueError("B 槽还原必须提供原厂 LUN4 分区表（gpt_main4.bin）。")
+            if not dry_run:
+                import elden_gpt_carve as egc  # noqa: E402
+                binfo = egc.resolve_lun4_boot_target(slot="b", gpt4_path=gpt4)
+                boot_start = int(binfo["start_sector"])
+
+        job.set_progress(25, "步骤 1/3：校验原厂引导与分区表安全红线…")
+        bak_start_lba: int | None = None
+        if not dry_run:
+            rep = wiz.inspect_stock_boot(stock_boot)
+            if not rep.get("signature_valid") or not rep.get("payload_hash_valid"):
+                raise ValueError("原厂 boot 镜像未通过 AVB 签名或载荷哈希校验，已中止还原。")
+            shutil.copy2(stock_boot, stage_dir / f"boot_{slot}.img")
+            if restore_gpt and gpt_main0 is not None:
+                ginfo = wiz.inspect_gpt_sku(gpt_main0)
+                if gpt_main0.stat().st_size < 24576:
+                    raise ValueError(f"gpt_main0.bin 体积异常（{gpt_main0.stat().st_size} B < 24576 B）。")
+                (stage_dir / "gpt_main0.bin").write_bytes(gpt_main0.read_bytes()[:24576])
+                if gpt_bak0 is not None and gpt_bak0.is_file():
+                    if gpt_bak0.stat().st_size != 20480:
+                        raise ValueError(f"gpt_backup0.bin 必须为精确 20480 B（当前 {gpt_bak0.stat().st_size} B）。")
+                    bak_start_lba = int(ginfo["backup_lba"]) - 4
+                    shutil.copy2(gpt_bak0, stage_dir / "gpt_backup0.bin")
+
+        xml_path = stage_dir / f"restore_boot_{slot}.xml"
+        if not dry_run:
+            _write_pure_python_restore_boot_xml(
+                xml_path,
+                boot_filename=f"boot_{slot}.img",
+                boot_start_sector=boot_start,
+                slot=slot,
+            )
+            job.run_subproc(
+                [sys.executable, str(SCRIPTS_DIR / "verify_release.py"), "--config", str(wiz.DEFAULT_CONFIG), "--xml", str(xml_path), "--allow-boot-a"]
+            )
+
+        job.set_progress(55, "步骤 2/3：执行 9008 模拟干跑（qdl -n）…")
+        job.run_subproc([qdl_bin, "-n", "-s", "ufs", str(fh), str(xml_path.name)], cwd=stage_dir, dry_run=dry_run)
+        if dry_run or not confirm_flash:
+            job.summary = "[预演完成] Windows 纯 Python 原厂还原校验与模拟干跑通过，未写入平板。"
+            return
+
+        job.set_progress(80, "步骤 3/3：写回原厂引导与分区表并逐字节回读校验…")
+        rb_boot = stage_dir / "readback_boot.img"
+        qdl_ops = ["write", f"4/{boot_start}", str(stage_dir / f"boot_{slot}.img"), "read", f"4/{boot_start}+24576", str(rb_boot)]
+        rb_gpt_main = stage_dir / "readback_gpt_main0.bin"
+        rb_gpt_bak = stage_dir / "readback_gpt_backup0.bin"
+        if restore_gpt and gpt_main0 is not None:
+            qdl_ops.extend(["write", "0/0", str(stage_dir / "gpt_main0.bin"), "read", "0/0+6", str(rb_gpt_main)])
+            if bak_start_lba is not None:
+                qdl_ops.extend(["write", f"0/{bak_start_lba}", str(stage_dir / "gpt_backup0.bin"), "read", f"0/{bak_start_lba}+5", str(rb_gpt_bak)])
+        job.run_subproc([qdl_bin, "-s", "ufs", str(fh), *qdl_ops], cwd=stage_dir, dry_run=False)
+        if wiz._sha256_file(rb_boot) != wiz._sha256_file(stage_dir / f"boot_{slot}.img"):
+            raise RuntimeError("写回 boot 回读 SHA-256 校验不一致！")
+        if restore_gpt and gpt_main0 is not None and wiz._sha256_file(rb_gpt_main) != wiz._sha256_file(stage_dir / "gpt_main0.bin"):
+            raise RuntimeError("写回主分区表回读 SHA-256 校验不一致！")
+        if bak_start_lba is not None and wiz._sha256_file(rb_gpt_bak) != wiz._sha256_file(stage_dir / "gpt_backup0.bin"):
+            raise RuntimeError("写回尾部分区表回读 SHA-256 校验不一致！")
+        job.out_dir = str(stage_dir)
+        job.summary = "原厂安卓引导与分区表已通过逐字节回读校验恢复成功！"
 
     def _exec_sync_toolkit(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         host = cfg.get("ssh_host") or self.state.tablet_ssh_host

@@ -156,6 +156,12 @@ final class WizardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 return u
             }
         }
+        if let resURL = Bundle.main.resourceURL {
+            let bundledRepo = resURL.appendingPathComponent("elden-repo")
+            if fm.fileExists(atPath: bundledRepo.appendingPathComponent("elden_gui.py").path) {
+                return bundledRepo
+            }
+        }
         var cur = Bundle.main.bundleURL.deletingLastPathComponent()
         for _ in 0..<8 {
             if fm.fileExists(atPath: cur.appendingPathComponent("elden_gui.py").path) {
@@ -204,8 +210,15 @@ final class WizardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         let proc = Process()
         var env = ProcessInfo.processInfo.environment
-        let extraPaths = "/opt/homebrew/bin:/opt/homebrew/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        let mergedPath = extraPaths + ((env["PATH"] ?? "").isEmpty ? "" : ":" + (env["PATH"] ?? ""))
+        var pathParts: [String] = []
+        if let resBin = Bundle.main.resourceURL?.appendingPathComponent("bin").path {
+            pathParts.append(resBin)
+        }
+        pathParts.append("/opt/homebrew/bin:/opt/homebrew/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        if let existing = env["PATH"], !existing.isEmpty {
+            pathParts.append(existing)
+        }
+        let mergedPath = pathParts.joined(separator: ":")
         env["PATH"] = mergedPath
         env["PYTHONUNBUFFERED"] = "1"
 

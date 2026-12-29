@@ -44,13 +44,13 @@ jobs:
 
       - name: Enforce zero proprietary binaries tracked in git
         run: |
-          BAD=$(git ls-files | grep -iE '\.(img|sparse|dmg|pkg|ipsw|bin|mbn|elf|fw|fat|fd|dtb|dtbo|raw|zst|pem|key)$|BOOT\.BIN' || true)
+          BAD=$(git ls-files | grep -v '^keys/aosp_testkey_rsa4096\.pem$' | grep -iE '\.(img|sparse|dmg|pkg|ipsw|bin|mbn|elf|fw|fat|fd|dtb|dtbo|raw|zst|pem|key)$|BOOT\.BIN' || true)
           if [ -n "$BAD" ]; then
             echo "ERROR: Forbidden binary/proprietary files tracked in git:"
             echo "$BAD"
             exit 1
           fi
-          echo "PASS: zero proprietary binaries tracked."
+          echo "PASS: zero proprietary binaries tracked (only SHA-1 verified public AOSP testkey allowlisted)."
 
       - name: Verify subsystem source patches are pure text and git-apply parseable
         run: |

@@ -1283,8 +1283,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               </button>
             </div>
 
-            <div id="win-note" class="callout warn hidden" style="margin-top: 12px;">
-              <strong>当前为 Windows 电脑</strong>：直接点第一项「给新平板装系统」即可，无需 WSL2 或手动提取固件。
+            <div id="win-note" class="callout hidden" style="margin-top: 12px; font-size: 12px; color: var(--text-2);">
+              <strong>Windows 已自动精简为全原生可用流程</strong>：装新系统、重装或升级 macOS 均通过第一项「平板 3K 触控安装器」完成（免装 Linux / WSL2 / 固件提取）。如需电脑端离线组装，可在 WSL2(KVM) 中运行 <code>python3 elden.py</code>。
             </div>
           </section>
 
@@ -1692,6 +1692,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     const TOKEN = {token_json};
     const RELEASE_TAG = {tag_json};
     const NATIVE_BRIDGE = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.eldenNative) || null;
+    const WIN_BRIDGE = (window.chrome && window.chrome.webview) || null;
     if (NATIVE_BRIDGE) document.body.classList.add('native-mac');
 
     // Route-aware dynamic flows: eliminate empty click-through pages!
@@ -1741,11 +1742,24 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       if (fn) {{ delete app.nativePickResolvers[reqId]; fn(payload); }}
     }};
 
+    if (WIN_BRIDGE) {{
+      WIN_BRIDGE.addEventListener('message', (ev) => {{
+        const msg = ev.data;
+        if (msg && msg.reqId && window.__eldenNativeCallback) {{
+          window.__eldenNativeCallback(msg.reqId, msg.payload || {{}});
+        }}
+      }});
+    }}
+
     function nativePickPath(kind) {{
       return new Promise((resolve) => {{
         const reqId = 'p_' + Math.random().toString(36).slice(2);
         app.nativePickResolvers[reqId] = resolve;
-        NATIVE_BRIDGE.postMessage({{ type: 'pickPath', reqId, kind }});
+        if (NATIVE_BRIDGE) {{
+          NATIVE_BRIDGE.postMessage({{ type: 'pickPath', reqId, kind }});
+        }} else if (WIN_BRIDGE) {{
+          WIN_BRIDGE.postMessage({{ type: 'pickPath', reqId, kind }});
+        }}
       }});
     }}
 
@@ -2247,7 +2261,20 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         keyPill.innerHTML = '<span class="dot"></span> 自动获取';
       }}
 
-      $('win-note').classList.toggle('hidden', env.supported_host);
+      const isWin = env.os === 'Windows' || !env.supported_host;
+      $('win-note').classList.toggle('hidden', !isWin);
+      // On Windows, hide unsupported PC APFS assembly & PC OTA cards so beginners see only 100%-working routes
+      const pcCard = document.querySelector('#mode-cards .action-card[data-mode="pc_install"]');
+      const updCard = document.querySelector('#mode-cards .action-card[data-mode="update_macos"]');
+      const tabCard = document.querySelector('#mode-cards .action-card[data-mode="tablet_installer"]');
+      if (pcCard) pcCard.classList.toggle('hidden', isWin);
+      if (updCard) updCard.classList.toggle('hidden', isWin);
+      if (tabCard && isWin) {{
+        const h3 = tabCard.querySelector('h3');
+        const desc = tabCard.querySelector('.action-desc');
+        if (h3) h3.textContent = '给平板装系统 / 重装或升级 macOS';
+        if (desc) desc.textContent = 'Windows 原生支持！6 秒送入平板 3K 触控安装器，装新机、重装、升级或自定义单/双/三系统比例全在平板屏幕上完成。';
+      }}
       $('btn-open-out').textContent = env.os === 'Darwin' ? '在访达中显示' : '打开输出目录';
 
       const missing = [].concat(env.missing_flash || [], env.missing_pack || []);
@@ -2359,7 +2386,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         const kind = btn.dataset.kind;
         btn.disabled = true;
         try {{
-          const res = NATIVE_BRIDGE ? await nativePickPath(kind) : await apiPost('/api/pick-path', {{ kind }});
+          const res = (NATIVE_BRIDGE || WIN_BRIDGE) ? await nativePickPath(kind) : await apiPost('/api/pick-path', {{ kind }});
           if (res && res.path) {{
             $(targetId).value = res.path;
             updateCoachBanners();
@@ -2406,6 +2433,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     $('btn-open-out').addEventListener('click', async () => {{
       if (!app.lastOutDir) return;
       if (NATIVE_BRIDGE) NATIVE_BRIDGE.postMessage({{ type: 'openFolder', path: app.lastOutDir }});
+      else if (WIN_BRIDGE) WIN_BRIDGE.postMessage({{ type: 'openFolder', path: app.lastOutDir }});
       else await apiPost('/api/open-folder', {{ path: app.lastOutDir }}).catch(() => {{}});
     }});
 

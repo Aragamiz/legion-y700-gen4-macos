@@ -1,0 +1,163 @@
+name: Build Native Wizard Apps (macOS & Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v1.0.2-elden) to upload built apps to"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  QDL_VERSION: "v2.9.1"
+  WIN_PY_VERSION: "3.12.8"
+
+jobs:
+  build-macos-app:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build native EldenWizard.app (arm64)
+        run: bash tools/EldenWizard/build_elden_wizard.sh
+
+      - name: Bundle standalone runtime & official qualcomm/qdl inside EldenWizard.app
+        run: |
+          APP="tools/EldenWizard/build/EldenWizard.app"
+          REPO_DST="$APP/Contents/Resources/elden-repo"
+          BIN_DST="$APP/Contents/Resources/bin"
+          mkdir -p "$REPO_DST" "$BIN_DST"
+
+          cp elden.py elden_gui.py "$REPO_DST/"
+          cp -R keys config boards scripts templates "$REPO_DST/"
+          find "$REPO_DST" -name "__pycache__" -type d -exec rm -rf {} +
+
+          curl -fSL -o "$RUNNER_TEMP/qdl-mac.zip" \
+            "https://github.com/qualcomm/qdl/releases/download/${QDL_VERSION}/qdl-binary-macos-15-arm64-${QDL_VERSION}.zip"
+          unzip -q -o "$RUNNER_TEMP/qdl-mac.zip" -d "$RUNNER_TEMP/qdl-mac"
+          QDL_BIN="$(find "$RUNNER_TEMP/qdl-mac" -type f -name qdl | head -n 1)"
+          cp "$QDL_BIN" "$BIN_DST/qdl"
+          chmod +x "$BIN_DST/qdl"
+
+          codesign --force --deep --sign - "$APP"
+          mkdir -p "$RUNNER_TEMP/out"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$RUNNER_TEMP/out/EldenWizard-macOS-arm64.zip"
+          ls -lh "$RUNNER_TEMP/out/EldenWizard-macOS-arm64.zip"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EldenWizard-macOS-arm64
+          path: ${{ runner.temp }}/out/EldenWizard-macOS-arm64.zip
+
+  build-windows-app:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Set up Python 3.12 (for icon & cryptography wheel bundling)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate EldenWizard.ico & publish native WebView2 EldenWizard.exe
+        shell: pwsh
+        run: |
+          python tools/EldenWizardWin/gen_win_icon.py tools/EldenWizardWin/EldenWizard.ico
+          dotnet publish tools/EldenWizardWin/EldenWizardWin.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o "$env:RUNNER_TEMP\win-stage"
+
+      - name: Bundle Python 3.12 Embeddable + cryptography + official qualcomm/qdl.exe + app scripts
+        shell: pwsh
+        run: |
+          $stage = "$env:RUNNER_TEMP\win-stage"
+          $pyDir = "$stage\python-embed"
+          $binDir = "$stage\bin"
+          $appDir = "$stage\app"
+          New-Item -ItemType Directory -Force -Path $pyDir, $binDir, $appDir | Out-Null
+
+          # 1. Official Python 3.12 embeddable package (zero-install Python runtime for Windows users)
+          $pyZip = "$env:RUNNER_TEMP\python-embed.zip"
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$env:WIN_PY_VERSION/python-$env:WIN_PY_VERSION-embed-amd64.zip" -OutFile $pyZip
+          Expand-Archive -Path $pyZip -DestinationPath $pyDir -Force
+
+          # Enable site-packages in python312._pth so bundled cryptography loads cleanly
+          $pth = Get-ChildItem -Path $pyDir -Filter "python*._pth" | Select-Object -First 1
+          $content = Get-Content $pth.FullName -Raw
+          $content = $content -replace '#import site', 'import site'
+          if ($content -notmatch 'Lib\\site-packages') { $content = $content + "`r`nLib\site-packages`r`n" }
+          Set-Content -Path $pth.FullName -Value $content -Encoding ASCII
+
+          # Install cryptography wheel (needed for Route 1 AVB RSA-4096 signing) into embedded site-packages
+          python -m pip install --only-binary=:all: --platform win_amd64 --python-version 312 `
+            --target "$pyDir\Lib\site-packages" cryptography
+
+          # 2. Official qualcomm/qdl v2.9.1 Windows x64 binary (BSD-3-Clause)
+          $qdlZip = "$env:RUNNER_TEMP\qdl-win.zip"
+          Invoke-WebRequest -Uri "https://github.com/qualcomm/qdl/releases/download/$env:QDL_VERSION/qdl-binary-windows-x64-$env:QDL_VERSION.zip" -OutFile $qdlZip
+          Expand-Archive -Path $qdlZip -DestinationPath "$env:RUNNER_TEMP\qdl-win" -Force
+          Get-ChildItem -Path "$env:RUNNER_TEMP\qdl-win" -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object {
+            Copy-Item $_.FullName -Destination $binDir -Force
+          }
+
+          # 3. Stage standalone wizard scripts + bundled public AOSP testkey
+          Copy-Item elden.py, elden_gui.py -Destination $appDir -Force
+          foreach ($d in @('keys', 'config', 'boards', 'scripts', 'templates')) {
+            Copy-Item $d -Destination (Join-Path $appDir $d) -Recurse -Force
+          }
+          Get-ChildItem -Path $appDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+
+          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + qdl)
+          & "$pyDir\python.exe" -c "import cryptography, sys; sys.path.insert(0, r'$appDir'); import elden_gui as g; st=g.get_bundled_aosp_key_status(); assert st['sha1_ok'], st; print('WIN_BUNDLE_SMOKE_OK', st)"
+          if ($LASTEXITCODE -ne 0) { throw "Embedded Python smoke check failed" }
+          & "$binDir\qdl.exe" --version
+
+          # 5. Zip green portable bundle
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\out" | Out-Null
+          Compress-Archive -Path "$stage\*" -DestinationPath "$env:RUNNER_TEMP\out\EldenWizard-Windows-x64.zip" -Force
+          Get-Item "$env:RUNNER_TEMP\out\EldenWizard-Windows-x64.zip" | Format-List Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EldenWizard-Windows-x64
+          path: ${{ runner.temp }}/out/EldenWizard-Windows-x64.zip
+
+  publish-release:
+    needs: [build-macos-app, build-windows-app]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+    steps:
+      - name: Download built bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/bundles
+          merge-multiple: true
+
+      - name: Compute SHA-256 sums & upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          cd "${{ runner.temp }}/bundles"
+          sha256sum EldenWizard-macOS-arm64.zip EldenWizard-Windows-x64.zip > WIZARD-APPS-SHA256SUMS.txt
+          cat WIZARD-APPS-SHA256SUMS.txt
+          gh release upload "$TAG" --clobber \
+            EldenWizard-macOS-arm64.zip \
+            EldenWizard-Windows-x64.zip \
+            WIZARD-APPS-SHA256SUMS.txt

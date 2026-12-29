@@ -168,6 +168,52 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("WKWebView", swift_txt)
         self.assertIn("ELDEN_GUI_READY ", swift_txt)
 
+    def test_windows_webview2_shell_icon_and_pure_python_restore_xml(self) -> None:
+        for rel in (
+            "tools/EldenWizardWin/EldenWizardWin.csproj",
+            "tools/EldenWizardWin/Program.cs",
+            "tools/EldenWizardWin/gen_win_icon.py",
+            ".github/workflows/build-wizard-apps.yml",
+        ):
+            p = REPO_ROOT / rel
+            self.assertTrue(p.is_file(), f"Missing Windows/CI file: {rel}")
+            self.assertNotIn("傻瓜式", p.read_text(encoding="utf-8"))
+
+        # Verify pure-Python .ico generator produces valid PNG-in-ICO
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gen_win_icon", REPO_ROOT / "tools/EldenWizardWin/gen_win_icon.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            ico = Path(td) / "EldenWizard.ico"
+            mod.write_ico(ico)
+            raw = ico.read_bytes()
+            self.assertEqual(raw[:6], b"\x00\x00\x01\x00\x01\x00")
+            self.assertEqual(raw[22:30], b"\x89PNG\r\n\x1a\n")
+
+            # Verify pure-Python Windows restore boot XML passes verify_release.py redline gate
+            xml_p = Path(td) / "restore_boot_a.xml"
+            gui._write_pure_python_restore_boot_xml(
+                xml_p,
+                boot_filename="boot_a.img",
+                boot_start_sector=113318,
+                slot="a",
+            )
+            import subprocess
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts/verify_release.py"),
+                    "--config", str(REPO_ROOT / "config/elden_config.toml"),
+                    "--xml", str(xml_p),
+                    "--allow-boot-a",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"Pure-Python restore XML failed gate: {res.stdout}\n{res.stderr}")
+
     def test_bootstrap_reports_bundled_key_and_mirrors(self) -> None:
         code, body = self._get("/api/bootstrap")
         self.assertEqual(code, 200)
