@@ -1,8 +1,59 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 import Foundation
 
+private func checkToolbarVisibility() throws {
+    let nine = Board.nine.rawValue, voice = Shortcut.voice.id
+    // Legacy toolbars have no entries for the fixed tabs, even after customization.
+    var old = Preferences()
+    old.order.swapAt(0, 1)
+    old.hidden.insert("表情")
+    old.auto = false
+    old.saveShortcut(Shortcut(name: "九宫格", key: "9"))
+    let saved = try JSONEncoder().encode(old)
+    var prefs = try JSONDecoder().decode(Preferences.self, from: saved)
+    precondition(prefs[showsTool: nine] && prefs[showsTool: voice])
+    precondition(prefs.toolbarLayouts(compact: false) == [.full, .nine])
+    precondition(prefs.toolbarLayouts(compact: true) == [.nine])
+    precondition(prefs.voiceButtonTitle == "按住说")
+
+    prefs[showsTool: voice] = false
+    precondition(prefs[showsTool: nine] && !prefs[showsTool: voice])
+    var tap = prefs.voiceShortcut
+    tap.key = "Space"
+    tap.hold = false
+    prefs.saveShortcut(tap)
+    precondition(prefs.voiceButtonTitle == "语音" && !prefs[showsTool: voice])
+    prefs[showsTool: nine] = false
+    let restored = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
+    precondition(restored.hidden == old.hidden.union([nine, voice]))
+    precondition(restored.order == old.order && restored.shortcuts == old.shortcuts && !restored.auto)
+    precondition(restored.voiceShortcut == tap && restored.toolbarLayouts(compact: false).isEmpty)
+
+    prefs = restored
+    prefs[showsTool: voice] = true
+    precondition(!prefs[showsTool: nine] && prefs[showsTool: voice])
+    for origin in [Board.full, .touch] {
+        prefs.board = origin
+        precondition(prefs.toolbarLayouts(compact: false).isEmpty && prefs.toolbarLayouts(compact: true).isEmpty)
+        prefs.board = .nine
+        for page in [Board.nine, .digits, .symbols] {
+            prefs.board = page
+            precondition(prefs.usesNineSize && prefs.toolbarLayouts(compact: false) == [origin])
+            precondition(prefs.toolbarLayouts(compact: true) == [origin])
+        }
+        prefs.board = .nine
+        prefs[showsTool: nine] = true
+        precondition(prefs.toolbarLayouts(compact: false) == [origin, .nine])
+        precondition(prefs.toolbarLayouts(compact: true) == [origin])
+        precondition(prefs.hidden == old.hidden && prefs.order == old.order && prefs.voiceShortcut == tap)
+        prefs[showsTool: nine] = false
+    }
+    print("PASS toolbar defaults, independent toggles, persistence, previous layout and custom shortcuts")
+}
+
 @MainActor
 func checkShortcuts() async throws {
+    try checkToolbarVisibility()
     var old = Preferences()
     let existing = Shortcut(name: "保留", key: "C")
     old.saveShortcut(existing)

@@ -62,7 +62,23 @@ struct Preferences: Codable, Equatable {
     var shortcuts = [Shortcut]()
     var voice: Shortcut?
     var voiceShortcut: Shortcut { voice ?? .voice }
+    var voiceButtonTitle: String { voiceShortcut.isHold ? "按住说" : "语音" }
     private var addedStarters: Bool?
+
+    // Fixed entries share the existing hidden set but never enter the scrollable
+    // order. Both are visible in older preferences without rewriting that order.
+    subscript(showsTool id: String) -> Bool {
+        get { !hidden.contains(id) }
+        set {
+            if newValue { hidden.remove(id) } else { hidden.insert(id) }
+        }
+    }
+
+    func toolbarLayouts(compact: Bool) -> [Board] {
+        // Hiding the tab leaves the current layout and its return path intact.
+        guard self[showsTool: Board.nine.rawValue] else { return board == qwerty ? [] : [qwerty] }
+        return compact ? [board == .nine ? qwerty : .nine] : [qwerty, .nine]
+    }
 
     mutating func addStarterKeys() {
         guard addedStarters != true else { return }
@@ -290,10 +306,8 @@ struct TopStrip: View {
                         || (id == "Fn" && model.board != .full))
         }
     }
-    private var layoutSwitch: some View {
+    private func layoutSwitch(_ layouts: [Board]) -> some View {
         HStack(spacing: 2) {
-            let compact = model.pageSize == 2 && model.previewText == nil
-            let layouts = compact ? [model.board == .nine ? model.prefs.qwerty : .nine] : [model.prefs.qwerty, Board.nine]
             ForEach(layouts, id: \.self) { layout in
                 let selected = model.board == layout || (layout == .nine && model.showsNumberPad)
                 Button {
@@ -326,14 +340,17 @@ struct TopStrip: View {
                 Divider().frame(height: 18)
             }
             if model.showsLayoutSwitch {
-                layoutSwitch
-                ShortcutButton(model: model, shortcut: model.prefs.voiceShortcut) {
-                    HStack(spacing: 3) {
-                        if !model.usesNineSize { Image(systemName: "mic.fill") }
-                        Text(model.prefs.voiceShortcut.isHold ? "按住说" : "语音")
-                    }.font(.system(size: 13, weight: .medium))
-                        .frame(width: 62, height: 32)
-                        .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
+                let layouts = model.prefs.toolbarLayouts(compact: model.pageSize == 2 && model.previewText == nil)
+                if !layouts.isEmpty { layoutSwitch(layouts) }
+                if model.prefs[showsTool: Shortcut.voice.id] {
+                    ShortcutButton(model: model, shortcut: model.prefs.voiceShortcut) {
+                        HStack(spacing: 3) {
+                            if !model.usesNineSize { Image(systemName: "mic.fill") }
+                            Text(model.prefs.voiceButtonTitle)
+                        }.font(.system(size: 13, weight: .medium))
+                            .frame(width: 62, height: 32)
+                            .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
+                    }
                 }
                 Button { model.action?("快捷键") } label: {
                     Text("快捷键").font(.system(size: 13, weight: .medium))
@@ -451,7 +468,7 @@ struct TopStrip: View {
                 if model.needsAccess { tool("授权") }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        ForEach(model.prefs.order.filter { !model.prefs.hidden.contains($0) }, id: \.self) { id in
+                        ForEach(model.prefs.order.filter { model.prefs[showsTool: $0] }, id: \.self) { id in
                             tool(id)
                         }
                     }.fixedSize()
@@ -480,6 +497,10 @@ struct TopStrip: View {
 
 struct KeyboardSettings: View {
     @ObservedObject var model: KeyboardState
+
+    private func toolbarToggle(_ id: String, title: String? = nil) -> some View {
+        Toggle(title ?? id, isOn: $model.prefs[showsTool: id]).toggleStyle(.checkbox)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -562,6 +583,11 @@ struct KeyboardSettings: View {
                 case 4:
                     ShortcutConfiguration(model: model)
                 default:
+                    Section("顶栏入口") {
+                        toolbarToggle(Board.nine.rawValue)
+                        toolbarToggle(Shortcut.voice.id, title: model.prefs.voiceButtonTitle)
+                        Text("取消勾选只隐藏入口，保留当前布局和语音快捷键。").foregroundStyle(.secondary)
+                    }
                     Section {
                         Button("添加组合快捷键…", systemImage: "plus") { model.editing = Shortcut() }
                         Text("按以下顺序显示，超出宽度时可横向滚动。也可从菜单栏右键打开设置。").foregroundStyle(.secondary)
@@ -570,18 +596,7 @@ struct KeyboardSettings: View {
                         ForEach(model.prefs.order, id: \.self) { id in
                             let custom = model.prefs.shortcuts.first { $0.id == id }
                             HStack {
-                                Toggle(
-                                    custom.map { $0.name + "   " + $0.description } ?? id,
-                                    isOn: Binding(
-                                        get: { !model.prefs.hidden.contains(id) },
-                                        set: {
-                                            if $0 {
-                                                model.prefs.hidden.remove(id)
-                                            } else {
-                                                model.prefs.hidden.insert(id)
-                                            }
-                                        })
-                                ).toggleStyle(.checkbox)
+                                toolbarToggle(id, title: custom.map { $0.name + "   " + $0.description })
                                 Spacer()
                                 if let custom {
                                     Button("编辑") { model.editing = custom }
