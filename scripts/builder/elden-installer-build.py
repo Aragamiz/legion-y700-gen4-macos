@@ -640,6 +640,16 @@ def stage_assembly_sources(root: Path, up_repo: Path, elden_repo: Path) -> None:
             shutil.copyfile(src, dst)
     # Mirror boards/elden into /opt/erhai/src/boards/elden too
     shutil.copytree(elden_repo / "boards/elden", root / "opt/erhai/src/boards/elden", dirs_exist_ok=True)
+    # Fail-closed guard: staged /opt/erhai/src MUST carry the Elden system_disk + tablet metadata patches
+    sd_p = root / "opt/erhai/src/image/system_disk.py"
+    tb_p = root / "opt/erhai/src/tools/build-support/tablet.py"
+    sd_txt = sd_p.read_text(encoding="utf-8", errors="ignore") if sd_p.is_file() else ""
+    tb_txt = tb_p.read_text(encoding="utf-8", errors="ignore") if tb_p.is_file() else ""
+    if "def write_metadata(" not in sd_txt or "def clear_store_header(" not in tb_txt:
+        raise RuntimeError(
+            "Upstream tree passed to --up-repo is UNPATCHED (missing Elden write_metadata / clear_store_header). "
+            "Apply patches/v1.0.0-elden to --up-repo before building elden-installer.img!"
+        )
 
 
 def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dict) -> None:
