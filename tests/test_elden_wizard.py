@@ -539,6 +539,88 @@ class TestEldenWizardCore(unittest.TestCase):
                 self.assertEqual(out3, img_dst.resolve())
                 self.assertEqual(downloaded, [])
 
+    def test_pitfall119_self_update_default_mirror_and_download_fallback(self) -> None:
+        """Pitfall #119: fresh on-tablet elden-self-update defaults to ghproxy_org (matching
+        built-in Python bootstrap), and GitHub downloads automatically fail over across mirrors
+        on timeout / corrupt payload without aborting mid-update."""
+        import importlib.util
+        import urllib.error
+
+        spec = importlib.util.spec_from_file_location(
+            "elden_self_update_p119", REPO_ROOT / "tools/EldenOta/elden-self-update.py"
+        )
+        assert spec and spec.loader
+        su = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(su)
+
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "self-update-cache"
+            # 1. Fresh state aligns with ghproxy_org instead of direct
+            st_fresh = su.init_self_update_state(wd, persist=True)
+            self.assertEqual(st_fresh.mirror_mode, "ghproxy_org")
+            self.assertEqual(wiz.WizardState.load(wd).mirror_mode, "ghproxy_org")
+
+            # 2. Explicit --mirror direct is still respected and persisted
+            st_direct = su.init_self_update_state(wd, mirror="direct", persist=True)
+            self.assertEqual(st_direct.mirror_mode, "direct")
+            self.assertEqual(su.init_self_update_state(wd, persist=True).mirror_mode, "direct")
+
+            # 3. Reproduce exact screenshot failure: direct succeeds for small metadata files,
+            #    times out on elden-prebuilt-boot.tar.zst -> auto-failover to ghproxy_org!
+            payloads = {
+                "prebuilt-manifest.json": b'{"profile":"test"}\n',
+                "elden-prebuilt-boot.tar.zst": b"BOOT_ARCHIVE_BYTES",
+                "elden-prebuilt-kernel.tar.zst": b"KERNEL_ARCHIVE_BYTES",
+                "elden-prebuilt-userland.tar.zst": b"USERLAND_ARCHIVE_BYTES",
+            }
+            sums_lines = [
+                f"{hashlib.sha256(data).hexdigest()}  {name}"
+                for name, data in payloads.items()
+            ]
+            sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
+
+            seen_urls: list[tuple[str, str]] = []
+
+            def fake_dl(url: str, dst: Path, *, state=None):
+                seen_urls.append((dst.name, url))
+                is_direct = not url.startswith("https://gh-proxy.org/") and not url.startswith("https://wget.la/")
+                if dst.name == "PREBUILT-SHA256SUMS":
+                    dst.write_bytes(sums_bytes)
+                    return dst
+                if is_direct and dst.name == "elden-prebuilt-boot.tar.zst":
+                    raise urllib.error.URLError("timed out")
+                # Also verify bad SHA-256 from ghproxy_org on kernel falls back to wget_la
+                if url.startswith("https://gh-proxy.org/") and dst.name == "elden-prebuilt-kernel.tar.zst":
+                    dst.write_bytes(b"CORRUPTED_KERNEL")
+                    return dst
+                dst.write_bytes(payloads[dst.name])
+                return dst
+
+            with (
+                mock.patch.object(wiz, "_download_with_progress", side_effect=fake_dl),
+                mock.patch.object(wiz, "run_cmd"),
+            ):
+                out_dir = wiz.ensure_prebuilt_archives(st_direct, tag="v1.0.2-elden", dry_run=False)
+                self.assertTrue((out_dir / "elden-prebuilt-boot.tar.zst").is_file())
+                self.assertEqual(
+                    (out_dir / "elden-prebuilt-kernel.tar.zst").read_bytes(),
+                    payloads["elden-prebuilt-kernel.tar.zst"],
+                )
+                # Final mirror persisted after kernel failover should be wget_la
+                self.assertEqual(st_direct.mirror_mode, "wget_la")
+                self.assertEqual(wiz.WizardState.load(wd).mirror_mode, "wget_la")
+                # Boot archive was retried via gh-proxy.org after direct timed out
+                boot_urls = [u for n, u in seen_urls if n == "elden-prebuilt-boot.tar.zst"]
+                self.assertEqual(len(boot_urls), 2)
+                self.assertTrue(boot_urls[0].startswith("https://github.com/"))
+                self.assertTrue(boot_urls[1].startswith("https://gh-proxy.org/https://github.com/"))
+
+            # 4. Explicit proxy / custom modes do NOT silently bypass to public mirrors
+            st_proxy = wiz.WizardState(work_dir=str(wd), mirror_mode="proxy", proxy_url="http://127.0.0.1:7890")
+            self.assertEqual(wiz.candidate_mirror_modes(st_proxy), ["proxy"])
+            st_custom = wiz.WizardState(work_dir=str(wd), mirror_mode="custom", custom_mirror_prefix="https://my.mirror/")
+            self.assertEqual(wiz.candidate_mirror_modes(st_custom), ["custom"])
+
 
 if __name__ == "__main__":
     unittest.main()

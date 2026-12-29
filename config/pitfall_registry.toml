@@ -1565,3 +1565,16 @@ guards = [
   "test_first_install_tools.py::test_pitfall118_dont_care_chunk_splitting_and_fh_loader_u32_compat",
   "test_multiboot_linux_and_custom_installer.py::test_pitfall118_linux_sparse_splits_large_dont_care_chunks",
 ]
+
+[[pitfalls]]
+id = 119
+workspace_ids = []
+severity = "P1"
+subsystem = "self_update_default_mirror_and_download_failover"
+summary = "On-tablet elden-self-update.py bootstrapped built-in Python 3.14 via ghproxy_org, but then loaded WizardState with default mirror_mode='direct' when invoked without --mirror (e.g. from EldenStatus menu), causing Release asset downloads to connect directly to GitHub and fail with `<urlopen error timed out>` on the first large .tar.zst archive with zero failover. Fix: align fresh elden-self-update runs to DEFAULT_SELF_UPDATE_MIRROR='ghproxy_org' via init_self_update_state(), and add _download_github_with_fallback() across prebuilt archives, installer image, upstream tarball, and check_remote_release() so timeouts or corrupted payloads automatically fail over across MIRROR_FALLBACK_ORDER and persist the working mirror (while strictly honoring explicit proxy/custom/offline modes)."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenOta/elden-self-update.py::init_self_update_state",
+  "elden.py::_download_github_with_fallback",
+  "test_elden_wizard.py::test_pitfall119_self_update_default_mirror_and_download_fallback",
+]

@@ -28,6 +28,9 @@ for _b in reversed(_EXTRA_BINS):
 os.environ["PATH"] = ":".join(_CUR_PATH)
 
 
+DEFAULT_SELF_UPDATE_MIRROR = "ghproxy_org"
+
+
 def _peek_cli_opt(argv: list, flag: str, default: str = "") -> str:
     for i, tok in enumerate(argv):
         if tok == flag and i + 1 < len(argv):
@@ -59,7 +62,7 @@ def _bootstrap_builtin_python_if_needed() -> None:
         sys.path.insert(0, scripts_dir)
     import elden_runtime  # noqa: E402
 
-    mirror_mode = _peek_cli_opt(sys.argv[1:], "--mirror", "ghproxy_org")
+    mirror_mode = _peek_cli_opt(sys.argv[1:], "--mirror", DEFAULT_SELF_UPDATE_MIRROR)
     custom_mirror = _peek_cli_opt(sys.argv[1:], "--custom-mirror", "")
     proxy_url = _peek_cli_opt(sys.argv[1:], "--proxy", "")
     rt_archive_raw = _peek_cli_opt(sys.argv[1:], "--runtime-archive", "")
@@ -292,7 +295,7 @@ def resolve_scan_anchor_dir(
 
 
 def check_remote_release(state: wiz.WizardState, *, tag: str | None = None) -> dict[str, Any]:
-    """Query available release tag & PREBUILT-SHA256SUMS digest through the active mirror (/releases/latest/download/)."""
+    """Query available release tag & PREBUILT-SHA256SUMS digest with automatic mirror failover."""
     rel_tag = tag or "latest"
     if tag is None and state.mirror_mode in ("direct", "proxy"):
         try:
@@ -308,15 +311,36 @@ def check_remote_release(state: wiz.WizardState, *, tag: str | None = None) -> d
         except Exception:
             pass
 
-    sums_url = wiz.rewrite_github_url(
-        wiz._release_download_url(rel_tag, "PREBUILT-SHA256SUMS"),
-        state.mirror_mode,
-        state.custom_mirror_prefix,
-    )
-    opener = wiz._build_url_opener(state)
-    req = urllib.request.Request(sums_url, headers={"User-Agent": "elden-self-update/1.0"})
-    with opener.open(req, timeout=15) as resp:
-        body = resp.read(32768).decode("utf-8", errors="ignore")
+    raw_sums_url = wiz._release_download_url(rel_tag, "PREBUILT-SHA256SUMS")
+    body = ""
+    used_mode = state.mirror_mode
+    used_url = ""
+    last_err: Exception | None = None
+    for mode in wiz.candidate_mirror_modes(state):
+        sums_url = wiz.rewrite_github_url(raw_sums_url, mode, state.custom_mirror_prefix)
+        eff_state = wiz.WizardState(
+            work_dir=state.work_dir,
+            mirror_mode=mode,
+            custom_mirror_prefix=state.custom_mirror_prefix,
+            proxy_url=state.proxy_url,
+        )
+        opener = wiz._build_url_opener(eff_state)
+        req = urllib.request.Request(sums_url, headers={"User-Agent": "elden-self-update/1.0"})
+        try:
+            with opener.open(req, timeout=15) as resp:
+                cand_body = resp.read(32768).decode("utf-8", errors="ignore")
+            if "elden-prebuilt-boot.tar.zst" not in cand_body:
+                raise RuntimeError("返回内容非有效 PREBUILT-SHA256SUMS")
+            body = cand_body
+            used_mode = mode
+            used_url = sums_url
+            break
+        except Exception as exc:
+            last_err = exc
+            continue
+    if not body:
+        assert last_err is not None
+        raise last_err
     sums_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
     local_sums_sha: str | None = None
     if state.prebuilt_dir:
@@ -325,8 +349,8 @@ def check_remote_release(state: wiz.WizardState, *, tag: str | None = None) -> d
             local_sums_sha = hashlib.sha256(local_sums.read_bytes()).hexdigest()
     return {
         "release_tag": rel_tag,
-        "mirror_mode": state.mirror_mode,
-        "sums_url": sums_url,
+        "mirror_mode": used_mode,
+        "sums_url": used_url,
         "sums_sha256": sums_sha,
         "installed_tag": state.prebuilt_tag or None,
         "installed_sums_sha256": local_sums_sha,
@@ -369,16 +393,41 @@ def build_diskless_assemble_cmd(
     return cmd
 
 
+def init_self_update_state(
+    work_root: Path,
+    *,
+    mirror: str | None = None,
+    custom_mirror: str | None = None,
+    proxy: str | None = None,
+    persist: bool = True,
+) -> wiz.WizardState:
+    """Load/initialize WizardState for on-tablet self-update, aligning fresh runs with DEFAULT_SELF_UPDATE_MIRROR."""
+    had_saved_state = (work_root / "wizard_state.json").is_file()
+    state = wiz.WizardState.load(work_root)
+    if mirror:
+        state.mirror_mode = mirror
+        if custom_mirror:
+            state.custom_mirror_prefix = wiz.normalize_mirror_prefix(custom_mirror)
+        if proxy:
+            state.proxy_url = proxy.strip()
+        if persist:
+            state.save()
+    elif not had_saved_state:
+        state.mirror_mode = DEFAULT_SELF_UPDATE_MIRROR
+        if persist:
+            state.save()
+    return state
+
+
 def run_self_update(args: argparse.Namespace) -> int:
     work_root = args.work_dir.expanduser().resolve()
-    state = wiz.WizardState.load(work_root)
-    if args.mirror:
-        state.mirror_mode = args.mirror
-        if args.custom_mirror:
-            state.custom_mirror_prefix = wiz.normalize_mirror_prefix(args.custom_mirror)
-        if args.proxy:
-            state.proxy_url = args.proxy.strip()
-        state.save()
+    state = init_self_update_state(
+        work_root,
+        mirror=args.mirror,
+        custom_mirror=args.custom_mirror,
+        proxy=args.proxy,
+        persist=not args.dry_run,
+    )
 
     if args.probe_mirrors:
         res = wiz.probe_mirrors(custom_prefix=state.custom_mirror_prefix, proxy_url=state.proxy_url)

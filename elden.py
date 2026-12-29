@@ -35,9 +35,9 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -75,6 +75,7 @@ MIRROR_PRESETS: dict[str, dict[str, str]] = {
     "proxy": {"label": "本地 HTTP / SOCKS5 代理（如 http://127.0.0.1:7890）", "prefix": ""},
     "offline": {"label": "纯离线模式（仅使用本地已下载的预编译包与上游目录）", "prefix": ""},
 }
+MIRROR_FALLBACK_ORDER: tuple[str, ...] = ("ghproxy_org", "wget_la", "hk_ghproxy", "direct")
 FIREHOSE_CANDIDATES = (
     "prog_firehose_ddr.elf",
     "xbl_s_devprg_ns.melf",
@@ -860,27 +861,106 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def candidate_mirror_modes(state: WizardState) -> list[str]:
+    """Return ordered mirror modes to try (respecting explicit proxy/custom/offline)."""
+    cur = state.mirror_mode or "direct"
+    if cur in ("proxy", "custom", "offline"):
+        return [cur]
+    out: list[str] = [cur]
+    for m in MIRROR_FALLBACK_ORDER:
+        if m not in out:
+            out.append(m)
+    return out
+
+
 def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = None) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_name(dst.name + ".part")
     opener = _build_url_opener(state)
     req = urllib.request.Request(url, headers={"User-Agent": "elden-wizard/1.0"})
-    with opener.open(req, timeout=60) as resp, part.open("wb") as out:
-        total = int(resp.headers.get("Content-Length") or 0)
-        done = 0
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            done += len(chunk)
-            if total > 0 and sys.stdout.isatty():
-                pct = min(100, int(done * 100 / total))
-                print(f"\r  下载 {dst.name}: {pct:3d}% ({done / (1 << 20):.1f}/{total / (1 << 20):.1f} MiB)", end="", flush=True)
-    if sys.stdout.isatty():
-        print()
-    os.replace(part, dst)
-    return dst
+    try:
+        with opener.open(req, timeout=30) as resp, part.open("wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if total > 0 and sys.stdout.isatty():
+                    pct = min(100, int(done * 100 / total))
+                    print(f"\r  下载 {dst.name}: {pct:3d}% ({done / (1 << 20):.1f}/{total / (1 << 20):.1f} MiB)", end="", flush=True)
+        if sys.stdout.isatty():
+            print()
+        os.replace(part, dst)
+        return dst
+    except Exception:
+        if sys.stdout.isatty():
+            print()
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _download_github_with_fallback(
+    raw_url: str,
+    dst: Path,
+    *,
+    state: WizardState,
+    expected_sha256: str | None = None,
+    validator: Callable[[Path], bool] | None = None,
+) -> Path:
+    """Download a GitHub asset with automatic mirror failover and optional integrity check.
+
+    Tries `state.mirror_mode` first; on network timeout, HTTP error, invalid content, or
+    SHA-256 mismatch, falls back across `MIRROR_FALLBACK_ORDER` (unless explicit proxy/custom/offline)
+    and persists the working mirror so subsequent files reuse it immediately.
+    """
+    modes = candidate_mirror_modes(state)
+    last_err: Exception | None = None
+    for idx, mode in enumerate(modes):
+        url = rewrite_github_url(raw_url, mode, state.custom_mirror_prefix)
+        eff_state = replace(state, mirror_mode=mode)
+        try:
+            _download_with_progress(url, dst, state=eff_state)
+            if expected_sha256 is not None and _sha256_file(dst) != expected_sha256:
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+                raise RuntimeError(f"下载文件 {dst.name} SHA-256 校验失败，请切换镜像源后重试。")
+            if validator is not None and not validator(dst):
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+                raise RuntimeError(f"镜像源返回的 {dst.name} 内容无效，请在主菜单 [6] 切换镜像源后重试。")
+            if mode != state.mirror_mode:
+                state.mirror_mode = mode
+                state.save()
+                print(c_yellow(f"  [自动切换镜像] 已自动切换并保存至 {mirror_status_label(state)}"))
+            return dst
+        except Exception as exc:
+            last_err = exc
+            if idx + 1 < len(modes):
+                label = MIRROR_PRESETS.get(mode, {}).get("label", mode)
+                print(c_yellow(f"  [镜像回退] {label} 下载 {dst.name} 失败（{exc}），自动尝试下一个源..."))
+                continue
+    assert last_err is not None
+    raise last_err
+
+
+def _parse_prebuilt_sha256sums(sums_path: Path) -> dict[str, str]:
+    expected: dict[str, str] = {}
+    for line in sums_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            expected[parts[1].lstrip("*")] = parts[0].lower()
+    return expected
 
 
 def select_prebuilt_release_assets(release_json: dict[str, Any]) -> dict[str, str]:
@@ -919,7 +999,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         return mock_dir
 
     # When direct or proxy without explicit tag, try GitHub API latest first (with graceful fallback to /releases/latest/download/)
-    urls: dict[str, str] | None = None
+    raw_urls: dict[str, str] | None = None
     if tag is None and state.mirror_mode in ("direct", "proxy"):
         try:
             opener = _build_url_opener(state)
@@ -930,28 +1010,26 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
             with opener.open(req, timeout=12) as resp:
                 rel = json.loads(resp.read().decode("utf-8"))
             rel_tag = rel.get("tag_name") or "latest"
-            urls = select_prebuilt_release_assets(rel)
+            raw_urls = select_prebuilt_release_assets(rel)
         except Exception:
             rel_tag = "latest"
 
-    if urls is None:
-        urls = {
-            name: rewrite_github_url(_release_download_url(rel_tag, name), state.mirror_mode, state.custom_mirror_prefix)
-            for name in PREBUILT_REQUIRED_FILES
-        }
+    if raw_urls is None:
+        raw_urls = {name: _release_download_url(rel_tag, name) for name in PREBUILT_REQUIRED_FILES}
 
     dest_dir = Path(state.work_dir) / "prebuilt" / rel_tag
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # Download PREBUILT-SHA256SUMS first to skip already-verified cached archives
-    sums_path = _download_with_progress(urls["PREBUILT-SHA256SUMS"], dest_dir / "PREBUILT-SHA256SUMS", state=state)
-    expected: dict[str, str] = {}
-    for line in sums_path.read_text(encoding="utf-8").splitlines():
-        parts = line.strip().split()
-        if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
-            expected[parts[1].lstrip("*")] = parts[0].lower()
+    # Download PREBUILT-SHA256SUMS first (with automatic mirror failover) to skip verified cached archives
+    sums_path = _download_github_with_fallback(
+        raw_urls["PREBUILT-SHA256SUMS"],
+        dest_dir / "PREBUILT-SHA256SUMS",
+        state=state,
+        validator=lambda p: "elden-prebuilt-boot.tar.zst" in _parse_prebuilt_sha256sums(p),
+    )
+    expected = _parse_prebuilt_sha256sums(sums_path)
     if "elden-prebuilt-boot.tar.zst" not in expected:
-        raise RuntimeError(f"镜像源返回的 PREBUILT-SHA256SUMS 内容无效，请在主菜单 [6] 切换镜像源后重试。")
+        raise RuntimeError("镜像源返回的 PREBUILT-SHA256SUMS 内容无效，请在主菜单 [6] 切换镜像源后重试。")
 
     for name in PREBUILT_REQUIRED_FILES:
         if name == "PREBUILT-SHA256SUMS":
@@ -960,9 +1038,12 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         if fpath.is_file() and name in expected and _sha256_file(fpath) == expected[name]:
             print(c_green(f"  [缓存命中] {name} SHA-256 校验通过"))
             continue
-        _download_with_progress(urls[name], fpath, state=state)
-        if name in expected and _sha256_file(fpath) != expected[name]:
-            raise RuntimeError(f"下载文件 {name} SHA-256 校验失败，请切换镜像源后重试。")
+        _download_github_with_fallback(
+            raw_urls[name],
+            fpath,
+            state=state,
+            expected_sha256=expected.get(name),
+        )
 
     run_cmd(
         [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--dist", str(dest_dir)],
@@ -1053,9 +1134,14 @@ def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = Fals
         return saved_path
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    sha_url = rewrite_github_url(_release_download_url(tag, INSTALLER_SHA_NAME), state.mirror_mode, state.custom_mirror_prefix)
-    img_url = rewrite_github_url(_release_download_url(tag, INSTALLER_IMG_NAME), state.mirror_mode, state.custom_mirror_prefix)
-    _download_with_progress(sha_url, sha_dst, state=state)
+    raw_sha_url = _release_download_url(tag, INSTALLER_SHA_NAME)
+    raw_img_url = _release_download_url(tag, INSTALLER_IMG_NAME)
+    _download_github_with_fallback(
+        raw_sha_url,
+        sha_dst,
+        state=state,
+        validator=lambda p: bool(re.match(r"^[0-9a-fA-F]{64}(\s|$)", p.read_text(encoding="utf-8", errors="ignore").strip())),
+    )
     want_sha = sha_dst.read_text(encoding="utf-8").strip().split()[0].lower()
     if len(want_sha) != 64:
         raise RuntimeError(f"无效的 {INSTALLER_SHA_NAME} 校验内容")
@@ -1064,9 +1150,7 @@ def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = Fals
     else:
         if img_dst.is_file():
             print(c_yellow("  检测到远端安装器镜像已更新，正在重新下载最新镜像..."))
-        _download_with_progress(img_url, img_dst, state=state)
-        if _sha256_file(img_dst) != want_sha:
-            raise RuntimeError(f"{INSTALLER_IMG_NAME} SHA-256 校验失败，请切换镜像源后重试。")
+        _download_github_with_fallback(raw_img_url, img_dst, state=state, expected_sha256=want_sha)
         print(c_green(f"  PASS 机内触控安装器校验通过（{want_sha[:12]}...）：{img_dst}"))
     state.installer_img_path = str(img_dst.resolve())
     state.save()
@@ -1089,11 +1173,15 @@ def _prepare_upstream_via_tarball(state: WizardState, target: Path, series: list
     patch_bin = shutil.which("patch") or "/usr/bin/patch"
     if not Path(patch_bin).is_file():
         raise RuntimeError("未找到 git 或 /usr/bin/patch，无法准备上游驱动补丁树。")
-    tar_url = rewrite_github_url(UPSTREAM_TARBALL_URL, state.mirror_mode, state.custom_mirror_prefix)
     tar_cache = Path(state.work_dir) / "upstream" / f"onepluspad-2pro-macos-{UPSTREAM_PINNED_COMMIT[:12]}.tar.gz"
-    if not tar_cache.is_file():
+    if not tar_cache.is_file() or not tarfile.is_tarfile(tar_cache):
         print(f"  [免 git 模式] 正在通过 {mirror_status_label(state)} 下载上游源码压缩包...")
-        _download_with_progress(tar_url, tar_cache, state=state)
+        _download_github_with_fallback(
+            UPSTREAM_TARBALL_URL,
+            tar_cache,
+            state=state,
+            validator=lambda p: tarfile.is_tarfile(p),
+        )
 
     tmp_extract = Path(tempfile.mkdtemp(prefix=".upstream-extract-", dir=str(target.parent)))
     try:
