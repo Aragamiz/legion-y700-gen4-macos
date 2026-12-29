@@ -1472,6 +1472,91 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertIsNone(resolved_none)
             self.assertEqual(src_none, "missing")
 
+    def test_unlisted_aw88461_acf_validator_and_lun4_active_slot_and_seed_xml(self) -> None:
+        """Verify structural AW88461 ACF validator (matching Aw88461.cpp) + LUN4 A/B active slot detection + blank slot seeding."""
+        def _build_acf(chip: bytes = b"aw88461\x00", bad_crc: bool = False) -> bytes:
+            payload_len = 64 + 4 * 75
+            buf = bytearray(256 + 2 * payload_len)
+            struct.pack_into("<I", buf, 0, 0x0A15F908)
+            struct.pack_into("<4I", buf, 52, 2 * 64, 2, 68, 1)
+            for ch in (0, 1):
+                poff = 256 + ch * payload_len
+                # Populate 74 registers + sentinel
+                for k in range(74):
+                    r = 0x04 if k == 0 else (0x05 if k == 1 else 0x06)
+                    v = 0xF240 if k == 0 else (11 if k == 1 else 0x1234)
+                    struct.pack_into("<2H", buf, poff + 64 + 4 * k, r, v)
+                struct.pack_into("<2H", buf, poff + 64 + 4 * 74, 0x00FF, 0)
+                struct.pack_into("<I", buf, poff + 60, 75)
+                bsum = sum(buf[poff + 4 : poff + payload_len]) & 0xFFFFFFFF
+                struct.pack_into("<I", buf, poff, bsum)
+                crc = ENG._crc8_maxim(bytes(buf[poff : poff + payload_len]))
+                if bad_crc and ch == 0:
+                    crc ^= 0x01
+                eoff = 68 + ch * 64
+                buf[eoff + 4 : eoff + 12] = chip
+                struct.pack_into("<H", buf, eoff + 20, ch)
+                struct.pack_into("<H", buf, eoff + 26, 0)
+                struct.pack_into("<3I", buf, eoff + 28, 4, payload_len, poff)
+                struct.pack_into("<I", buf, eoff + 40, crc)
+            return bytes(buf)
+
+        def _make_gpt4(path: Path, active: str) -> None:
+            buf = bytearray(6 * 4096)
+            buf[4096 : 4096 + 8] = b"EFI PART"
+            struct.pack_into("<Q", buf, 4096 + 72, 2)
+            struct.pack_into("<II", buf, 4096 + 80, 128, 128)
+            for idx, (name, lba, is_act) in enumerate([
+                ("boot_a", 113318, active == "a"),
+                ("boot_b", 213318, active == "b"),
+            ]):
+                off = 2 * 4096 + idx * 128
+                buf[off : off + 16] = b"\x01" * 16
+                struct.pack_into("<QQQ", buf, off + 32, lba, lba + 24576 - 1, (0x7F if is_act else 0x3B) << 48)
+                nm = name.encode("utf-16-le")
+                buf[off + 56 : off + 56 + len(nm)] = nm
+            path.write_bytes(buf)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_acf = root / "good_acf.bin"
+            good_acf.write_bytes(_build_acf())
+            ok, _ = ENG._verify_unlisted_aw88461_acf_file(good_acf)
+            self.assertTrue(ok)
+
+            bad_chip = root / "bad_chip.bin"
+            bad_chip.write_bytes(_build_acf(chip=b"aw88261\x00"))
+            ok_c, _ = ENG._verify_unlisted_aw88461_acf_file(bad_chip)
+            self.assertFalse(ok_c)
+
+            bad_crc = root / "bad_crc.bin"
+            bad_crc.write_bytes(_build_acf(bad_crc=True))
+            ok_crc, _ = ENG._verify_unlisted_aw88461_acf_file(bad_crc)
+            self.assertFalse(ok_crc)
+
+            gpt4_a = root / "gpt4_a.bin"
+            gpt4_b = root / "gpt4_b.bin"
+            _make_gpt4(gpt4_a, "a")
+            _make_gpt4(gpt4_b, "b")
+            self.assertEqual(PREP.detect_active_boot_slot_from_gpt4(gpt4_a), "a")
+            self.assertEqual(PREP.detect_active_boot_slot_from_gpt4(gpt4_b), "b")
+
+            xml_p = root / "flash_seed.xml"
+            PREP.write_boot_a_only_xml(
+                xml_p,
+                "elden-installer-signed.img",
+                CFG,
+                slot="b",
+                gpt4=gpt4_b,
+                seed_inactive_boot_filename="stock_boot_a_seed.img",
+            )
+            progs = ET.parse(xml_p).findall("program")
+            self.assertEqual(len(progs), 2)
+            self.assertEqual([(p.attrib["physical_partition_number"], p.attrib["label"], p.attrib["start_sector"]) for p in progs], [
+                ("4", "boot_b", "213318"),
+                ("4", "boot_a", "113318"),
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

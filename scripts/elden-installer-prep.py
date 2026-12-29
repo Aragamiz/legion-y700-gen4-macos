@@ -19,6 +19,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tomllib
@@ -175,6 +176,38 @@ def _resolve_boot_slot_geometry(
     return "boot_a", int(boot_cfg["lun"]), int(boot_cfg["start_sector"]), int(boot_cfg["num_sectors"])
 
 
+def detect_active_boot_slot_from_gpt4(gpt4: Path, *, sector_bytes: int = 4096) -> str:
+    """Inspect LUN4 primary GPT A/B attributes (edk2 QcomModulePkg bits 48..55) and return active slot ('a' or 'b')."""
+    data = gpt4.read_bytes()
+    if len(data) < sector_bytes * 2 or data[sector_bytes : sector_bytes + 8] != b"EFI PART":
+        raise ValueError(f"Invalid LUN4 GPT header in {gpt4}")
+    num_entries, entry_sz = struct.unpack_from("<II", data, sector_bytes + 80)
+    entries_lba = struct.unpack_from("<Q", data, sector_bytes + 72)[0]
+    base = entries_lba * sector_bytes
+    attrs: dict[str, int] = {}
+    for i in range(num_entries):
+        off = base + i * entry_sz
+        if off + 128 > len(data):
+            break
+        if data[off : off + 16] == b"\x00" * 16:
+            continue
+        name = data[off + 56 : off + 128].decode("utf-16-le", "replace").rstrip("\x00")
+        if name in ("boot_a", "boot_b"):
+            attrs[name] = struct.unpack_from("<Q", data, off + 48)[0]
+
+    def _score(attr: int) -> tuple[int, int, int]:
+        active = 1 if (attr & (1 << 50)) else 0
+        bootable = 0 if (attr & (1 << 55)) else 1
+        priority = (attr >> 48) & 0x3
+        return (active, bootable, priority)
+
+    if "boot_b" in attrs and "boot_a" in attrs:
+        return "b" if _score(attrs["boot_b"]) > _score(attrs["boot_a"]) else "a"
+    if "boot_b" in attrs and (attrs["boot_b"] & (1 << 50)):
+        return "b"
+    return "a"
+
+
 def write_boot_a_only_xml(
     xml_path: Path,
     image_filename: str,
@@ -183,22 +216,65 @@ def write_boot_a_only_xml(
     slot: str = "a",
     gpt4: Path | None = None,
     rawprogram4: Path | None = None,
+    seed_inactive_boot_filename: str | None = None,
 ) -> None:
-    """Emit a strict LUN4 boot_{a,b}-ONLY QDL rawprogram XML (zero LUN0 writes!)."""
+    """Emit a strict LUN4 boot_{a,b}-ONLY QDL rawprogram XML (zero LUN0 writes!).
+
+    When `seed_inactive_boot_filename` is set (only when the inactive slot was verified empty on a
+    never-OTA'd factory tablet), also seeds that blank inactive slot on LUN4 with the user's verified
+    stock Android kernel so Stage 0 multi-OS hooking can recover it on-device.
+    """
     label, lun, start_lba, sectors = _resolve_boot_slot_geometry(cfg, slot=slot, gpt4=gpt4, rawprogram4=rawprogram4)
     sector_bytes = int(cfg["partitions"].get("sector_size", 4096))
     if lun != 4 or sectors != 24576 or sector_bytes != 4096:
         raise ValueError(f"Unexpected TB322FC {label} geometry: lun={lun} sectors={sectors} sector_bytes={sector_bytes}")
+    programs = [
+        f'  <program SECTOR_SIZE_IN_BYTES="{sector_bytes}" file_sector_offset="0" '
+        f'filename="{image_filename}" label="{label}" num_partition_sectors="{sectors}" '
+        f'physical_partition_number="{lun}" sparse="false" start_sector="{start_lba}"/>'
+    ]
+    if seed_inactive_boot_filename:
+        other_slot = "b" if slot == "a" else "a"
+        o_label, o_lun, o_start, o_sectors = _resolve_boot_slot_geometry(
+            cfg, slot=other_slot, gpt4=gpt4, rawprogram4=rawprogram4
+        )
+        if o_lun != 4 or o_sectors != 24576:
+            raise ValueError(f"Unexpected TB322FC {o_label} geometry: lun={o_lun} sectors={o_sectors}")
+        programs.append(
+            f'  <program SECTOR_SIZE_IN_BYTES="{sector_bytes}" file_sector_offset="0" '
+            f'filename="{seed_inactive_boot_filename}" label="{o_label}" num_partition_sectors="{o_sectors}" '
+            f'physical_partition_number="{o_lun}" sparse="false" start_sector="{o_start}"/>'
+        )
     xml = (
         '<?xml version="1.0" ?>\n'
         "<data>\n"
         f'  <!-- TB322FC Plan B on-device installer: LUN4 {label} ONLY (zero LUN0 / sda1..sda15 writes) -->\n'
-        f'  <program SECTOR_SIZE_IN_BYTES="{sector_bytes}" file_sector_offset="0" '
-        f'filename="{image_filename}" label="{label}" num_partition_sectors="{sectors}" '
-        f'physical_partition_number="{lun}" sparse="false" start_sector="{start_lba}"/>\n'
-        "</data>\n"
+        + "\n".join(programs)
+        + "\n</data>\n"
     )
     xml_path.write_text(xml, encoding="utf-8")
+
+
+def _is_installer_boot_file(path: Path) -> bool:
+    with path.open("rb") as f:
+        hdr = f.read(4096)
+        if len(hdr) < 64 or hdr[:8] != b"ANDROID!":
+            return True
+        if b"erhai.installer=1" in hdr[64:576]:
+            return True
+        ksize = struct.unpack_from("<I", hdr, 8)[0]
+        rem = min(max(ksize, 0), BOOT_PARTITION_BYTES)
+        tail = b""
+        while rem > 0:
+            chunk = f.read(min(2 * 1024 * 1024, rem))
+            if not chunk:
+                break
+            rem -= len(chunk)
+            buf = tail + chunk
+            if b"erhai.installer=1" in buf or b"-elden-inst" in buf:
+                return True
+            tail = buf[-64:]
+    return False
 
 
 def prepare_locked_bl_installer(
@@ -213,6 +289,7 @@ def prepare_locked_bl_installer(
     slot: str = "a",
     gpt4: Path | None = None,
     rawprogram4: Path | None = None,
+    seed_inactive_boot: bool = False,
 ) -> dict:
     """Sign `installer_img` for TB322FC locked-BL green boot and generate LUN4 boot_a-only XML."""
     if expected_sha256:
@@ -281,10 +358,31 @@ def prepare_locked_bl_installer(
     if not verify_report.get("passed") or signed_img.stat().st_size != BOOT_PARTITION_BYTES:
         raise ValueError(f"Signed installer failed self-verification: {verify_report}")
 
-    write_boot_a_only_xml(xml_path, signed_img.name, cfg, slot=slot, gpt4=gpt4, rawprogram4=rawprogram4)
+    seed_name: str | None = None
+    if seed_inactive_boot:
+        if gpt4 is None and rawprogram4 is None:
+            raise ValueError("--seed-inactive-boot requires --gpt4 or --rawprogram4 for exact inactive boot slot LBA.")
+        if _is_installer_boot_file(stock_boot):
+            raise ValueError("Refusing --seed-inactive-boot: --stock-boot appears to be an installer image, not stock Android.")
+        if stock_boot.stat().st_size != BOOT_PARTITION_BYTES:
+            raise ValueError(f"Refusing --seed-inactive-boot: --stock-boot size {stock_boot.stat().st_size} != {BOOT_PARTITION_BYTES}")
+        other_slot = "b" if slot == "a" else "a"
+        seed_name = f"stock_boot_{other_slot}_seed.img"
+        shutil.copyfile(stock_boot, out_dir / seed_name)
+
+    write_boot_a_only_xml(
+        xml_path,
+        signed_img.name,
+        cfg,
+        slot=slot,
+        gpt4=gpt4,
+        rawprogram4=rawprogram4,
+        seed_inactive_boot_filename=seed_name,
+    )
     return {
         "route": "locked_bl_green_boot" if stock_report.get("pubkey_matches_aosp_testkey") else "unlocked_bl_signed",
         "slot": slot,
+        "seeded_inactive_boot": seed_name,
         "installer_v2": v2,
         "stock_rollback_index": int(stock_report["rollback_index"]),
         "stock_props": stock_report.get("props", {}),
@@ -308,6 +406,7 @@ def main() -> int:
     ap.add_argument("--slot", choices=("a", "b"), default="a", help="Active Android A/B boot slot on LUN4 (default: a)")
     ap.add_argument("--gpt4", type=Path, default=None, help="Optional LUN4 gpt_main4.bin to read exact boot_a/boot_b LBA")
     ap.add_argument("--rawprogram4", type=Path, default=None, help="Optional LUN4 rawprogram4.xml to read exact boot_a/boot_b LBA")
+    ap.add_argument("--seed-inactive-boot", action="store_true", help="Also copy verified stock boot into blank inactive LUN4 boot slot")
     ap.add_argument("--inspect-only", action="store_true", help="Only validate elden-installer.img header & budget")
     args = ap.parse_args()
 
@@ -337,6 +436,7 @@ def main() -> int:
         slot=args.slot,
         gpt4=args.gpt4,
         rawprogram4=args.rawprogram4,
+        seed_inactive_boot=args.seed_inactive_boot,
     )
     print(json.dumps(res, indent=2))
     print(f"\nPASS ✅ Ready for 6-second 9008 boot_a flash (zero LUN0 writes):")

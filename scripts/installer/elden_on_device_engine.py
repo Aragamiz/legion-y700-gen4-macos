@@ -221,6 +221,75 @@ def detect_bootloader_unlocked(cmdline_path: Path = DEFAULT_ABL_CMDLINE) -> bool
 OPLUS_VPU35_HEAD4K_SHA256 = "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15"
 
 
+def _crc8_maxim(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0x8C) if (crc & 1) else (crc >> 1)
+    return crc
+
+
+def _verify_unlisted_aw88461_acf_file(path: Path) -> tuple[bool, str]:
+    """Validate an unlisted Lenovo TB322FC AW88461 ACF v1 file matching Aw88461.cpp::parseAcfProfile."""
+    data = path.read_bytes()
+    nlen = len(data)
+    if nlen < 68 or nlen > 65536:
+        return False, f"文件大小 {nlen} B 超出 AW88461 ACF 合理范围"
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != 0x0A15F908:
+        return False, f"ACF 魔数不匹配 ({magic:#x} != 0x0a15f908)"
+    dir_size, count, start, version = struct.unpack_from("<4I", data, 52)
+    if version != 1 or count == 0 or count > 256:
+        return False, f"不支持的 ACF 版本/条目数 (ver={version}, count={count})"
+    if dir_size != count * 64 or start > nlen or dir_size > nlen - start:
+        return False, "ACF 目录表越界"
+
+    seen = [False, False]
+    for i in range(count):
+        ent = data[start + i * 64 : start + (i + 1) * 64]
+        channel = struct.unpack_from("<H", ent, 20)[0]
+        prof_mode = struct.unpack_from("<H", ent, 26)[0]
+        kind, length, offset = struct.unpack_from("<3I", ent, 28)
+        if kind != 4 or prof_mode != 0:
+            continue
+        if channel >= 2 or seen[channel]:
+            return False, f"AW88461 通道索引异常 (channel={channel})"
+        if ent[4:12] != b"aw88461\x00":
+            chip = ent[4:12].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            return False, f"非联想 TB322FC AW88461 芯片配置 (chip={chip!r})"
+        if length < 68 or offset > nlen or length > nlen - offset:
+            return False, f"通道 {channel} 数据段越界"
+        sec = data[offset : offset + length]
+        if struct.unpack_from("<I", ent, 40)[0] != _crc8_maxim(sec):
+            return False, f"通道 {channel} CRC-8/MAXIM 校验失败"
+        if struct.unpack_from("<I", sec, 0)[0] != (sum(sec[4:]) & 0xFFFFFFFF):
+            return False, f"通道 {channel} 字节和校验失败"
+        n_regs = struct.unpack_from("<I", sec, 60)[0]
+        if n_regs != 75 or 64 + 4 * n_regs != length:
+            return False, f"通道 {channel} 寄存器条目数异常 ({n_regs} != 75)"
+        regs_raw = sec[64:]
+        sent_r, sent_v = struct.unpack_from("<2H", regs_raw, 4 * 74)
+        if sent_r != 0x00FF or sent_v != 0:
+            return False, f"通道 {channel} 缺少末尾哨兵 (0xff, 0)"
+        saw_sysctrl = saw_sysctrl2 = False
+        sysctrl = sysctrl2 = 0
+        for k in range(74):
+            r, v = struct.unpack_from("<2H", regs_raw, 4 * k)
+            if not (0x03 <= r <= 0x6D):
+                return False, f"通道 {channel} 寄存器 {r:#x} 超出安全范围 0x03..0x6d"
+            if r == 0x04:
+                sysctrl, saw_sysctrl = v, True
+            elif r == 0x05:
+                sysctrl2, saw_sysctrl2 = v, True
+        if not saw_sysctrl or sysctrl != 0xF240 or not saw_sysctrl2 or sysctrl2 != 11:
+            return False, f"通道 {channel} 安全寄存器不匹配 (SYSCTRL={sysctrl:#x}, SYSCTRL2={sysctrl2})"
+        seen[channel] = True
+    if not (seen[0] and seen[1]):
+        return False, "缺少双声道 AW88461 (ch0/ch1) Music 配置"
+    return True, f"联想 TB322FC 双声道 AW88461 ACF 结构校验通过 ({nlen:,} B)"
+
+
 def _verify_unlisted_lenovo_pil_file(path: Path, fname: str) -> tuple[bool, str]:
     """Validate an unlisted ZUXOS TB322FC Qualcomm PIL ELF via 32-bit LE ELF + Elden CA1 cert chain (v0.17.0+ 3-tier auth)."""
     data = path.read_bytes()
@@ -315,6 +384,13 @@ def resolve_tb322fc_firmware(
                     matched = cand
                     break
                 last_pil_reason = pil_msg
+            elif fname == "aw882xx_acf.bin":
+                acf_ok, acf_msg = _verify_unlisted_aw88461_acf_file(cand)
+                if acf_ok:
+                    warnings.append(f"{fname} 为未登记的 TB322FC 批次 ({got[:12]}...)，{acf_msg}，已自动放行")
+                    matched = cand
+                    break
+                last_pil_reason = acf_msg
         if matched is None and not any(fname in e for e in errors):
             detail = f"（{last_pil_reason}）" if last_pil_reason else ""
             errors.append(
