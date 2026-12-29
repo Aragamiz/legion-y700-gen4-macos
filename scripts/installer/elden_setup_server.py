@@ -470,7 +470,7 @@ class EldenSetupServer:
     def _run_install(self) -> None:
         if self.mode == "update":
             steps = ["check", "download", "boot"]
-        elif self.layout == "android-linux-macos":
+        elif self.mode == "install" and self.layout == "android-linux-macos":
             steps = ["check", "partition", "download", "linux", "assemble", "boot"]
         else:
             steps = ["check", "partition", "download", "assemble", "boot"]

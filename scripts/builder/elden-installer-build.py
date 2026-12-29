@@ -801,8 +801,20 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     (root / "etc/resolv.conf").symlink_to("/run/resolv.conf")
 
     # 4. Static arm64 apfsprogs (mkapfs, apfsck) + macho-inventory + reboot-bootloader
+    # Fail-closed guard: apfsprogs MUST carry all 3 pinned upstream macOS 27 patches
+    apfs_dir = work / "apfsprogs"
+    apfs_checks = (
+        (apfs_dir / "mkapfs/dir.c", "cpu_to_le32(0)", "apfsprogs-root-owner.patch"),
+        (apfs_dir / "apfsck/super.c", "APFS_NX_MAX_FILE_SYSTEMS", "apfsprogs-volume-limit.patch"),
+        (apfs_dir / "apfsck/compress.c", 'report_weird("Resource compressed file: block metadata is too big")', "0001-apfsck-weird-compressed-metadata.patch"),
+    )
+    for chk_path, needle, patch_name in apfs_checks:
+        txt = chk_path.read_text(encoding="utf-8", errors="ignore") if chk_path.is_file() else ""
+        if needle not in txt:
+            raise RuntimeError(f"work/apfsprogs is missing required upstream patch {patch_name} ({chk_path})")
     flags = f"--sysroot={build_sysroot} -O2"
     for tool in ("mkapfs", "apfsck"):
+        subprocess.run(["make", "-s", "-C", str(work / "apfsprogs" / tool), "clean"], check=True)
         subprocess.run(
             [
                 "make",
