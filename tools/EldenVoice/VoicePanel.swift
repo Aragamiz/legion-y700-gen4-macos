@@ -87,9 +87,9 @@ final class VoicePanel: NSPanel {
     required init?(coder: NSCoder) { fatalError() }
     override func touchesBegan(with event: NSEvent) {
         guard let pad = view as? VoicePad, owner == nil,
-              let touch = event.touches(matching: .began, in: pad).first else { return }
+              let touch = event.touches(matching: .began, in: pad).first,
+              pad.begin(touch.location(in: pad), direct: true) else { return }
         owner = touch.identity
-        pad.begin(touch.location(in: pad), direct: true)
         state = .began
     }
     override func touchesMoved(with event: NSEvent) {
@@ -153,14 +153,14 @@ struct VoiceFace: Equatable {
         case mic
         case edit(VoiceEditKey)
     }
-    private var contact: Contact? { didSet { needsDisplay = true } }
+    // The source and action are claimed together, after hit testing succeeds.
+    private var contact: (action: Contact, direct: Bool)? { didSet { needsDisplay = true } }
     private var dragging: Bool {
-        if case .drag = contact { return true }
+        if case .drag = contact?.action { return true }
         return false
     }
-    private var direct = false
     private var lastTouch: TimeInterval = -.infinity
-    var trackingMouse: Bool { contact != nil && !direct }
+    var trackingMouse: Bool { contact?.direct == false }
     private let mic = VoiceGeometry.mic
 
     init() {
@@ -181,29 +181,33 @@ struct VoiceFace: Equatable {
 
     // The grip is deliberately separate. A held finger can drift without
     // dragging the window. Leaving the guard band ends the hold only once.
-    func begin(_ point: CGPoint, direct: Bool) {
-        let now = ProcessInfo.processInfo.systemUptime
-        if !direct && (self.direct || now - lastTouch < 0.35) { return }
-        if direct {
-            self.direct = true
-            lastTouch = now
-        }
-        guard contact == nil, let window, bounds.contains(point) else { return }
+    @discardableResult
+    func begin(_ point: CGPoint, direct: Bool) -> Bool {
+        guard contact == nil, let window, bounds.contains(point) else { return false }
+        if !direct && ProcessInfo.processInfo.systemUptime - lastTouch < 0.35 { return false }
+        let action: Contact
         if point.x < VoiceGeometry.grip {
-            contact = .drag(screen(point), window.frame)
+            action = .drag(screen(point), window.frame)
         } else if mic.contains(point) {
-            contact = .mic
+            action = .mic
+        } else {
+            let key: VoiceEditKey = VoiceEditKey.backspace.rect.contains(point) ? .backspace : .enter
+            guard editFraction == 1, key.rect.contains(point) else { return false }
+            action = .edit(key)
+        }
+        contact = (action, direct)
+        switch action {
+        case .drag: break
+        case .mic:
             onExpansion?(false)
             onDown?()
-        } else if editFraction == 1 {
-            let key: VoiceEditKey = VoiceEditKey.backspace.rect.contains(point) ? .backspace : .enter
-            guard key.rect.contains(point) else { return }
-            contact = .edit(key)
-            onEditDown?(key)
+        case .edit(let key): onEditDown?(key)
         }
+        return true
     }
-    func move(_ point: CGPoint) {
-        switch contact {
+    func move(_ point: CGPoint, direct: Bool = true) {
+        guard let contact, contact.direct == direct else { return }
+        switch contact.action {
         case .drag(let initial, let frame):
             guard let window else { return }
             let position = screen(point)
@@ -216,16 +220,16 @@ struct VoiceFace: Equatable {
             if !mic.insetBy(dx: -36, dy: -42).contains(point) { finish() }
         case .edit(let key):
             if !key.rect.contains(point) { finish() }
-        case nil: break
         }
     }
     // A missing location is cancellation. It must never commit a Return.
     func finish(at point: CGPoint? = nil, endedTouch: Bool = false) {
+        // A late touch end after cancellation cannot release a newer mouse press.
+        guard !endedTouch || !trackingMouse else { return }
         // A long slide can outlast the de-duplication window. Also timestamp
         // the actual touch end after the original action was cancelled.
-        if direct || endedTouch { lastTouch = ProcessInfo.processInfo.systemUptime }
-        direct = false
-        let finished = contact
+        if contact?.direct == true || endedTouch { lastTouch = ProcessInfo.processInfo.systemUptime }
+        let finished = contact?.action
         contact = nil
         switch finished {
         case .mic:
@@ -243,10 +247,10 @@ struct VoiceFace: Equatable {
         begin(convert(event.locationInWindow, from: nil), direct: false)
     }
     override func mouseDragged(with event: NSEvent) {
-        if !direct { move(convert(event.locationInWindow, from: nil)) }
+        move(convert(event.locationInWindow, from: nil), direct: false)
     }
     override func mouseUp(with event: NSEvent) {
-        if !direct { finish(at: convert(event.locationInWindow, from: nil)) }
+        if trackingMouse { finish(at: convert(event.locationInWindow, from: nil)) }
     }
     override func rightMouseDown(with event: NSEvent) { finish(); onSettings?() }
     override func resetCursorRects() {
@@ -316,7 +320,7 @@ struct VoiceFace: Equatable {
     private func drawEdit(_ key: VoiceEditKey, fade: CGFloat, offset: CGFloat) {
         guard fade > 0 else { return }
         var color = NSColor.labelColor.withAlphaComponent(0.8)
-        if case .edit(let pressed) = contact, pressed == key {
+        if case .edit(let pressed) = contact?.action, pressed == key {
             color = .controlAccentColor
             color.withAlphaComponent(0.12).setFill()
             NSBezierPath(ovalIn: key.rect.insetBy(dx: 5, dy: 5)).fill()

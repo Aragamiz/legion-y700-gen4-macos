@@ -1631,6 +1631,7 @@ guards = [
   "tools/EldenVoice/VoicePanel.swift::token:glass.effectIsInteractive = false",
   "tools/EldenVoice/tests/WindowTests.swift::token:precondition(!glass.effectIsInteractive)",
   "tools/EldenVoice/tests/WindowTests.swift::token:testVisibleFold()",
+  "tools/EldenVoice/tests/WindowTests.swift::token:testMixedContacts()",
   "tools/EldenVoice/tests/HoldTests.swift::token:VoiceFold.duration == 0.28",
   "tools/EldenVoice/tests/run.sh::token:tests/WindowTests.swift",
 ]

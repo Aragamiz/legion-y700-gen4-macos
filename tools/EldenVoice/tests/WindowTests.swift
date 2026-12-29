@@ -76,6 +76,60 @@ import SwiftUI
         print("PASS live fixed anchor, 22pt glass radius, real window resize 164 -> 76 -> 164, interrupted width:", halfway)
     }
 
+    static func testMixedContacts() throws {
+        let pad = VoicePad()
+        let panel = VoicePanel(pad: pad)
+        let editor = TestEditor()
+        let edit = VoiceEdit()
+        var down = 0, up = 0
+        pad.onDown = { down += 1 }
+        pad.onUp = { up += 1 }
+        pad.onEditDown = { try! edit.begin($0, io: editor, now: 0) }
+        pad.onEditUp = { try! edit.finish(inside: $0) }
+        let mic = CGPoint(x: 54, y: 22), del = CGPoint(x: 98, y: 22), enter = CGPoint(x: 142, y: 22)
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint) {
+            let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            if type == .leftMouseDown { pad.mouseDown(with: event) } else { pad.mouseUp(with: event) }
+        }
+        // A rejected touch must not steal the mouse release or its watchdog.
+        precondition(!pad.begin(.init(x: -1, y: 0), direct: true))
+        pad.editFraction = 0.5
+        precondition(!pad.begin(enter, direct: true))
+        pad.editFraction = 1
+        mouse(.leftMouseDown, mic)
+        precondition(!pad.begin(mic, direct: true))
+        precondition(pad.trackingMouse)
+        pad.move(.init(x: 0, y: 180))
+        pad.finish(endedTouch: true)
+        precondition(down == 1 && up == 0 && pad.trackingMouse)
+        mouse(.leftMouseUp, mic)
+        precondition(up == 1 && !pad.trackingMouse)
+
+        mouse(.leftMouseDown, del)
+        precondition(!pad.begin(mic, direct: true))
+        mouse(.leftMouseUp, del)
+        try edit.tick(0.48)
+        try edit.tick(0.61)
+        precondition(edit.key == nil && editor.codes == [kVK_Delete])
+
+        mouse(.leftMouseDown, enter)
+        precondition(!pad.begin(mic, direct: true))
+        pad.finish(at: enter, endedTouch: true)
+        precondition(pad.trackingMouse && edit.key == .enter)
+        mouse(.leftMouseUp, del)
+        precondition(edit.key == nil && editor.codes == [kVK_Delete])
+
+        // The opposite order must also ignore synthetic mouse events.
+        precondition(pad.begin(enter, direct: true))
+        mouse(.leftMouseDown, mic)
+        mouse(.leftMouseUp, enter)
+        precondition(edit.key == .enter && down == 1)
+        pad.finish(at: enter, endedTouch: true)
+        precondition(editor.codes == [kVK_Delete, kVK_Return])
+        print("PASS mixed contacts: only the original pointer can move, cancel or release a press")
+    }
+
     static func testEdits(_ pad: VoicePad, _ panel: VoicePanel) throws {
         let editor = TestEditor()
         let edit = VoiceEdit()
@@ -239,6 +293,7 @@ import SwiftUI
         let editPad = VoicePad()
         let editPanel = VoicePanel(pad: editPad)
         try testEdits(editPad, editPanel)
+        try testMixedContacts()
         testVisibleFold()
 
         @discardableResult func render(_ view: NSView, name: String? = nil) throws -> Data {
