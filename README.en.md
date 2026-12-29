@@ -127,10 +127,10 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 
 ## How to Get Started
 
-### Option 1 (Recommended · Zero CLI / Beginner Friendly): One-Click Wizard & On-Device Touch Installer
+### Option 1 (Recommended · Graphical Step-by-Step Wizard)
 
-- **macOS / Linux / WSL2**: Double-click **[`Elden一键向导.command`](Elden一键向导.command)** or run `python3 elden.py` for **single/dual/triple-OS install** (custom Android/Linux/macOS ratios, automatic zero-FW Linux rootfs + local firmware injection, 3K touch boot picker, `qdl -n` dry-run), **zero-9008 lossless OTA updates**, **1-minute Android restore**, and **blackbox logs**.
-- **Windows Zero-Setup Route**: Run `python3 elden.py tablet-installer` (menu `[2]`) to flash the zero-FW **3K on-device touch installer** in ~6 s (no Mac/Linux/WSL2 or manual firmware extraction needed) and pick single/dual/triple-OS + custom storage splits directly on the tablet screen.
+- **Cross-Platform GUI**: Double-click **[`Elden一键向导.command`](Elden一键向导.command)** (macOS), **[`Elden一键向导.bat`](Elden一键向导.bat)** (Windows), or run `python3 elden_gui.py` (`--cli` for terminal). Bundles the public AOSP green-boot testkey (`keys/aosp_testkey_rsa4096.pem`), live 9008 detection, native file pickers, storage ratio sliders, mirror speed test, OTA updates, and 1-minute Android restore.
+- **Fastest Route (Win / Mac / Linux)**: Pick **On-Device 3K Touch Installer (~6 s flash)** in Step 1 to skip WSL2 and manual firmware extraction, then pick single/dual/triple-OS and custom storage splits directly on the tablet screen.
 
 ### Option 2: Let an AI Assistant Guide You
 

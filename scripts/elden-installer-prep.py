@@ -257,6 +257,10 @@ def prepare_locked_bl_installer(
                 remaining -= len(chunk)
 
         pem = key_path
+        if pem is None:
+            bundled = REPO_ROOT / "keys/aosp_testkey_rsa4096.pem"
+            if bundled.is_file():
+                pem = bundled
         if pem is None or not pem.is_file():
             raise FileNotFoundError(
                 f"AOSP testkey PEM not found (pass --key <path/to/testkey_rsa4096.pem>)"
@@ -298,7 +302,7 @@ def main() -> int:
     ap.add_argument("--stock-boot", type=Path, default=None, help="Path to backed-up stock boot_a.img (required for Route 1 locked BL)")
     ap.add_argument("--out", type=Path, default=Path("elden-installer-out"), help="Output directory")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
-    ap.add_argument("--key", type=Path, default=None, help="Path to AOSP testkey_rsa4096.pem")
+    ap.add_argument("--key", type=Path, default=None, help="Path to AOSP testkey_rsa4096.pem (defaults to bundled keys/aosp_testkey_rsa4096.pem)")
     ap.add_argument("--expected-sha256", type=str, default=None, help="Optional expected SHA-256 of elden-installer.img")
     ap.add_argument("--allow-unlocked", action="store_true", help="Allow signing against non-AOSP stock boot on unlocked BL")
     ap.add_argument("--slot", choices=("a", "b"), default="a", help="Active Android A/B boot slot on LUN4 (default: a)")

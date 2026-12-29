@@ -669,7 +669,13 @@ def main() -> int:
     s = sub.add_parser("sign", help="Sign a raw Android boot image for Route 1 locked BL (auto-converts v2 -> GKI v4)")
     s.add_argument("--input", type=Path, required=True)
     s.add_argument("--output", type=Path, required=True)
-    s.add_argument("--key", type=Path, required=True)
+    _bundled_key = Path(__file__).resolve().parent.parent / "keys/aosp_testkey_rsa4096.pem"
+    s.add_argument(
+        "--key",
+        type=Path,
+        default=_bundled_key if _bundled_key.is_file() else None,
+        help="Path to public AOSP testkey_rsa4096.pem (defaults to bundled keys/aosp_testkey_rsa4096.pem)",
+    )
     s.add_argument("--reference", type=Path, required=True)
     s.add_argument(
         "--match-reference-rollback",
@@ -744,6 +750,8 @@ def main() -> int:
                 return 1
             return 0
 
+        if args.key is None or not args.key.is_file():
+            raise FileNotFoundError("AOSP testkey PEM not found; pass --key <path/to/testkey_rsa4096.pem>")
         info = sign_boot(
             args.input,
             args.output,

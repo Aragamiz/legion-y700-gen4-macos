@@ -647,7 +647,9 @@ def main() -> int:
                 sys.exit(f"ERROR: GKI v4 boot payload ({len(raw_v4)} B) exceeds 96 MiB ({part_bytes} B)")
             signed_boot.write_bytes(raw_v4 + b"\x00" * (part_bytes - len(raw_v4)))
         else:
-            if not args.stock_boot or not args.avb_key:
+            bundled_key = _SCRIPT_DIR.parent / "keys/aosp_testkey_rsa4096.pem"
+            resolved_avb_key = args.avb_key or (bundled_key if bundled_key.is_file() else None)
+            if not args.stock_boot or not resolved_avb_key:
                 sys.exit("ERROR: --raw-esp-boot requires both --stock-boot and --avb-key (or pass --unlocked-bl for Route 2)")
             print(f"[3/4] Signing 96 MiB ESP-loader boot image -> {signed_boot.name}...")
             sign_cmd = [
@@ -659,7 +661,7 @@ def main() -> int:
                 "--output",
                 str(signed_boot),
                 "--key",
-                str(args.avb_key),
+                str(resolved_avb_key),
                 "--reference",
                 str(args.stock_boot),
             ]

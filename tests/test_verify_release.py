@@ -250,14 +250,30 @@ class TestEldenSafetyGates(unittest.TestCase):
 
     def test_repo_contains_no_forbidden_binaries(self) -> None:
         forbidden_exts = {".img", ".sparse", ".dmg", ".bin", ".mbn", ".elf", ".fw", ".fat", ".pem", ".key"}
+        allowed_public_pem = Path("keys/aosp_testkey_rsa4096.pem")
+        found_allowed_pem = False
         for path in REPO_ROOT.rglob("*"):
             if ".git" in path.parts or not path.is_file():
+                continue
+            rel = path.relative_to(REPO_ROOT)
+            if rel == allowed_public_pem:
+                found_allowed_pem = True
+                # Cryptographically enforce that the ONLY allowed .pem is the exact public AOSP testkey
+                import elden as wiz  # noqa: E402
+                self.assertTrue(
+                    wiz.verify_aosp_testkey_pem(path.read_bytes()),
+                    f"{rel} failed public AOSP testkey RSA-4096 SHA-1 verification ({wiz.AOSP_TESTKEY_PUB_SHA1})",
+                )
                 continue
             self.assertNotIn(
                 path.suffix.lower(),
                 forbidden_exts,
-                f"Forbidden binary file present in repository: {path.relative_to(REPO_ROOT)}",
+                f"Forbidden binary file present in repository: {rel}",
             )
+        self.assertTrue(
+            found_allowed_pem,
+            f"Expected bundled public AOSP testkey at {allowed_public_pem}",
+        )
 
     def test_p3_safe_profile_passes_gate(self) -> None:
         blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")

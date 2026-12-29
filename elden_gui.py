@@ -1,0 +1,1074 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""联想拯救者 Y700 四代（TB322FC / elden）跨平台图形化分步安装向导。
+
+纯 Python 3 标准库实现（零第三方依赖），在本地 127.0.0.1 随机空闲端口启动安全 HTTP 服务，
+自动打开浏览器进入中文分步图形界面，复用 elden.py 与所有底层门禁脚本：
+  - 内置公开 AOSP 测试密钥（keys/aosp_testkey_rsa4096.pem），免下载自动核验公钥 SHA-1
+  - 实时高通 9008 USB 检测 + 图示 3 步引导 + 一键只读备份
+  - 可视化滑块自定义 Android / Linux / 共享盘 / macOS 分配比例
+  - 原生系统文件/文件夹弹窗选择、一键镜像测速、模拟试跑、实时步骤进度与日志流
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+import uuid
+import webbrowser
+
+REPO_ROOT = Path(__file__).resolve().parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import elden as wiz  # noqa: E402
+from gui_assets import render_gui_html  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Pure helper functions (unit-tested offline)
+# ---------------------------------------------------------------------------
+
+def get_bundled_aosp_key_status() -> dict[str, Any]:
+    """Verify the bundled public AOSP testkey_rsa4096.pem inside keys/."""
+    p = wiz.BUNDLED_AOSP_TESTKEY
+    if not p.is_file():
+        return {"present": False, "path": str(p), "sha1_ok": False, "sha1_prefix": ""}
+    try:
+        ok = wiz.verify_aosp_testkey_pem(p.read_bytes())
+    except OSError:
+        ok = False
+    return {
+        "present": True,
+        "path": str(p),
+        "sha1_ok": ok,
+        "sha1_prefix": wiz.AOSP_TESTKEY_PUB_SHA1[:12] if ok else "",
+    }
+
+
+def detect_9008_device() -> dict[str, Any]:
+    """Read-only check whether a Qualcomm 9008 (VID 0x05c6, PID 0x9008) USB device is attached."""
+    sys_name = platform.system()
+    try:
+        if sys_name == "Darwin":
+            res = subprocess.run(
+                ["ioreg", "-p", "IOUSB", "-l", "-w", "0"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            out = res.stdout
+            has_vid = ("0x5c6" in out.lower()) or ("\"idvendor\" = 1478" in out.lower())
+            has_pid = ("0x9008" in out.lower()) or ("\"idproduct\" = 36872" in out.lower())
+            if has_vid and has_pid:
+                return {"connected": True, "details": "Qualcomm EDL 05c6:9008 (macOS IOUSB)"}
+            return {"connected": False, "details": ""}
+
+        if sys_name == "Linux":
+            usb_root = Path("/sys/bus/usb/devices")
+            if usb_root.is_dir():
+                for dev in usb_root.iterdir():
+                    vid_f = dev / "idVendor"
+                    pid_f = dev / "idProduct"
+                    if vid_f.is_file() and pid_f.is_file():
+                        vid = vid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                        pid = pid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                        if vid == "05c6" and pid == "9008":
+                            return {"connected": True, "details": f"Qualcomm EDL 05c6:9008 ({dev.name})"}
+            return {"connected": False, "details": ""}
+
+        if sys_name == "Windows":
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_05C6&PID_9008' } | Select-Object -First 1 -ExpandProperty FriendlyName",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            name = res.stdout.strip()
+            if name:
+                return {"connected": True, "details": name}
+            return {"connected": False, "details": ""}
+    except Exception:
+        pass
+    return {"connected": False, "details": ""}
+
+
+def compute_layout_preview(
+    *,
+    sku_gb: int,
+    preset: str,
+    android_gib: int = 128,
+    linux_gib: int = 96,
+    shared_gib: int = 0,
+) -> dict[str, Any]:
+    """Clamp & calculate deterministic multi-OS storage breakdown for live GUI sliders."""
+    usable = 926 if sku_gb >= 900 else (448 if sku_gb >= 512 else 210)
+    min_macos = 64
+
+    if preset == "macos-only":
+        return {
+            "usable_gib": usable,
+            "android_gib": 0,
+            "linux_gib": 0,
+            "shared_gib": 0,
+            "macos_gib": usable,
+            "pct": {"android": 0, "linux": 0, "shared": 0, "macos": 100},
+            "limits": {"android_max": 0, "linux_max": 0, "shared_max": 0},
+        }
+
+    has_linux = preset == "android-linux-macos"
+    min_android = 16
+    min_linux = 32 if has_linux else 0
+
+    and_max = max(min_android, usable - min_macos - min_linux)
+    and_val = max(min_android, min(int(android_gib), and_max))
+
+    if has_linux:
+        lin_max = max(min_linux, usable - min_macos - and_val)
+        lin_val = max(min_linux, min(int(linux_gib), lin_max))
+    else:
+        lin_max = 0
+        lin_val = 0
+
+    sh_max = max(0, min(256, usable - min_macos - and_val - lin_val))
+    sh_val = max(0, min(int(shared_gib), sh_max))
+    mac_val = max(min_macos, usable - and_val - lin_val - sh_val)
+
+    def _pct(v: int) -> int:
+        return round(v * 100 / usable) if usable > 0 else 0
+
+    p_and = _pct(and_val)
+    p_lin = _pct(lin_val)
+    p_sh = _pct(sh_val)
+    p_mac = max(0, 100 - p_and - p_lin - p_sh)
+
+    return {
+        "usable_gib": usable,
+        "android_gib": and_val,
+        "linux_gib": lin_val,
+        "shared_gib": sh_val,
+        "macos_gib": mac_val,
+        "pct": {"android": p_and, "linux": p_lin, "shared": p_sh, "macos": p_mac},
+        "limits": {"android_max": and_max, "linux_max": lin_max, "shared_max": sh_max},
+    }
+
+
+def open_native_path_picker(kind: str = "file") -> dict[str, Any]:
+    """Open an OS-native file or directory chooser dialog without third-party GUI toolkits."""
+    sys_name = platform.system()
+    try:
+        if sys_name == "Darwin":
+            script = (
+                'POSIX path of (choose folder with prompt "请选择文件夹")'
+                if kind == "dir"
+                else 'POSIX path of (choose file with prompt "请选择文件")'
+            )
+            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=120)
+            if res.returncode == 0 and res.stdout.strip():
+                return {"path": res.stdout.strip().rstrip("/"), "cancelled": False}
+            return {"path": "", "cancelled": True}
+
+        if sys_name == "Windows":
+            if kind == "dir":
+                ps = (
+                    "Add-Type -AssemblyName System.Windows.Forms;"
+                    "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+                    "if($d.ShowDialog() -eq 'OK'){Write-Output $d.SelectedPath}"
+                )
+            else:
+                ps = (
+                    "Add-Type -AssemblyName System.Windows.Forms;"
+                    "$d = New-Object System.Windows.Forms.OpenFileDialog;"
+                    "if($d.ShowDialog() -eq 'OK'){Write-Output $d.FileName}"
+                )
+            res = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps], capture_output=True, text=True, timeout=120)
+            if res.returncode == 0 and res.stdout.strip():
+                return {"path": res.stdout.strip(), "cancelled": False}
+            return {"path": "", "cancelled": True}
+
+        if sys_name == "Linux":
+            if shutil.which("zenity"):
+                cmd = ["zenity", "--file-selection"] + (["--directory"] if kind == "dir" else [])
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if res.returncode == 0 and res.stdout.strip():
+                    return {"path": res.stdout.strip(), "cancelled": False}
+                return {"path": "", "cancelled": True}
+            if shutil.which("kdialog"):
+                cmd = ["kdialog", "--getexistingdirectory" if kind == "dir" else "--getopenfilename", str(Path.home())]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if res.returncode == 0 and res.stdout.strip():
+                    return {"path": res.stdout.strip(), "cancelled": False}
+                return {"path": "", "cancelled": True}
+            return {"path": "", "cancelled": True, "unsupported": True}
+    except Exception:
+        return {"path": "", "cancelled": True, "unsupported": True}
+    return {"path": "", "cancelled": True, "unsupported": True}
+
+
+def open_folder_in_os(path_str: str) -> bool:
+    p = Path(path_str).expanduser()
+    if not p.exists():
+        return False
+    target = p if p.is_dir() else p.parent
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        subprocess.Popen(["open", str(target)])
+        return True
+    if sys_name == "Windows":
+        subprocess.Popen(["explorer", str(target)])
+        return True
+    if shutil.which("xdg-open"):
+        subprocess.Popen(["xdg-open", str(target)])
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Background Job Runner (streams real CLI output cleanly to the GUI)
+# ---------------------------------------------------------------------------
+
+class JobRecord:
+    def __init__(self, job_id: str, action: str) -> None:
+        self.job_id = job_id
+        self.action = action
+        self.status = "running"  # running | done | error | cancelled
+        self.step_label = "正在初始化…"
+        self.percent = 0
+        self.lines: list[str] = []
+        self.summary = ""
+        self.error = ""
+        self.out_dir = ""
+        self.cancelled = False
+        self.proc: subprocess.Popen | None = None
+        self.lock = threading.Lock()
+
+    def log(self, line: str) -> None:
+        with self.lock:
+            self.lines.append(line.rstrip("\r\n"))
+            if len(self.lines) > 4000:
+                self.lines = self.lines[-3000:]
+
+    def set_progress(self, percent: int, label: str) -> None:
+        with self.lock:
+            self.percent = max(0, min(100, int(percent)))
+            self.step_label = label
+
+    def run_subproc(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        dry_run: bool = False,
+    ) -> None:
+        rendered = " ".join(shlex.quote(str(x)) for x in cmd)
+        if dry_run:
+            self.log(f"[预演] {rendered}")
+            return
+        if self.cancelled:
+            raise InterruptedError("任务已中止")
+        self.log(f"$ {rendered}")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        with self.lock:
+            self.proc = proc
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            self.log(line)
+        rc = proc.wait()
+        with self.lock:
+            self.proc = None
+        if self.cancelled:
+            raise InterruptedError("任务已中止")
+        if rc != 0:
+            raise RuntimeError(f"命令执行失败（退出码 {rc}）：{cmd[0]}")
+
+    def cancel(self) -> None:
+        with self.lock:
+            self.cancelled = True
+            proc = self.proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+
+class WizardController:
+    """Thread-safe state & job coordinator for the local GUI server."""
+
+    def __init__(self, work_dir: Path) -> None:
+        self.work_dir = work_dir.expanduser().resolve()
+        self.state = wiz.WizardState.load(self.work_dir)
+        self.env = wiz.detect_host_environment()
+        if not self.state.firehose_path:
+            fh = wiz.auto_discover_firehose()
+            if fh:
+                self.state.firehose_path = str(fh)
+        self.jobs: dict[str, JobRecord] = {}
+        self.active_job_id: str | None = None
+        self.lock = threading.Lock()
+
+    def bootstrap_payload(self) -> dict[str, Any]:
+        self.env = wiz.detect_host_environment()
+        return {
+            "env": self.env,
+            "state": asdict(self.state),
+            "bundled_key": get_bundled_aosp_key_status(),
+            "mirrors": wiz.MIRROR_PRESETS,
+            "mirror_label": wiz.mirror_status_label(self.state),
+            "release_tag": wiz.DEFAULT_RELEASE_TAG,
+        }
+
+    def update_state(self, patch: dict[str, Any]) -> dict[str, Any]:
+        allowed = {
+            "slot", "unlocked_bl", "firehose_path", "stock_boot", "gpt_main0",
+            "gpt_backup0", "gpt_main4", "fw_dir", "sensors_pack", "disk_img",
+            "root_inventory", "tablet_ssh_host", "mirror_mode",
+            "custom_mirror_prefix", "proxy_url",
+        }
+        with self.lock:
+            for k, v in patch.items():
+                if k in allowed:
+                    if k == "custom_mirror_prefix":
+                        v = wiz.normalize_mirror_prefix(str(v))
+                    setattr(self.state, k, v)
+            self.state.save()
+        return asdict(self.state)
+
+    def inspect_files(self, payload: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        gpt_raw = str(payload.get("gpt_main0") or "").strip()
+        if gpt_raw:
+            p = Path(gpt_raw).expanduser()
+            if p.is_file():
+                try:
+                    ginfo = wiz.inspect_gpt_sku(p)
+                    out["gpt"] = {
+                        "ok": True,
+                        "sku_gb": wiz.sku_gb_from_gpt_info(ginfo),
+                        "usable_gib": ginfo.get("usable_after_protected_gib"),
+                    }
+                except Exception as exc:
+                    out["gpt"] = {"ok": False, "error": str(exc)}
+            else:
+                out["gpt"] = {"ok": False, "error": f"找不到文件：{p}"}
+
+        boot_raw = str(payload.get("stock_boot") or "").strip()
+        if boot_raw:
+            p = Path(boot_raw).expanduser()
+            if p.is_file():
+                try:
+                    rep = wiz.inspect_stock_boot(p)
+                    out["boot"] = {
+                        "ok": True,
+                        "route": wiz.classify_boot_avb_route(rep),
+                    }
+                except Exception as exc:
+                    out["boot"] = {"ok": False, "error": str(exc)}
+            else:
+                out["boot"] = {"ok": False, "error": f"找不到文件：{p}"}
+
+        fw_raw = str(payload.get("fw_dir") or "").strip()
+        if fw_raw:
+            p = Path(fw_raw).expanduser()
+            if p.is_dir():
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPTS_DIR / "check_firmware_pins.py"),
+                        "--fw-root", str(p),
+                        "--require-video", "--require-audio",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                sensors = p / "erhai-sensors.pack"
+                if res.returncode == 0:
+                    out["fw"] = {"ok": True, "sensors_pack": str(sensors) if sensors.is_file() else ""}
+                else:
+                    msg = (res.stderr or res.stdout).strip().splitlines()[-1:] or ["固件校验未通过"]
+                    out["fw"] = {"ok": False, "error": msg[0]}
+            else:
+                out["fw"] = {"ok": False, "error": f"找不到目录：{p}"}
+        return out
+
+    def start_job(self, action: str, cfg: dict[str, Any]) -> str:
+        with self.lock:
+            if self.active_job_id and self.jobs[self.active_job_id].status == "running":
+                raise RuntimeError("当前已有任务正在执行，请等待完成或先点击中止。")
+            job_id = uuid.uuid4().hex[:12]
+            job = JobRecord(job_id, action)
+            self.jobs[job_id] = job
+            self.active_job_id = job_id
+
+        # Persist user-entered paths into WizardState
+        self.update_state({
+            "slot": cfg.get("slot", self.state.slot),
+            "unlocked_bl": bool(cfg.get("unlocked_bl", self.state.unlocked_bl)),
+            "firehose_path": cfg.get("firehose_path", self.state.firehose_path),
+            "stock_boot": cfg.get("stock_boot", self.state.stock_boot),
+            "gpt_main0": cfg.get("gpt_main0", self.state.gpt_main0),
+            "gpt_backup0": cfg.get("gpt_backup0", self.state.gpt_backup0),
+            "gpt_main4": cfg.get("gpt_main4", self.state.gpt_main4),
+            "fw_dir": cfg.get("fw_dir", self.state.fw_dir),
+            "sensors_pack": cfg.get("sensors_pack", self.state.sensors_pack),
+            "disk_img": cfg.get("disk_img", self.state.disk_img),
+            "root_inventory": cfg.get("root_inventory", self.state.root_inventory),
+            "tablet_ssh_host": cfg.get("ssh_host", self.state.tablet_ssh_host),
+        })
+
+        t = threading.Thread(target=self._run_job_thread, args=(job, cfg), daemon=True)
+        t.start()
+        return job_id
+
+    def _run_job_thread(self, job: JobRecord, cfg: dict[str, Any]) -> None:
+        dry_run = bool(cfg.get("dry_run", False))
+        try:
+            if job.action == "backup_9008":
+                self._exec_backup_9008(job, cfg, dry_run=dry_run)
+            elif job.action == "tablet_installer":
+                self._exec_tablet_installer(job, cfg, dry_run=dry_run)
+            elif job.action == "pc_install":
+                self._exec_pc_install(job, cfg, dry_run=dry_run)
+            elif job.action == "update_macos":
+                self._exec_update_macos(job, cfg, dry_run=dry_run)
+            elif job.action == "restore_android":
+                self._exec_restore_android(job, cfg, dry_run=dry_run)
+            elif job.action == "sync_toolkit":
+                self._exec_sync_toolkit(job, cfg, dry_run=dry_run)
+            elif job.action == "blackbox_logs":
+                self._exec_blackbox_logs(job, cfg, dry_run=dry_run)
+            else:
+                raise ValueError(f"未知任务类型：{job.action}")
+            job.set_progress(100, "全部步骤已完成")
+            job.status = "done"
+        except InterruptedError:
+            job.status = "cancelled"
+        except Exception as exc:
+            job.error = str(exc)
+            job.log(f"ERROR: {exc}")
+            job.status = "error"
+
+    def _require_path(self, raw: str, label: str, *, dry_run: bool, is_dir: bool = False) -> Path:
+        if not raw:
+            if dry_run:
+                return Path(f"/tmp/dry-run-{label}")
+            raise ValueError(f"请先指定{label}。")
+        p = Path(raw).expanduser().resolve()
+        if not dry_run:
+            if is_dir and not p.is_dir():
+                raise FileNotFoundError(f"找不到{label}目录：{p}")
+            if not is_dir and not p.is_file():
+                raise FileNotFoundError(f"找不到{label}文件：{p}")
+        return p
+
+    def _exec_backup_9008(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=dry_run)
+        slot = cfg.get("slot", "a")
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        bdir = self.work_dir / "backups" / ts
+        if not dry_run:
+            bdir.mkdir(parents=True, exist_ok=True)
+        gpt0 = bdir / "gpt_main0.bin"
+        gpt4 = bdir / "gpt_main4.bin"
+        gpt0_bak = bdir / "gpt_backup0.bin"
+        boot_dst = bdir / f"boot_{slot}.img"
+
+        job.set_progress(25, "步骤 1/2：只读备份 LUN0 与 LUN4 主分区表…")
+        job.run_subproc(
+            ["qdl", "-R", "-s", "ufs", str(fh), "read", "0/0+6", str(gpt0), "read", "4/0+6", str(gpt4)],
+            dry_run=dry_run,
+        )
+
+        file_cfg = tomllib.loads(wiz.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+        boot_lba = int(file_cfg["partitions"]["allowed_targets"]["boot_a"]["start_sector"])
+        boot_cnt = int(file_cfg["partitions"]["allowed_targets"]["boot_a"]["num_sectors"])
+        bak_lba = 123871227
+        if not dry_run and gpt0.is_file():
+            ginfo = wiz.inspect_gpt_sku(gpt0)
+            bak_lba = int(ginfo["backup_lba"]) - 4
+            if slot == "b" and gpt4.is_file():
+                import elden_gpt_carve as egc  # noqa: E402
+                binfo = egc.resolve_lun4_boot_target(slot="b", gpt4_path=gpt4)
+                boot_lba = int(binfo["start_sector"])
+                boot_cnt = int(binfo["num_sectors"])
+
+        job.set_progress(65, f"步骤 2/2：只读备份尾部分区表与原厂 boot_{slot}.img…")
+        job.run_subproc(
+            ["qdl", "-s", "ufs", str(fh), "read", f"0/{bak_lba}+5", str(gpt0_bak), "read", f"4/{boot_lba}+{boot_cnt}", str(boot_dst)],
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            self.update_state({
+                "gpt_main0": str(gpt0),
+                "gpt_backup0": str(gpt0_bak),
+                "gpt_main4": str(gpt4),
+                "stock_boot": str(boot_dst),
+                "slot": slot,
+            })
+            self.state.backup_dir = str(bdir)
+            self.state.mark_step("backup_done")
+        job.out_dir = str(bdir)
+        job.summary = f"{'[预演] ' if dry_run else ''}原厂关键备份已保存并自动填入表单：{bdir}"
+
+    def _exec_tablet_installer(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        slot = cfg.get("slot", "a")
+        unlocked = bool(cfg.get("unlocked_bl", False))
+        stock_boot = self._require_path(cfg.get("stock_boot", ""), f"原厂 boot_{slot}.img", dry_run=dry_run)
+        gpt4 = Path(cfg["gpt_main4"]).expanduser().resolve() if (slot == "b" and cfg.get("gpt_main4")) else None
+        fh = Path(cfg["firehose_path"]).expanduser().resolve() if cfg.get("firehose_path") else None
+
+        job.set_progress(20, "步骤 1/4：获取并校验平板 3K 触控安装器镜像…")
+        installer_img = wiz.ensure_on_device_installer_image(self.state, dry_run=dry_run)
+        job.log(f"安装器镜像就绪：{installer_img}")
+
+        job.set_progress(40, "步骤 2/4：校验内置公开 AOSP 绿锁密钥…")
+        avb_key = None if unlocked else wiz.ensure_aosp_testkey(self.state, dry_run=dry_run)
+        if avb_key:
+            job.log(f"使用公开 AOSP 密钥：{avb_key}")
+
+        prep_dir = self.work_dir / f"installer-prep-{slot}"
+        job.set_progress(60, "步骤 3/4：为触控安装器生成绿锁签名与单分区刷机清单…")
+        prep_cmd = wiz.build_installer_prep_cmd(
+            installer_img=installer_img,
+            out_dir=prep_dir,
+            stock_boot=stock_boot,
+            avb_key=avb_key,
+            unlocked_bl=unlocked,
+            slot=slot,
+            gpt4=gpt4,
+        )
+        job.run_subproc(prep_cmd, dry_run=dry_run)
+        job.out_dir = str(prep_dir)
+
+        if unlocked:
+            job.summary = f"已解锁 BL 就绪！可在 Fastboot 模式下零写入执行：fastboot boot {installer_img}"
+            return
+
+        xml_name = f"flash_installer_boot_{slot}.xml"
+        if not dry_run and not (prep_dir / xml_name).is_file():
+            xml_name = "flash_installer_boot_a.xml"
+
+        if fh is None or not self.env["tools"].get("qdl"):
+            job.summary = f"安装器与刷机 XML 已备妥在 {prep_dir}（本机未检测到 qdl 或 Firehose，未执行刷写）。"
+            return
+
+        job.set_progress(80, "步骤 4/4：执行 9008 模拟干跑（qdl -n）与 6 秒刷入…")
+        job.run_subproc(["qdl", "-n", "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=dry_run)
+        if dry_run:
+            job.run_subproc(["qdl", "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=True)
+            job.summary = "[预演完成] 全流程参数与命令校验通过，未对平板写入任何数据。"
+            return
+
+        if not cfg.get("confirm_flash"):
+            job.summary = f"模拟干跑通过！已签名的触控安装器保存在：{prep_dir}"
+            return
+
+        job.run_subproc(["qdl", "-s", "ufs", str(fh), xml_name], cwd=prep_dir, dry_run=False)
+        job.summary = "刷入完成！平板重启约 16 秒后将直接进入 3K 触控安装界面，在屏幕上选择系统组合与比例、连 Wi-Fi 即可全自动完成安装。"
+
+    def _exec_pc_install(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        if not self.env["supported_host"] and not dry_run:
+            raise RuntimeError("电脑端全量组装仅支持 Mac 或 Linux/WSL2；Windows 用户请回到第 1 步选择「平板 3K 触控安装器（6 秒刷入）」。")
+
+        preset = cfg.get("preset", "android-macos")
+        is_mb = preset != "macos-only"
+        slot = cfg.get("slot", "a")
+        unlocked = bool(cfg.get("unlocked_bl", False))
+        gpt_main0 = self._require_path(cfg.get("gpt_main0", ""), "gpt_main0.bin", dry_run=dry_run)
+        stock_boot = self._require_path(cfg.get("stock_boot", ""), f"boot_{slot}.img", dry_run=dry_run)
+        fw_dir = self._require_path(cfg.get("fw_dir", ""), "本机 10 固件目录", dry_run=dry_run, is_dir=True)
+        gpt4 = Path(cfg["gpt_main4"]).expanduser().resolve() if (slot == "b" and cfg.get("gpt_main4")) else None
+        sensors = Path(cfg["sensors_pack"]).expanduser().resolve() if cfg.get("sensors_pack") else None
+        fh = Path(cfg["firehose_path"]).expanduser().resolve() if cfg.get("firehose_path") else None
+
+        job.set_progress(10, "步骤 1/6：校验固件与准备预构建包/内置密钥…")
+        if not dry_run:
+            job.run_subproc([
+                sys.executable, str(SCRIPTS_DIR / "check_firmware_pins.py"),
+                "--fw-root", str(fw_dir), "--require-video", "--require-audio",
+            ])
+        prebuilt_dir = wiz.ensure_prebuilt_archives(self.state, dry_run=dry_run)
+        upstream_dir = wiz.ensure_patched_upstream(self.state, dry_run=dry_run)
+        avb_key = None if unlocked else wiz.ensure_aosp_testkey(self.state, dry_run=dry_run)
+
+        job.set_progress(25, "步骤 2/6：按自定义比例规划安全分区表…")
+        plan_dir = self.work_dir / f"plan-{preset}"
+        if not dry_run:
+            plan_dir.mkdir(parents=True, exist_ok=True)
+        android_gib = int(cfg.get("android_gib", 128)) if is_mb else None
+        linux_gib = int(cfg.get("linux_gib", 96)) if preset == "android-linux-macos" else None
+        shared_gib = int(cfg.get("shared_gib", 0)) if is_mb else 0
+
+        if is_mb:
+            plan_cmd = [
+                sys.executable, str(SCRIPTS_DIR / "elden_multiboot.py"), "plan",
+                "--preset", preset, "--gpt-main", str(gpt_main0), "--slot", slot, "--out-dir", str(plan_dir),
+            ]
+            if android_gib is not None:
+                plan_cmd.extend(["--android-gib", str(android_gib)])
+            if linux_gib is not None:
+                plan_cmd.extend(["--linux-gib", str(linux_gib)])
+            if shared_gib > 0:
+                plan_cmd.extend(["--shared-gib", str(shared_gib)])
+            if gpt4:
+                plan_cmd.extend(["--gpt4", str(gpt4)])
+            job.run_subproc(plan_cmd, dry_run=dry_run)
+        else:
+            carve_cmd = [
+                sys.executable, str(SCRIPTS_DIR / "elden_gpt_carve.py"),
+                "--gpt-main", str(gpt_main0), "--userdata-gib", "1", "--slot", slot, "--out-dir", str(plan_dir),
+            ]
+            if gpt4:
+                carve_cmd.extend(["--gpt4", str(gpt4)])
+            job.run_subproc(carve_cmd, dry_run=dry_run)
+
+        sku_gb = int(cfg.get("sku_gb", 512))
+        disk_size_mib = 458472 if sku_gb == 512 else (946609 if sku_gb >= 900 else 214415)
+        part_sectors: int | None = None
+        layout_json = plan_dir / "layout_summary.json"
+        if not dry_run and layout_json.is_file():
+            lay = json.loads(layout_json.read_text(encoding="utf-8"))
+            mac_part = lay.get("by_name", {}).get("macos") or lay.get("macos") or {}
+            if mac_part.get("macos_disk_size_mib"):
+                disk_size_mib = int(mac_part["macos_disk_size_mib"])
+            if mac_part.get("num_sectors"):
+                part_sectors = int(mac_part["num_sectors"])
+
+        job.set_progress(45, "步骤 3/6：组装 macOS 系统盘与 BOOT.BIN…")
+        asm_work = self.work_dir / f"assemble-{preset}"
+        asm_cmd = wiz.build_assemble_cmd(
+            host_os=self.env["os"],
+            prebuilt_dir=prebuilt_dir,
+            upstream_dir=upstream_dir,
+            fw_dir=fw_dir,
+            work_dir=asm_work,
+            profile=self.state.profile,
+            disk_size_mib=disk_size_mib,
+            sensors_pack=sensors,
+            user=cfg.get("mac_user", "y700"),
+            password=cfg.get("mac_pass", "123456"),
+            gpu_ws_reserve_mib=1024 if str(cfg.get("ram_gb")) == "12" else None,
+            use_sudo=False,
+            dry_run=dry_run,
+        )
+        job.run_subproc(asm_cmd, env=wiz.build_network_env(self.state), dry_run=dry_run)
+
+        disk_img = asm_work / "volumes/disk.img"
+        boot_bin = asm_work / "release/BOOT.BIN"
+        raw_esp_boot = asm_work / "release/boot-elden-esp-raw.img"
+        unixnu_efi = asm_work / "out/UniXNU.efi"
+
+        job.set_progress(68, "步骤 4/6：打包 Stage 2B 稀疏镜像与多系统引导…")
+        sparse_dir = self.work_dir / f"stage2b-{preset}"
+        s2b_cmd = wiz.build_stage2b_cmd(
+            work_dir=sparse_dir,
+            boot_bin=boot_bin,
+            unixnu_efi=unixnu_efi,
+            profile=self.state.profile,
+            disk_img=disk_img,
+            partition_sectors=part_sectors,
+            raw_esp_boot=None if is_mb else raw_esp_boot,
+            stock_boot=None if is_mb else stock_boot,
+            avb_key=None if is_mb else avb_key,
+            unlocked_bl=unlocked,
+            sensors_pack=sensors,
+        )
+        job.run_subproc(s2b_cmd, dry_run=dry_run)
+
+        if is_mb:
+            bundle_dir = self.work_dir / f"bundle-{preset}"
+            touch_fw = next((c for c in (fw_dir / "novatek_ts_csot_3k_fw.bin", fw_dir / "novatek/novatek_ts_csot_3k_fw.bin") if c.is_file()), None)
+            mb_cmd = wiz.build_multiboot_stage_cmd(
+                preset=preset,
+                gpt_main0=gpt_main0,
+                prebuilt_boot_archive=prebuilt_dir / "elden-prebuilt-boot.tar.zst",
+                out_dir=bundle_dir,
+                android_boot=stock_boot,
+                avb_key=avb_key,
+                unlocked_bl=unlocked,
+                boot_bin=boot_bin,
+                identity_bin=sparse_dir / "IDENTITY.BIN",
+                sensors_pack=sensors,
+                touch_fw=touch_fw,
+                android_gib=android_gib,
+                linux_gib=linux_gib,
+                shared_gib=shared_gib,
+                slot=slot,
+                gpt4=gpt4,
+                lang="zh",
+                build_esp_fat=True,
+            )
+            job.run_subproc(mb_cmd, dry_run=dry_run)
+            if not dry_run:
+                for sp in ("disk.sparse", "disk-header.sparse"):
+                    shutil.copy2(sparse_dir / sp, bundle_dir / sp)
+            flash_xmls = ["flash_gpt0_multiboot.xml", "flash_stage2b_multiboot.xml"]
+            if preset == "android-linux-macos" and cfg.get("include_linux_rootfs", True):
+                job.set_progress(80, "步骤 5/6：注入本机固件并打包 Linux 直刷镜像…")
+                linux_arc = wiz.ensure_linux_prebuilt_archive(self.state, dry_run=dry_run)
+                if dry_run:
+                    job.log(f"[预演] 将打包 Linux 镜像：{linux_arc} -> {bundle_dir / 'linux_rootfs.sparse'}")
+                else:
+                    from multiboot.linux_packager import build_linux_ext4_sparse  # noqa: E402
+                    lay_mb = json.loads((bundle_dir / "layout_summary.json").read_text(encoding="utf-8"))
+                    lin_part = lay_mb["by_name"]["linux_rootfs"]
+                    build_linux_ext4_sparse(
+                        archive_path=linux_arc,
+                        partition_sectors=int(lin_part["num_sectors"]),
+                        out_sparse=bundle_dir / "linux_rootfs.sparse",
+                        work_dir=self.work_dir / f"linux-stage-{preset}",
+                        partlabel=str(lin_part["name"]),
+                        fw_dir=fw_dir,
+                        downloads_dir=self.work_dir / "downloads",
+                        config_path=wiz.DEFAULT_CONFIG,
+                        mirror_rewrite=lambda u: wiz.rewrite_github_url(u, self.state.mirror_mode, self.state.custom_mirror_prefix),
+                    )
+                flash_xmls.append("flash_linux_rootfs.xml")
+            job.run_subproc(
+                [sys.executable, str(SCRIPTS_DIR / "elden_multiboot.py"), "doctor", "--bundle", str(bundle_dir), "--require-user-payloads"],
+                dry_run=dry_run,
+            )
+        else:
+            bundle_dir = sparse_dir
+            if not dry_run:
+                for fn in ("gpt0_carved_primary.bin", "gpt0_carved_backup.bin", "flash_gpt0_carved.xml", "flash_stage2b_full.xml"):
+                    src = plan_dir / fn
+                    if src.is_file():
+                        shutil.copy2(src, bundle_dir / fn)
+            flash_xmls = ["flash_gpt0_carved.xml", "flash_stage2b_full.xml"]
+
+        job.out_dir = str(bundle_dir)
+        job.set_progress(90, "步骤 6/6：执行 9008 模拟干跑与刷写…")
+        if fh is None or not self.env["tools"].get("qdl"):
+            job.summary = f"离线刷机包已打包并通过体检：{bundle_dir}（本机未检测到 qdl 或 Firehose）。"
+            return
+
+        job.run_subproc(["qdl", "-n", "-s", "ufs", str(fh), *flash_xmls], cwd=bundle_dir, dry_run=dry_run)
+        if dry_run or not cfg.get("confirm_flash"):
+            job.run_subproc(["qdl", "-s", "ufs", str(fh), *flash_xmls], cwd=bundle_dir, dry_run=True)
+            job.summary = f"[预演完成] 全量打包与干跑命令校验通过，输出目录：{bundle_dir}"
+            return
+
+        job.run_subproc(["qdl", "-s", "ufs", str(fh), *flash_xmls], cwd=bundle_dir, dry_run=False)
+        job.summary = f"全部系统刷写完成！平板将自动重启进入新系统（刷机包留存于 {bundle_dir}）。"
+
+    def _exec_update_macos(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        fw_dir = self._require_path(cfg.get("fw_dir", ""), "本机固件目录", dry_run=dry_run, is_dir=True)
+        disk_img = self._require_path(cfg.get("disk_img", ""), "缓存 disk.img", dry_run=dry_run)
+        root_inv = self._require_path(cfg.get("root_inventory", ""), "root-inventory.json", dry_run=dry_run)
+
+        job.set_progress(25, "步骤 1/3：获取最新预编译包与上游代码树…")
+        prebuilt_dir = wiz.ensure_prebuilt_archives(self.state, dry_run=dry_run)
+        upstream_dir = wiz.ensure_patched_upstream(self.state, dry_run=dry_run)
+
+        job.set_progress(55, "步骤 2/3：增量重拼新版 BOOT.BIN（约 1 分钟）…")
+        upd_work = self.work_dir / f"ota-update-{self.state.prebuilt_tag or 'latest'}"
+        asm_cmd = wiz.build_assemble_cmd(
+            host_os=self.env["os"],
+            prebuilt_dir=prebuilt_dir,
+            upstream_dir=upstream_dir,
+            fw_dir=fw_dir,
+            work_dir=upd_work,
+            profile=self.state.profile,
+            existing_disk=disk_img,
+            existing_root_inventory=root_inv,
+            existing_apple_trustcache=Path(self.state.apple_trustcache) if self.state.apple_trustcache else None,
+            existing_desktop_collection=Path(self.state.desktop_collection) if self.state.desktop_collection else None,
+            use_sudo=False,
+            dry_run=dry_run,
+        )
+        job.run_subproc(asm_cmd, env=wiz.build_network_env(self.state), dry_run=dry_run)
+        boot_bin = upd_work / "release/BOOT.BIN"
+        job.out_dir = str(upd_work / "release")
+
+        channel = cfg.get("ota_channel", "ssh")
+        if channel == "local_only":
+            job.summary = f"新版 BOOT.BIN 已在本地生成并通过体检：{boot_bin}"
+            return
+
+        job.set_progress(85, "步骤 3/3：推送新版到平板并写入双槽安全回滚…")
+        ota_cmd = ["bash", str(SCRIPTS_DIR / "ota_push.sh"), "--profile", self.state.profile, "--boot-bin", str(boot_bin)]
+        if channel == "ssh":
+            ota_cmd.extend(["--host", cfg.get("ssh_host", self.state.tablet_ssh_host)])
+        else:
+            ota_cmd.append("--dbg3")
+        if cfg.get("ota_reboot", True):
+            ota_cmd.append("--reboot")
+        job.run_subproc(ota_cmd, dry_run=dry_run)
+        job.summary = f"{'[预演] ' if dry_run else ''}无损 OTA 更新完成（旧版自动保留，异常启动自动回滚）。"
+
+    def _exec_restore_android(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        slot = cfg.get("slot", "a")
+        stock_boot = self._require_path(cfg.get("stock_boot", ""), f"原厂 boot_{slot}.img", dry_run=dry_run)
+        restore_gpt = bool(cfg.get("restore_gpt", True))
+        gpt_main0 = self._require_path(cfg.get("gpt_main0", ""), "gpt_main0.bin", dry_run=dry_run) if restore_gpt else None
+        gpt_bak0 = Path(cfg["gpt_backup0"]).expanduser().resolve() if (restore_gpt and cfg.get("gpt_backup0")) else None
+        gpt4 = Path(cfg["gpt_main4"]).expanduser().resolve() if (slot == "b" and cfg.get("gpt_main4")) else None
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=dry_run)
+
+        allow_oem = False
+        if not dry_run and stock_boot.is_file():
+            route = wiz.classify_boot_avb_route(wiz.inspect_stock_boot(stock_boot))
+            allow_oem = bool(route["needs_oem_resign"])
+
+        job.set_progress(40, "步骤 1/2：执行还原模拟干跑与文件体检…")
+        cmd_dry = wiz.build_restore_cmd(
+            stock_boot=stock_boot,
+            gpt_main0=gpt_main0,
+            gpt_backup0=gpt_bak0,
+            slot=slot,
+            gpt4=gpt4,
+            firehose=fh,
+            allow_stock_oem=allow_oem,
+            dry_run=True,
+        )
+        job.run_subproc(cmd_dry, dry_run=dry_run)
+        if dry_run or not cfg.get("confirm_flash"):
+            job.summary = "[预演完成] 原厂还原参数与干跑校验通过，未对平板写入任何数据。"
+            return
+
+        job.set_progress(75, "步骤 2/2：写回原厂引导与分区表并逐字节回读校验…")
+        cmd_real = wiz.build_restore_cmd(
+            stock_boot=stock_boot,
+            gpt_main0=gpt_main0,
+            gpt_backup0=gpt_bak0,
+            slot=slot,
+            gpt4=gpt4,
+            firehose=fh,
+            allow_stock_oem=allow_oem,
+            dry_run=False,
+        )
+        job.run_subproc(cmd_real, dry_run=False)
+        job.summary = "原厂安卓引导与分区表已逐字节回读校验恢复成功！平板将重启回到原厂系统。"
+
+    def _exec_sync_toolkit(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        host = cfg.get("ssh_host") or self.state.tablet_ssh_host
+        job.set_progress(35, "步骤 1/2：传输配套工具脚本到平板…")
+        job.run_subproc(["scp", "-q", str(REPO_ROOT / "tools/install_elden_toolkit.sh"), f"{host}:/tmp/install_elden_toolkit.sh"], dry_run=dry_run)
+        app_bundle = REPO_ROOT / "tools/EldenStatus/build/EldenStatus.app"
+        if app_bundle.is_dir():
+            job.set_progress(75, "步骤 2/2：同步 EldenStatus.app 到平板 /Applications/…")
+            job.run_subproc(["rsync", "-a", "--delete", str(app_bundle) + "/", f"{host}:/Applications/EldenStatus.app/"], dry_run=dry_run)
+        job.summary = f"已将配套工具同步至 {host}。"
+
+    def _exec_blackbox_logs(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        host = cfg.get("ssh_host") or self.state.tablet_ssh_host
+        out_dir = Path.home() / "Desktop" / f"elden-blackbox-{time.strftime('%Y%m%d-%H%M%S')}"
+        job.set_progress(30, "步骤 1/3：上传日志采集脚本到平板…")
+        job.run_subproc(["scp", "-q", str(SCRIPTS_DIR / "collect_blackbox_logs.sh"), f"{host}:/tmp/collect_blackbox_logs.sh"], dry_run=dry_run)
+        job.set_progress(65, "步骤 2/3：在平板上打包黑匣子排错日志…")
+        job.run_subproc(["ssh", host, "sudo bash /tmp/collect_blackbox_logs.sh /tmp/elden-blackbox.tar.gz"], dry_run=dry_run)
+        if not dry_run:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        job.set_progress(90, "步骤 3/3：拉回日志压缩包到桌面…")
+        job.run_subproc(["scp", "-q", f"{host}:/tmp/elden-blackbox.tar.gz", str(out_dir / "elden-blackbox.tar.gz")], dry_run=dry_run)
+        job.out_dir = str(out_dir)
+        job.summary = f"黑匣子排错日志已保存到：{out_dir / 'elden-blackbox.tar.gz'}"
+
+
+# ---------------------------------------------------------------------------
+# Localhost-only HTTP Server with CSRF Token & Origin Check
+# ---------------------------------------------------------------------------
+
+def create_gui_server(
+    *,
+    work_dir: Path,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    session_token: str | None = None,
+) -> tuple[ThreadingHTTPServer, str, WizardController]:
+    """Create a bound localhost ThreadingHTTPServer ready to serve the graphical wizard."""
+    token = session_token or secrets.token_urlsafe(32)
+    ctrl = WizardController(work_dir)
+    html_bytes = render_gui_html(session_token=token, release_tag=wiz.DEFAULT_RELEASE_TAG).encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # quiet stdout
+            return
+
+        def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_csrf_and_origin(self) -> bool:
+            if self.headers.get("X-Elden-Token") != token:
+                self._send_json({"error": "Invalid or missing X-Elden-Token"}, HTTPStatus.FORBIDDEN)
+                return False
+            origin = self.headers.get("Origin")
+            if origin:
+                parsed = urlparse(origin)
+                if parsed.hostname not in ("127.0.0.1", "localhost"):
+                    self._send_json({"error": "Cross-origin request blocked"}, HTTPStatus.FORBIDDEN)
+                    return False
+            return True
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 2 * 1024 * 1024:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                return
+            if parsed.path == "/api/bootstrap":
+                self._send_json(ctrl.bootstrap_payload())
+                return
+            if parsed.path == "/api/edl":
+                self._send_json(detect_9008_device())
+                return
+            if parsed.path == "/api/job/status":
+                qs = parse_qs(parsed.query)
+                jid = (qs.get("id") or [""])[0]
+                since = int((qs.get("since") or ["0"])[0])
+                job = ctrl.jobs.get(jid)
+                if job is None:
+                    self._send_json({"error": "Job not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                with job.lock:
+                    slice_lines = job.lines[since:]
+                    next_idx = len(job.lines)
+                    payload = {
+                        "job_id": job.job_id,
+                        "status": job.status,
+                        "step_label": job.step_label,
+                        "percent": job.percent,
+                        "lines": slice_lines,
+                        "next_idx": next_idx,
+                        "summary": job.summary,
+                        "error": job.error,
+                        "out_dir": job.out_dir,
+                    }
+                self._send_json(payload)
+                return
+            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            if not self._check_csrf_and_origin():
+                return
+            parsed = urlparse(self.path)
+            try:
+                body = self._read_json_body()
+                if parsed.path == "/api/state":
+                    self._send_json({"state": ctrl.update_state(body)})
+                    return
+                if parsed.path == "/api/pick-path":
+                    self._send_json(open_native_path_picker(str(body.get("kind", "file"))))
+                    return
+                if parsed.path == "/api/inspect":
+                    self._send_json(ctrl.inspect_files(body))
+                    return
+                if parsed.path == "/api/layout-preview":
+                    res = compute_layout_preview(
+                        sku_gb=int(body.get("sku_gb", 512)),
+                        preset=str(body.get("preset", "android-macos")),
+                        android_gib=int(body.get("android_gib", 128)),
+                        linux_gib=int(body.get("linux_gib", 96)),
+                        shared_gib=int(body.get("shared_gib", 0)),
+                    )
+                    self._send_json(res)
+                    return
+                if parsed.path == "/api/probe-mirrors":
+                    results = wiz.probe_mirrors(
+                        custom_prefix=str(body.get("custom_prefix", "")),
+                        proxy_url=str(body.get("proxy_url", "")),
+                    )
+                    fastest = next((r["mode"] for r in results if r.get("ok")), None)
+                    self._send_json({"results": results, "fastest": fastest})
+                    return
+                if parsed.path == "/api/job/start":
+                    jid = ctrl.start_job(str(body.get("action", "")), dict(body.get("config") or {}))
+                    self._send_json({"job_id": jid})
+                    return
+                if parsed.path == "/api/job/cancel":
+                    jid = str(body.get("job_id", ""))
+                    job = ctrl.jobs.get(jid)
+                    if job:
+                        job.cancel()
+                    self._send_json({"ok": True})
+                    return
+                if parsed.path == "/api/open-folder":
+                    ok = open_folder_in_os(str(body.get("path", "")))
+                    self._send_json({"ok": ok})
+                    return
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    return httpd, token, ctrl
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="联想拯救者 Y700 四代图形化分步安装向导")
+    ap.add_argument("--work-dir", type=Path, default=Path(os.environ.get("ELDEN_WIZARD_WORK", str(wiz.DEFAULT_WORK_ROOT))))
+    ap.add_argument("--port", type=int, default=0, help="指定本地监听端口（默认自动选择空闲端口）")
+    ap.add_argument("--no-browser", action="store_true", help="仅打印地址，不自动打开浏览器")
+    args = ap.parse_args(argv)
+
+    httpd, _token, _ctrl = create_gui_server(work_dir=args.work_dir, port=args.port)
+    actual_port = httpd.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/"
+    print("=" * 64)
+    print("  联想拯救者 Y700 四代 · 图形化安装向导已启动")
+    print(f"  打开地址：{url}")
+    print("  （保持本窗口开启；安装完成后按 Ctrl+C 关闭）")
+    print("=" * 64)
+    if not args.no_browser:
+        threading.Timer(0.35, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已关闭图形化向导。")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

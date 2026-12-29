@@ -42,6 +42,8 @@ venv/
 *.zip
 *.7z
 *.pem
+# Allowlist ONLY the public Apache-2.0 AOSP AVB testkey (SHA-1 verified by tests/test_verify_release.py)
+!keys/aosp_testkey_rsa4096.pem
 *.key
 *.p12
 *.crt

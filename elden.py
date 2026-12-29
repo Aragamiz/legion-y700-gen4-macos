@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""联想拯救者 Y700 四代（TB322FC / elden）傻瓜式一键安装、更新与多系统向导。
+"""联想拯救者 Y700 四代（TB322FC / elden）一键安装、更新与多系统向导。
 
 把原本分散在 9 个脚本中的流程收口为统一中文交互向导（同时支持非交互命令行参数与 --dry-run）：
   1. 首次安装（单系统 macOS / Android+macOS 双系统 / Android+Linux+macOS 三系统 / 4-5 系统实验）
@@ -57,6 +57,7 @@ UPSTREAM_TARBALL_URL = (
 PATCH_SERIES_DIR = REPO_ROOT / "patches/v1.0.0-elden"
 
 AOSP_TESTKEY_PUB_SHA1 = "2597c218aae470a130f61162feaae70afd97f011"
+BUNDLED_AOSP_TESTKEY = REPO_ROOT / "keys/aosp_testkey_rsa4096.pem"
 AOSP_TESTKEY_GITHUB_URL = (
     "https://raw.githubusercontent.com/aosp-mirror/platform_external_avb/"
     "main/test/data/testkey_rsa4096.pem"
@@ -1176,8 +1177,10 @@ def ensure_patched_upstream(state: WizardState, *, dry_run: bool = False, prefer
 
 
 def ensure_aosp_testkey(state: WizardState, *, dry_run: bool = False) -> Path:
-    """Locate or fetch public AOSP testkey_rsa4096.pem (mirror-capable) and cryptographically verify SHA-1."""
+    """Locate bundled or local public AOSP testkey_rsa4096.pem and cryptographically verify SHA-1."""
     candidates: list[Path] = []
+    if BUNDLED_AOSP_TESTKEY.is_file():
+        candidates.append(BUNDLED_AOSP_TESTKEY)
     if state.avb_key_path:
         candidates.append(Path(state.avb_key_path))
     candidates.extend([
@@ -1186,9 +1189,13 @@ def ensure_aosp_testkey(state: WizardState, *, dry_run: bool = False) -> Path:
     ])
     for cand in candidates:
         if cand.is_file():
-            state.avb_key_path = str(cand.resolve())
-            state.save()
-            return cand.resolve()
+            try:
+                if verify_aosp_testkey_pem(cand.read_bytes()):
+                    state.avb_key_path = str(cand.resolve())
+                    state.save()
+                    return cand.resolve()
+            except OSError:
+                continue
 
     dst = Path(state.work_dir) / "keys/testkey_rsa4096.pem"
     gh_url = rewrite_github_url(AOSP_TESTKEY_GITHUB_URL, state.mirror_mode, state.custom_mirror_prefix)
@@ -2130,7 +2137,7 @@ def flow_mirror_settings(state: WizardState, *, dry_run: bool = False) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="联想拯救者 Y700 四代（TB322FC / elden）傻瓜式一键安装、更新与多系统向导"
+        description="联想拯救者 Y700 四代（TB322FC / elden）一键安装、更新与多系统向导"
     )
     ap.add_argument(
         "action",

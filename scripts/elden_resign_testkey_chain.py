@@ -607,7 +607,13 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="AOSP-testkey abl.elf (from ZUXOS 1.1.11.073 / 1.5.10.096 / 1.5.10.138)",
     )
-    parser.add_argument("--avb-key", type=Path, required=True, help="Path to AOSP testkey_rsa4096.pem")
+    _bundled_key = Path(__file__).resolve().parent.parent / "keys/aosp_testkey_rsa4096.pem"
+    parser.add_argument(
+        "--avb-key",
+        type=Path,
+        default=_bundled_key if _bundled_key.is_file() else None,
+        help="Path to AOSP testkey_rsa4096.pem (defaults to bundled keys/aosp_testkey_rsa4096.pem)",
+    )
     parser.add_argument("--out-dir", type=Path, required=True, help="Output staging directory")
     parser.add_argument(
         "--raw-esp-boot",
@@ -628,6 +634,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    if args.avb_key is None or not args.avb_key.is_file():
+        parser.error("AOSP testkey PEM not found; pass --avb-key <path/to/testkey_rsa4096.pem>")
     manifest = build_testkey_chain_bundle(
         stock_vbmeta=args.stock_vbmeta,
         stock_boot=args.stock_boot,
