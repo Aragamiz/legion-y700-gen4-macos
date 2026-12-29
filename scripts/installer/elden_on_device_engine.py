@@ -438,6 +438,7 @@ class EngineConfig:
     # Hardware / runtime paths (all overridable for synthetic E2E tests!)
     lun0_dev: Path = Path("/dev/sda")
     boot_a_dev: Path | None = None  # None -> /dev/disk/by-partlabel/boot_{slot}
+    userdata_dev: Path = Path("/dev/disk/by-partlabel/userdata")
     esp_dev: Path = Path("/dev/disk/by-partlabel/macos_esp")
     nvram_dev: Path = Path("/dev/disk/by-partlabel/macos_nvram")
     macos_dev: Path = Path("/dev/disk/by-partlabel/macos")
@@ -567,6 +568,36 @@ class DeviceOps:
                 rem -= n
             f.flush()
             os.fsync(f.fileno())
+
+    def wipe_userdata_header(self, wipe_bytes: int = 16 * 1024 * 1024) -> bool:
+        """Zero the first 16 MiB of shrunk userdata (sda16, outside protected sda1..sda15).
+
+        Clears stale oversized F2FS/ext4 superblocks so Android's native Recovery prompts for a clean
+        F2FS + FBE metadata rebuild on first boot, preventing out-of-bounds F2FS corruption without
+        ever touching protected sda1..sda15 (including misc/metadata).
+        """
+        dev = self.cfg.userdata_dev
+        if not (dev.is_block_device() or dev.is_file()):
+            return False
+        if dev.is_block_device():
+            if self.cfg.lun0_dev.is_block_device():
+                subprocess.run(["blockdev", "--setrw", str(self.cfg.lun0_dev)], check=False)
+            subprocess.run(["blockdev", "--setrw", str(dev)], check=False)
+            size = min(wipe_bytes, int(subprocess.check_output(["blockdev", "--getsize64", str(dev)], text=True).strip()))
+        else:
+            size = min(wipe_bytes, dev.stat().st_size)
+        if size <= 0:
+            return False
+        with dev.open("r+b") as f:
+            rem = size
+            zeros = b"\x00" * (1 << 20)
+            while rem > 0:
+                n = min(rem, len(zeros))
+                f.write(zeros[:n])
+                rem -= n
+            f.flush()
+            os.fsync(f.fileno())
+        return True
 
     @contextmanager
     def mount_esp(self, *, writable: bool = False):
@@ -1165,9 +1196,21 @@ def run_on_device_install(
             gpt_orig_backup = ram_backup_dir / "gpt_primary_orig.bin"
             if not gpt_orig_backup.is_file():
                 gpt_orig_backup.write_bytes(plan["original_primary_gpt_bytes"])
+            # Determine if userdata (sda16) actually shrank compared to pre-carve GPT
+            carve_mod = _load_mod("elden_gpt_carve_ud_check", cfg.elden_repo / "scripts/elden_gpt_carve.py")
+            orig_info = carve_mod.inspect_lun0_gpt(plan["original_primary_gpt_bytes"], board_toml=board_toml)
+            old_ud_sectors = next((int(p["num_sectors"]) for p in orig_info.get("partitions", []) if p.get("name") == "userdata"), 0)
+            new_ud_sectors = 0
+            if isinstance(carve_layout.get("userdata"), dict) and "num_sectors" in carve_layout["userdata"]:
+                new_ud_sectors = int(carve_layout["userdata"]["num_sectors"])
+            else:
+                new_ud_sectors = next((int(p["num_sectors"]) for p in carve_layout.get("partitions", []) if p.get("name") == "userdata"), 0)
             ti.apply_carved_gpt(cfg.lun0_dev, plan, dry_run=cfg.dry_run)
             if not cfg.dry_run:
                 ops.refresh_partlabels()
+                if old_ud_sectors > 0 and 0 < new_ud_sectors < old_ud_sectors:
+                    emit(steps_map["partition"], 22, 225, 60, "检测到安卓分区缩容，正在清零旧数据头以触发首次原生格式化…")
+                    ops.wipe_userdata_header()
                 ops.set_lun0_ro(False)
                 ops.format_esp_fat32()
                 ops.zero_nvram()

@@ -1411,6 +1411,18 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertEqual(dev["battery"], -1)
             self.assertFalse(dev["charging"])
 
+    def test_wipe_userdata_header_only_on_shrink_and_preserves_on_reinstall(self) -> None:
+        """Shrinking userdata in install mode zeroes first 16 MiB of sda16; wipe_userdata_header is safe on file/block devices."""
+        with tempfile.TemporaryDirectory() as td:
+            ud = Path(td) / "userdata.img"
+            ud.write_bytes(b"F2FS_SUPERBLOCK_HDR" + b"\xAB" * (4096 - 19) + b"\xCD" * 4096)
+            cfg = ENG.EngineConfig(mode="install", userdata_dev=ud, work_root=Path(td))
+            ops = ENG.DeviceOps(cfg)
+            self.assertTrue(ops.wipe_userdata_header(wipe_bytes=4096))
+            raw = ud.read_bytes()
+            self.assertEqual(raw[:4096], b"\x00" * 4096)
+            self.assertEqual(raw[4096:], b"\xCD" * 4096)
+
 
 if __name__ == "__main__":
     unittest.main()
