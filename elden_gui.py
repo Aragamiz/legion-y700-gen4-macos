@@ -1100,6 +1100,14 @@ def main(argv: list[str] | None = None) -> int:
     actual_port = httpd.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     if args.ready_line:
+        parent_pid = os.getppid()
+        def _watch_parent() -> None:
+            while True:
+                time.sleep(1.0)
+                if os.getppid() != parent_pid:
+                    httpd.shutdown()
+                    return
+        threading.Thread(target=_watch_parent, daemon=True).start()
         print(f"ELDEN_GUI_READY {url}", flush=True)
     else:
         print("=" * 64)

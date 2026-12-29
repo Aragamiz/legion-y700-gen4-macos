@@ -93,6 +93,12 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("#007aff", html)  # Authentic Apple macOS System Blue
         self.assertIn("native-mac", html)
         self.assertIn("eldenNative", html)
+        self.assertIn("action-stack", html)
+        self.assertIn("cardPopIn", html)
+        self.assertIn("slideInRight", html)
+        self.assertIn("prefers-reduced-motion", html)
+        self.assertIn("coach-prep", html)
+        self.assertEqual(html.count('class="action-card'), 4)
         self.assertIn(self.token, html)
 
     def test_native_macos_shell_sources_present_and_clean(self) -> None:
