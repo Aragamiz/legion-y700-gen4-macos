@@ -90,7 +90,25 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn('<dialog id="dlg-confirm"', html)
         self.assertIn('id="btn-dlg-cancel" autofocus', html)
         self.assertIn("公开 AOSP 绿锁密钥已内置", html)
+        self.assertIn("#007aff", html)  # Authentic Apple macOS System Blue
+        self.assertIn("native-mac", html)
+        self.assertIn("eldenNative", html)
         self.assertIn(self.token, html)
+
+    def test_native_macos_shell_sources_present_and_clean(self) -> None:
+        for rel in (
+            "tools/EldenWizard/EldenWizard.swift",
+            "tools/EldenWizard/WizardIcon.swift",
+            "tools/EldenWizard/build_elden_wizard.sh",
+        ):
+            p = REPO_ROOT / rel
+            self.assertTrue(p.is_file(), f"Missing native shell file: {rel}")
+            txt = p.read_text(encoding="utf-8")
+            self.assertNotIn("傻瓜式", txt)
+        swift_txt = (REPO_ROOT / "tools/EldenWizard/EldenWizard.swift").read_text(encoding="utf-8")
+        self.assertIn("NSVisualEffectView", swift_txt)
+        self.assertIn("WKWebView", swift_txt)
+        self.assertIn("ELDEN_GUI_READY ", swift_txt)
 
     def test_bootstrap_reports_bundled_key_and_mirrors(self) -> None:
         code, body = self._get("/api/bootstrap")

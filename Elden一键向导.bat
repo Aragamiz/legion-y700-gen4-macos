@@ -21,7 +21,7 @@ if "%~1"=="--cli" (
   shift
   %PYCMD% "%~dp0elden.py" %*
 ) else (
-  %PYCMD% "%~dp0elden_gui.py" %*
+  %PYCMD% "%~dp0elden_gui.py" --app-window %*
 )
 set "RC=%errorlevel%"
 echo.

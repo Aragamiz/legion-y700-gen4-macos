@@ -1044,27 +1044,77 @@ def create_gui_server(
     return httpd, token, ctrl
 
 
+def open_app_window(url: str) -> bool:
+    """Try to open a clean chromeless desktop app window (Edge/Chrome --app), else fallback to default browser."""
+    sys_name = platform.system()
+    candidates: list[str] = []
+    if sys_name == "Windows":
+        for p in (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ):
+            if Path(p).is_file():
+                candidates.append(p)
+        for name in ("msedge", "chrome"):
+            w = shutil.which(name)
+            if w and w not in candidates:
+                candidates.append(w)
+    elif sys_name == "Linux":
+        for name in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
+            w = shutil.which(name)
+            if w:
+                candidates.append(w)
+    elif sys_name == "Darwin":
+        for p in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ):
+            if Path(p).is_file():
+                candidates.append(p)
+
+    for exe in candidates:
+        try:
+            subprocess.Popen(
+                [exe, f"--app={url}", "--window-size=1080,740"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except OSError:
+            continue
+    return webbrowser.open(url)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="联想拯救者 Y700 四代图形化分步安装向导")
     ap.add_argument("--work-dir", type=Path, default=Path(os.environ.get("ELDEN_WIZARD_WORK", str(wiz.DEFAULT_WORK_ROOT))))
     ap.add_argument("--port", type=int, default=0, help="指定本地监听端口（默认自动选择空闲端口）")
     ap.add_argument("--no-browser", action="store_true", help="仅打印地址，不自动打开浏览器")
+    ap.add_argument("--ready-line", action="store_true", help="为原生窗口壳输出单行就绪握手 ELDEN_GUI_READY <url>")
+    ap.add_argument("--app-window", action="store_true", help="优先以无地址栏独立应用窗口打开（Edge/Chrome --app 模式）")
     args = ap.parse_args(argv)
 
     httpd, _token, _ctrl = create_gui_server(work_dir=args.work_dir, port=args.port)
     actual_port = httpd.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
-    print("=" * 64)
-    print("  联想拯救者 Y700 四代 · 图形化安装向导已启动")
-    print(f"  打开地址：{url}")
-    print("  （保持本窗口开启；安装完成后按 Ctrl+C 关闭）")
-    print("=" * 64)
+    if args.ready_line:
+        print(f"ELDEN_GUI_READY {url}", flush=True)
+    else:
+        print("=" * 64)
+        print("  联想拯救者 Y700 四代 · 图形化安装向导已启动")
+        print(f"  打开地址：{url}")
+        print("  （保持本窗口开启；安装完成后按 Ctrl+C 关闭）")
+        print("=" * 64, flush=True)
     if not args.no_browser:
-        threading.Timer(0.35, lambda: webbrowser.open(url)).start()
+        opener = (lambda: open_app_window(url)) if args.app_window else (lambda: webbrowser.open(url))
+        threading.Timer(0.30, opener).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n已关闭图形化向导。")
+        if not args.ready_line:
+            print("\n已关闭图形化向导。")
     finally:
         httpd.server_close()
     return 0

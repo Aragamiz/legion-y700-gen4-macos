@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""HTML/CSS/JS assets for the Lenovo Legion Y700 Gen 4 (TB322FC / elden) graphical wizard.
+"""macOS-style HTML/CSS/JS frontend for Lenovo Legion Y700 Gen 4 (TB322FC / elden) wizard.
 
-Built with zero external dependencies (offline-ready, self-contained) following modern web
-standards: native <dialog> confirmations, system light/dark color-scheme with fallbacks,
-high-contrast accent-color form controls with @supports fallbacks, and accessible labels.
+Designed to match native macOS System Settings / Setup Assistant aesthetics:
+  - Translucent left sidebar (uses real NSVisualEffectView vibrancy inside EldenWizard.app)
+  - Inset grouped white/graphite cards with hairline separators
+  - Authentic Apple system colors (Light & Dark via color-scheme + light-dark() + media fallback)
+  - Native <dialog> modal sheets with overscroll-behavior: contain and safe autofocus
+  - High-contrast accent-color form controls with @supports fallback
 """
 from __future__ import annotations
 
@@ -11,7 +14,7 @@ import json
 
 
 def render_gui_html(*, session_token: str, release_tag: str) -> str:
-    """Render the self-contained step-by-step wizard page with an injected per-session token."""
+    """Render the self-contained macOS-style step-by-step wizard page."""
     token_json = json.dumps(session_token)
     tag_json = json.dumps(release_tag)
     return f"""<!DOCTYPE html>
@@ -20,334 +23,511 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>联想拯救者 Y700 四代 · 图形化安装向导</title>
+  <title>Y700 四代安装向导</title>
   <style>
     :root {{
-      /* MANDATORY: Let native controls, scrollbars, and dialogs match system theme */
+      /* MANDATORY: Match macOS Light / Dark appearance natively */
       color-scheme: light dark;
 
-      --bg-light: #f4f6fb;
-      --bg-dark: #0f131b;
-      --surface-light: #ffffff;
-      --surface-dark: #181e2a;
-      --surface-2-light: #eef2f9;
-      --surface-2-dark: #21293a;
-      --border-light: #d7dfec;
-      --border-dark: #2e394e;
-      --text-light: #161d2b;
-      --text-dark: #edf2fb;
-      --muted-light: #52607a;
-      --muted-dark: #99a8c2;
+      /* Apple macOS System Palette — Light */
+      --win-bg-l: #f5f5f7;
+      --sidebar-bg-l: rgba(235, 235, 240, 0.84);
+      --sidebar-native-l: rgba(242, 242, 246, 0.56);
+      --card-bg-l: #ffffff;
+      --field-bg-l: #ffffff;
+      --subtle-bg-l: rgba(0, 0, 0, 0.04);
+      --hover-bg-l: rgba(0, 0, 0, 0.055);
+      --sep-l: rgba(0, 0, 0, 0.09);
+      --divider-l: rgba(0, 0, 0, 0.065);
+      --text-l: #1d1d1f;
+      --text-2-l: #6e6e73;
+      --text-3-l: #86868b;
 
-      /* High-contrast brand accent (>= 4.5:1 on both surfaces to avoid Safari/Chrome checkmark contrast issues) */
-      --accent-light: #1a56db;
-      --accent-dark: #60a5fa;
-      --accent-ink-light: #ffffff;
-      --accent-ink-dark: #091426;
+      --blue-l: #007aff;
+      --blue-hover-l: #0071e3;
+      --green-l: #1e8e3e;
+      --green-dot-l: #34c759;
+      --green-bg-l: rgba(52, 199, 89, 0.14);
+      --orange-l: #c25e00;
+      --orange-dot-l: #ff9500;
+      --orange-bg-l: rgba(255, 149, 0, 0.14);
+      --red-l: #d70015;
+      --red-dot-l: #ff3b30;
+      --red-bg-l: rgba(255, 59, 48, 0.13);
+      --purple-l: #af52de;
 
-      --ok-light: #15803d;
-      --ok-dark: #4ade80;
-      --ok-bg-light: #e8f8ee;
-      --ok-bg-dark: #132a1e;
+      /* Apple macOS System Palette — Dark */
+      --win-bg-d: #1e1e1e;
+      --sidebar-bg-d: rgba(38, 38, 40, 0.88);
+      --sidebar-native-d: rgba(34, 34, 37, 0.52);
+      --card-bg-d: #2a2a2c;
+      --field-bg-d: #232325;
+      --subtle-bg-d: rgba(255, 255, 255, 0.06);
+      --hover-bg-d: rgba(255, 255, 255, 0.09);
+      --sep-d: rgba(255, 255, 255, 0.11);
+      --divider-d: rgba(255, 255, 255, 0.08);
+      --text-d: #f5f5f7;
+      --text-2-d: #98989d;
+      --text-3-d: #6e6e73;
 
-      --warn-light: #b45309;
-      --warn-dark: #fbbf24;
-      --warn-bg-light: #fef3c7;
-      --warn-bg-dark: #2e220f;
+      --blue-d: #0a84ff;
+      --blue-hover-d: #3397ff;
+      --green-d: #30d158;
+      --green-dot-d: #30d158;
+      --green-bg-d: rgba(48, 209, 88, 0.16);
+      --orange-d: #ff9f0a;
+      --orange-dot-d: #ff9f0a;
+      --orange-bg-d: rgba(255, 159, 10, 0.17);
+      --red-d: #ff453a;
+      --red-dot-d: #ff453a;
+      --red-bg-d: rgba(255, 69, 58, 0.17);
+      --purple-d: #bf5af2;
 
-      --danger-light: #b91c1c;
-      --danger-dark: #f87171;
-      --danger-bg-light: #fee2e2;
-      --danger-bg-dark: #321619;
+      /* Active tokens (Light default + @media dark fallback + light-dark() progressive enhancement) */
+      --win-bg: var(--win-bg-l);
+      --sidebar-bg: var(--sidebar-bg-l);
+      --sidebar-native: var(--sidebar-native-l);
+      --card-bg: var(--card-bg-l);
+      --field-bg: var(--field-bg-l);
+      --subtle-bg: var(--subtle-bg-l);
+      --hover-bg: var(--hover-bg-l);
+      --sep: var(--sep-l);
+      --divider: var(--divider-l);
+      --text: var(--text-l);
+      --text-2: var(--text-2-l);
+      --text-3: var(--text-3-l);
+      --blue: var(--blue-l);
+      --blue-hover: var(--blue-hover-l);
+      --green: var(--green-l);
+      --green-dot: var(--green-dot-l);
+      --green-bg: var(--green-bg-l);
+      --orange: var(--orange-l);
+      --orange-dot: var(--orange-dot-l);
+      --orange-bg: var(--orange-bg-l);
+      --red: var(--red-l);
+      --red-dot: var(--red-dot-l);
+      --red-bg: var(--red-bg-l);
+      --purple: var(--purple-l);
 
-      --bg: var(--bg-light);
-      --surface: var(--surface-light);
-      --surface-2: var(--surface-2-light);
-      --border: var(--border-light);
-      --text: var(--text-light);
-      --muted: var(--muted-light);
-      --accent: var(--accent-light);
-      --accent-ink: var(--accent-ink-light);
-      --ok: var(--ok-light);
-      --ok-bg: var(--ok-bg-light);
-      --warn: var(--warn-light);
-      --warn-bg: var(--warn-bg-light);
-      --danger: var(--danger-light);
-      --danger-bg: var(--danger-bg-light);
+      --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
+      --shadow-btn: 0 0.5px 1px rgba(0, 0, 0, 0.12);
+      --radius-card: 10px;
+      --radius-ctrl: 7px;
 
-      --seg-android: #16a34a;
-      --seg-linux: #7c3aed;
-      --seg-shared: #d97706;
-      --seg-macos: #2563eb;
-
-      --radius: 14px;
-      --radius-sm: 10px;
-      --shadow: 0 8px 28px rgba(15, 23, 42, 0.08);
-      accent-color: var(--accent);
+      accent-color: var(--blue);
     }}
 
     @media (prefers-color-scheme: dark) {{
       :root {{
-        --bg: var(--bg-dark);
-        --surface: var(--surface-dark);
-        --surface-2: var(--surface-2-dark);
-        --border: var(--border-dark);
-        --text: var(--text-dark);
-        --muted: var(--muted-dark);
-        --accent: var(--accent-dark);
-        --accent-ink: var(--accent-ink-dark);
-        --ok: var(--ok-dark);
-        --ok-bg: var(--ok-bg-dark);
-        --warn: var(--warn-dark);
-        --warn-bg: var(--warn-bg-dark);
-        --danger: var(--danger-dark);
-        --danger-bg: var(--danger-bg-dark);
-        --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+        --win-bg: var(--win-bg-d);
+        --sidebar-bg: var(--sidebar-bg-d);
+        --sidebar-native: var(--sidebar-native-d);
+        --card-bg: var(--card-bg-d);
+        --field-bg: var(--field-bg-d);
+        --subtle-bg: var(--subtle-bg-d);
+        --hover-bg: var(--hover-bg-d);
+        --sep: var(--sep-d);
+        --divider: var(--divider-d);
+        --text: var(--text-d);
+        --text-2: var(--text-2-d);
+        --text-3: var(--text-3-d);
+        --blue: var(--blue-d);
+        --blue-hover: var(--blue-hover-d);
+        --green: var(--green-d);
+        --green-dot: var(--green-dot-d);
+        --green-bg: var(--green-bg-d);
+        --orange: var(--orange-d);
+        --orange-dot: var(--orange-dot-d);
+        --orange-bg: var(--orange-bg-d);
+        --red: var(--red-d);
+        --red-dot: var(--red-dot-d);
+        --red-bg: var(--red-bg-d);
+        --purple: var(--purple-d);
+        --shadow-card: inset 0 0.5px 0 rgba(255, 255, 255, 0.06);
+        --shadow-btn: 0 0.5px 1px rgba(0, 0, 0, 0.45);
       }}
     }}
 
     @supports (color: light-dark(white, black)) {{
       :root {{
-        --bg: light-dark(var(--bg-light), var(--bg-dark));
-        --surface: light-dark(var(--surface-light), var(--surface-dark));
-        --surface-2: light-dark(var(--surface-2-light), var(--surface-2-dark));
-        --border: light-dark(var(--border-light), var(--border-dark));
-        --text: light-dark(var(--text-light), var(--text-dark));
-        --muted: light-dark(var(--muted-light), var(--muted-dark));
-        --accent: light-dark(var(--accent-light), var(--accent-dark));
-        --accent-ink: light-dark(var(--accent-ink-light), var(--accent-ink-dark));
-        --ok: light-dark(var(--ok-light), var(--ok-dark));
-        --ok-bg: light-dark(var(--ok-bg-light), var(--ok-bg-dark));
-        --warn: light-dark(var(--warn-light), var(--warn-dark));
-        --warn-bg: light-dark(var(--warn-bg-light), var(--warn-bg-dark));
-        --danger: light-dark(var(--danger-light), var(--danger-dark));
-        --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
+        --win-bg: light-dark(var(--win-bg-l), var(--win-bg-d));
+        --sidebar-bg: light-dark(var(--sidebar-bg-l), var(--sidebar-bg-d));
+        --sidebar-native: light-dark(var(--sidebar-native-l), var(--sidebar-native-d));
+        --card-bg: light-dark(var(--card-bg-l), var(--card-bg-d));
+        --field-bg: light-dark(var(--field-bg-l), var(--field-bg-d));
+        --subtle-bg: light-dark(var(--subtle-bg-l), var(--subtle-bg-d));
+        --hover-bg: light-dark(var(--hover-bg-l), var(--hover-bg-d));
+        --sep: light-dark(var(--sep-l), var(--sep-d));
+        --divider: light-dark(var(--divider-l), var(--divider-d));
+        --text: light-dark(var(--text-l), var(--text-d));
+        --text-2: light-dark(var(--text-2-l), var(--text-2-d));
+        --text-3: light-dark(var(--text-3-l), var(--text-3-d));
+        --blue: light-dark(var(--blue-l), var(--blue-d));
+        --blue-hover: light-dark(var(--blue-hover-l), var(--blue-hover-d));
+        --green: light-dark(var(--green-l), var(--green-d));
+        --green-dot: light-dark(var(--green-dot-l), var(--green-dot-d));
+        --green-bg: light-dark(var(--green-bg-l), var(--green-bg-d));
+        --orange: light-dark(var(--orange-l), var(--orange-d));
+        --orange-dot: light-dark(var(--orange-dot-l), var(--orange-dot-d));
+        --orange-bg: light-dark(var(--orange-bg-l), var(--orange-bg-d));
+        --red: light-dark(var(--red-l), var(--red-d));
+        --red-dot: light-dark(var(--red-dot-l), var(--red-dot-d));
+        --red-bg: light-dark(var(--red-bg-l), var(--red-bg-d));
+        --purple: light-dark(var(--purple-l), var(--purple-d));
       }}
     }}
 
     * {{ box-sizing: border-box; }}
 
-    body {{
+    html, body {{
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
+      height: 100%;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 13.5px;
+      line-height: 1.48;
       color: var(--text);
-      line-height: 1.55;
-      accent-color: var(--accent);
-      min-height: 100vh;
+      background: var(--win-bg);
+      -webkit-font-smoothing: antialiased;
+      accent-color: var(--blue);
+      user-select: none;
     }}
 
-    .shell {{
-      max-width: 980px;
-      margin: 0 auto;
-      padding: 20px 20px 56px;
+    input, textarea, pre, code, .selectable {{
+      user-select: text;
     }}
 
-    /* Header */
-    .topbar {{
+    body.native-mac {{
+      background: transparent;
+    }}
+
+    /* macOS Split-View Window Layout */
+    .window {{
+      display: grid;
+      grid-template-columns: 242px 1fr;
+      height: 100vh;
+      width: 100vw;
+    }}
+
+    @media (max-width: 780px) {{
+      html, body {{ overflow: auto; }}
+      .window {{ grid-template-columns: 1fr; height: auto; min-height: 100vh; }}
+    }}
+
+    /* Left Translucent Sidebar (macOS System Settings) */
+    .sidebar {{
       display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 18px;
+      flex-direction: column;
+      background: var(--sidebar-bg);
+      border-right: 1px solid var(--sep);
+      padding: 16px 12px 14px;
+      backdrop-filter: blur(24px) saturate(180%);
+      -webkit-backdrop-filter: blur(24px) saturate(180%);
+      overflow-y: auto;
     }}
 
-    .brand {{
+    body.native-mac .sidebar {{
+      background: var(--sidebar-native);
+      padding-top: 42px; /* Reserve macOS traffic lights */
+    }}
+
+    .sidebar-brand {{
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
+      padding: 4px 8px 14px;
+      margin-bottom: 6px;
+      border-bottom: 1px solid var(--divider);
     }}
 
-    .brand-mark {{
-      width: 44px;
-      height: 44px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, #2563eb, #0ea5e9);
+    .app-icon {{
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      background: linear-gradient(150deg, #32a8ff 0%, #007aff 52%, #5856d6 100%);
       color: #fff;
       display: grid;
       place-items: center;
-      font-weight: 800;
-      font-size: 18px;
-      letter-spacing: -0.03em;
-      box-shadow: 0 6px 18px rgba(37, 99, 235, 0.28);
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: -0.02em;
+      box-shadow: 0 2px 8px rgba(0, 122, 255, 0.30), inset 0 0.5px 0 rgba(255, 255, 255, 0.45);
       flex-shrink: 0;
     }}
 
-    .brand h1 {{
+    .sidebar-brand h1 {{
       margin: 0;
-      font-size: 19px;
-      font-weight: 700;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
       line-height: 1.25;
     }}
 
-    .brand p {{
-      margin: 2px 0 0;
-      font-size: 13px;
-      color: var(--muted);
+    .sidebar-brand .ver {{
+      font-size: 11px;
+      color: var(--text-2);
+      margin-top: 1px;
     }}
 
-    .topbar-actions {{
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }}
-
-    .pill {{
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 11px;
-      border-radius: 999px;
-      font-size: 12.5px;
+    .nav-label {{
+      font-size: 11px;
       font-weight: 600;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
+      color: var(--text-3);
+      padding: 8px 10px 4px;
+      letter-spacing: 0.01em;
     }}
 
-    .pill.ok {{
-      background: var(--ok-bg);
-      color: var(--ok);
-      border-color: color-mix(in srgb, var(--ok) 35%, transparent);
-    }}
-
-    .pill.warn {{
-      background: var(--warn-bg);
-      color: var(--warn);
-      border-color: color-mix(in srgb, var(--warn) 35%, transparent);
-    }}
-
-    .pill.danger {{
-      background: var(--danger-bg);
-      color: var(--danger);
-      border-color: color-mix(in srgb, var(--danger) 35%, transparent);
-    }}
-
-    .dot {{
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: currentColor;
-      display: inline-block;
-    }}
-
-    /* Stepper */
     .stepper {{
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 10px;
-      margin-bottom: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
     }}
 
     .step-chip {{
       display: flex;
       align-items: center;
       gap: 10px;
-      padding: 12px 14px;
-      border-radius: var(--radius-sm);
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--muted);
-      cursor: pointer;
-      text-align: left;
-      transition: border-color 0.15s ease, transform 0.15s ease, background 0.15s ease;
+      width: 100%;
+      padding: 8px 10px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text);
       font: inherit;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
     }}
 
     .step-chip:hover {{
-      border-color: var(--accent);
+      background: var(--hover-bg);
     }}
 
     .step-chip.active {{
-      border-color: var(--accent);
-      background: color-mix(in srgb, var(--accent) 10%, var(--surface));
-      color: var(--text);
-      font-weight: 600;
+      background: var(--blue);
+      color: #ffffff;
     }}
 
-    .step-chip.done {{
-      color: var(--ok);
-      border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+    .step-chip.active .step-sub {{
+      color: rgba(255, 255, 255, 0.80);
     }}
 
     .step-num {{
-      width: 26px;
-      height: 26px;
+      width: 22px;
+      height: 22px;
       border-radius: 50%;
       display: grid;
       place-items: center;
-      font-size: 13px;
+      font-size: 11.5px;
       font-weight: 700;
-      background: var(--surface-2);
-      color: inherit;
+      background: var(--subtle-bg);
+      color: var(--text-2);
       flex-shrink: 0;
     }}
 
     .step-chip.active .step-num {{
-      background: var(--accent);
-      color: var(--accent-ink);
+      background: rgba(255, 255, 255, 0.24);
+      color: #ffffff;
     }}
 
     .step-chip.done .step-num {{
-      background: var(--ok);
-      color: #fff;
+      background: var(--green-dot);
+      color: #ffffff;
     }}
 
     .step-title {{
-      font-size: 13.5px;
-      line-height: 1.25;
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.2;
     }}
 
     .step-sub {{
-      font-size: 11.5px;
-      color: var(--muted);
-      font-weight: 400;
+      font-size: 11px;
+      color: var(--text-2);
+      margin-top: 1px;
     }}
 
-    /* Main Card */
-    .panel {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 24px;
-      box-shadow: var(--shadow);
+    .sidebar-spacer {{ flex: 1; }}
+
+    .status-group {{
+      background: var(--subtle-bg);
+      border: 1px solid var(--divider);
+      border-radius: 9px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-bottom: 10px;
+    }}
+
+    .status-row {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+    }}
+
+    .status-row .lbl {{ color: var(--text-2); }}
+
+    .status-pill {{
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 600;
+      font-size: 11.5px;
+    }}
+
+    .status-pill.ok {{ color: var(--green); }}
+    .status-pill.warn {{ color: var(--orange); }}
+
+    .dot {{
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      display: inline-block;
+      flex-shrink: 0;
+    }}
+
+    .sidebar-tools {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }}
+
+    .sidebar-btn {{
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--sep);
+      background: var(--card-bg);
+      color: var(--text);
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: center;
+      box-shadow: var(--shadow-btn);
+      transition: background 0.12s ease;
+    }}
+
+    .sidebar-btn:hover {{
+      background: var(--hover-bg);
+    }}
+
+    /* Right Main Content Pane */
+    .main-pane {{
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      height: 100vh;
+      background: var(--win-bg);
+    }}
+
+    @media (max-width: 780px) {{
+      .main-pane {{ height: auto; }}
+    }}
+
+    /* Draggable macOS Unified Toolbar Strip */
+    .titlebar {{
+      height: 44px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 24px;
+      border-bottom: 1px solid var(--divider);
+      background: var(--win-bg);
+    }}
+
+    .titlebar-title {{
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
+      letter-spacing: -0.01em;
+    }}
+
+    .titlebar-meta {{
+      font-size: 11.5px;
+      color: var(--text-2);
+    }}
+
+    .scroll-body {{
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 26px 26px;
+    }}
+
+    .content-inner {{
+      max-width: 760px;
+      margin: 0 auto;
     }}
 
     .panel-head {{
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }}
 
     .panel-head h2 {{
-      margin: 0 0 4px;
+      margin: 0 0 3px;
       font-size: 20px;
       font-weight: 700;
+      letter-spacing: -0.02em;
     }}
 
     .panel-head p {{
       margin: 0;
-      color: var(--muted);
-      font-size: 14px;
+      font-size: 13px;
+      color: var(--text-2);
     }}
 
     .hidden {{ display: none !important; }}
 
-    /* Cards Grid */
+    /* macOS Inset Grouped Cards */
+    .group-title {{
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-2);
+      margin: 14px 0 6px 4px;
+    }}
+
+    .card {{
+      background: var(--card-bg);
+      border: 1px solid var(--sep);
+      border-radius: var(--radius-card);
+      padding: 15px 16px;
+      margin-bottom: 14px;
+      box-shadow: var(--shadow-card);
+    }}
+
+    .card-head {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }}
+
+    .card-head h3 {{
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }}
+
+    /* Mode & OS Choice Cards (macOS Tile Style) */
     .grid-2 {{
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 14px;
+      gap: 12px;
     }}
 
     .grid-3 {{
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 12px;
+      gap: 10px;
     }}
 
-    @media (max-width: 740px) {{
-      .stepper {{ grid-template-columns: repeat(2, 1fr); }}
+    @media (max-width: 660px) {{
       .grid-2, .grid-3 {{ grid-template-columns: 1fr; }}
     }}
 
@@ -355,130 +535,112 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       position: relative;
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      padding: 16px;
-      border-radius: var(--radius-sm);
-      border: 2px solid var(--border);
-      background: var(--surface);
+      gap: 6px;
+      padding: 15px;
+      border-radius: var(--radius-card);
+      border: 1.5px solid var(--sep);
+      background: var(--card-bg);
       color: var(--text);
       text-align: left;
       cursor: pointer;
       font: inherit;
-      transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+      box-shadow: var(--shadow-card);
+      transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
     }}
 
     .choice-card:hover {{
-      border-color: var(--accent);
-      transform: translateY(-1px);
+      border-color: color-mix(in srgb, var(--blue) 55%, var(--sep));
     }}
 
     .choice-card.selected {{
-      border-color: var(--accent);
-      background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+      border-color: var(--blue);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 18%, transparent);
     }}
 
-    .choice-card .badge {{
+    .badge {{
       align-self: flex-start;
-      font-size: 11.5px;
-      font-weight: 700;
-      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
       border-radius: 999px;
-      background: var(--ok-bg);
-      color: var(--ok);
+      background: var(--green-bg);
+      color: var(--green);
     }}
 
-    .choice-card .badge.info {{
-      background: color-mix(in srgb, var(--accent) 14%, var(--surface));
-      color: var(--accent);
+    .badge.info {{
+      background: color-mix(in srgb, var(--blue) 14%, transparent);
+      color: var(--blue);
     }}
 
-    .choice-card .badge.warn {{
-      background: var(--warn-bg);
-      color: var(--warn);
+    .badge.warn {{
+      background: var(--orange-bg);
+      color: var(--orange);
     }}
 
     .choice-card h3 {{
-      margin: 0;
-      font-size: 16px;
-      font-weight: 700;
+      margin: 2px 0 0;
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
     }}
 
     .choice-card p {{
       margin: 0;
-      font-size: 13px;
-      color: var(--muted);
+      font-size: 12.5px;
+      color: var(--text-2);
     }}
 
     .choice-card ul {{
       margin: 4px 0 0;
-      padding-left: 18px;
-      font-size: 12.5px;
-      color: var(--muted);
+      padding-left: 16px;
+      font-size: 12px;
+      color: var(--text-2);
     }}
 
-    /* Info boxes */
+    /* macOS Callouts / Banners */
     .callout {{
-      border-radius: var(--radius-sm);
-      padding: 13px 15px;
-      border: 1px solid var(--border);
-      background: var(--surface-2);
-      font-size: 13.5px;
-      margin-bottom: 14px;
+      border-radius: var(--radius-card);
+      padding: 11px 14px;
+      border: 1px solid var(--sep);
+      background: var(--subtle-bg);
+      font-size: 12.5px;
+      margin-bottom: 12px;
     }}
 
     .callout.ok {{
-      background: var(--ok-bg);
-      border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+      background: var(--green-bg);
+      border-color: color-mix(in srgb, var(--green-dot) 30%, transparent);
     }}
 
     .callout.warn {{
-      background: var(--warn-bg);
-      border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+      background: var(--orange-bg);
+      border-color: color-mix(in srgb, var(--orange-dot) 32%, transparent);
     }}
 
     .callout.danger {{
-      background: var(--danger-bg);
-      border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+      background: var(--red-bg);
+      border-color: color-mix(in srgb, var(--red-dot) 32%, transparent);
     }}
 
-    .callout strong {{ display: inline-block; margin-bottom: 2px; }}
-
-    /* Form Controls */
-    .section {{
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      padding: 16px;
-      margin-bottom: 14px;
-      background: var(--surface);
-    }}
-
-    .section h3 {{
-      margin: 0 0 10px;
-      font-size: 15px;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }}
-
+    /* Form Controls (macOS Style) */
     .field {{
-      margin-bottom: 12px;
+      margin-bottom: 11px;
     }}
 
     .field:last-child {{ margin-bottom: 0; }}
 
     .field label {{
       display: block;
-      font-size: 13.5px;
-      font-weight: 600;
-      margin-bottom: 5px;
+      font-size: 12.5px;
+      font-weight: 500;
+      margin-bottom: 4px;
+      color: var(--text);
     }}
 
-    .field .hint {{
-      font-size: 12px;
-      color: var(--muted);
-      margin-top: 4px;
+    .hint {{
+      font-size: 11.5px;
+      color: var(--text-2);
+      margin-top: 3px;
     }}
 
     .input-row {{
@@ -489,134 +651,179 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     input[type="text"], input[type="password"], select {{
       width: 100%;
-      padding: 9px 12px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface);
+      height: 31px;
+      padding: 0 10px;
+      border-radius: var(--radius-ctrl);
+      border: 1px solid var(--sep);
+      background: var(--field-bg);
       color: var(--text);
       font: inherit;
-      font-size: 13.5px;
+      font-size: 13px;
+      box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.04);
     }}
 
     input[type="text"]:focus, input[type="password"]:focus, select:focus {{
-      outline: 2px solid var(--accent);
-      outline-offset: 1px;
+      outline: none;
+      border-color: var(--blue);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 22%, transparent);
     }}
 
     .check-label {{
       display: flex;
       align-items: flex-start;
-      gap: 9px;
-      font-size: 13.5px;
+      gap: 8px;
+      font-size: 13px;
       cursor: pointer;
-      margin: 8px 0;
+      margin: 7px 0;
     }}
 
-    .check-label input[type="checkbox"],
-    .check-label input[type="radio"] {{
-      margin-top: 3px;
-      width: 16px;
-      height: 16px;
+    .check-label input[type="checkbox"] {{
+      margin-top: 2px;
+      width: 15px;
+      height: 15px;
       flex-shrink: 0;
-      accent-color: var(--accent);
+      accent-color: var(--blue);
     }}
 
-    /* Buttons */
+    /* macOS Push Buttons */
     .btn {{
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 6px;
-      padding: 9px 15px;
-      border-radius: 9px;
-      border: 1px solid var(--border);
-      background: var(--surface);
+      gap: 5px;
+      height: 30px;
+      padding: 0 13px;
+      border-radius: var(--radius-ctrl);
+      border: 1px solid var(--sep);
+      background: var(--card-bg);
       color: var(--text);
       font: inherit;
-      font-size: 13.5px;
-      font-weight: 600;
+      font-size: 13px;
+      font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
-      transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+      box-shadow: var(--shadow-btn);
+      transition: filter 0.1s ease, background 0.1s ease, opacity 0.12s ease;
     }}
 
     .btn:hover:not(:disabled) {{
-      border-color: var(--accent);
-      background: var(--surface-2);
+      background: var(--hover-bg);
     }}
 
     .btn:disabled {{
-      opacity: 0.52;
+      opacity: 0.45;
       cursor: not-allowed;
     }}
 
     .btn.primary {{
-      background: var(--accent);
-      color: var(--accent-ink);
-      border-color: var(--accent);
+      border-color: transparent;
+      background: linear-gradient(180deg, color-mix(in srgb, var(--blue) 88%, #ffffff) 0%, var(--blue) 100%);
+      color: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 122, 255, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
     }}
 
     .btn.primary:hover:not(:disabled) {{
-      filter: brightness(1.06);
-      background: var(--accent);
+      background: var(--blue-hover);
     }}
 
     .btn.danger {{
-      background: var(--danger);
-      color: #fff;
-      border-color: var(--danger);
+      border-color: transparent;
+      background: var(--red-dot);
+      color: #ffffff;
     }}
 
     .btn.sm {{
-      padding: 6px 11px;
-      font-size: 12.5px;
+      height: 26px;
+      padding: 0 10px;
+      font-size: 12px;
     }}
 
-    .footer-nav {{
+    /* macOS Segmented Control */
+    .segmented {{
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--subtle-bg);
+      border: 1px solid var(--divider);
+      gap: 2px;
+      margin-bottom: 10px;
+    }}
+
+    .segmented button {{
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.12s ease, box-shadow 0.12s ease;
+    }}
+
+    .segmented button:hover {{
+      background: var(--hover-bg);
+    }}
+
+    .segmented button.active {{
+      background: var(--card-bg);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.10);
+    }}
+
+    /* Pinned Bottom macOS Setup Assistant Action Bar */
+    .bottom-bar {{
+      height: 56px;
+      flex-shrink: 0;
       display: flex;
-      justify-content: space-between;
       align-items: center;
-      gap: 12px;
-      margin-top: 20px;
-      padding-top: 16px;
-      border-top: 1px solid var(--border);
+      justify-content: space-between;
+      padding: 0 26px;
+      border-top: 1px solid var(--sep);
+      background: var(--win-bg);
     }}
 
-    /* Storage Bar & Sliders */
+    /* macOS Disk Utility Style Storage Bar */
     .storage-bar {{
       display: flex;
-      height: 28px;
-      border-radius: 999px;
+      height: 24px;
+      border-radius: 6px;
       overflow: hidden;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      margin: 12px 0 10px;
+      background: var(--subtle-bg);
+      border: 1px solid var(--sep);
+      margin: 8px 0 10px;
+      gap: 1px;
     }}
 
     .storage-seg {{
       display: flex;
       align-items: center;
       justify-content: center;
-      color: #fff;
-      font-size: 11.5px;
-      font-weight: 700;
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
       white-space: nowrap;
       overflow: hidden;
-      transition: width 0.18s ease;
+      transition: width 0.16s ease;
     }}
 
-    .seg-android {{ background: var(--seg-android); }}
-    .seg-linux {{ background: var(--seg-linux); }}
-    .seg-shared {{ background: var(--seg-shared); }}
-    .seg-macos {{ background: var(--seg-macos); }}
+    .seg-android {{ background: #34c759; }}
+    .seg-linux {{ background: #af52de; }}
+    .seg-shared {{ background: #ff9500; }}
+    .seg-macos {{ background: #007aff; }}
 
     .legend {{
       display: flex;
       flex-wrap: wrap;
       gap: 14px;
-      font-size: 13px;
-      margin-bottom: 14px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      margin-bottom: 12px;
+      color: var(--text-2);
     }}
+
+    .legend b {{ color: var(--text); }}
 
     .legend-item {{
       display: inline-flex;
@@ -625,31 +832,34 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }}
 
     .swatch {{
-      width: 11px;
-      height: 11px;
-      border-radius: 3px;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
       display: inline-block;
     }}
 
     .slider-row {{
       display: grid;
-      grid-template-columns: 150px 1fr 110px;
+      grid-template-columns: 132px 1fr 112px;
       align-items: center;
       gap: 12px;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
+      font-variant-numeric: tabular-nums;
     }}
 
-    @media (max-width: 640px) {{
-      .slider-row {{ grid-template-columns: 1fr; gap: 4px; }}
+    .slider-row strong {{
+      text-align: right;
+      font-size: 12.5px;
+      font-weight: 600;
     }}
 
     input[type="range"] {{
       width: 100%;
-      accent-color: var(--accent);
+      accent-color: var(--blue);
       cursor: pointer;
     }}
 
-    /* Fallback for older browsers without accent-color support (Modern Web Guidance) */
+    /* Fallback for older browsers without accent-color support */
     @supports not (accent-color: auto) {{
       input[type="range"] {{
         -webkit-appearance: none;
@@ -657,633 +867,615 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         background: transparent;
       }}
       input[type="range"]::-webkit-slider-runnable-track {{
-        height: 8px;
-        border-radius: 4px;
-        background: var(--border);
+        height: 6px;
+        border-radius: 3px;
+        background: var(--sep);
       }}
       input[type="range"]::-webkit-slider-thumb {{
         -webkit-appearance: none;
-        height: 18px;
-        width: 18px;
+        height: 16px;
+        width: 16px;
         border-radius: 50%;
-        background: var(--accent);
+        background: var(--blue);
         margin-top: -5px;
       }}
     }}
 
-    /* Progress & Logs */
-    progress {{
-      width: 100%;
-      height: 12px;
-      accent-color: var(--accent);
-    }}
-
-    pre.logbox {{
-      color-scheme: dark;
-      accent-color: var(--accent);
-      background: #0d1117;
-      color: #dbe7f7;
-      border: 1px solid #263144;
-      border-radius: var(--radius-sm);
-      padding: 12px 14px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 12px;
-      line-height: 1.5;
-      max-height: 300px;
-      overflow: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
-      margin: 10px 0 0;
-    }}
-
+    /* KV Summary & 9008 Guide */
     .kv-grid {{
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
       gap: 10px;
       margin-bottom: 12px;
     }}
 
     .kv-card {{
-      padding: 11px 13px;
-      border-radius: var(--radius-sm);
-      border: 1px solid var(--border);
-      background: var(--surface-2);
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--divider);
+      background: var(--subtle-bg);
     }}
 
     .kv-card .k {{
-      font-size: 12px;
-      color: var(--muted);
+      font-size: 11.5px;
+      color: var(--text-2);
     }}
 
     .kv-card .v {{
-      font-size: 14px;
-      font-weight: 700;
+      font-size: 13px;
+      font-weight: 600;
       margin-top: 2px;
       word-break: break-word;
-    }}
-
-    /* Native Modal Dialogs (Modern Web Guidance: overscroll-behavior: contain on dialog & backdrop) */
-    dialog {{
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      background: var(--surface);
-      color: var(--text);
-      max-width: min(560px, calc(100vw - 32px));
-      width: 100%;
-      padding: 22px;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35);
-      overscroll-behavior: contain;
-    }}
-
-    dialog::backdrop {{
-      background: rgba(8, 12, 22, 0.62);
-      backdrop-filter: blur(3px);
-      overscroll-behavior: contain;
-    }}
-
-    dialog h3 {{
-      margin: 0 0 8px;
-      font-size: 18px;
-    }}
-
-    .dialog-actions {{
-      display: flex;
-      justify-content: flex-end;
-      gap: 10px;
-      margin-top: 18px;
-    }}
-
-    details summary {{
-      cursor: pointer;
-      font-size: 13.5px;
-      font-weight: 600;
-      color: var(--accent);
-      user-select: none;
-    }}
-
-    .preset-pills {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 12px;
     }}
 
     .edl-steps {{
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 10px;
-      margin: 10px 0;
+      gap: 8px;
+      margin-bottom: 12px;
     }}
 
-    @media (max-width: 680px) {{
+    @media (max-width: 640px) {{
       .edl-steps {{ grid-template-columns: 1fr; }}
     }}
 
     .edl-step {{
-      padding: 10px 12px;
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      font-size: 12.5px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: var(--subtle-bg);
+      border: 1px solid var(--divider);
+      font-size: 12px;
+      color: var(--text-2);
     }}
 
     .edl-step b {{
       display: block;
-      margin-bottom: 3px;
+      margin-bottom: 2px;
       color: var(--text);
+    }}
+
+    /* Progress & Terminal Log */
+    progress {{
+      width: 100%;
+      height: 8px;
+      accent-color: var(--blue);
+    }}
+
+    pre.logbox {{
+      color-scheme: dark;
+      accent-color: var(--blue);
+      background: #141416;
+      color: #e5e5ea;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      border-radius: 8px;
+      padding: 11px 13px;
+      font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.5;
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 8px 0 0;
+    }}
+
+    details summary {{
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--blue);
+    }}
+
+    /* Native macOS Sheet Dialogs */
+    dialog {{
+      border: 1px solid var(--sep);
+      border-radius: 14px;
+      background: var(--card-bg);
+      color: var(--text);
+      max-width: min(490px, calc(100vw - 32px));
+      width: 100%;
+      padding: 20px 22px;
+      box-shadow: 0 22px 58px rgba(0, 0, 0, 0.30);
+      overscroll-behavior: contain;
+    }}
+
+    dialog::backdrop {{
+      background: rgba(0, 0, 0, 0.36);
+      backdrop-filter: blur(4px);
+      overscroll-behavior: contain;
+    }}
+
+    dialog h3 {{
+      margin: 0 0 6px;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }}
+
+    .dialog-actions {{
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 16px;
     }}
   </style>
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">Y7</div>
+  <div class="window">
+    <!-- Left macOS Translucent Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-brand" data-drag-region>
+        <div class="app-icon" aria-hidden="true">Y7</div>
         <div>
-          <h1>联想拯救者 Y700 四代 · 图形化安装向导</h1>
-          <p>原生 macOS / 双系统 / 三系统 · 一步一步跟着点，无需手敲命令行</p>
+          <h1>Y700 四代安装向导</h1>
+          <div class="ver" id="sidebar-ver">原生 macOS & 多系统</div>
         </div>
       </div>
-      <div class="topbar-actions">
-        <span id="pill-key" class="pill ok"><span class="dot"></span> 公开 AOSP 绿锁密钥已内置</span>
-        <span id="pill-edl" class="pill warn"><span class="dot"></span> 9008 检测中…</span>
-        <button type="button" class="btn sm" id="btn-open-mirror">网络加速 / 镜像</button>
-        <button type="button" class="btn sm" id="btn-open-tools">工具箱 / 日志</button>
+
+      <div class="nav-label">安装流程</div>
+      <nav class="stepper" aria-label="安装步骤">
+        <button type="button" class="step-chip active" data-step="1">
+          <span class="step-num">1</span>
+          <span><div class="step-title">选择模式</div><div class="step-sub">安装 / 更新 / 还原</div></span>
+        </button>
+        <button type="button" class="step-chip" data-step="2">
+          <span class="step-num">2</span>
+          <span><div class="step-title">环境与备份</div><div class="step-sub">体检与 9008 留存</div></span>
+        </button>
+        <button type="button" class="step-chip" data-step="3">
+          <span class="step-num">3</span>
+          <span><div class="step-title">系统与空间</div><div class="step-sub">单/双/三系统比例</div></span>
+        </button>
+        <button type="button" class="step-chip" data-step="4">
+          <span class="step-num">4</span>
+          <span><div class="step-title">确认并执行</div><div class="step-sub">干跑门禁与进度</div></span>
+        </button>
+      </nav>
+
+      <div class="sidebar-spacer"></div>
+
+      <div class="status-group">
+        <div class="status-row">
+          <span class="lbl">绿锁密钥</span>
+          <span id="pill-key" class="status-pill ok"><span class="dot"></span> 公开 AOSP 绿锁密钥已内置</span>
+        </div>
+        <div class="status-row">
+          <span class="lbl">高通 9008</span>
+          <span id="pill-edl" class="status-pill warn"><span class="dot"></span> 检测中…</span>
+        </div>
       </div>
-    </header>
 
-    <nav class="stepper" aria-label="安装步骤">
-      <button type="button" class="step-chip active" data-step="1">
-        <span class="step-num">1</span>
-        <span><div class="step-title">选择模式</div><div class="step-sub">安装 / 更新 / 还原</div></span>
-      </button>
-      <button type="button" class="step-chip" data-step="2">
-        <span class="step-num">2</span>
-        <span><div class="step-title">环境与备份</div><div class="step-sub">自动体检 · 留存备份</div></span>
-      </button>
-      <button type="button" class="step-chip" data-step="3">
-        <span class="step-num">3</span>
-        <span><div class="step-title">系统与空间</div><div class="step-sub">选择组合 · 拖动调比例</div></span>
-      </button>
-      <button type="button" class="step-chip" data-step="4">
-        <span class="step-num">4</span>
-        <span><div class="step-title">确认并执行</div><div class="step-sub">安全干跑 · 实时进度</div></span>
-      </button>
-    </nav>
+      <div class="sidebar-tools">
+        <button type="button" class="sidebar-btn" id="btn-open-mirror">镜像加速</button>
+        <button type="button" class="sidebar-btn" id="btn-open-tools">工具与日志</button>
+      </div>
+    </aside>
 
-    <main class="panel">
-      <!-- STEP 1: Choose Mode -->
-      <section id="step-1">
-        <div class="panel-head">
-          <h2>第 1 步：你想给平板做什么？</h2>
-          <p>第一次玩推荐选左上角第一张卡片，电脑只用 6 秒送进平板触控安装器，后面全在平板屏幕上点选完成。</p>
-        </div>
+    <!-- Right Main Pane -->
+    <div class="main-pane">
+      <header class="titlebar" data-drag-region>
+        <span class="titlebar-title" id="toolbar-title">第 1 步 · 选择模式</span>
+        <span class="titlebar-meta" id="host-summary">正在读取本机环境…</span>
+      </header>
 
-        <div class="grid-2" id="mode-cards">
-          <button type="button" class="choice-card selected" data-mode="tablet_installer">
-            <span class="badge">新手首选 · Win / Mac / Linux 通用</span>
-            <h3>首次安装 · 平板 3K 触控安装器（6 秒刷入）</h3>
-            <p>最省心！不用自己提取原厂固件，也不用装 Linux 或 WSL2。刷入后平板直接亮起 3K 中文触控界面，自选单/双/三系统与空间比例，连 Wi-Fi 全自动装完。</p>
-            <ul>
-              <li>内置公开 AOSP 绿锁密钥，支持免解 BL</li>
-              <li>只写 1 个引导分区，绝不触碰原厂底层保护区</li>
-            </ul>
-          </button>
-
-          <button type="button" class="choice-card" data-mode="pc_install">
-            <span class="badge info">Mac / Linux 电脑全量离线打包</span>
-            <h3>首次安装 · 电脑端全量组装与直刷</h3>
-            <p>适合希望在电脑上提前打包好全部系统（含自定义比例双系统 / 三系统 Mainline Linux）再一次刷入平板，或离线环境使用。</p>
-            <ul>
-              <li>可视化拖动滑块分配 Android / Linux / macOS 空间</li>
-              <li>自动下载零固件预构建包并注入本机原厂固件</li>
-            </ul>
-          </button>
-
-          <button type="button" class="choice-card" data-mode="update_macos">
-            <span class="badge info">已装过 macOS 专用</span>
-            <h3>无损更新 macOS（免 9008 · 约 1 分钟）</h3>
-            <p>通过 Wi-Fi / 局域网把新版内核与驱动推送到平板，保留全部个人文件和软件，失败自动回退旧版。</p>
-          </button>
-
-          <button type="button" class="choice-card" data-mode="restore_android">
-            <span class="badge warn">随时可退回</span>
-            <h3>1 分钟还原原厂安卓</h3>
-            <p>把之前备份的原厂引导和分区表完整写回平板，并逐字节校验，把全部存储空间还给安卓系统。</p>
-          </button>
-        </div>
-
-        <div id="win-note" class="callout warn hidden" style="margin-top: 14px;">
-          <strong>提示：当前电脑为 Windows</strong><br>
-          推荐保持选择「平板 3K 触控安装器（6 秒刷入）」，无需 WSL2 即可直接完成全套安装！电脑端全量组装仅支持 Mac 或 Linux/WSL2。
-        </div>
-
-        <div class="footer-nav">
-          <span class="hint" id="host-summary">正在读取本机环境…</span>
-          <button type="button" class="btn primary" id="btn-next-1">下一步：检查环境与备份 →</button>
-        </div>
-      </section>
-
-      <!-- STEP 2: Environment, 9008 & Backup -->
-      <section id="step-2" class="hidden">
-        <div class="panel-head">
-          <h2>第 2 步：环境检测与原厂备份</h2>
-          <p>公开 AOSP 绿锁密钥已直接内置在程序中，你只需要准备好高通引导文件和原厂备份（没有的话下面可以一键只读备份）。</p>
-        </div>
-
-        <div class="kv-grid">
-          <div class="kv-card">
-            <div class="k">本机环境</div>
-            <div class="v" id="env-os">-</div>
-          </div>
-          <div class="kv-card">
-            <div class="k">公开 AOSP 绿锁密钥</div>
-            <div class="v" id="env-key" style="color: var(--ok);">已内置免下载</div>
-          </div>
-          <div class="kv-card">
-            <div class="k">当前下载加速源</div>
-            <div class="v" id="env-mirror">-</div>
-          </div>
-          <div class="kv-card">
-            <div class="k">平板 9008 连接状态</div>
-            <div class="v" id="env-edl">检测中…</div>
-          </div>
-        </div>
-
-        <div id="env-missing-box" class="callout warn hidden"></div>
-
-        <!-- 9008 guide & one-click backup (hidden only in update_macos) -->
-        <div class="section" id="sec-firehose">
-          <h3>
-            <span>高通 9008 引导与原厂备份</span>
-            <button type="button" class="btn sm" id="btn-refresh-edl">刷新 9008 检测</button>
-          </h3>
-
-          <div class="edl-steps">
-            <div class="edl-step"><b>① 彻底关机</b>长按平板「电源 + 音量减」约 10 秒直到黑屏松手</div>
-            <div class="edl-step"><b>② 按住音量加插线</b>只按住「音量加」不放，用数据线直连电脑原生 USB 口</div>
-            <div class="edl-step"><b>③ 等待亮绿灯</b>保持 3～5 秒松手（黑屏正常），上方亮绿灯即已连上</div>
-          </div>
-
-          <div class="field">
-            <label for="inp-firehose">Firehose 引导文件（prog_firehose_ddr.elf）</label>
-            <div class="input-row">
-              <input type="text" id="inp-firehose" placeholder="点击右侧按钮选择 prog_firehose_ddr.elf">
-              <button type="button" class="btn" data-pick="inp-firehose" data-kind="file">选择文件</button>
+      <main class="scroll-body">
+        <div class="content-inner">
+          <!-- STEP 1: Choose Mode -->
+          <section id="step-1">
+            <div class="panel-head">
+              <h2>你想给平板做什么？</h2>
+              <p>首次装机推荐左上角第一张卡片：电脑仅用 6 秒送入触控安装器，后面全在平板 3K 屏幕上点选完成。</p>
             </div>
-            <div class="hint">高通 9008 读写必备，如已在常见目录中会自动填入。</div>
-          </div>
 
-          <div class="field" style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; padding-top:6px;">
-            <div>
-              <strong>还没备份过原厂引导和分区表？</strong>
-              <div class="hint">只读操作，绝对不会修改平板任何数据；备份会保存在 <code>~/EldenMacOS-Work/backups/</code>。</div>
+            <div class="grid-2" id="mode-cards">
+              <button type="button" class="choice-card selected" data-mode="tablet_installer">
+                <span class="badge">推荐 · Win / Mac / Linux 通用</span>
+                <h3>首次安装 · 平板 3K 触控安装器</h3>
+                <p>最省心！无需手动提取固件，也不必装 Linux / WSL2。6 秒刷入后直接在平板屏幕选单/双/三系统、调空间比例，连 Wi-Fi 全自动装完。</p>
+                <ul>
+                  <li>内置公开 AOSP 绿锁密钥，支持免解 BL</li>
+                  <li>只写 1 个引导分区，绝不触碰原厂底层保护区</li>
+                </ul>
+              </button>
+
+              <button type="button" class="choice-card" data-mode="pc_install">
+                <span class="badge info">Mac / Linux 电脑全量打包</span>
+                <h3>首次安装 · 电脑端离线组装与直刷</h3>
+                <p>适合希望在电脑上按自定义比例提前打包好双系统 / 含 Mainline Linux 三系统镜像，再一次刷入平板。</p>
+                <ul>
+                  <li>拖动滑块分配 Android / Linux / macOS 空间</li>
+                  <li>自动注入本机原厂固件并跑完整安全体检</li>
+                </ul>
+              </button>
+
+              <button type="button" class="choice-card" data-mode="update_macos">
+                <span class="badge info">已装过 macOS 专用</span>
+                <h3>无损更新 macOS（免 9008）</h3>
+                <p>通过 Wi-Fi / 局域网 1 分钟推送新版内核与驱动，保留全部个人数据，启动异常自动回退旧版。</p>
+              </button>
+
+              <button type="button" class="choice-card" data-mode="restore_android">
+                <span class="badge warn">随时可退回</span>
+                <h3>1 分钟还原原厂安卓</h3>
+                <p>把备份的原厂引导和分区表完整写回平板并逐字节校验，将全部存储空间还给安卓系统。</p>
+              </button>
             </div>
-            <div style="display:flex; gap:8px;">
-              <button type="button" class="btn" id="btn-backup-dry">仅预演备份</button>
-              <button type="button" class="btn primary" id="btn-backup-run">一键 9008 只读备份</button>
+
+            <div id="win-note" class="callout warn hidden" style="margin-top: 12px;">
+              <strong>提示：当前电脑为 Windows</strong><br>
+              推荐保持选择「首次安装 · 平板 3K 触控安装器」，无需 WSL2 即可完成全套安装。
             </div>
-          </div>
-        </div>
+          </section>
 
-        <!-- Backup file pickers -->
-        <div class="section" id="sec-backups">
-          <h3>
-            <span>原厂备份文件（选好后自动识别容量与绿锁状态）</span>
-            <button type="button" class="btn sm" id="btn-inspect-files">立即体检</button>
-          </h3>
-
-          <div class="field" id="fld-stock-boot">
-            <label for="inp-stock-boot">原厂引导备份（boot_a.img / boot_b.img，约 96 MB）</label>
-            <div class="input-row">
-              <input type="text" id="inp-stock-boot" placeholder="点击右侧按钮选择 boot_a.img">
-              <button type="button" class="btn" data-pick="inp-stock-boot" data-kind="file">选择文件</button>
+          <!-- STEP 2: Environment, 9008 & Backup -->
+          <section id="step-2" class="hidden">
+            <div class="panel-head">
+              <h2>环境检测与原厂备份</h2>
+              <p>公开 AOSP 绿锁密钥已内置免下载。选好引导文件和原厂备份即可自动体检机型容量与绿锁状态。</p>
             </div>
-          </div>
 
-          <div class="field" id="fld-gpt0">
-            <label for="inp-gpt0">原厂分区表备份（gpt_main0.bin）</label>
-            <div class="input-row">
-              <input type="text" id="inp-gpt0" placeholder="点击右侧按钮选择 gpt_main0.bin">
-              <button type="button" class="btn" data-pick="inp-gpt0" data-kind="file">选择文件</button>
+            <div class="kv-grid">
+              <div class="kv-card"><div class="k">本机环境</div><div class="v" id="env-os">-</div></div>
+              <div class="kv-card"><div class="k">公开 AOSP 绿锁密钥</div><div class="v" id="env-key" style="color: var(--green);">已内置免下载</div></div>
+              <div class="kv-card"><div class="k">当前下载加速源</div><div class="v" id="env-mirror">-</div></div>
+              <div class="kv-card"><div class="k">平板 9008 状态</div><div class="v" id="env-edl">检测中…</div></div>
             </div>
-          </div>
 
-          <div class="field hidden" id="fld-gpt0-bak">
-            <label for="inp-gpt0-bak">原厂备份分区表（gpt_backup0.bin，可选，还原原厂建议选上）</label>
-            <div class="input-row">
-              <input type="text" id="inp-gpt0-bak" placeholder="可选：点击选择 gpt_backup0.bin">
-              <button type="button" class="btn" data-pick="inp-gpt0-bak" data-kind="file">选择文件</button>
-            </div>
-          </div>
+            <div id="env-missing-box" class="callout warn hidden"></div>
 
-          <details style="margin-top: 8px;">
-            <summary>高级选项：B 槽设备或已解锁 Bootloader</summary>
-            <div style="margin-top: 10px;">
-              <div class="field">
-                <label for="sel-slot">当前安卓激活槽位（绝大多数机器默认 A 槽）</label>
-                <select id="sel-slot">
-                  <option value="a">A 槽（默认 boot_a）</option>
-                  <option value="b">B 槽（boot_b，需额外提供 gpt_main4.bin）</option>
-                </select>
+            <div class="card" id="sec-firehose">
+              <div class="card-head">
+                <h3>高通 9008 连接与一键只读备份</h3>
+                <button type="button" class="btn sm" id="btn-refresh-edl">刷新检测</button>
               </div>
-              <div class="field hidden" id="fld-gpt4">
-                <label for="inp-gpt4">LUN4 分区表备份（gpt_main4.bin，仅 B 槽需要）</label>
+
+              <div class="edl-steps">
+                <div class="edl-step"><b>① 彻底关机</b>长按「电源 + 音量减」约 10 秒黑屏松手</div>
+                <div class="edl-step"><b>② 按住音量加插线</b>只按住「音量加」直连电脑原生 USB 口</div>
+                <div class="edl-step"><b>③ 等待亮绿灯</b>保持 3～5 秒松手（黑屏正常），左下亮绿灯即连上</div>
+              </div>
+
+              <div class="field">
+                <label for="inp-firehose">Firehose 引导文件（prog_firehose_ddr.elf）</label>
                 <div class="input-row">
-                  <input type="text" id="inp-gpt4" placeholder="选择 gpt_main4.bin">
-                  <button type="button" class="btn" data-pick="inp-gpt4" data-kind="file">选择文件</button>
+                  <input type="text" id="inp-firehose" placeholder="点击右侧按钮选择 prog_firehose_ddr.elf">
+                  <button type="button" class="btn" data-pick="inp-firehose" data-kind="file">选取…</button>
                 </div>
               </div>
-              <label class="check-label">
-                <input type="checkbox" id="chk-unlocked-bl">
-                <span><span>我的平板已经解锁 Bootloader（跳过绿锁签名，走已解锁路线）</span></span>
-              </label>
-            </div>
-          </details>
 
-          <div id="inspect-result" class="callout ok hidden" style="margin-top: 12px;"></div>
-        </div>
-
-        <!-- Update-only inputs -->
-        <div class="section hidden" id="sec-update-inputs">
-          <h3>无损更新所需文件（与上次安装自动联动）</h3>
-          <div class="field">
-            <label for="inp-upd-fw">本机 10 个专有固件目录</label>
-            <div class="input-row">
-              <input type="text" id="inp-upd-fw" placeholder="选择包含固件的文件夹">
-              <button type="button" class="btn" data-pick="inp-upd-fw" data-kind="dir">选择文件夹</button>
-            </div>
-          </div>
-          <div class="field">
-            <label for="inp-upd-disk">上次组装缓存的系统盘（disk.img）</label>
-            <div class="input-row">
-              <input type="text" id="inp-upd-disk" placeholder="选择 disk.img">
-              <button type="button" class="btn" data-pick="inp-upd-disk" data-kind="file">选择文件</button>
-            </div>
-          </div>
-          <div class="field">
-            <label for="inp-upd-inv">系统清单元数据（root-inventory.json）</label>
-            <div class="input-row">
-              <input type="text" id="inp-upd-inv" placeholder="选择 root-inventory.json">
-              <button type="button" class="btn" data-pick="inp-upd-inv" data-kind="file">选择文件</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="footer-nav">
-          <button type="button" class="btn" id="btn-prev-2">← 上一步</button>
-          <button type="button" class="btn primary" id="btn-next-2">下一步：配置系统与比例 →</button>
-        </div>
-      </section>
-
-      <!-- STEP 3: OS Selection, Custom Ratio Sliders & Options -->
-      <section id="step-3" class="hidden">
-        <div class="panel-head">
-          <h2 id="step3-title">第 3 步：选择系统组合与空间比例</h2>
-          <p id="step3-desc">拖动滑块自由分配每个系统的容量，彩色容量条会实时显示分配结果。</p>
-        </div>
-
-        <!-- Mode: tablet_installer info -->
-        <div id="cfg-tablet" class="hidden">
-          <div class="callout ok">
-            <strong>最省心的体验：系统组合与空间比例将在平板 3K 触控屏上直接选！</strong><br>
-            电脑端只需 6 秒把经过内置公开 AOSP 密钥签名的触控安装器送进平板。重启约 16 秒后，平板屏幕会直接出现中文触控向导：
-            <ul style="margin:6px 0 0; padding-left:18px;">
-              <li>自动只读提取本机全部原厂固件（Wi-Fi / GPU / 音频 / 传感器），无需手动折腾；</li>
-              <li>屏幕点选「Android + macOS 双系统」「Android + Linux + macOS 三系统」或「纯单系统 macOS」；</li>
-              <li>用屏幕上的 <code>-16G / +16G</code> 按钮自由调整比例，连上 Wi-Fi 一键装完！</li>
-            </ul>
-          </div>
-          <div class="section">
-            <h3>刷入前配置预览</h3>
-            <div class="kv-grid">
-              <div class="kv-card"><div class="k">安装器镜像</div><div class="v">elden-installer-gki-v4.img（自动下载并核对 SHA-256）</div></div>
-              <div class="kv-card"><div class="k">绿锁签名密钥</div><div class="v" style="color:var(--ok);">内置公开 AOSP 测试密钥（免下载）</div></div>
-              <div class="kv-card"><div class="k">写入范围</div><div class="v">仅写入 1 个引导分区（约 6 秒）</div></div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Mode: pc_install config -->
-        <div id="cfg-pc" class="hidden">
-          <div class="grid-3" id="os-cards" style="margin-bottom: 14px;">
-            <button type="button" class="choice-card selected" data-preset="android-macos">
-              <span class="badge">最推荐</span>
-              <h3>Android + macOS</h3>
-              <p>保留原厂安卓，开机 3K 触控选单切换双系统。</p>
-            </button>
-            <button type="button" class="choice-card" data-preset="android-linux-macos">
-              <span class="badge info">全能三系统</span>
-              <h3>Android + Linux + macOS</h3>
-              <p>一机三用，含自动注入本机固件的 Mainline Linux。</p>
-            </button>
-            <button type="button" class="choice-card" data-preset="macos-only">
-              <span class="badge info">空间最大</span>
-              <h3>纯单系统 macOS</h3>
-              <p>全部空间留给 macOS，仍可随时 1 分钟还原安卓。</p>
-            </button>
-          </div>
-
-          <div class="section" id="sec-sliders">
-            <h3>
-              <span>自定义空间分配比例</span>
-              <span style="font-size:12.5px; font-weight:500; color:var(--muted);">
-                机型存储：
-                <select id="sel-sku" style="width:auto; padding:4px 8px; font-size:12.5px;">
-                  <option value="256">256 GB（约 210 GiB 可用）</option>
-                  <option value="512" selected>512 GB（约 448 GiB 可用）</option>
-                  <option value="1024">1 TB（约 926 GiB 可用）</option>
-                </select>
-              </span>
-            </h3>
-
-            <div class="preset-pills">
-              <button type="button" class="btn sm" data-ratio="balanced">均衡推荐</button>
-              <button type="button" class="btn sm" data-ratio="macos_big">macOS 留大空间</button>
-              <button type="button" class="btn sm" data-ratio="android_big">安卓留大空间</button>
-            </div>
-
-            <div class="storage-bar" id="storage-bar" aria-label="磁盘空间分配预览"></div>
-            <div class="legend" id="storage-legend"></div>
-
-            <div id="slider-android-wrap" class="slider-row">
-              <label for="rng-android">Android 空间</label>
-              <input type="range" id="rng-android" min="16" max="320" step="8" value="128">
-              <strong id="val-android">128 GiB</strong>
-            </div>
-
-            <div id="slider-linux-wrap" class="slider-row hidden">
-              <label for="rng-linux">Linux 空间</label>
-              <input type="range" id="rng-linux" min="32" max="256" step="8" value="96">
-              <strong id="val-linux">96 GiB</strong>
-            </div>
-
-            <div id="slider-shared-wrap" class="slider-row">
-              <label for="rng-shared">跨系统共享盘 (可选)</label>
-              <input type="range" id="rng-shared" min="0" max="128" step="8" value="0">
-              <strong id="val-shared">不划分</strong>
-            </div>
-
-            <label class="check-label hidden" id="lbl-linux-rootfs">
-              <input type="checkbox" id="chk-linux-rootfs" checked>
-              <span><span>自动下载零固件 Linux 7.3.6 预构建包并注入本机固件，打包直刷镜像（推荐，开机直接进 Linux）</span></span>
-            </label>
-          </div>
-
-          <div class="section">
-            <h3>本机固件与 macOS 账户设置</h3>
-            <div class="field">
-              <label for="inp-fw-dir">本机提取的 10 个专有固件目录（必填）</label>
-              <div class="input-row">
-                <input type="text" id="inp-fw-dir" placeholder="点击右侧按钮选择固件目录">
-                <button type="button" class="btn" data-pick="inp-fw-dir" data-kind="dir">选择文件夹</button>
+              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; padding-top:8px; border-top:1px solid var(--divider); margin-top:10px;">
+                <div>
+                  <strong style="font-size:12.5px;">还没备份原厂分区表和引导？</strong>
+                  <div class="hint">纯只读操作，不会改动平板任何数据；自动保存至 <code>~/EldenMacOS-Work/backups/</code>。</div>
+                </div>
+                <div style="display:flex; gap:8px;">
+                  <button type="button" class="btn sm" id="btn-backup-dry">预演备份</button>
+                  <button type="button" class="btn primary sm" id="btn-backup-run">一键 9008 只读备份</button>
+                </div>
               </div>
             </div>
-            <div class="field">
-              <label for="inp-sensors">传感器校准包 erhai-sensors.pack（可选，用于自动旋屏与自动亮度）</label>
-              <div class="input-row">
-                <input type="text" id="inp-sensors" placeholder="留空将自动从固件目录寻找">
-                <button type="button" class="btn" data-pick="inp-sensors" data-kind="file">选择文件</button>
+
+            <div class="card" id="sec-backups">
+              <div class="card-head">
+                <h3>原厂备份文件</h3>
+                <button type="button" class="btn sm" id="btn-inspect-files">立即体检</button>
               </div>
+
+              <div class="field" id="fld-stock-boot">
+                <label for="inp-stock-boot">原厂引导备份（boot_a.img / boot_b.img，约 96 MB）</label>
+                <div class="input-row">
+                  <input type="text" id="inp-stock-boot" placeholder="选择原厂 boot_a.img">
+                  <button type="button" class="btn" data-pick="inp-stock-boot" data-kind="file">选取…</button>
+                </div>
+              </div>
+
+              <div class="field" id="fld-gpt0">
+                <label for="inp-gpt0">原厂分区表备份（gpt_main0.bin）</label>
+                <div class="input-row">
+                  <input type="text" id="inp-gpt0" placeholder="选择原厂 gpt_main0.bin">
+                  <button type="button" class="btn" data-pick="inp-gpt0" data-kind="file">选取…</button>
+                </div>
+              </div>
+
+              <div class="field hidden" id="fld-gpt0-bak">
+                <label for="inp-gpt0-bak">原厂备份分区表（gpt_backup0.bin，可选，还原原厂推荐选上）</label>
+                <div class="input-row">
+                  <input type="text" id="inp-gpt0-bak" placeholder="可选：选择 gpt_backup0.bin">
+                  <button type="button" class="btn" data-pick="inp-gpt0-bak" data-kind="file">选取…</button>
+                </div>
+              </div>
+
+              <details style="margin-top: 8px;">
+                <summary>高级选项：B 槽机型或已解锁 Bootloader</summary>
+                <div style="margin-top: 10px;">
+                  <div class="field">
+                    <label for="sel-slot">当前安卓激活槽位（绝大多数机器默认 A 槽）</label>
+                    <select id="sel-slot">
+                      <option value="a">A 槽（默认 boot_a）</option>
+                      <option value="b">B 槽（boot_b，需额外提供 gpt_main4.bin）</option>
+                    </select>
+                  </div>
+                  <div class="field hidden" id="fld-gpt4">
+                    <label for="inp-gpt4">LUN4 分区表备份（gpt_main4.bin）</label>
+                    <div class="input-row">
+                      <input type="text" id="inp-gpt4" placeholder="选择 gpt_main4.bin">
+                      <button type="button" class="btn" data-pick="inp-gpt4" data-kind="file">选取…</button>
+                    </div>
+                  </div>
+                  <label class="check-label">
+                    <input type="checkbox" id="chk-unlocked-bl">
+                    <span><span>我的平板已解锁 Bootloader（跳过绿锁签名）</span></span>
+                  </label>
+                </div>
+              </details>
+
+              <div id="inspect-result" class="callout ok hidden" style="margin-top: 10px; margin-bottom: 0;"></div>
             </div>
-            <div class="grid-3">
+
+            <div class="card hidden" id="sec-update-inputs">
+              <div class="card-head"><h3>无损更新所需文件</h3></div>
               <div class="field">
-                <label for="sel-ram">平板内存规格</label>
-                <select id="sel-ram">
-                  <option value="16" selected>16 GB 内存（默认）</option>
-                  <option value="12">12 GB 内存（自动降 GPU 预留）</option>
-                </select>
+                <label for="inp-upd-fw">本机 10 个专有固件目录</label>
+                <div class="input-row">
+                  <input type="text" id="inp-upd-fw" placeholder="选择固件文件夹">
+                  <button type="button" class="btn" data-pick="inp-upd-fw" data-kind="dir">选取…</button>
+                </div>
               </div>
               <div class="field">
-                <label for="inp-mac-user">macOS 用户名（英文小写）</label>
-                <input type="text" id="inp-mac-user" value="y700">
+                <label for="inp-upd-disk">上次组装缓存的系统盘（disk.img）</label>
+                <div class="input-row">
+                  <input type="text" id="inp-upd-disk" placeholder="选择 disk.img">
+                  <button type="button" class="btn" data-pick="inp-upd-disk" data-kind="file">选取…</button>
+                </div>
               </div>
               <div class="field">
-                <label for="inp-mac-pass">macOS 开机密码</label>
-                <input type="text" id="inp-mac-pass" value="123456">
+                <label for="inp-upd-inv">系统清单元数据（root-inventory.json）</label>
+                <div class="input-row">
+                  <input type="text" id="inp-upd-inv" placeholder="选择 root-inventory.json">
+                  <button type="button" class="btn" data-pick="inp-upd-inv" data-kind="file">选取…</button>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
+          </section>
 
-        <!-- Mode: update_macos config -->
-        <div id="cfg-update" class="hidden">
-          <div class="section">
-            <h3>选择推送方式</h3>
-            <div class="field">
-              <label for="sel-ota-channel">传输通道</label>
-              <select id="sel-ota-channel">
-                <option value="ssh" selected>Wi-Fi / 局域网 SSH 机内原子更新（推荐，免插线）</option>
-                <option value="dbg3">USB 调试串口（DBG3）机内更新</option>
-                <option value="local_only">仅在电脑本地生成新版 BOOT.BIN，暂不推送</option>
-              </select>
+          <!-- STEP 3: OS Selection & Custom Storage Ratio -->
+          <section id="step-3" class="hidden">
+            <div class="panel-head">
+              <h2 id="step3-title">选择系统组合与空间比例</h2>
+              <p id="step3-desc">拖动滑块自由分配每个系统的容量，容量条会实时显示分配结果。</p>
             </div>
-            <div class="field" id="fld-ssh-host">
-              <label for="inp-ssh-host">平板 SSH 地址</label>
-              <input type="text" id="inp-ssh-host" value="erhai@Lenovo-Legion-Y700-Gen-4.local">
+
+            <div id="cfg-tablet" class="hidden">
+              <div class="callout ok">
+                <strong>系统组合与空间比例将在平板 3K 触控屏上直观选择</strong><br>
+                电脑只需 6 秒将经过内置公开 AOSP 密钥签名的安装器写入引导分区。重启约 16 秒后，平板屏幕会亮起 3K 中文触控界面：
+                <ul style="margin:5px 0 0; padding-left:16px;">
+                  <li>自动只读提取本机全部原厂固件（Wi-Fi / GPU / 音频 / 传感器）；</li>
+                  <li>点选双系统 / 三系统 / 纯单系统，用 <code>-16G / +16G</code> 调整空间比例；</li>
+                  <li>连上 Wi-Fi 一键自动装完并生成 3K 触控开机选单。</li>
+                </ul>
+              </div>
+              <div class="card">
+                <div class="card-head"><h3>写入预览</h3></div>
+                <div class="kv-grid" style="margin-bottom:0;">
+                  <div class="kv-card"><div class="k">安装器镜像</div><div class="v">elden-installer-gki-v4.img</div></div>
+                  <div class="kv-card"><div class="k">绿锁签名密钥</div><div class="v" style="color:var(--green);">内置公开 AOSP 密钥</div></div>
+                  <div class="kv-card"><div class="k">写入范围</div><div class="v">仅引导分区（约 6 秒）</div></div>
+                </div>
+              </div>
             </div>
-            <label class="check-label">
-              <input type="checkbox" id="chk-ota-reboot" checked>
-              <span><span>校验通过后自动重启平板生效（旧版自动保留，启动异常会自动回滚）</span></span>
-            </label>
-          </div>
-        </div>
 
-        <!-- Mode: restore_android config -->
-        <div id="cfg-restore" class="hidden">
-          <div class="section">
-            <h3>还原范围确认</h3>
-            <label class="check-label">
-              <input type="checkbox" id="chk-restore-gpt" checked>
-              <span><span>同时恢复原厂分区表，把全部存储空间完整还给安卓系统（推荐）</span></span>
-            </label>
-            <div class="callout ok" style="margin-top: 10px; margin-bottom: 0;">
-              <strong>逐字节回读校验</strong><br>
-              写回原厂引导与分区表后，向导会自动从平板回读并比对 SHA-256，确认一字不差。
+            <div id="cfg-pc" class="hidden">
+              <div class="grid-3" id="os-cards" style="margin-bottom: 12px;">
+                <button type="button" class="choice-card selected" data-preset="android-macos">
+                  <span class="badge">推荐</span>
+                  <h3>Android + macOS</h3>
+                  <p>保留原厂安卓，3K 触控开机选单切换。</p>
+                </button>
+                <button type="button" class="choice-card" data-preset="android-linux-macos">
+                  <span class="badge info">全能三系统</span>
+                  <h3>Android + Linux + macOS</h3>
+                  <p>自动注入本机固件的 Mainline Linux 三系统。</p>
+                </button>
+                <button type="button" class="choice-card" data-preset="macos-only">
+                  <span class="badge info">空间最大</span>
+                  <h3>纯单系统 macOS</h3>
+                  <p>空间全部给 macOS，仍可随时还原安卓。</p>
+                </button>
+              </div>
+
+              <div class="card" id="sec-sliders">
+                <div class="card-head">
+                  <h3>自定义空间分配比例</h3>
+                  <select id="sel-sku" style="width:auto; height:26px; font-size:12px;">
+                    <option value="256">256 GB（约 210 GiB）</option>
+                    <option value="512" selected>512 GB（约 448 GiB）</option>
+                    <option value="1024">1 TB（约 926 GiB）</option>
+                  </select>
+                </div>
+
+                <div class="segmented" role="group" aria-label="快捷比例方案">
+                  <button type="button" class="active" data-ratio="balanced">均衡推荐</button>
+                  <button type="button" data-ratio="macos_big">macOS 留大</button>
+                  <button type="button" data-ratio="android_big">安卓留大</button>
+                </div>
+
+                <div class="storage-bar" id="storage-bar" aria-label="磁盘空间分配预览"></div>
+                <div class="legend" id="storage-legend"></div>
+
+                <div id="slider-android-wrap" class="slider-row">
+                  <label for="rng-android">Android 空间</label>
+                  <input type="range" id="rng-android" min="16" max="320" step="8" value="128">
+                  <strong id="val-android">128 GiB</strong>
+                </div>
+
+                <div id="slider-linux-wrap" class="slider-row hidden">
+                  <label for="rng-linux">Linux 空间</label>
+                  <input type="range" id="rng-linux" min="32" max="256" step="8" value="96">
+                  <strong id="val-linux">96 GiB</strong>
+                </div>
+
+                <div id="slider-shared-wrap" class="slider-row">
+                  <label for="rng-shared">跨系统共享盘</label>
+                  <input type="range" id="rng-shared" min="0" max="128" step="8" value="0">
+                  <strong id="val-shared">不划分</strong>
+                </div>
+
+                <label class="check-label hidden" id="lbl-linux-rootfs" style="margin-top:10px;">
+                  <input type="checkbox" id="chk-linux-rootfs" checked>
+                  <span><span>自动下载零固件 Linux 7.3.6 预构建包并注入本机固件，打包直刷镜像（推荐）</span></span>
+                </label>
+              </div>
+
+              <div class="card">
+                <div class="card-head"><h3>本机固件与 macOS 登录账户</h3></div>
+                <div class="field">
+                  <label for="inp-fw-dir">本机提取的 10 个专有固件目录（必填）</label>
+                  <div class="input-row">
+                    <input type="text" id="inp-fw-dir" placeholder="选择固件文件夹">
+                    <button type="button" class="btn" data-pick="inp-fw-dir" data-kind="dir">选取…</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="inp-sensors">传感器校准包 erhai-sensors.pack（可选，自动旋屏与自动亮度）</label>
+                  <div class="input-row">
+                    <input type="text" id="inp-sensors" placeholder="留空将自动从固件目录查找">
+                    <button type="button" class="btn" data-pick="inp-sensors" data-kind="file">选取…</button>
+                  </div>
+                </div>
+                <div class="grid-3">
+                  <div class="field">
+                    <label for="sel-ram">平板内存规格</label>
+                    <select id="sel-ram">
+                      <option value="16" selected>16 GB 内存</option>
+                      <option value="12">12 GB 内存</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="inp-mac-user">macOS 用户名</label>
+                    <input type="text" id="inp-mac-user" value="y700">
+                  </div>
+                  <div class="field">
+                    <label for="inp-mac-pass">macOS 开机密码</label>
+                    <input type="text" id="inp-mac-pass" value="123456">
+                  </div>
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
 
-        <div class="footer-nav">
-          <button type="button" class="btn" id="btn-prev-3">← 上一步</button>
-          <button type="button" class="btn primary" id="btn-next-3">下一步：核对清单并执行 →</button>
-        </div>
-      </section>
+            <div id="cfg-update" class="hidden">
+              <div class="card">
+                <div class="card-head"><h3>推送方式</h3></div>
+                <div class="field">
+                  <label for="sel-ota-channel">传输通道</label>
+                  <select id="sel-ota-channel">
+                    <option value="ssh" selected>Wi-Fi / 局域网 SSH 机内原子更新（推荐）</option>
+                    <option value="dbg3">USB 调试串口（DBG3）</option>
+                    <option value="local_only">仅在电脑本地生成新版 BOOT.BIN</option>
+                  </select>
+                </div>
+                <div class="field" id="fld-ssh-host">
+                  <label for="inp-ssh-host">平板 SSH 地址</label>
+                  <input type="text" id="inp-ssh-host" value="erhai@Lenovo-Legion-Y700-Gen-4.local">
+                </div>
+                <label class="check-label">
+                  <input type="checkbox" id="chk-ota-reboot" checked>
+                  <span><span>校验通过后自动重启生效（旧版自动保留，失败自动回滚）</span></span>
+                </label>
+              </div>
+            </div>
 
-      <!-- STEP 4: Review, Safety Confirm & Live Execution -->
-      <section id="step-4" class="hidden">
-        <div class="panel-head">
-          <h2>第 4 步：核对清单并开始执行</h2>
-          <p>可以先点「仅预演试跑」确认流程无误，再点「开始正式执行」。所有写机操作前都会自动通过安全门禁与模拟校验。</p>
-        </div>
+            <div id="cfg-restore" class="hidden">
+              <div class="card">
+                <div class="card-head"><h3>还原范围</h3></div>
+                <label class="check-label">
+                  <input type="checkbox" id="chk-restore-gpt" checked>
+                  <span><span>同时恢复原厂分区表，将全部存储空间完整还给安卓（推荐）</span></span>
+                </label>
+                <div class="callout ok" style="margin-top: 8px; margin-bottom: 0;">
+                  写回原厂引导与分区表后会自动从平板逐字节回读并核对 SHA-256。
+                </div>
+              </div>
+            </div>
+          </section>
 
-        <div id="review-box" class="section">
-          <h3>即将执行的内容摘要</h3>
-          <div id="review-kv" class="kv-grid"></div>
-          <div class="callout ok" style="margin-bottom: 0;">
-            <strong>安全红线保护已开启</strong><br>
-            原厂底层保护分区（基带 / 指纹 / 校准数据）全程锁定只读保护；真实写入前会自动运行模拟干跑（<code>qdl -n</code>）与完整性体检。
-          </div>
-        </div>
+          <!-- STEP 4: Review & Execute -->
+          <section id="step-4" class="hidden">
+            <div class="panel-head">
+              <h2>核对清单并执行</h2>
+              <p>建议先点「仅预演试跑」确认路径与参数无误，再点「开始正式执行」。</p>
+            </div>
 
-        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:14px;">
-          <button type="button" class="btn" id="btn-run-dry">先模拟试跑（不写入平板）</button>
-          <button type="button" class="btn primary" id="btn-run-real">开始正式执行</button>
-          <button type="button" class="btn danger hidden" id="btn-cancel-job">中止当前任务</button>
-          <button type="button" class="btn hidden" id="btn-open-out">打开输出目录</button>
-        </div>
+            <div class="card">
+              <div class="card-head"><h3>本次任务摘要</h3></div>
+              <div id="review-kv" class="kv-grid"></div>
+              <div class="callout ok" style="margin-bottom: 0;">
+                <strong>安全红线保护已开启</strong>：原厂底层关键保护分区全程锁定只读；正式写机前强制通过模拟干跑与完整性体检。
+              </div>
+            </div>
 
-        <div id="job-panel" class="section hidden">
-          <h3>
-            <span id="job-step-label">准备中…</span>
-            <span id="job-percent" style="font-size:13px; color:var(--muted);">0%</span>
-          </h3>
-          <progress id="job-progress" max="100" value="0"></progress>
-          <div id="job-banner" class="callout hidden" style="margin-top:12px; margin-bottom:0;"></div>
-          <details id="log-details" open style="margin-top:10px;">
-            <summary>查看实时执行日志</summary>
-            <pre class="logbox" id="job-log"></pre>
-          </details>
-        </div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:14px;">
+              <button type="button" class="btn" id="btn-run-dry">仅预演试跑（不写入平板）</button>
+              <button type="button" class="btn primary" id="btn-run-real">开始正式执行</button>
+              <button type="button" class="btn danger hidden" id="btn-cancel-job">中止任务</button>
+              <button type="button" class="btn hidden" id="btn-open-out">在访达中显示</button>
+            </div>
 
-        <div class="footer-nav">
-          <button type="button" class="btn" id="btn-prev-4">← 返回修改配置</button>
-          <button type="button" class="btn" id="btn-restart">回到首页</button>
+            <div id="job-panel" class="card hidden">
+              <div class="card-head">
+                <h3 id="job-step-label">准备中…</h3>
+                <span id="job-percent" style="font-size:12px; color:var(--text-2); font-variant-numeric:tabular-nums;">0%</span>
+              </div>
+              <progress id="job-progress" max="100" value="0"></progress>
+              <div id="job-banner" class="callout hidden" style="margin-top:10px; margin-bottom:0;"></div>
+              <details id="log-details" open style="margin-top:10px;">
+                <summary>查看实时执行日志</summary>
+                <pre class="logbox" id="job-log"></pre>
+              </details>
+            </div>
+          </section>
         </div>
-      </section>
-    </main>
+      </main>
+
+      <!-- Pinned macOS Bottom Action Bar -->
+      <footer class="bottom-bar">
+        <button type="button" class="btn hidden" id="btn-prev">上一步</button>
+        <span id="bottom-hint" class="hint" style="margin:0;"></span>
+        <button type="button" class="btn primary" id="btn-next">继续</button>
+      </footer>
+    </div>
   </div>
 
-  <!-- Native Modal Dialog: Safety Confirmation before real flashing -->
+  <!-- Native Modal Sheet: Safety Confirmation -->
   <dialog id="dlg-confirm" aria-labelledby="dlg-confirm-title">
-    <h3 id="dlg-confirm-title">开始写入平板前，请最后确认 3 件事</h3>
-    <p style="margin:0 0 12px; font-size:13.5px; color:var(--muted);">确认以下安全条件后，再点击「确认开始」：</p>
+    <h3 id="dlg-confirm-title">开始写入平板前，请确认 3 项安全条件</h3>
+    <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-2);">勾选以下确认项后即可开始执行：</p>
     <label class="check-label">
       <input type="checkbox" class="confirm-chk">
-      <span><span>平板电量 ≥ 50%，数据线直连电脑主板原生 USB 口（不要经过扩展坞）</span></span>
+      <span><span>平板电量 ≥ 50%，数据线直连电脑原生 USB 口（勿经过扩展坞）</span></span>
     </label>
     <label class="check-label">
       <input type="checkbox" class="confirm-chk">
-      <span><span>我已妥善留存原厂备份，写入过程中不会拔线或强制重启</span></span>
+      <span><span>已留存原厂备份，写入过程中不拔线、不强制重启</span></span>
     </label>
     <label class="check-label">
       <input type="checkbox" class="confirm-chk">
-      <span><span>我已知晓将执行本次安装/更新/还原操作</span></span>
+      <span><span>我已核对上方摘要，确认开始本次操作</span></span>
     </label>
     <div class="dialog-actions">
       <button type="button" class="btn" id="btn-dlg-cancel" autofocus>先取消</button>
-      <button type="button" class="btn primary" id="btn-dlg-ok" disabled>确认开始执行</button>
+      <button type="button" class="btn primary" id="btn-dlg-ok" disabled>确认开始</button>
     </div>
   </dialog>
 
-  <!-- Native Modal Dialog: Mirror & Speed Test -->
+  <!-- Native Modal Sheet: Mirror Settings -->
   <dialog id="dlg-mirror" aria-labelledby="dlg-mirror-title">
     <h3 id="dlg-mirror-title">网络下载加速与镜像设置</h3>
-    <p style="margin:0 0 12px; font-size:13px; color:var(--muted);">
-      无论选择哪条下载线路，程序都会强制核对 SHA-256 校验值与公开密钥指纹，镜像源无法篡改文件。
+    <p style="margin:0 0 12px; font-size:12.5px; color:var(--text-2);">
+      所有加速源都会强制核对 SHA-256 校验值与公开密钥指纹，镜像源无法篡改文件。
     </p>
     <div class="field">
-      <label for="sel-mirror-mode">选择下载方式</label>
+      <label for="sel-mirror-mode">选择下载线路</label>
       <select id="sel-mirror-mode"></select>
     </div>
     <div class="field hidden" id="fld-mirror-custom">
@@ -1294,30 +1486,30 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       <label for="inp-mirror-proxy">本地代理地址</label>
       <input type="text" id="inp-mirror-proxy" placeholder="例如 http://127.0.0.1:7890">
     </div>
-    <div style="display:flex; gap:8px; margin:10px 0;">
-      <button type="button" class="btn" id="btn-probe-mirrors">一键测速并选最快源</button>
-      <span id="probe-status" style="font-size:12.5px; color:var(--muted); align-self:center;"></span>
+    <div style="display:flex; gap:8px; margin:10px 0; align-items:center;">
+      <button type="button" class="btn sm" id="btn-probe-mirrors">一键测速</button>
+      <span id="probe-status" class="hint" style="margin:0;"></span>
     </div>
-    <div id="probe-results" style="font-size:12.5px;"></div>
+    <div id="probe-results" style="font-size:12px;"></div>
     <div class="dialog-actions">
       <button type="button" class="btn" id="btn-mirror-close" autofocus>关闭</button>
-      <button type="button" class="btn primary" id="btn-mirror-save">保存设置</button>
+      <button type="button" class="btn primary" id="btn-mirror-save">保存</button>
     </div>
   </dialog>
 
-  <!-- Native Modal Dialog: Toolbox (Companion Toolkit & Blackbox Logs) -->
+  <!-- Native Modal Sheet: Toolbox -->
   <dialog id="dlg-tools" aria-labelledby="dlg-tools-title">
     <h3 id="dlg-tools-title">配套小工具与排错日志</h3>
-    <p style="margin:0 0 12px; font-size:13px; color:var(--muted);">
-      装好 macOS 之后，可在此通过局域网一键安装菜单栏工具（EldenStatus 一键切换系统）或拉取排错黑匣子日志。
+    <p style="margin:0 0 12px; font-size:12.5px; color:var(--text-2);">
+      装好 macOS 后可一键同步 EldenStatus（菜单栏切系统）或拉取黑匣子排错日志到桌面。
     </p>
     <div class="field">
       <label for="inp-tool-ssh">平板 SSH 地址</label>
       <input type="text" id="inp-tool-ssh" value="erhai@Lenovo-Legion-Y700-Gen-4.local">
     </div>
     <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px;">
-      <button type="button" class="btn primary" id="btn-tool-toolkit">同步配套工具到平板</button>
-      <button type="button" class="btn" id="btn-tool-blackbox">一键拉取黑匣子排错日志</button>
+      <button type="button" class="btn primary sm" id="btn-tool-toolkit">同步配套工具到平板</button>
+      <button type="button" class="btn sm" id="btn-tool-blackbox">拉取黑匣子日志到桌面</button>
     </div>
     <div class="dialog-actions">
       <button type="button" class="btn" id="btn-tools-close" autofocus>关闭</button>
@@ -1327,6 +1519,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <script>
     const TOKEN = {token_json};
     const RELEASE_TAG = {tag_json};
+    const NATIVE_BRIDGE = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.eldenNative) || null;
+    if (NATIVE_BRIDGE) {{
+      document.body.classList.add('native-mac');
+    }}
 
     const app = {{
       step: 1,
@@ -1337,13 +1533,29 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       state: null,
       mirrors: {{}},
       edl: {{ connected: false, details: '' }},
-      inspectData: null,
       activeJobId: null,
       jobNextIdx: 0,
       jobPollTimer: null,
       lastOutDir: '',
       pendingAction: null,
+      nativePickResolvers: {{}},
     }};
+
+    window.__eldenNativeCallback = function(reqId, payload) {{
+      const fn = app.nativePickResolvers[reqId];
+      if (fn) {{
+        delete app.nativePickResolvers[reqId];
+        fn(payload);
+      }}
+    }};
+
+    function nativePickPath(kind) {{
+      return new Promise((resolve) => {{
+        const reqId = 'p_' + Math.random().toString(36).slice(2);
+        app.nativePickResolvers[reqId] = resolve;
+        NATIVE_BRIDGE.postMessage({{ type: 'pickPath', reqId, kind }});
+      }});
+    }}
 
     const $ = (id) => document.getElementById(id);
 
@@ -1367,6 +1579,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       return data;
     }}
 
+    const STEP_TITLES = {{
+      1: '第 1 步 · 选择模式',
+      2: '第 2 步 · 环境与备份',
+      3: '第 3 步 · 系统与空间',
+      4: '第 4 步 · 确认并执行',
+    }};
+
     function goStep(n) {{
       app.step = n;
       for (let i = 1; i <= 4; i++) {{
@@ -1374,11 +1593,17 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         const chip = document.querySelector(`.step-chip[data-step="${{i}}"]`);
         chip.classList.toggle('active', i === n);
         chip.classList.toggle('done', i < n);
+        chip.querySelector('.step-num').textContent = i < n ? '✓' : String(i);
       }}
+      $('toolbar-title').textContent = STEP_TITLES[n];
+      $('btn-prev').classList.toggle('hidden', n === 1);
+      $('btn-next').classList.toggle('hidden', n === 4);
+      $('btn-next').textContent = n === 3 ? '核对清单' : '继续';
+
       if (n === 2) refreshStep2Visibility();
       if (n === 3) refreshStep3Visibility();
       if (n === 4) renderReview();
-      window.scrollTo({{ top: 0, behavior: 'smooth' }});
+      document.querySelector('.scroll-body').scrollTo({{ top: 0, behavior: 'smooth' }});
     }}
 
     function refreshStep2Visibility() {{
@@ -1399,10 +1624,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('cfg-restore').classList.toggle('hidden', app.mode !== 'restore_android');
 
       const titles = {{
-        tablet_installer: ['第 3 步：确认平板触控安装器配置', '系统组合与空间比例会在平板 3K 屏幕上直观触控选择，这里只需确认签名信息。'],
-        pc_install: ['第 3 步：选择系统组合与拖动滑块调比例', '自由调整 Android / Linux / 共享盘与 macOS 容量，彩色容量条实时预览。'],
-        update_macos: ['第 3 步：选择无损推送方式', '推荐使用局域网 SSH 免插线更新，旧版会自动保留可回滚。'],
-        restore_android: ['第 3 步：确认还原原厂范围', '恢复引导与分区表后会自动逐字节校验，确保完好无损。'],
+        tablet_installer: ['确认平板触控安装器配置', '系统组合与空间比例会在平板 3K 屏幕上直观触控选择，这里仅需核对写入预览。'],
+        pc_install: ['选择系统组合与空间比例', '自由调整 Android / Linux / 共享盘与 macOS 容量，容量条实时预览。'],
+        update_macos: ['选择无损推送方式', '推荐使用局域网 SSH 免插线更新，旧版会自动保留可回滚。'],
+        restore_android: ['确认还原原厂范围', '恢复引导与分区表后会自动逐字节校验，确保完好无损。'],
       }};
       $('step3-title').textContent = titles[app.mode][0];
       $('step3-desc').textContent = titles[app.mode][1];
@@ -1454,17 +1679,18 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const addSeg = (cls, label, gib, pct, color) => {{
         if (gib <= 0) return;
         segs.push(`<div class="storage-seg ${{cls}}" style="width:${{Math.max(pct, 4)}}%">${{pct >= 11 ? `${{label}} ${{gib}}G` : ''}}</div>`);
-        legs.push(`<span class="legend-item"><span class="swatch" style="background:${{color}}"></span>${{label}}：<b>${{gib}} GiB</b> (${{pct}}%)</span>`);
+        legs.push(`<span class="legend-item"><span class="swatch" style="background:${{color}}"></span>${{label}} <b>${{gib}} GiB</b> (${{pct}}%)</span>`);
       }};
-      addSeg('seg-android', 'Android', preview.android_gib, preview.pct.android, 'var(--seg-android)');
-      addSeg('seg-linux', 'Linux', preview.linux_gib, preview.pct.linux, 'var(--seg-linux)');
-      addSeg('seg-shared', '共享盘', preview.shared_gib, preview.pct.shared, 'var(--seg-shared)');
-      addSeg('seg-macos', 'macOS', preview.macos_gib, preview.pct.macos, 'var(--seg-macos)');
+      addSeg('seg-android', 'Android', preview.android_gib, preview.pct.android, '#34c759');
+      addSeg('seg-linux', 'Linux', preview.linux_gib, preview.pct.linux, '#af52de');
+      addSeg('seg-shared', '共享盘', preview.shared_gib, preview.pct.shared, '#ff9500');
+      addSeg('seg-macos', 'macOS', preview.macos_gib, preview.pct.macos, '#007aff');
       $('storage-bar').innerHTML = segs.join('');
       $('storage-legend').innerHTML = legs.join('');
     }}
 
     function applyRatioPreset(kind) {{
+      document.querySelectorAll('[data-ratio]').forEach((b) => b.classList.toggle('active', b.dataset.ratio === kind));
       const sku = parseInt($('sel-sku').value, 10) || 512;
       const usable = sku >= 900 ? 926 : (sku >= 512 ? 448 : 210);
       const hasLinux = app.preset === 'android-linux-macos';
@@ -1511,21 +1737,25 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }};
     }}
 
+    function escapeHtml(s) {{
+      return String(s).replace(/[&<>"']/g, (c) => ({{ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }}[c]));
+    }}
+
     function renderReview() {{
       const cfg = collectConfig();
       const modeNames = {{
         tablet_installer: '平板 3K 触控安装器（6 秒刷入）',
-        pc_install: '电脑端全量组装与直刷',
+        pc_install: '电脑端离线组装与直刷',
         update_macos: '无损更新 macOS（免 9008）',
         restore_android: '1 分钟还原原厂安卓',
       }};
       const items = [
         ['执行模式', modeNames[cfg.mode] || cfg.mode],
-        ['绿锁签名密钥', cfg.unlocked_bl ? '已解锁 Bootloader 模式' : '内置公开 AOSP 密钥（免下载）'],
+        ['绿锁签名密钥', cfg.unlocked_bl ? '已解锁 Bootloader' : '内置公开 AOSP 密钥（免下载）'],
       ];
       if (cfg.mode !== 'update_macos') {{
         items.push(['目标槽位', cfg.slot.toUpperCase() + ' 槽']);
-        items.push(['原厂引导备份', cfg.stock_boot || '（未填写，请返回第 2 步选择或一键备份）']);
+        items.push(['原厂引导备份', cfg.stock_boot || '（请返回第 2 步选取或一键备份）']);
       }}
       if (cfg.mode === 'pc_install') {{
         const pMap = {{ 'android-macos': 'Android + macOS 双系统', 'android-linux-macos': 'Android + Linux + macOS 三系统', 'macos-only': '纯单系统 macOS' }};
@@ -1535,17 +1765,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           const sh = cfg.shared_gib > 0 ? ` / 共享 ${{cfg.shared_gib}}G` : '';
           items.push(['自定义空间', `Android ${{cfg.android_gib}}G${{extra}}${{sh}} / 其余给 macOS`]);
         }}
-        items.push(['固件目录', cfg.fw_dir || '（未填写，请返回第 3 步选择）']);
+        items.push(['固件目录', cfg.fw_dir || '（请返回第 3 步选取）']);
       }} else if (cfg.mode === 'update_macos') {{
         items.push(['推送通道', cfg.ota_channel === 'ssh' ? `局域网 SSH (${{cfg.ssh_host}})` : cfg.ota_channel]);
       }} else if (cfg.mode === 'restore_android') {{
-        items.push(['恢复分区表', cfg.restore_gpt ? '是（回收全部空间给安卓）' : '否（仅还原引导）']);
+        items.push(['恢复分区表', cfg.restore_gpt ? '是（空间还给安卓）' : '否（仅还原引导）']);
       }}
-      $('review-kv').innerHTML = items.map(([k, v]) => `<div class="kv-card"><div class="k">${{k}}</div><div class="v">${{escapeHtml(v)}}</div></div>`).join('');
-    }}
-
-    function escapeHtml(s) {{
-      return String(s).replace(/[&<>"']/g, (c) => ({{ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }}[c]));
+      $('review-kv').innerHTML = items.map(([k, v]) => `<div class="kv-card"><div class="k">${{k}}</div><div class="v selectable">${{escapeHtml(v)}}</div></div>`).join('');
     }}
 
     async function refreshEdl() {{
@@ -1553,10 +1779,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         const edl = await apiGet('/api/edl');
         app.edl = edl;
         const pill = $('pill-edl');
-        pill.className = 'pill ' + (edl.connected ? 'ok' : 'warn');
-        pill.innerHTML = `<span class="dot"></span> ${{edl.connected ? '已连上 9008 设备' : '未检测到 9008 设备'}}`;
+        pill.className = 'status-pill ' + (edl.connected ? 'ok' : 'warn');
+        pill.innerHTML = `<span class="dot"></span> ${{edl.connected ? '已连上' : '待接入'}}`;
         $('env-edl').textContent = edl.connected ? `已连接（${{edl.details || '05c6:9008'}}）` : '未连接（进入 9008 后自动识别）';
-        $('env-edl').style.color = edl.connected ? 'var(--ok)' : 'var(--muted)';
+        $('env-edl').style.color = edl.connected ? 'var(--green)' : 'var(--text-2)';
       }} catch (_e) {{}}
     }}
 
@@ -1571,7 +1797,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           stock_boot: $('inp-stock-boot').value.trim(),
           fw_dir: $('inp-fw-dir').value.trim(),
         }});
-        app.inspectData = res;
         const lines = [];
         let hasWarn = false;
         if (res.gpt) {{
@@ -1604,9 +1829,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             lines.push(`固件目录待补充：${{res.fw.error}}`);
           }}
         }}
-        if (!lines.length) {{
-          lines.push('请先选择至少一个备份文件后再体检。');
-        }}
+        if (!lines.length) lines.push('请先选取至少一个备份文件后再体检。');
         box.className = 'callout ' + (hasWarn ? 'warn' : 'ok');
         box.innerHTML = lines.map((l) => `<div>• ${{escapeHtml(l)}}</div>`).join('');
       }} catch (err) {{
@@ -1670,19 +1893,18 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           banner.classList.remove('hidden', 'ok', 'warn', 'danger');
           if (data.status === 'done') {{
             banner.classList.add('ok');
-            banner.innerHTML = `<strong>执行完成！</strong><br>${{escapeHtml(data.summary || '全部步骤已通过校验。')}}`;
+            banner.innerHTML = `<strong>执行完成</strong><br>${{escapeHtml(data.summary || '全部步骤已通过校验。')}}`;
             if (data.out_dir) {{
               app.lastOutDir = data.out_dir;
               $('btn-open-out').classList.remove('hidden');
             }}
-            // Refresh state in case backup populated paths
             await reloadBootstrapQuiet();
           }} else if (data.status === 'cancelled') {{
             banner.classList.add('warn');
-            banner.textContent = '任务已手动中止。已生成的中间文件会安全保留。';
+            banner.textContent = '任务已手动中止，已生成的中间文件会安全保留。';
           }} else {{
             banner.classList.add('danger');
-            banner.innerHTML = `<strong>执行未完成</strong><br>${{escapeHtml(data.error || '请展开下方日志查看具体原因。')}}`;
+            banner.innerHTML = `<strong>执行未完成</strong><br>${{escapeHtml(data.error || '请展开下方日志查看详情。')}}`;
           }}
         }}
       }} catch (_e) {{}}
@@ -1690,8 +1912,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     function openConfirmDialog(action) {{
       app.pendingAction = action;
-      const checks = document.querySelectorAll('.confirm-chk');
-      checks.forEach((c) => {{ c.checked = false; }});
+      document.querySelectorAll('.confirm-chk').forEach((c) => {{ c.checked = false; }});
       $('btn-dlg-ok').disabled = true;
       $('dlg-confirm').showModal();
     }}
@@ -1707,30 +1928,32 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     function hydrateFromBootstrap(data) {{
       const env = data.env;
       const st = data.state;
-      $('host-summary').textContent = `当前电脑：${{env.os}} (${{env.arch}}) · 预构建版本 ${{data.release_tag}}`;
+      $('sidebar-ver').textContent = `TB322FC · ${{data.release_tag}}`;
+      $('host-summary').textContent = `${{env.os}} (${{env.arch}})`;
       $('env-os').textContent = `${{env.os}} (${{env.arch}})${{env.is_wsl ? ' [WSL2]' : ''}}`;
       $('env-mirror').textContent = data.mirror_label;
 
       const keyPill = $('pill-key');
       if (data.bundled_key && data.bundled_key.sha1_ok) {{
-        keyPill.className = 'pill ok';
-        keyPill.innerHTML = '<span class="dot"></span> 公开 AOSP 绿锁密钥已内置';
+        keyPill.className = 'status-pill ok';
+        keyPill.innerHTML = '<span class="dot"></span> 已内置';
         $('env-key').textContent = `已内置（SHA-1 ${{data.bundled_key.sha1_prefix}}…）`;
-        $('env-key').style.color = 'var(--ok)';
+        $('env-key').style.color = 'var(--green)';
       }} else {{
-        keyPill.className = 'pill warn';
-        keyPill.innerHTML = '<span class="dot"></span> 密钥将自动获取';
-        $('env-key').textContent = '未找到内置文件（执行时自动获取并验签）';
-        $('env-key').style.color = 'var(--warn)';
+        keyPill.className = 'status-pill warn';
+        keyPill.innerHTML = '<span class="dot"></span> 自动获取';
+        $('env-key').textContent = '执行时自动获取并验签';
+        $('env-key').style.color = 'var(--orange)';
       }}
 
       $('win-note').classList.toggle('hidden', env.supported_host);
+      $('btn-open-out').textContent = env.os === 'Darwin' ? '在访达中显示' : '打开输出目录';
 
       const missing = [].concat(env.missing_flash || [], env.missing_pack || []);
       const mBox = $('env-missing-box');
       if (missing.length) {{
         mBox.classList.remove('hidden');
-        mBox.innerHTML = `<strong>检测到本机缺少工具：${{escapeHtml(missing.join(', '))}}</strong><br>建议安装命令：<code>${{escapeHtml(env.install_hint)}}</code>`;
+        mBox.innerHTML = `<strong>本机缺少工具：${{escapeHtml(missing.join(', '))}}</strong><br>安装建议：<code>${{escapeHtml(env.install_hint)}}</code>`;
       }} else {{
         mBox.classList.add('hidden');
       }}
@@ -1754,7 +1977,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('sel-slot').value = st.slot || 'a';
       $('chk-unlocked-bl').checked = Boolean(st.unlocked_bl);
 
-      // Populate mirror modal
       const selM = $('sel-mirror-mode');
       selM.innerHTML = Object.entries(data.mirrors).map(([k, v]) =>
         `<option value="${{k}}" ${{k === st.mirror_mode ? 'selected' : ''}}>${{escapeHtml(v.label)}}</option>`
@@ -1770,10 +1992,28 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('fld-mirror-proxy').classList.toggle('hidden', v !== 'proxy');
     }}
 
-    // Wire events
+    // Native macOS window drag / double-click zoom on titlebar
+    if (NATIVE_BRIDGE) {{
+      document.querySelectorAll('[data-drag-region]').forEach((el) => {{
+        el.addEventListener('mousedown', (ev) => {{
+          if (ev.button === 0 && !ev.target.closest('button, input, select')) {{
+            NATIVE_BRIDGE.postMessage({{ type: 'startDrag' }});
+          }}
+        }});
+        el.addEventListener('dblclick', (ev) => {{
+          if (!ev.target.closest('button, input, select')) {{
+            NATIVE_BRIDGE.postMessage({{ type: 'zoomWindow' }});
+          }}
+        }});
+      }});
+    }}
+
+    // Navigation
     document.querySelectorAll('.step-chip').forEach((btn) => {{
       btn.addEventListener('click', () => goStep(parseInt(btn.dataset.step, 10)));
     }});
+    $('btn-prev').addEventListener('click', () => {{ if (app.step > 1) goStep(app.step - 1); }});
+    $('btn-next').addEventListener('click', () => {{ if (app.step < 4) goStep(app.step + 1); }});
 
     document.querySelectorAll('#mode-cards .choice-card').forEach((card) => {{
       card.addEventListener('click', () => {{
@@ -1806,49 +2046,35 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('fld-ssh-host').classList.toggle('hidden', $('sel-ota-channel').value !== 'ssh');
     }});
 
-    $('btn-next-1').addEventListener('click', () => goStep(2));
-    $('btn-prev-2').addEventListener('click', () => goStep(1));
-    $('btn-next-2').addEventListener('click', () => goStep(3));
-    $('btn-prev-3').addEventListener('click', () => goStep(2));
-    $('btn-next-3').addEventListener('click', () => goStep(4));
-    $('btn-prev-4').addEventListener('click', () => goStep(3));
-    $('btn-restart').addEventListener('click', () => goStep(1));
-
     $('btn-refresh-edl').addEventListener('click', refreshEdl);
     $('btn-inspect-files').addEventListener('click', inspectSelectedFiles);
 
-    // Native file/folder pickers
+    // Native file/folder pickers (uses real macOS NSOpenPanel sheet inside EldenWizard.app!)
     document.querySelectorAll('[data-pick]').forEach((btn) => {{
       btn.addEventListener('click', async () => {{
         const targetId = btn.dataset.pick;
         const kind = btn.dataset.kind;
         btn.disabled = true;
         try {{
-          const res = await apiPost('/api/pick-path', {{ kind }});
-          if (res.path) {{
+          const res = NATIVE_BRIDGE ? await nativePickPath(kind) : await apiPost('/api/pick-path', {{ kind }});
+          if (res && res.path) {{
             $(targetId).value = res.path;
             if (['inp-gpt0', 'inp-stock-boot', 'inp-fw-dir'].includes(targetId)) {{
               inspectSelectedFiles();
             }}
-          }} else if (res.unsupported) {{
-            alert('当前系统未检测到图形文件弹窗，请直接把文件拖入或粘贴路径到输入框中。');
+          }} else if (res && res.unsupported) {{
+            alert('当前系统未检测到图形文件弹窗，请直接把路径粘贴到输入框中。');
           }}
         }} catch (err) {{
-          alert('选择路径失败：' + err.message);
+          alert('选取路径失败：' + err.message);
         }} finally {{
           btn.disabled = false;
         }}
       }});
     }});
 
-    $('btn-backup-dry').addEventListener('click', () => {{
-      goStep(4);
-      startJob('backup_9008', {{ dry_run: true }});
-    }});
-    $('btn-backup-run').addEventListener('click', () => {{
-      goStep(4);
-      startJob('backup_9008', {{ dry_run: false }});
-    }});
+    $('btn-backup-dry').addEventListener('click', () => {{ goStep(4); startJob('backup_9008', {{ dry_run: true }}); }});
+    $('btn-backup-run').addEventListener('click', () => {{ goStep(4); startJob('backup_9008', {{ dry_run: false }}); }});
 
     $('btn-run-dry').addEventListener('click', () => startJob(app.mode, {{ dry_run: true }}));
     $('btn-run-real').addEventListener('click', () => openConfirmDialog(app.mode));
@@ -1867,18 +2093,19 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }});
 
     $('btn-cancel-job').addEventListener('click', async () => {{
-      if (app.activeJobId) {{
-        await apiPost('/api/job/cancel', {{ job_id: app.activeJobId }}).catch(() => {{}});
-      }}
+      if (app.activeJobId) await apiPost('/api/job/cancel', {{ job_id: app.activeJobId }}).catch(() => {{}});
     }});
 
     $('btn-open-out').addEventListener('click', async () => {{
-      if (app.lastOutDir) {{
+      if (!app.lastOutDir) return;
+      if (NATIVE_BRIDGE) {{
+        NATIVE_BRIDGE.postMessage({{ type: 'openFolder', path: app.lastOutDir }});
+      }} else {{
         await apiPost('/api/open-folder', {{ path: app.lastOutDir }}).catch(() => {{}});
       }}
     }});
 
-    // Mirror dialog
+    // Mirror sheet
     $('btn-open-mirror').addEventListener('click', () => $('dlg-mirror').showModal());
     $('btn-mirror-close').addEventListener('click', () => $('dlg-mirror').close());
     $('sel-mirror-mode').addEventListener('change', toggleMirrorFields);
@@ -1892,7 +2119,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('dlg-mirror').close();
     }});
     $('btn-probe-mirrors').addEventListener('click', async () => {{
-      $('probe-status').textContent = '正在并发测速（约 3～6 秒）…';
+      $('probe-status').textContent = '测速中…';
       $('btn-probe-mirrors').disabled = true;
       try {{
         const res = await apiPost('/api/probe-mirrors', {{
@@ -1905,9 +2132,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         if (res.fastest) {{
           $('sel-mirror-mode').value = res.fastest;
           toggleMirrorFields();
-          $('probe-status').textContent = `已自动选中最快源：${{res.fastest}}（点保存生效）`;
+          $('probe-status').textContent = `最快源：${{res.fastest}}（点保存生效）`;
         }} else {{
-          $('probe-status').textContent = '当前均未连通，请改用本地代理或离线模式';
+          $('probe-status').textContent = '均未连通，请改用本地代理或离线模式';
         }}
       }} catch (err) {{
         $('probe-status').textContent = '测速出错：' + err.message;
@@ -1916,7 +2143,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }}
     }});
 
-    // Toolbox dialog
+    // Toolbox sheet
     $('btn-open-tools').addEventListener('click', () => $('dlg-tools').showModal());
     $('btn-tools-close').addEventListener('click', () => $('dlg-tools').close());
     $('btn-tool-toolkit').addEventListener('click', () => {{
@@ -1930,7 +2157,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       startJob('blackbox_logs', {{ ssh_host: $('inp-tool-ssh').value.trim(), dry_run: false }});
     }});
 
-    // Init
     (async () => {{
       try {{
         await reloadBootstrapQuiet();
