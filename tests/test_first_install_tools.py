@@ -420,6 +420,160 @@ class TestFirstInstallTools(unittest.TestCase):
             ov_errs, _ = vr_mod.check_store_sparse_pair(oversized_p, huge_hdr, expected_partition_sectors=huge_blks)
             self.assertTrue(any("RAW chunk" in e and "64 MiB" in e for e in ov_errs), ov_errs)
 
+    def test_pitfall118_dont_care_chunk_splitting_and_fh_loader_u32_compat(self) -> None:
+        """Pitfall #118: split DONT_CARE chunks <= 1 GiB (< 2 GiB int32/uint32 limit) to prevent Windows fh_loader overflow."""
+        self.assertEqual(s2b_mod.MAX_DONT_CARE_PAGES, 262144)
+        self.assertLess(s2b_mod.MAX_DONT_CARE_PAGES * 4096, 1 << 31)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            raw_p = td_p / "disk.img"
+            body_p = td_p / "disk.sparse"
+            hdr_p = td_p / "disk-header.sparse"
+
+            pages = 96
+            part_sectors = 120
+            nz_pages = {
+                0: b"HEAD0" + b"\x11" * 4091,
+                90: b"OMAP90" + b"\x22" * 4090,
+                95: b"BGPT95" + b"\x33" * 4090,
+            }
+            buf = bytearray(pages * 4096)
+            for idx, data in nz_pages.items():
+                buf[idx * 4096 : (idx + 1) * 4096] = data
+            raw_p.write_bytes(buf)
+
+            res = s2b_mod.write_android_sparse_pair(
+                raw_p,
+                body_p,
+                hdr_p,
+                partition_sectors=part_sectors,
+                max_dont_care_pages=8,
+                coalesce_gap_pages=4,
+            )
+            self.assertLessEqual(res["max_dont_care_blocks"], 8)
+            self.assertEqual(res["header_chunks"], 1 + ((part_sectors - 1 + 7) // 8))
+
+            def _apply_and_check_dc(target: bytearray, sp_bytes: bytes, cap: int) -> int:
+                magic, maj, min_v, fhdr, chdr, bsz, tblks, tchunks, _csum = struct.unpack_from("<I4H4I", sp_bytes, 0)
+                self.assertEqual((magic, maj, min_v, fhdr, chdr, bsz, tblks), (0xED26FF3A, 1, 0, 28, 12, 4096, part_sectors))
+                off = 28
+                out_blk = 0
+                dc_chunks = 0
+                for _ in range(tchunks):
+                    ctype, _r, cblks, tsz = struct.unpack_from("<2H2I", sp_bytes, off)
+                    if ctype == 0xCAC1:
+                        self.assertEqual(tsz, 12 + cblks * 4096)
+                        target[out_blk * 4096 : (out_blk + cblks) * 4096] = sp_bytes[off + 12 : off + tsz]
+                    elif ctype == 0xCAC3:
+                        self.assertEqual(tsz, 12)
+                        self.assertLessEqual(cblks, cap)
+                        dc_chunks += 1
+                    else:
+                        self.fail(f"Unexpected chunk type {ctype:#x}")
+                    out_blk += cblks
+                    off += tsz
+                self.assertEqual(out_blk, part_sectors)
+                return dc_chunks
+
+            disk_buf = bytearray(b"\xee" * (part_sectors * 4096))
+            body_dc_chunks = _apply_and_check_dc(disk_buf, body_p.read_bytes(), 8)
+            hdr_dc_chunks = _apply_and_check_dc(disk_buf, hdr_p.read_bytes(), 8)
+            self.assertGreaterEqual(body_dc_chunks, 12)
+            self.assertEqual(hdr_dc_chunks, (part_sectors - 1 + 7) // 8)
+            for idx, data in nz_pages.items():
+                self.assertEqual(bytes(disk_buf[(2 + idx) * 4096 : (3 + idx) * 4096]), data)
+
+            v_errs, v_meta = vr_mod.check_store_sparse_pair(body_p, hdr_p, expected_partition_sectors=part_sectors)
+            self.assertEqual(v_errs, [], v_errs)
+            self.assertLessEqual(v_meta["body_max_dont_care_blocks"], 8)
+            self.assertLessEqual(v_meta["header_max_dont_care_blocks"], 8)
+
+            # Exact mathematical regression for reported Windows fh_loader 32-bit DONT_CARE multiplication overflow:
+            # 44,677,012 blocks * 4096 = 0x2A9B794000 -> uint32 truncated 0x9B794000 (636,820 blocks; 168 GiB error).
+            prior_end = 5_820_275
+            reported_hole = 44_677_012
+            expected_tail = prior_end + reported_hole  # 50,497,287
+
+            def _sim_fh_loader_u32_bug(start_blk: int, hole_chunks: list[int]) -> int:
+                off_bytes = start_blk * 4096
+                for cblks in hole_chunks:
+                    off_bytes += (cblks * 4096) & 0xFFFFFFFF
+                return off_bytes // 4096
+
+            self.assertEqual(_sim_fh_loader_u32_bug(prior_end, [reported_hole]), 6_457_095)
+            split_hole: list[int] = []
+            rem = reported_hole
+            while rem > 0:
+                take = min(s2b_mod.MAX_DONT_CARE_PAGES, rem)
+                split_hole.append(take)
+                rem -= take
+            self.assertEqual(_sim_fh_loader_u32_bug(prior_end, split_hole), expected_tail)
+
+            # verify_release.py gate tests on 2 GiB (524,288-block) DONT_CARE boundary without writing 2 GiB to disk:
+            big_pages = 524_288  # exactly 2 GiB (triggers >= 2 GiB int32/uint32 cap)
+            big_bmp = s2b_mod.store_bitmap_blocks(big_pages)
+            big_first = 1 + big_bmp
+            big_total = big_first + big_pages
+            big_hdr_blk = s2b_mod.build_store_header(big_pages, 0)
+
+            def _write_split_dc(fh, total_dc: int) -> int:
+                n = 0
+                r = total_dc
+                while r > 0:
+                    tk = min(s2b_mod.MAX_DONT_CARE_PAGES, r)
+                    fh.write(struct.pack("<2H2I", 0xCAC3, 0, tk, 12))
+                    r -= tk
+                    n += 1
+                return n
+
+            good_big_body = td_p / "good-big-body.sparse"
+            with good_big_body.open("wb") as f:
+                dc_cnt = (big_pages + s2b_mod.MAX_DONT_CARE_PAGES - 1) // s2b_mod.MAX_DONT_CARE_PAGES
+                f.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, big_total, 1 + dc_cnt, 0))
+                f.write(struct.pack("<2H2I", 0xCAC1, 0, big_first, 12 + big_first * 4096))
+                f.write(bytes(big_first * 4096))
+                _write_split_dc(f, big_pages)
+
+            good_big_hdr = td_p / "good-big-hdr.sparse"
+            with good_big_hdr.open("wb") as f:
+                dc_cnt = (big_total - 1 + s2b_mod.MAX_DONT_CARE_PAGES - 1) // s2b_mod.MAX_DONT_CARE_PAGES
+                f.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, big_total, 1 + dc_cnt, 0))
+                f.write(struct.pack("<2H2I", 0xCAC1, 0, 1, 12 + 4096) + big_hdr_blk)
+                _write_split_dc(f, big_total - 1)
+
+            ok_errs, ok_meta = vr_mod.check_store_sparse_pair(good_big_body, good_big_hdr, expected_partition_sectors=big_total)
+            self.assertEqual(ok_errs, [], ok_errs)
+            self.assertEqual(ok_meta["body_max_dont_care_blocks"], s2b_mod.MAX_DONT_CARE_PAGES)
+            self.assertEqual(ok_meta["header_max_dont_care_blocks"], s2b_mod.MAX_DONT_CARE_PAGES)
+
+            bad_big_body = td_p / "bad-big-body.sparse"
+            with bad_big_body.open("wb") as f:
+                f.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, big_total, 2, 0))
+                f.write(struct.pack("<2H2I", 0xCAC1, 0, big_first, 12 + big_first * 4096))
+                f.write(bytes(big_first * 4096))
+                f.write(struct.pack("<2H2I", 0xCAC3, 0, big_pages, 12))
+            bad_body_errs, _ = vr_mod.check_store_sparse_pair(bad_big_body, good_big_hdr, expected_partition_sectors=big_total)
+            self.assertTrue(any("Pitfall #118" in e and "disk.sparse" in e for e in bad_body_errs), bad_body_errs)
+
+            bad_big_hdr = td_p / "bad-big-hdr.sparse"
+            with bad_big_hdr.open("wb") as f:
+                f.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, big_total, 2, 0))
+                f.write(struct.pack("<2H2I", 0xCAC1, 0, 1, 12 + 4096) + big_hdr_blk)
+                f.write(struct.pack("<2H2I", 0xCAC3, 0, big_total - 1, 12))
+            bad_hdr_errs, _ = vr_mod.check_store_sparse_pair(good_big_body, bad_big_hdr, expected_partition_sectors=big_total)
+            self.assertTrue(any("Pitfall #118" in e and "disk-header.sparse" in e for e in bad_hdr_errs), bad_hdr_errs)
+
+            # Trailing non-DONT_CARE chunk inside disk-header.sparse MUST still be rejected.
+            bad_tail_hdr = td_p / "bad-tail-hdr.sparse"
+            with bad_tail_hdr.open("wb") as f:
+                f.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, part_sectors, 3, 0))
+                f.write(struct.pack("<2H2I", 0xCAC1, 0, 1, 12 + 4096) + s2b_mod.build_store_header(pages, len(nz_pages)))
+                f.write(struct.pack("<2H2I", 0xCAC1, 0, 1, 12 + 4096) + b"\x00" * 4096)
+                f.write(struct.pack("<2H2I", 0xCAC3, 0, part_sectors - 2, 12))
+            bad_tail_errs, _ = vr_mod.check_store_sparse_pair(body_p, bad_tail_hdr, expected_partition_sectors=part_sectors)
+            self.assertTrue(any("Pitfall #74" in e and "tail_only_dont_care=False" in e for e in bad_tail_errs), bad_tail_errs)
+
     def test_restore_android_boot_dry_run_supports_oem_259_and_rejects_corrupt(self) -> None:
         restore_sh = SCRIPTS_DIR / "restore_android_boot.sh"
         oem_priv = rsa.generate_private_key(public_exponent=65537, key_size=4096)

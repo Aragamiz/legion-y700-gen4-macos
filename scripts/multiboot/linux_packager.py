@@ -80,6 +80,7 @@ CHUNK_HDR_SIZE = 12
 CHUNK_TYPE_RAW = 0xCAC1
 CHUNK_TYPE_DONT_CARE = 0xCAC3
 MAX_RAW_CHUNK_BLOCKS = 16384  # 64 MiB @ 4096 B blocks
+MAX_DONT_CARE_CHUNK_BLOCKS = 262144  # 1 GiB @ 4096 B blocks (prevents Windows QFIL/fh_loader 32-bit overflow, Pitfall #118)
 
 
 def sha256_file(path: Path) -> str:
@@ -524,16 +525,39 @@ def install_linux_to_block_device(
         subprocess.run(["umount", str(mnt)], check=False)
 
 
-def encode_raw_to_android_sparse(raw_path: Path, out_sparse: Path, *, block_size: int = 4096) -> dict:
+def encode_raw_to_android_sparse(
+    raw_path: Path,
+    out_sparse: Path,
+    *,
+    block_size: int = 4096,
+    max_dont_care_blocks: int = MAX_DONT_CARE_CHUNK_BLOCKS,
+) -> dict:
     """Pure-Python streaming Android sparse encoder (4096 B blocks, zero-block & SEEK_HOLE aware)."""
     total_bytes = raw_path.stat().st_size
     if total_bytes == 0 or total_bytes % block_size != 0:
         raise ValueError(f"Raw image {raw_path} size ({total_bytes} B) must be non-zero and {block_size}-byte aligned")
+    max_dc_limit = 0x7FFFFFFF // block_size
+    if max_dont_care_blocks < 1 or max_dont_care_blocks > max_dc_limit:
+        raise ValueError(f"max_dont_care_blocks must be in 1..{max_dc_limit} (< 2 GiB), got {max_dont_care_blocks}")
     total_blocks = total_bytes // block_size
     zero_blk = b"\x00" * block_size
 
     # Pass 1: discover non-zero block runs (streaming 4 MiB windows; skips filesystem holes via SEEK_DATA)
     runs: list[tuple[bool, int, int]] = []  # (is_raw, start_blk, count_blks)
+
+    def _append_dont_care(start_blk: int, count: int) -> None:
+        cur = start_blk
+        rem = count
+        while rem > 0:
+            if runs and not runs[-1][0] and runs[-1][2] < max_dont_care_blocks:
+                take = min(max_dont_care_blocks - runs[-1][2], rem)
+                runs[-1] = (False, runs[-1][1], runs[-1][2] + take)
+            else:
+                take = min(max_dont_care_blocks, rem)
+                runs.append((False, cur, take))
+            cur += take
+            rem -= take
+
     win_blocks = 1024  # 4 MiB
     fd = os.open(str(raw_path), os.O_RDONLY)
     try:
@@ -547,18 +571,12 @@ def encode_raw_to_android_sparse(raw_path: Path, out_sparse: Path, *, block_size
                     # Remaining tail is all hole (zeros)
                     rem = total_blocks - blk
                     if rem > 0:
-                        if runs and not runs[-1][0]:
-                            runs[-1] = (False, runs[-1][1], runs[-1][2] + rem)
-                        else:
-                            runs.append((False, blk, rem))
+                        _append_dont_care(blk, rem)
                     break
                 data_blk = data_off // block_size
                 if data_blk > blk:
                     skip = min(data_blk, total_blocks) - blk
-                    if runs and not runs[-1][0]:
-                        runs[-1] = (False, runs[-1][1], runs[-1][2] + skip)
-                    else:
-                        runs.append((False, blk, skip))
+                    _append_dont_care(blk, skip)
                     blk += skip
                     if blk >= total_blocks:
                         break
@@ -580,16 +598,20 @@ def encode_raw_to_android_sparse(raw_path: Path, out_sparse: Path, *, block_size
                 n_read = len(buf) // block_size
                 for i in range(n_read):
                     is_nz = mv[i * block_size : (i + 1) * block_size] != zero_blk
-                    if runs and runs[-1][0] == is_nz and (not is_nz or runs[-1][2] < MAX_RAW_CHUNK_BLOCKS):
-                        runs[-1] = (is_nz, runs[-1][1], runs[-1][2] + 1)
+                    if is_nz:
+                        if runs and runs[-1][0] and runs[-1][2] < MAX_RAW_CHUNK_BLOCKS:
+                            runs[-1] = (True, runs[-1][1], runs[-1][2] + 1)
+                        else:
+                            runs.append((True, blk + i, 1))
                     else:
-                        runs.append((is_nz, blk + i, 1))
+                        _append_dont_care(blk + i, 1)
                 blk += n_read
     finally:
         os.close(fd)
 
     out_sparse.parent.mkdir(parents=True, exist_ok=True)
     raw_blocks_written = 0
+    max_emitted_dont_care_blocks = 0
     with raw_path.open("rb") as inp, out_sparse.open("wb") as out:
         hdr = struct.pack(
             "<IHHHHIIII",
@@ -607,6 +629,8 @@ def encode_raw_to_android_sparse(raw_path: Path, out_sparse: Path, *, block_size
         for is_raw, start_blk, count in runs:
             if not is_raw:
                 out.write(struct.pack("<HHII", CHUNK_TYPE_DONT_CARE, 0, count, CHUNK_HDR_SIZE))
+                if count > max_emitted_dont_care_blocks:
+                    max_emitted_dont_care_blocks = count
                 continue
             data_bytes = count * block_size
             out.write(struct.pack("<HHII", CHUNK_TYPE_RAW, 0, count, CHUNK_HDR_SIZE + data_bytes))
@@ -625,6 +649,7 @@ def encode_raw_to_android_sparse(raw_path: Path, out_sparse: Path, *, block_size
         "sparse_bytes": out_sparse.stat().st_size,
         "total_blocks": total_blocks,
         "raw_blocks": raw_blocks_written,
+        "max_dont_care_blocks": max_emitted_dont_care_blocks,
         "chunk_count": len(runs),
     }
 

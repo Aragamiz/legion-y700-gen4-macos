@@ -2132,6 +2132,8 @@ def check_store_sparse_pair(
     if errors:
         return errors, meta
 
+    MAX_SAFE_DONT_CARE_BLOCKS = 0x7FFFFFFF // 4096  # 524,287 blocks (< 2 GiB: blocks fh_loader int32/uint32 overflow, Pitfall #118)
+
     def _inspect_sparse(p: Path, *, walk_all: bool = False) -> dict:
         with p.open("rb") as fh:
             hdr_b = fh.read(28)
@@ -2148,7 +2150,9 @@ def check_store_sparse_pair(
             blk0 = fh.read(4096) if ctype0 == 0xCAC1 and cblks0 >= 1 else b""
             leading_raw_blocks = 0
             max_raw_blocks = 0
+            max_dont_care_blocks = 0
             summed_blocks = 0
+            tail_only_dont_care = True
             if walk_all:
                 fh.seek(28)
                 in_leading_raw = True
@@ -2160,6 +2164,8 @@ def check_store_sparse_pair(
                     if tsz < 12:
                         raise ValueError(f"{p.name}: invalid chunk #{idx} total_sz={tsz}")
                     summed_blocks += cblks
+                    if idx >= 1 and ctype != 0xCAC3:
+                        tail_only_dont_care = False
                     if ctype == 0xCAC1:
                         if tsz != 12 + cblks * 4096:
                             raise ValueError(
@@ -2171,6 +2177,11 @@ def check_store_sparse_pair(
                             max_raw_blocks = cblks
                     else:
                         in_leading_raw = False
+                        if ctype == 0xCAC3:
+                            if tsz != 12:
+                                raise ValueError(f"{p.name}: DONT_CARE chunk #{idx} total_sz={tsz} != 12")
+                            if cblks > max_dont_care_blocks:
+                                max_dont_care_blocks = cblks
                     fh.seek(tsz - 12, 1)
             else:
                 leading_raw_blocks = cblks0 if ctype0 == 0xCAC1 else 0
@@ -2182,12 +2193,14 @@ def check_store_sparse_pair(
                 "blk0": blk0,
                 "leading_raw_blocks": leading_raw_blocks,
                 "max_raw_blocks": max_raw_blocks,
+                "max_dont_care_blocks": max_dont_care_blocks,
                 "summed_blocks": summed_blocks,
+                "tail_only_dont_care": tail_only_dont_care,
             }
 
     try:
         b_info = _inspect_sparse(body_sparse_path, walk_all=True)
-        h_info = _inspect_sparse(header_sparse_path, walk_all=False)
+        h_info = _inspect_sparse(header_sparse_path, walk_all=True)
     except ValueError as exc:
         return [f"STORE SPARSE REDLINE (Pitfall #74): {exc}"], meta
 
@@ -2198,16 +2211,36 @@ def check_store_sparse_pair(
     meta["body_total_blocks"] = b_tblks
     meta["header_total_blocks"] = h_tblks
     meta["body_max_raw_blocks"] = b_info["max_raw_blocks"]
+    meta["body_max_dont_care_blocks"] = b_info["max_dont_care_blocks"]
+    meta["header_max_dont_care_blocks"] = h_info["max_dont_care_blocks"]
     if b_info["summed_blocks"] != b_tblks:
         errors.append(
             f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse chunk block sum ({b_info['summed_blocks']}) "
             f"!= sparse header total_blocks ({b_tblks})"
+        )
+    if h_info["summed_blocks"] != h_tblks:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): disk-header.sparse chunk block sum ({h_info['summed_blocks']}) "
+            f"!= sparse header total_blocks ({h_tblks})"
         )
     if b_info["max_raw_blocks"] > 16384:  # > 64 MiB risks qdl USB bulk / signed-32-bit overflow (e.g. 2 GiB chunk)
         errors.append(
             f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse contains oversized RAW chunk "
             f"({b_info['max_raw_blocks']} blocks = {b_info['max_raw_blocks'] * 4096 / (1 << 20):.1f} MiB > 64 MiB cap; "
             f"qdl can corrupt huge RAW chunks on UFS); re-pack with scripts/prepare_stage2b.py (<= 16 MiB chunks)"
+        )
+    if b_info["max_dont_care_blocks"] > MAX_SAFE_DONT_CARE_BLOCKS:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #118): disk.sparse contains oversized DONT_CARE chunk "
+            f"({b_info['max_dont_care_blocks']} blocks = {b_info['max_dont_care_blocks'] * 4096 / (1 << 30):.2f} GiB >= 2 GiB cap; "
+            f"Windows QFIL/fh_loader 32-bit chunk-size multiplication overflow misplaces tail APFS metadata); "
+            f"re-pack with scripts/prepare_stage2b.py (<= 1 GiB DONT_CARE chunks)"
+        )
+    if h_info["max_dont_care_blocks"] > MAX_SAFE_DONT_CARE_BLOCKS:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #118): disk-header.sparse contains oversized DONT_CARE chunk "
+            f"({h_info['max_dont_care_blocks']} blocks = {h_info['max_dont_care_blocks'] * 4096 / (1 << 30):.2f} GiB >= 2 GiB cap; "
+            f"risks Windows QFIL/fh_loader 32-bit chunk-size overflow); re-pack with scripts/prepare_stage2b.py"
         )
     if b_tblks != h_tblks:
         errors.append(
@@ -2228,11 +2261,17 @@ def check_store_sparse_pair(
             "STORE SPARSE REDLINE (Pitfall #74): disk.sparse block 0 is non-zero (must clear store header until disk-header.sparse runs last)"
         )
 
-    # disk-header.sparse must have 2 chunks: 1-block RAW SHNGDATA+SHNGEXT1 header + trailing DONT_CARE.
-    if h_hdr[6] != 2 or h_ch0[0] != 0xCAC1 or h_ch0[1] != 1 or len(h_blk0) != 4096:
+    # disk-header.sparse must contain 1 RAW SHNGDATA+SHNGEXT1 header block followed solely by DONT_CARE chunk(s).
+    if (
+        (h_tblks > 1 and h_hdr[6] < 2)
+        or h_ch0[0] != 0xCAC1
+        or h_ch0[1] != 1
+        or len(h_blk0) != 4096
+        or not h_info["tail_only_dont_care"]
+    ):
         errors.append(
-            f"STORE SPARSE REDLINE (Pitfall #74): disk-header.sparse must contain exactly 2 chunks (1 RAW header block + DONT_CARE); "
-            f"got chunks={h_hdr[6]}, chunk0_type={h_ch0[0]:#x}, chunk0_blocks={h_ch0[1]} (legacy raw APFS sparse detected!)"
+            f"STORE SPARSE REDLINE (Pitfall #74): disk-header.sparse must contain 1 RAW header block followed solely by DONT_CARE chunk(s); "
+            f"got chunks={h_hdr[6]}, chunk0_type={h_ch0[0]:#x}, chunk0_blocks={h_ch0[1]}, tail_only_dont_care={h_info['tail_only_dont_care']} (legacy raw APFS sparse detected!)"
         )
         return errors, meta
 

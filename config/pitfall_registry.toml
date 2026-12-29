@@ -1548,3 +1548,18 @@ guards = [
   "scripts/elden-assemble-linux.py::token:apfsck_work.mkdir(parents=True, exist_ok=True)",
   "test_on_device_installer.py::test_pitfall117_on_device_retry_cleanup_apfsck_dir_and_touch_fw",
 ]
+
+[[pitfalls]]
+id = 118
+workspace_ids = []
+severity = "P0"
+subsystem = "sparse_dont_care_fh_loader_overflow"
+summary = "Windows QFIL/fh_loader multiplies Android sparse DONT_CARE chunk block count by block_size using 32-bit integer arithmetic before adding to the 64-bit partition offset. When disk.sparse (or a large multiboot Linux sparse image) emits a single >4 GiB DONT_CARE hole before trailing APFS OMAP metadata and backup GPT (or ext4 backup superblocks), fh_loader truncates the hole byte length modulo 4 GiB and writes the tail metadata hundreds of GiB too early, leaving NativeRamBlock reporting 'resumed' (bitmap bit count intact) while APFS checkpoint validation fails into 'rootvnode is not set'. Fix: split every DONT_CARE chunk to <= 1 GiB (262,144 x 4 KiB blocks, strictly < 2 GiB int32/uint32 limit) across prepare_stage2b.py (both disk.sparse and disk-header.sparse) and scripts/multiboot/linux_packager.py, and enforce a < 2 GiB (524,287 blocks) DONT_CARE cap + full multi-chunk header validation in verify_release.py::check_store_sparse_pair()."
+enforcement = "automated_guard"
+guards = [
+  "scripts/prepare_stage2b.py::token:MAX_DONT_CARE_PAGES",
+  "scripts/multiboot/linux_packager.py::token:MAX_DONT_CARE_CHUNK_BLOCKS",
+  "verify_release.py::check_store_sparse_pair",
+  "test_first_install_tools.py::test_pitfall118_dont_care_chunk_splitting_and_fh_loader_u32_compat",
+  "test_multiboot_linux_and_custom_installer.py::test_pitfall118_linux_sparse_splits_large_dont_care_chunks",
+]

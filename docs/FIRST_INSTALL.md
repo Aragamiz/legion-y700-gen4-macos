@@ -256,7 +256,7 @@ ELDEN_CONFIG=/tmp/elden_my_config.toml \
 
 ## 5. 一键打包 Stage 2B 刷机物料并通过刷前硬门禁
 
-使用 `scripts/prepare_stage2b.py` 将上述产物自动打包为 `esp.fat`、`macos_nvram.img`、符合 UniXNU `SHNGDATA` 持久化 store 规范的 `disk.sparse` + `disk-header.sparse`（内置纯 Python 流式编码器，无需安装 `img2simg`，自动写入位图并延后写入块 0 store 头，同时强校验 `1 + bitmap + pages <= sda19` 扇区数）以及 AVB 签名的 96 MiB `boot-elden-esp-signed.img`：
+使用 `scripts/prepare_stage2b.py` 将上述产物自动打包为 `esp.fat`、`macos_nvram.img`、符合 UniXNU `SHNGDATA` 持久化 store 规范的 `disk.sparse` + `disk-header.sparse`（内置纯 Python 流式编码器，无需安装 `img2simg`，自动写入位图、延后写入块 0 store 头、将所有 `DONT_CARE` 空洞自动拆分为 `<= 1 GiB` 小段以兼容 Windows QFIL/`fh_loader` 避免 32 位整数溢出，同时强校验 `1 + bitmap + pages <= sda19` 扇区数）以及 AVB 签名的 96 MiB `boot-elden-esp-signed.img`：
 
 ```bash
 # 默认自动继承原厂参考 boot_a/boot_b 的 rollback_index（通吃 .096 rb=0 及 .063/.073/.096_ST_260201 rb=1738713600）；
@@ -295,7 +295,7 @@ python3 scripts/verify_release.py \
    - 因为 `--esp` 分包结构下 `erhai-esp.fd` 不内嵌 `UniXNU.efi`（`UniXNU.efi` 位于 `macos_esp`），**无 `macos_esp` 时不会进入 UniXNU 图形菜单**；
    - **Stage 2A 正确成功判据**：开机过绿锁后屏幕进入 UEFI 文本提示 **`No macos_esp partition with the EFI system type`** 并停留约 **30 秒**后冷重启（而不是在 Fastboot 里选 `START` 后立刻秒退回 Fastboot，也不是黑屏秒重启）。看到该 UEFI 文本即证明 `ABL → AVB → shim → UEFI FD` 链路 100% 打通，随后关机重进 9008。
 3. **Stage 2B 正式写入 LUN0 GPT（仅 `LBA 0..5` + 备 GPT）与 macOS 四件套（务必同一次 9008 会话连续刷完！）**：
-   > ⚠️ **严禁拆成两条不带 `-R` 的独立 `qdl` 命令执行（Pitfall #78）**：`qdl` 默认每执行完一条命令就会立刻发送 `<power value="reset"/>` 自动重启退出 9008！若先单独刷 `flash_gpt0_macos.xml` 放任重启，平板会带着“已缩容 `userdata` + 未格式化的 `macos_esp`”进入半成品态甚至触发快速重启循环。请使用下方**单条合并命令**一次性刷完（若必须分两次执行，第一步务必加 `-R` / `--skip-reset` 保持留在 9008；使用 QFIL 等图形工具时，请先关闭“刷完自动重启”或在同一次会话内连续勾选两个 XML）：
+   > ⚠️ **严禁拆成两条不带 `-R` 的独立 `qdl` 命令执行（Pitfall #78）**：`qdl` 默认每执行完一条命令就会立刻发送 `<power value="reset"/>` 自动重启退出 9008！若先单独刷 `flash_gpt0_macos.xml` 放任重启，平板会带着“已缩容 `userdata` + 未格式化的 `macos_esp`”进入半成品态甚至触发快速重启循环。请使用下方**单条合并命令**一次性刷完（若必须分两次执行，第一步务必加 `-R` / `--skip-reset` 保持留在 9008；**刷写大容量 `disk.sparse` 强烈推荐优先使用 `qdl`**；若在 Windows 上使用 QFIL/`fh_loader`，除需关闭“刷完自动重启”或在同一次会话内连续勾选两个 XML 外，还必须确保 `disk.sparse` 由新版 `prepare_stage2b.py` 生成并通过 `verify_release.py` 校验，避免旧镜像超过 4 GiB 的单个空洞块触发 `fh_loader` 32 位整数溢出，见 Pitfall #118）：
    ```bash
    cd /tmp/elden-stage2b
    # 推荐：同一条 qdl 命令连续写入 GPT + Stage 2B 四件套，全部写完后再统一复位重启

@@ -233,6 +233,52 @@ class TestZeroFwLinuxPackerAndInjector(unittest.TestCase):
                     self.fail(f"Unexpected chunk type {ctype:#x}")
             self.assertEqual(bytes(decoded), orig)
 
+    def test_pitfall118_linux_sparse_splits_large_dont_care_chunks(self) -> None:
+        """Pitfall #118: encode_raw_to_android_sparse must cap DONT_CARE chunks <= 1 GiB (262,144 blocks)."""
+        self.assertEqual(lp.MAX_DONT_CARE_CHUNK_BLOCKS, 262144)
+        self.assertLess(lp.MAX_DONT_CARE_CHUNK_BLOCKS * 4096, 1 << 31)
+
+        with tempfile.TemporaryDirectory() as td:
+            raw = Path(td) / "sparse_holes.raw"
+            sp = Path(td) / "sparse_holes.sparse"
+            # 24 blocks: blk 0 data, blks 1..10 zeros (10 blocks > cap 4), blk 11 data, blks 12..23 sparse/zero tail (12 blocks > cap 4)
+            blk0 = b"X" * 4096
+            blk11 = b"Y" * 4096
+            with raw.open("wb") as f:
+                f.write(blk0)
+                f.seek(11 * 4096)
+                f.write(blk11)
+                f.truncate(24 * 4096)
+            expected = blk0 + b"\x00" * (10 * 4096) + blk11 + b"\x00" * (12 * 4096)
+
+            info = lp.encode_raw_to_android_sparse(raw, sp, block_size=4096, max_dont_care_blocks=4)
+            self.assertEqual(info["total_blocks"], 24)
+            self.assertEqual(info["raw_blocks"], 2)
+            self.assertEqual(info["max_dont_care_blocks"], 4)
+
+            blob = sp.read_bytes()
+            magic, maj, minv, fhs, chs, bsz, tblks, nchunks, _crc = struct.unpack_from("<IHHHHIIII", blob, 0)
+            self.assertEqual((magic, maj, minv, fhs, chs, bsz, tblks), (lp.SPARSE_MAGIC, 1, 0, 28, 12, 4096, 24))
+            pos = fhs
+            decoded = bytearray()
+            dc_chunks = 0
+            for _ in range(nchunks):
+                ctype, _res, cblks, tot_sz = struct.unpack_from("<HHII", blob, pos)
+                pos += chs
+                if ctype == lp.CHUNK_TYPE_RAW:
+                    dlen = tot_sz - chs
+                    decoded.extend(blob[pos : pos + dlen])
+                    pos += dlen
+                elif ctype == lp.CHUNK_TYPE_DONT_CARE:
+                    self.assertEqual(tot_sz, chs)
+                    self.assertLessEqual(cblks, 4)
+                    decoded.extend(b"\x00" * (cblks * bsz))
+                    dc_chunks += 1
+                else:
+                    self.fail(f"Unexpected chunk type {ctype:#x}")
+            self.assertGreaterEqual(dc_chunks, 6)  # ceil(10/4)=3 + ceil(12/4)=3
+            self.assertEqual(bytes(decoded), expected)
+
     def test_fw_extract_stages_linux_cdsp_vpu_speakers_bt_and_sensors(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

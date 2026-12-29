@@ -186,6 +186,9 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
 - **解决**：更新到最新版仓库脚本后：
   - 使用 `elden_gpt_carve.py` 计算出的正确 `--disk-size-mib`（512GB 纯 macOS 为 **`458472`**，256GB 纯 macOS 为 **`214415`**）重建 `disk.img`（或按原 `disk.img` 大小微调 `userdata` 扩出对应扇区）；
   - 用新版 `scripts/prepare_stage2b.py` 重新打包 `disk.sparse` + `disk-header.sparse`（会自动封装为 `SHNGDATA` store 并在打包前通过 `verify_release.py --disk-sparse ... --disk-header-sparse ...` 硬门禁，不通过直接拦停）。
+- **补充场景（`NativeRamBlock` 显示 `resumed`，但随后 APFS checkpoint / OMAP 校验失败并报 `rootvnode is not set`，Pitfall #118）**：
+  - 若你在 Windows 上使用 QFIL / `fh_loader` 刷写了旧版未拆段的大容量 `disk.sparse`，部分 `fh_loader` 在计算超过 `4 GiB` 的单个 `DONT_CARE` 空洞字节数时会发生 32 位整数溢出，导致镜像尾部的 APFS Object Map 与备份 GPT 被写到提前数十/上百 GiB 的错误偏移。
+  - 解决：优先改用推荐工具 `qdl`；若仍需使用 QFIL/`fh_loader`，请用包含 `<= 1 GiB` 空洞自动拆段的新版 `scripts/prepare_stage2b.py` 重新打包（并通过 `verify_release.py` 门禁）后再刷写。
 
 ### 7.2 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75）
 - **症状**：开机过绿锁后没有正常清晰文字或菜单，而是竖屏出现数条水平白灰噪点带，或全屏密布横向条纹在滚动（类似花屏滚代码）。

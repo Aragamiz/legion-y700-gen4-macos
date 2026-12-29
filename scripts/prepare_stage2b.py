@@ -47,6 +47,7 @@ BLOCK_SIZE = 4096
 MIB = 1 << 20
 RUN_PAGES = 1024  # 4 MiB read batch
 MAX_RAW_PAGES = 4096  # 16 MiB hard cap per RAW chunk (prevents qdl 2 GiB / int32 overflow)
+MAX_DONT_CARE_PAGES = 262144  # 1 GiB hard cap per DONT_CARE chunk (prevents Windows QFIL/fh_loader uint32/int32 byte-length overflow, Pitfall #118)
 COALESCE_GAP_PAGES = 64  # Bridge <= 256 KiB DONT_CARE holes with zeros (cuts ~213k 4K chunks -> ~1k for fast qdl)
 STORE_SELF_CONTAINED = 1
 STORE_SYSTEM = 4
@@ -178,6 +179,7 @@ def write_android_sparse_pair(
     block_size: int = BLOCK_SIZE,
     require_mib_aligned: bool = False,
     max_raw_pages: int = MAX_RAW_PAGES,
+    max_dont_care_pages: int = MAX_DONT_CARE_PAGES,
     coalesce_gap_pages: int = COALESCE_GAP_PAGES,
 ) -> dict:
     """Encode raw APFS `disk.img` into UniXNU persistent store `disk.sparse` + `disk-header.sparse`.
@@ -187,8 +189,10 @@ def write_android_sparse_pair(
       - Blocks 1..bitmap_blocks: presence bitmap (1 bit per 4 KiB disk page; ONLY true non-zero pages set)
       - Blocks (1 + bitmap_blocks)..(1 + bitmap_blocks + pages - 1): non-zero disk pages
       - Bridges small zero gaps (<= `coalesce_gap_pages`, default 256 KiB) with zero pages inside RAW chunks
-        while keeping every RAW chunk (including 1TB+ metadata/bitmap) strictly <= `max_raw_pages` (default 16 MiB),
-        preventing both 213k tiny-chunk 6-hour qdl flashes and >= 2 GiB signed-32-bit qdl chunk overflows.
+        while keeping every RAW chunk (including 1TB+ metadata/bitmap) strictly <= `max_raw_pages` (default 16 MiB)
+        and every DONT_CARE chunk strictly <= `max_dont_care_pages` (default 1 GiB, < 2 GiB int32/uint32 limit),
+        preventing 213k tiny-chunk qdl flashes, >= 2 GiB RAW overflows, and Windows QFIL/fh_loader 32-bit DONT_CARE
+        byte-length overflows (Pitfall #118).
     """
     total_bytes = raw_disk_path.stat().st_size
     if total_bytes == 0 or total_bytes % block_size != 0:
@@ -199,6 +203,9 @@ def write_android_sparse_pair(
         )
     if max_raw_pages < 1 or max_raw_pages > 16384:
         raise ValueError(f"max_raw_pages must be in 1..16384 (<= 64 MiB), got {max_raw_pages}")
+    max_dc_limit = 0x7FFFFFFF // block_size
+    if max_dont_care_pages < 1 or max_dont_care_pages > max_dc_limit:
+        raise ValueError(f"max_dont_care_pages must be in 1..{max_dc_limit} (< 2 GiB), got {max_dont_care_pages}")
     if coalesce_gap_pages < 0:
         raise ValueError(f"coalesce_gap_pages must be >= 0, got {coalesce_gap_pages}")
 
@@ -226,9 +233,10 @@ def write_android_sparse_pair(
     present = 0
     bridged_zero_pages = 0
     max_emitted_raw_blocks = 0
+    max_emitted_dont_care_blocks = 0
     meta_spans: list[tuple[int, int, int]] = []  # (file_offset, meta_blk_start, blk_count)
 
-    # 1. Stream-write disk.sparse: zero block 0 + full bitmap (split <= max_raw_pages) + data runs + trailing DONT_CARE.
+    # 1. Stream-write disk.sparse: zero block 0 + full bitmap (split <= max_raw_pages) + data runs + split DONT_CARE.
     with raw_disk_path.open("rb") as src, body_sparse_path.open("wb") as out:
         out.write(bytes(28))
         meta_rem = first_page
@@ -245,11 +253,14 @@ def write_android_sparse_pair(
             meta_rem -= take
 
         def _skip_to(target_block: int) -> None:
-            nonlocal chunks, cursor
-            if target_block > cursor:
-                out.write(struct.pack("<2H2I", CHUNK_TYPE_DONT_CARE, 0, target_block - cursor, 12))
+            nonlocal chunks, cursor, max_emitted_dont_care_blocks
+            while target_block > cursor:
+                take = min(max_dont_care_pages, target_block - cursor)
+                out.write(struct.pack("<2H2I", CHUNK_TYPE_DONT_CARE, 0, take, 12))
                 chunks += 1
-                cursor = target_block
+                cursor += take
+                if take > max_emitted_dont_care_blocks:
+                    max_emitted_dont_care_blocks = take
 
         def _emit_raw(page_index: int, run_pages_buf: list[bytes]) -> None:
             nonlocal chunks, cursor, max_emitted_raw_blocks
@@ -317,13 +328,19 @@ def write_android_sparse_pair(
         out.seek(0)
         out.write(struct.pack("<I4H4I", SPARSE_MAGIC, 1, 0, 28, 12, block_size, part_blocks, chunks, 0))
 
-    # 2. Write disk-header.sparse: block 0 store header (RAW) + remaining partition (DONT_CARE).
+    # 2. Write disk-header.sparse: block 0 store header (RAW) + remaining partition (split DONT_CARE <= max_dont_care_pages).
     header_block = build_store_header(pages, present, block_size)
+    header_dc_rem = part_blocks - 1
+    header_dc_chunks = (header_dc_rem + max_dont_care_pages - 1) // max_dont_care_pages if header_dc_rem > 0 else 0
+    header_total_chunks = 1 + header_dc_chunks
     with header_sparse_path.open("wb") as hf:
-        hf.write(struct.pack("<I4H4I", SPARSE_MAGIC, 1, 0, 28, 12, block_size, part_blocks, 2, 0))
+        hf.write(struct.pack("<I4H4I", SPARSE_MAGIC, 1, 0, 28, 12, block_size, part_blocks, header_total_chunks, 0))
         hf.write(struct.pack("<2H2I", CHUNK_TYPE_RAW, 0, 1, 12 + block_size))
         hf.write(header_block)
-        hf.write(struct.pack("<2H2I", CHUNK_TYPE_DONT_CARE, 0, part_blocks - 1, 12))
+        while header_dc_rem > 0:
+            take = min(max_dont_care_pages, header_dc_rem)
+            hf.write(struct.pack("<2H2I", CHUNK_TYPE_DONT_CARE, 0, take, 12))
+            header_dc_rem -= take
 
     return {
         "format": "unixnu_persistent_store_v1",
@@ -336,7 +353,9 @@ def write_android_sparse_pair(
         "bridged_zero_pages": bridged_zero_pages,
         "raw_blocks_written": first_page + present + bridged_zero_pages,
         "max_raw_blocks": max_emitted_raw_blocks,
+        "max_dont_care_blocks": max_emitted_dont_care_blocks,
         "chunks": chunks,
+        "header_chunks": header_total_chunks,
         "store_meta_sha256": hashlib.sha256(header_block + bytes(bitmap)).hexdigest(),
         "body_sparse_bytes": body_sparse_path.stat().st_size,
         "header_sparse_bytes": header_sparse_path.stat().st_size,
