@@ -1,0 +1,321 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Gunyah virtualization research baseline for TB322FC (elden, SM8750).
+# Human-readable report: docs/VIRT_GUNYAH_RESEARCH.md
+#
+# Re-check upstream progress (network, GitHub API through `gh` or GITHUB_TOKEN):
+#   python3 scripts/check_virt_upstream.py
+# Validate this file offline:
+#   python3 scripts/check_virt_upstream.py --offline
+# Check local port readiness (patch repo or full source tree):
+#   python3 scripts/check_virt_port.py
+schema = 1
+
+[meta]
+checked_at = "2026-12-29"
+device = "TB322FC / elden (SM8750)"
+scope = "macOS 宿主（XNU at EL1）经 Gunyah RM 运行子虚拟机；Hypervisor.framework / Virtualization.framework 兼容为后续阶段"
+baseline_method = "GitHub API (repos/pulls/issues/contents) + upstream README/PR/issue text read on 2026-12-29"
+
+[elden]
+macos_repo = "legion-y700-gen4-macos"
+macos_repo_url = "https://github.com/chenyuhao0628/legion-y700-gen4-macos"
+upstream_repo = "yzddmr6/onepluspad-2pro-macos"
+upstream_pin = "4c19514fc7847b5dd0d81e6828c0347e28923fb3"
+upstream_pin_tag = "v1.0.0"
+macos_patch_series = "patches/v1.0.0-elden"
+linux_repo = "xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux"
+linux_report_dir = "kernel/virtualization/archive/20261219-reports-old"
+linux_decision_date = "2026-10-25"
+linux_decision = "mainline drivers/virt/gunyah VM route stopped; VM_INIT always 0xA MEM_INVALID"
+hyp_api = "Gunyah 51/v1; HYP_IDENTIFY api_info=0x5100000000008001 (API v1)"
+rm_discovery = "SMC SIP 0x02000609 -> hyp boot info magic 0xC06B0071 -> DTBO[0] /hypervisor node; tx/rx capids regenerate every boot; interrupts SPI 960/961"
+rm_failure = "VM_INIT -> 0xA MEM_INVALID (mainline 6.6/6.12 and vendor-driver harness, 2026-10-24/25)"
+vendor_rm = "stock gh_rm_drv.ko: VM_CONFIG_IMAGE/VM_AUTH_IMAGE 0x56000009/0a, MEM_DONATE 0x51000010, SCM-assign feature; no 0x56000032/33/34"
+note = "Droid-VM/edk2-gunyah lists Lenovo Y700 Gen4 (tb322fc, SM8750) as a tested platform on the Android vendor stack."
+
+# ---------------------------------------------------------------------------
+# Reusable components (human-readable summary; watch[] below is machine-checked)
+# ---------------------------------------------------------------------------
+
+[[components]]
+id = "xnu-pr858"
+name = "XNU host Gunyah VM support (PR #858 / design #859)"
+repo = "yzddmr6/onepluspad-2pro-macos"
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos/pull/858"
+design_url = "https://github.com/yzddmr6/onepluspad-2pro-macos/issues/859"
+tracker_url = "https://github.com/yzddmr6/onepluspad-2pro-macos/issues/500"
+state_at_baseline = "open, mergeable, design accepted 2026-12-27; merge scheduled after 0.17.1; not in dev on 2026-12-29"
+head_sha = "490580ff615646c17072fccf57d9bae7520f336d"
+base_branch = "dev"
+base_sha = "4c19514fc7847b5dd0d81e6828c0347e28923fb3"
+files_changed = 48
+commits = 5
+additions = 3316
+deletions = 71
+device_tested = "erhai (OnePlus Pad 2 Pro, SM8750)"
+reuse = [
+  "boot/darwin: copy the 40-byte Gunyah RM node (reg tx/rx capids + interrupts) from the firmware FDT into ADT /chosen/gunyah-resource-manager",
+  "drivers/soc/virt: Sm8750Gunyah kext (HVC handlers, RM RPC, Machine lifecycle, root-only IOUserClient, sleep/wake, CPU idle latency hold)",
+  "userland/virt: erhai-virt VMM (virtio-mmio console, block, vmnet network; 16 KiB page safe)",
+  "kernel/config/desktop-kc-keep.txt: keep com.apple.iokit.IOUserEthernet",
+  "tools/build + tools/build-support/drivers.py: add the virt driver group",
+]
+not_in_scope = [
+  "Hypervisor.framework API",
+  "Virtualization.framework API",
+  "GPU / virtio-gpu",
+  "vsock / 9p",
+  "macOS or Windows guests",
+  "VM pause / save / restore",
+]
+evidence = [
+  "20/20 create-boot-shell-shutdown cycles (4 vCPU, 2 GiB); 10/10 killed VMM reclaims memory",
+  "host sleep/wake 10/10 (idle guest) and 6/6 (loaded guest); guest continues after wake",
+  "sysbench CPU 5 s median 14754 vs 15639 on Ubuntu GunyahVM (~94%); 4 KiB random read 19.9k vs 18.3k IOPS",
+  "idle battery 1.48 W with idle guest vs 1.45 W without guest (within noise)",
+]
+
+[[components]]
+id = "unixnu-gunyah"
+name = "UniXNU-Gunyah (SM7675 full stack + HVF/VZ-style compatibility layers)"
+repo = "TongHuaQWQ/UniXNU-Gunyah"
+url = "https://github.com/TongHuaQWQ/UniXNU-Gunyah"
+state_at_baseline = "active; HEAD 2026-12-22 added Gunyah-VK Vulkan-over-vsock, virtio-gpu 2D, gunyah-vfkit, uke-docker"
+device_tested = "uke (Xiaomi Pad 7, SM7675)"
+reuse = [
+  "hv-compat/GunyahHV.[ch]: Hypervisor.framework-style C API subset (hv_vm_create/map/unmap, hv_vcpu_create/run, hv_vcpu_get/set_reg for X0/X1/PC, MMIO exit)",
+  "vz-compat/GunyahVZ.m: in-process Virtualization.framework Objective-C subset (VZVirtualMachine, VZLinuxBootLoader, virtio blk/net/fs/console/vsock/graphics, delegate)",
+  "vmm/uke-vmm + uke-linux + uke-docker: virtio devices and Docker-in-guest CLI bridge",
+  "kext/UkeGunyahProbe.cpp: HVC/RM RPC/doorbell/SCM MP_ASSIGN and 2 GiB pseudo-CMA model",
+]
+limits = [
+  "SM7675-specific: SCM MP_ASSIGN memory ownership and 2 GiB pseudo-CMA XNU patch",
+  "hv_vcpu_set_reg unsupported after start except MMIO writeback; no dynamic hv_vm_unmap",
+  "VZMacOSBootLoader, pause/save/restore unsupported",
+  "not integrated with PR #858; separate XNU base and ABI",
+]
+
+[[components]]
+id = "unixnu-uke"
+name = "UniXNU-uke-macOS (SM7675 device repo, 16 KiB native macOS)"
+repo = "TongHuaQWQ/UniXNU-uke-macOS"
+url = "https://github.com/TongHuaQWQ/UniXNU-uke-macOS"
+state_at_baseline = "active; HEAD 2026-12-28; lists UkeGunyahService ABI v2 (gunyah-probe=1, 16 KiB host -> 4 KiB ARM64 Linux SMP) as hardware-verified"
+reuse = [
+  "reference for integrating the Gunyah VMM into a 16 KiB page device tree and kernel collection",
+]
+limits = [
+  "reference only; Gunyah implementation lives in UniXNU-Gunyah",
+]
+
+[[components]]
+id = "gunyah-kvm-bridge"
+name = "Droid-VM gunyah-kvm-bridge (KVM API on top of Gunyah)"
+repo = "Droid-VM/gunyah-kvm-bridge"
+url = "https://github.com/Droid-VM/gunyah-kvm-bridge"
+state_at_baseline = "initial commit 2026-12-23; Linux/Android kernel module gunyah_kvm.ko, tested SM8750 with 6.6 for QEMU virt and crosvm"
+reuse = [
+  "semantics checklist for vGICv3, arch timer, PSCI, MSI/MBI, irqfd/ioeventfd, memory hotplug and teardown",
+  "demonstrates unmodified QEMU -accel kvm and crosvm on Gunyah",
+]
+limits = [
+  "Linux kernel module only; not loadable in XNU",
+  "no protected VMs, no VFIO, no live migration, no nested virtualization",
+]
+
+[[components]]
+id = "qemu-gunyah"
+name = "AnyLaySys/qemu-gunyah (QEMU with -accel gunyah)"
+repo = "AnyLaySys/qemu-gunyah"
+url = "https://github.com/AnyLaySys/qemu-gunyah"
+state_at_baseline = "active 2026-12-16; Android QEMU accelerator over /dev/gunyah and Windows VMM over \\\\.\\Gh"
+reuse = [
+  "QEMU Gunyah accelerator source (accel/gunyah/*): device model for virtio-blk/gpu/net/input/snd, MMIO/exit handling",
+  "confirms hypercalls work from any EL1 context; only policy/privileged parts need a host driver",
+]
+limits = [
+  "no macOS host backend yet; display/audio/net backends are Android (AGL/AAudio/tap) or Windows (win32/winmm/TAP) specific",
+  "future alternative to implementing Hypervisor.framework in the kernel",
+]
+
+[[components]]
+id = "android-stack"
+name = "Droid-VM crosvm + edk2-gunyah (Android host)"
+repo = "Droid-VM/crosvm"
+url = "https://github.com/Droid-VM/crosvm"
+extra_urls = [
+  "https://github.com/Droid-VM/edk2-gunyah",
+]
+state_at_baseline = "active 2026-12-27; crosvm --hypervisor gunyah; edk2-gunyah README lists Lenovo Y700 Gen4 (tb322fc) as tested platform"
+reuse = [
+  "proof that tb322fc Gunyah can host crosvm Linux/Windows guests under the Android vendor stack",
+  "crosvm-gunyah ioctl/memory/DTB recipe (also packaged in yzddmr6/GunyahVM)",
+]
+limits = [
+  "depends on Android vendor kernel/root; not a macOS component",
+]
+
+[[components]]
+id = "gunyahvm"
+name = "yzddmr6/GunyahVM (Linux host desktop VM manager)"
+repo = "yzddmr6/GunyahVM"
+url = "https://github.com/yzddmr6/GunyahVM"
+state_at_baseline = "main HEAD 2026-11-30; supported devices: Xiaomi Pad 8 Pro, OnePlus Pad 2 Pro (not Lenovo Y700 Gen 4)"
+reuse = [
+  "reference for crosvm invocation, guest kernels, rootless VM flow and macOS guest creation (Linux host only)",
+]
+limits = [
+  "not a macOS host solution; services not listed as supported on TB322FC",
+]
+
+[[components]]
+id = "gunyah-abi"
+name = "Gunyah hypervisor / resource manager public ABI"
+repo = "quic/gunyah-resource-manager"
+url = "https://github.com/quic/gunyah-resource-manager"
+state_at_baseline = "public ABI headers (MEM_DONATE/LEND/SHARE/APPEND/RECLAIM, VM_SET_FIRMWARE_MEM/DEMAND_PAGING/ADDRESS_LAYOUT); torvalds/linux still has no drivers/virt/gunyah"
+reuse = [
+  "authoritative RM message IDs, status codes and structures for the XNU driver and user VMM",
+]
+limits = [
+  "the Lenovo firmware RM generation differs from the upstream RM reference; verify behavior on device",
+]
+
+# ---------------------------------------------------------------------------
+# Offline checklist used by scripts/check_virt_port.py (against patches or source tree)
+# ---------------------------------------------------------------------------
+[port]
+board_manifest = "boards/elden/modules.toml"
+patch_series = "patches/v1.0.0-elden/series"
+required_reuse = [
+  "drivers/soc/virt/Sm8750Gunyah.cpp",
+  "drivers/soc/virt/GunyahAbi.h",
+  "drivers/soc/virt/GunyahRm.cpp",
+  "drivers/soc/virt/GunyahMachine.cpp",
+  "userland/virt/Virtio.h",
+  "boot/darwin/DarwinLoader.c",
+]
+required_markers = [
+  "Sm8750Gunyah",
+  "gunyah-resource-manager",
+  "com.apple.iokit.IOUserEthernet",
+]
+
+# ---------------------------------------------------------------------------
+# Machine-checked upstream baseline (scripts/check_virt_upstream.py)
+# ---------------------------------------------------------------------------
+[[watch]]
+id = "pr858"
+kind = "pull"
+repo = "yzddmr6/onepluspad-2pro-macos"
+number = 858
+baseline_state = "open"
+baseline_merged = false
+baseline_head_sha = "490580ff615646c17072fccf57d9bae7520f336d"
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos/pull/858"
+
+[[watch]]
+id = "issue859"
+kind = "issue"
+repo = "yzddmr6/onepluspad-2pro-macos"
+number = 859
+baseline_state = "open"
+baseline_comments = 5
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos/issues/859"
+
+[[watch]]
+id = "issue500"
+kind = "issue"
+repo = "yzddmr6/onepluspad-2pro-macos"
+number = 500
+baseline_state = "open"
+baseline_comments = 0
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos/issues/500"
+
+[[watch]]
+id = "dev-has-virt-driver"
+kind = "path_absent"
+repo = "yzddmr6/onepluspad-2pro-macos"
+ref = "dev"
+path = "drivers/soc/virt"
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos/tree/dev/drivers/soc/virt"
+
+[[watch]]
+id = "linux-mainline-has-gunyah"
+kind = "path_absent"
+repo = "torvalds/linux"
+ref = "master"
+path = "drivers/virt/gunyah"
+url = "https://github.com/torvalds/linux/tree/master/drivers/virt/gunyah"
+
+[[watch]]
+id = "upstream-dev-head"
+kind = "branch"
+repo = "yzddmr6/onepluspad-2pro-macos"
+branch = "dev"
+baseline_sha = "c19de4b5e850b762a1ce3d471b4d2b8133ddfad8"
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos/commits/dev"
+
+[[watch]]
+id = "unixnu-gunyah-head"
+kind = "branch"
+repo = "TongHuaQWQ/UniXNU-Gunyah"
+branch = "main"
+baseline_sha = "b3cdb05c41386d80d50adcb38df091cdad49187f"
+url = "https://github.com/TongHuaQWQ/UniXNU-Gunyah"
+
+[[watch]]
+id = "unixnu-uke-head"
+kind = "branch"
+repo = "TongHuaQWQ/UniXNU-uke-macOS"
+branch = "main"
+baseline_sha = "fddd1c1bf064a79d644c29d87aadf4dedac3fb08"
+url = "https://github.com/TongHuaQWQ/UniXNU-uke-macOS"
+
+[[watch]]
+id = "gunyah-kvm-bridge-head"
+kind = "branch"
+repo = "Droid-VM/gunyah-kvm-bridge"
+branch = "master"
+baseline_sha = "37784d847b0f674f5380703b95d51803b43678c0"
+url = "https://github.com/Droid-VM/gunyah-kvm-bridge"
+
+[[watch]]
+id = "qemu-gunyah-head"
+kind = "branch"
+repo = "AnyLaySys/qemu-gunyah"
+branch = "main"
+baseline_sha = "68cd5073edf1c321c9a31d79b6dd9e841b690e83"
+url = "https://github.com/AnyLaySys/qemu-gunyah"
+
+[[watch]]
+id = "edk2-gunyah-head"
+kind = "branch"
+repo = "Droid-VM/edk2-gunyah"
+branch = "droidvm"
+baseline_sha = "b90e03c8051823be6fcf02b466ac8ccf720c3a34"
+url = "https://github.com/Droid-VM/edk2-gunyah"
+
+[[watch]]
+id = "crosvm-head"
+kind = "branch"
+repo = "Droid-VM/crosvm"
+branch = "droidvm"
+baseline_sha = "da669d80d0bb4c83c32cc0c6fbb8aa424de5fb29"
+url = "https://github.com/Droid-VM/crosvm"
+
+[[watch]]
+id = "gunyahvm-head"
+kind = "branch"
+repo = "yzddmr6/GunyahVM"
+branch = "main"
+baseline_sha = "d3b352e30be064fea37b225c92444a9c222584e1"
+url = "https://github.com/yzddmr6/GunyahVM"
+
+[[watch]]
+id = "gunyah-rm-abi-head"
+kind = "branch"
+repo = "quic/gunyah-resource-manager"
+branch = "develop"
+baseline_sha = "99880210df63a632ed1dd4922827f852303d0d99"
+url = "https://github.com/quic/gunyah-resource-manager"
