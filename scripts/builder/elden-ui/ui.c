@@ -85,9 +85,9 @@ static const char *const STR[S_COUNT][2] = {
     [S_WIFI_CONNECTED]= { "Wi-Fi: %s", "Wi-Fi: %s" },
     [S_HERO_FRESH]    = { "安装 macOS", "Install macOS" },
     [S_HERO_MAINTAIN] = { "管理与更新 macOS", "Manage macOS" },
-    [S_SUB_FRESH]     = { "macOS %s · 版本 %s · 全程保护原厂 sda1..sda15", "macOS %s · %s · Stock sda1..sda15 protected" },
+    [S_SUB_FRESH]     = { "macOS %s · 版本 %s · 下一步可选双/三系统保留安卓", "macOS %s · %s · Choose Dual/Triple-OS next (keeps Android)" },
     [S_SUB_MAINTAIN]  = { "已检测到本机 macOS · 目标 macOS %s (%s)", "Existing macOS detected · Target macOS %s (%s)" },
-    [S_BTN_START]     = { "开始安装 macOS", "Install macOS" },
+    [S_BTN_START]     = { "开始安装（双/三/单系统）", "Start Setup (Multi-OS)" },
     [S_BTN_WIFI]      = { "Wi-Fi 网络设置", "Wi-Fi Setup" },
     [S_BTN_WIFI_OK]   = { "Wi-Fi 已连接 (%s)", "Wi-Fi Connected (%s)" },
     [S_DEV_TITLE]     = { "本机硬件与环境自检", "Device Diagnostics" },
@@ -172,6 +172,8 @@ static const struct name_entry SYSTEM_NAMES[] = {
 static const struct name_entry DATA_NAMES[] = {
     { "android_system", "原厂 sda1..sda15 与 Android 系统", "Stock sda1..sda15 & Android OS" },
     { "android_data", "Android 用户数据", "Android user data" },
+    { "android_resize", "请先备份安卓个人数据。缩容后首次进入安卓前，在 Recovery 执行 Format data 清空数据。",
+      "Back up Android data first. After shrinking, run Format data in Recovery before starting Android." },
     { "linux_data", "Mainline Linux 系统分区 (linux_rootfs)", "Mainline Linux rootfs partition" },
     { "macos_data", "macOS 现有系统与用户数据", "Existing macOS data" },
     { "macos_boot", "macOS 引导分区 (macos_esp) 与 boot_a", "macOS ESP & signed boot_a" },
@@ -446,7 +448,7 @@ static void build_welcome(const cJSON *m)
         text(left, a, F_BODY, C_MUTED, 1500);
         box(left, 0, 0, 1, 36, -1, -1, 0, 0);
         lv_obj_t *row = stack(left, LV_FLEX_FLOW_ROW, 28);
-        button(row, 520, 132, T(S_BTN_START), 1, on_mode, "install");
+        button(row, 620, 132, T(S_BTN_START), 1, on_mode, "install");
         if (wssid && *wssid) {
             snprintf(a, sizeof a, T(S_BTN_WIFI_OK), wssid);
             button(row, LV_SIZE_CONTENT, 132, a, 2, on_action, "open_wifi");
@@ -512,10 +514,12 @@ static void build_welcome(const cJSON *m)
     hline(card, 1100);
 
     int chg = jbool(dev, "charging");
-    int bat = (int)jnum(dev, "battery", 0);
-    if (chg) snprintf(a, sizeof a, "%d%% · %s", bat, T(S_CHARGING));
-    else snprintf(a, sizeof a, "%d%%", bat);
-    device_row(card, T(S_BATTERY), a, (bat >= 50 || chg) ? C_FG : C_AMBER);
+    int bat = (int)jnum(dev, "battery", -1);
+    if (bat >= 0 && chg) snprintf(a, sizeof a, "%d%% · %s", bat, T(S_CHARGING));
+    else if (bat >= 0) snprintf(a, sizeof a, "%d%%", bat);
+    else if (chg) snprintf(a, sizeof a, "%s", T(S_CHARGING));
+    else snprintf(a, sizeof a, "%s", lang ? "Detecting…" : "检测中…");
+    device_row(card, T(S_BATTERY), a, (bat >= 50 || chg || bat < 0) ? C_FG : C_AMBER);
     hline(card, 1100);
 
     int unlocked = jbool(dev, "unlocked");

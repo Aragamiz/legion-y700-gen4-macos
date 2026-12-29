@@ -108,6 +108,39 @@ def parse_linux_prebuilt_sums(sums_path: Path) -> dict[str, str]:
     return out
 
 
+GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
+    "https://gh-proxy.org/",
+    "https://wget.la/",
+    "https://hk.gh-proxy.org/",
+)
+_PREFERRED_GITHUB_MIRROR: str | None = None
+
+
+def _candidate_github_urls(url: str) -> list[str]:
+    if not url.startswith(("https://github.com/", "https://raw.githubusercontent.com/")):
+        return [url]
+    cands: list[str] = []
+    if _PREFERRED_GITHUB_MIRROR is not None:
+        cands.append((_PREFERRED_GITHUB_MIRROR + url) if _PREFERRED_GITHUB_MIRROR else url)
+    if url not in cands:
+        cands.append(url)
+    for prefix in GITHUB_MIRROR_PREFIXES:
+        m = prefix + url
+        if m not in cands:
+            cands.append(m)
+    return cands
+
+
+def _remember_github_mirror(original_url: str, succeeded_url: str) -> None:
+    global _PREFERRED_GITHUB_MIRROR
+    if not original_url.startswith(("https://github.com/", "https://raw.githubusercontent.com/")):
+        return
+    if succeeded_url == original_url:
+        _PREFERRED_GITHUB_MIRROR = ""
+    elif succeeded_url.endswith(original_url):
+        _PREFERRED_GITHUB_MIRROR = succeeded_url[: -len(original_url)]
+
+
 def _download_verified(
     url_or_path: str | Path,
     dest: Path,
@@ -132,19 +165,41 @@ def _download_verified(
     total = 0
     try:
         if src_s.startswith(("http://", "https://")):
-            req = urllib.request.Request(src_s, headers={"User-Agent": "elden-multiboot/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp, part.open("wb") as out:
-                cl = resp.headers.get("Content-Length")
-                total = int(cl) if cl and cl.isdigit() else 0
-                while True:
-                    chunk = resp.read(1 << 20)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    h.update(chunk)
-                    done += len(chunk)
-                    if progress_cb:
-                        progress_cb(done, total)
+            urls = _candidate_github_urls(src_s)
+            last_err: Exception | None = None
+            for idx, cand_url in enumerate(urls):
+                h = hashlib.sha256()
+                done = 0
+                total = 0
+                part.unlink(missing_ok=True)
+                eff_timeout = min(timeout_s, 10.0) if (idx == 0 and len(urls) > 1 and cand_url == src_s and _PREFERRED_GITHUB_MIRROR is None) else timeout_s
+                try:
+                    req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-multiboot/1.0"})
+                    with urllib.request.urlopen(req, timeout=eff_timeout) as resp, part.open("wb") as out:
+                        cl = resp.headers.get("Content-Length")
+                        total = int(cl) if cl and cl.isdigit() else 0
+                        while True:
+                            chunk = resp.read(1 << 20)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            h.update(chunk)
+                            done += len(chunk)
+                            if progress_cb:
+                                progress_cb(done, total)
+                    got = h.hexdigest()
+                    if want and got != want:
+                        raise ValueError(f"SHA-256 mismatch for {dest.name}: got {got}, expected {want}")
+                    _remember_github_mirror(src_s, cand_url)
+                    os.replace(part, dest)
+                    return dest
+                except Exception as exc:
+                    last_err = exc
+                    part.unlink(missing_ok=True)
+                    if idx + 1 < len(urls):
+                        continue
+            assert last_err is not None
+            raise last_err
         else:
             src_p = Path(src_s)
             if not src_p.is_file():
@@ -160,11 +215,11 @@ def _download_verified(
                     done += len(chunk)
                     if progress_cb:
                         progress_cb(done, total)
-        got = h.hexdigest()
-        if want and got != want:
-            raise ValueError(f"SHA-256 mismatch for {dest.name}: got {got}, expected {want}")
-        os.replace(part, dest)
-        return dest
+            got = h.hexdigest()
+            if want and got != want:
+                raise ValueError(f"SHA-256 mismatch for {dest.name}: got {got}, expected {want}")
+            os.replace(part, dest)
+            return dest
     except Exception:
         part.unlink(missing_ok=True)
         raise

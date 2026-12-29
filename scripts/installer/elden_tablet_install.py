@@ -46,6 +46,47 @@ SECTOR_BYTES = 4096
 PRIMARY_GPT_BYTES = 24_576  # LBA 0..5 ONLY (LBA 6 starts protected sda1 proinfo)
 BACKUP_GPT_BYTES = 20_480   # 5 sectors (16 KiB entries + 4 KiB backup header)
 MIN_BATTERY_PCT = 50
+GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
+    "https://gh-proxy.org/",
+    "https://wget.la/",
+    "https://hk.gh-proxy.org/",
+)
+_PREFERRED_GITHUB_MIRROR: str | None = None
+
+
+def candidate_download_urls(url: str) -> list[str]:
+    """Return ordered URLs for GitHub assets with automatic China-friendly mirror failover.
+
+    Non-GitHub URLs (e.g. Apple CDN or already-proxied URLs) are returned as-is.
+    Once a mirror succeeds, `_PREFERRED_GITHUB_MIRROR` is cached so subsequent files hit it immediately.
+    """
+    if not url.startswith(("https://github.com/", "https://raw.githubusercontent.com/")):
+        return [url]
+    candidates: list[str] = []
+    if _PREFERRED_GITHUB_MIRROR is not None:
+        candidates.append((_PREFERRED_GITHUB_MIRROR + url) if _PREFERRED_GITHUB_MIRROR else url)
+    # If an explicit HTTP(S) proxy is configured, try direct via proxy first
+    has_proxy = bool(os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY"))
+    if has_proxy and url not in candidates:
+        candidates.append(url)
+    # Try direct first with a short connect timeout (or mirrors right after if direct times out)
+    if url not in candidates:
+        candidates.append(url)
+    for prefix in GITHUB_MIRROR_PREFIXES:
+        mirrored = prefix + url
+        if mirrored not in candidates:
+            candidates.append(mirrored)
+    return candidates
+
+
+def _remember_github_mirror(original_url: str, succeeded_url: str) -> None:
+    global _PREFERRED_GITHUB_MIRROR
+    if not original_url.startswith(("https://github.com/", "https://raw.githubusercontent.com/")):
+        return
+    if succeeded_url == original_url:
+        _PREFERRED_GITHUB_MIRROR = ""
+    elif succeeded_url.endswith(original_url):
+        _PREFERRED_GITHUB_MIRROR = succeeded_url[: -len(original_url)]
 
 
 def _load_module(name: str, path: Path):
@@ -190,19 +231,42 @@ def download_file_verified(
 
     try:
         if src_str.startswith(("http://", "https://")):
-            req = urllib.request.Request(src_str, headers={"User-Agent": "elden-installer/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp, part.open("wb") as out:
-                cl = resp.headers.get("Content-Length")
-                total = int(cl) if cl and cl.isdigit() else 0
-                while True:
-                    chunk = resp.read(1 << 20)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    h.update(chunk)
-                    done += len(chunk)
-                    if progress_cb:
-                        progress_cb(done, total)
+            urls = candidate_download_urls(src_str)
+            last_err: Exception | None = None
+            for idx, cand_url in enumerate(urls):
+                h = hashlib.sha256()
+                done = 0
+                total = 0
+                part.unlink(missing_ok=True)
+                # Use a fast 10s probe timeout on the initial direct GitHub attempt when mirrors are available
+                eff_timeout = min(timeout_s, 10.0) if (idx == 0 and len(urls) > 1 and cand_url == src_str and _PREFERRED_GITHUB_MIRROR is None) else timeout_s
+                try:
+                    req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
+                    with urllib.request.urlopen(req, timeout=eff_timeout) as resp, part.open("wb") as out:
+                        cl = resp.headers.get("Content-Length")
+                        total = int(cl) if cl and cl.isdigit() else 0
+                        while True:
+                            chunk = resp.read(1 << 20)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            h.update(chunk)
+                            done += len(chunk)
+                            if progress_cb:
+                                progress_cb(done, total)
+                    got = h.hexdigest()
+                    if got != expected:
+                        raise ValueError(f"SHA-256 mismatch for {dest_path.name}: got {got}, expected {expected}")
+                    _remember_github_mirror(src_str, cand_url)
+                    os.replace(part, dest_path)
+                    return dest_path
+                except Exception as exc:
+                    last_err = exc
+                    part.unlink(missing_ok=True)
+                    if idx + 1 < len(urls):
+                        continue
+            assert last_err is not None
+            raise last_err
         else:
             src_p = Path(src_str)
             if not src_p.is_file():
@@ -218,11 +282,11 @@ def download_file_verified(
                     done += len(chunk)
                     if progress_cb:
                         progress_cb(done, total)
-        got = h.hexdigest()
-        if got != expected:
-            raise ValueError(f"SHA-256 mismatch for {dest_path.name}: got {got}, expected {expected}")
-        os.replace(part, dest_path)
-        return dest_path
+            got = h.hexdigest()
+            if got != expected:
+                raise ValueError(f"SHA-256 mismatch for {dest_path.name}: got {got}, expected {expected}")
+            os.replace(part, dest_path)
+            return dest_path
     except Exception:
         part.unlink(missing_ok=True)
         raise
@@ -254,15 +318,21 @@ def download_and_verify_prebuilt(
         remote_sums_dst = dest_dir / "PREBUILT-SHA256SUMS.remote"
         try:
             if is_http:
-                req = urllib.request.Request(
-                    f"{src_str}/PREBUILT-SHA256SUMS", headers={"User-Agent": "elden-installer/1.0"}
-                )
-                with urllib.request.urlopen(req, timeout=30.0) as resp:
-                    raw_sums = resp.read()
-                if len(raw_sums) > 0 and len(raw_sums) < 65536:
-                    remote_sums_dst.write_bytes(raw_sums)
-                    parse_prebuilt_sums(remote_sums_dst)
-                    active_sums_path = remote_sums_dst
+                sums_raw_url = f"{src_str}/PREBUILT-SHA256SUMS"
+                for cand_url in candidate_download_urls(sums_raw_url):
+                    try:
+                        req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
+                        with urllib.request.urlopen(req, timeout=10.0) as resp:
+                            raw_sums = resp.read()
+                        if 0 < len(raw_sums) < 65536:
+                            remote_sums_dst.write_bytes(raw_sums)
+                            parse_prebuilt_sums(remote_sums_dst)
+                            _remember_github_mirror(sums_raw_url, cand_url)
+                            active_sums_path = remote_sums_dst
+                            break
+                    except Exception:
+                        remote_sums_dst.unlink(missing_ok=True)
+                        continue
             else:
                 local_sums = Path(src_str) / "PREBUILT-SHA256SUMS"
                 if local_sums.is_file():

@@ -391,13 +391,33 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         srv.handle({"action": "default_account"})
         self.assertEqual(msgs[-1]["screen"], "confirm")
         self.assertIn("android_system", msgs[-1]["keep"])
-        self.assertIn("android_data", msgs[-1]["keep"])
+        self.assertNotIn("android_data", msgs[-1]["keep"])
+        self.assertIn("android_resize", msgs[-1]["erase"])
 
         # Confirm executes worker -> progress -> done
         srv.handle({"action": "confirm"})
         srv.worker.join(timeout=5)
         self.assertEqual(msgs[-1]["screen"], "done")
         self.assertEqual(done_flag, [("android-macos", "zh_CN", {})])
+
+    def test_android_data_confirmation_matches_partition_operation(self) -> None:
+        server = _load("elden_setup_server", "scripts/installer/elden_setup_server.py")
+        srv = server.EldenSetupServer(lambda line: None, async_net=False)
+        srv.device = {"disk_gb": 512}
+        for layout in ("android-macos", "android-linux-macos", "macos"):
+            srv.layout = layout
+            srv.mode = "install"
+            msg = srv._confirm_msg()
+            self.assertNotIn("android_data", msg["keep"])
+            self.assertIn("android_data" if layout == "macos" else "android_resize", msg["erase"])
+            for mode in ("update", "reinstall-macos"):
+                srv.mode = mode
+                msg = srv._confirm_msg()
+                self.assertIn("android_data", msg["keep"])
+                self.assertNotIn("android_resize", msg["erase"])
+        ui = (REPO_ROOT / "scripts/builder/elden-ui/ui.c").read_text()
+        self.assertIn('"android_resize"', ui)
+        self.assertIn("在 Recovery 执行 Format data", ui)
 
     def test_resolve_tb322fc_firmware_batches_bans_and_adreno_autofetch(self) -> None:
         """Verify real resolve_tb322fc_firmware(): .096 & .063 alt whitelist, non-banned ZUXOS OTA touch/Wi-Fi
@@ -1329,6 +1349,67 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertEqual(created_exclusively, ["project.img", "overlay.tar", "scratch-project.img"])
             self.assertTrue((work_dir / "scratch-project.img").is_file())
             self.assertFalse(proj_tmp.exists(), "proj-build/ should be removed after packing to free RAM tmpfs")
+
+    def test_github_mirror_failover_and_cold_boot_battery_unknown(self) -> None:
+        """Verify GitHub downloads fall back to gh-proxy mirrors with SHA-256 checks and cold-boot missing battery reports -1 (not 0%)."""
+        import io
+        import urllib.error
+
+        raw_url = "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.2-elden/sample.bin"
+        payload = b"elden-mirror-failover-verified-payload"
+        want_sha = hashlib.sha256(payload).hexdigest()
+
+        # Apple CDN / non-GitHub URLs must NOT be rewritten through GitHub mirrors
+        apple_url = "https://updates.cdn-apple.com/2026/sample.ipsw"
+        self.assertEqual(TAB.candidate_download_urls(apple_url), [apple_url])
+
+        seen_urls: list[str] = []
+
+        class _Resp(io.BytesIO):
+            headers = {"Content-Length": str(len(payload))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=10.0):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            seen_urls.append(u)
+            if u == raw_url:
+                raise urllib.error.URLError("timed out")
+            if u.startswith("https://gh-proxy.org/"):
+                return _Resp(payload)
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "sample.bin"
+            old_pref = TAB._PREFERRED_GITHUB_MIRROR
+            try:
+                TAB._PREFERRED_GITHUB_MIRROR = None
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    got = TAB.download_file_verified(raw_url, dst, want_sha)
+                self.assertEqual(got.read_bytes(), payload)
+                self.assertEqual(seen_urls, [raw_url, "https://gh-proxy.org/" + raw_url])
+                self.assertEqual(TAB._PREFERRED_GITHUB_MIRROR, "https://gh-proxy.org/")
+            finally:
+                TAB._PREFERRED_GITHUB_MIRROR = old_pref
+
+            # Empty /sys/class/power_supply before ADSP battmgr finishes boot must yield battery=-1 (not 0%)
+            setup_mod = _load("elden_setup_server_mirror_test", "scripts/installer/elden_setup_server.py")
+            empty_ps = Path(td) / "empty_ps"
+            empty_ps.mkdir()
+            dev = setup_mod.probe_tb322fc_device(
+                meminfo=Path(td) / "missing_mem",
+                sda_size=Path(td) / "missing_sda",
+                partlabel_dir=Path(td) / "missing_pl",
+                cmdline_path=Path(td) / "missing_cmd",
+                power_sysfs=empty_ps,
+                fw_report_path=Path(td) / "missing_fw",
+            )
+            self.assertEqual(dev["battery"], -1)
+            self.assertFalse(dev["charging"])
 
 
 if __name__ == "__main__":

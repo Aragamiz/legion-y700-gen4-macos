@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import traceback
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -98,7 +99,7 @@ def probe_tb322fc_device(
         unlocked = ("androidboot.verifiedbootstate=orange" in txt) or ("androidboot.flash.locked=0" in txt)
 
     pwr = ti.read_linux_power_status(power_sysfs)
-    battery = pwr.battery_pct if pwr.battery_pct is not None else 0
+    battery = pwr.battery_pct if pwr.battery_pct is not None else -1
     charging = pwr.charger_online
 
     fw_ok = False
@@ -292,6 +293,22 @@ class EldenSetupServer:
         # Pre-warm wpa_supplicant & initial Wi-Fi scan asynchronously so tapping Wi-Fi is instant
         if self.async_net and os.path.exists(self.net_bin):
             threading.Thread(target=self._prewarm_wifi, daemon=True).start()
+        # ADSP qcom-battmgr takes ~2-4s after remoteproc start to expose /sys/class/power_supply;
+        # poll briefly in background and push a live battery refresh onto the Welcome screen.
+        if self.probe_fn is probe_tb322fc_device and int(self.device.get("battery", -1)) < 0:
+            threading.Thread(target=self._await_power_ready, daemon=True).start()
+
+    def _await_power_ready(self) -> None:
+        for _ in range(12):
+            time.sleep(1.0)
+            if self.stopping:
+                return
+            self._refresh_power_quick()
+            if int(self.device.get("battery", -1)) >= 0 or self.device.get("charging"):
+                cur = self.current()
+                if cur and cur.get("screen") == "welcome":
+                    self.send(self._welcome_msg())
+                return
 
     def _prewarm_wifi(self) -> None:
         self._refresh_net_status_quick()
@@ -430,14 +447,17 @@ class EldenSetupServer:
             erase = ["macos_boot"]
             keep = ["android_system", "android_data", "macos_data"]
             mins = 2
-        elif layout_id == "android-linux-macos":
-            erase = ["macos_data", "linux_data", "macos_boot"]
-            keep = ["android_system"]
-            mins = 16
         else:
             erase = ["macos_data", "macos_boot"]
-            keep = ["android_system", "android_data"] if layout_id != "macos" else ["android_system"]
+            keep = ["android_system"]
             mins = 12
+            if layout_id == "android-linux-macos":
+                erase.insert(1, "linux_data")
+                mins = 16
+            if self.mode == "reinstall-macos":
+                keep.append("android_data")
+            else:
+                erase.insert(0, "android_data" if layout_id == "macos" else "android_resize")
         return {
             "screen": "confirm",
             "mode": self.mode or "install",
