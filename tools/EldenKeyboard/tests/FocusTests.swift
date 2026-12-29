@@ -21,6 +21,36 @@ private final class Node: FocusElement {
 }
 
 extension TypingTests {
+    static func checkCandidateInsertion() {
+        let field = AXUIElementCreateApplication(getpid())
+        let focus = InputFocus.editor(field, false)
+        var calls = 0
+        let result = CandidateInsertion.insert("你好", into: focus) { element, text in
+            precondition(element == field && text == "你好")
+            calls += 1
+            return .success
+        }
+        precondition(result == .inserted && calls == 1)
+        // VS Code exposes a writable AXTextArea but ignores a successful AX write.
+        func webCommit(_ target: InputFocus<AXUIElement>) -> CandidateInsertion {
+            CandidateInsertion.insert("你好", into: target, chromium: true) { _, _ in
+                preconditionFailure("never attempt AXSelectedText in a Chromium editor")
+            }
+        }
+        precondition(webCommit(focus) == .useKeyboard)
+        precondition(webCommit(.editor(field, true)) == .retry)
+        precondition(webCommit(.outside) == .retry)
+        precondition(webCommit(.unavailable) == .retry)
+        print("PASS Chromium Unicode delivery, secure input and lost focus")
+        precondition(CandidateInsertion.insert("你好", into: focus) { _, _ in .attributeUnsupported } == .useKeyboard)
+        precondition(CandidateInsertion.insert("你好", into: focus) { _, _ in .cannotComplete } == .retry)
+        precondition(CandidateInsertion.insert("你好", into: focus) { _, _ in .invalidUIElement } == .retry)
+        precondition(CandidateInsertion.insert("你好", into: .editor(field, true)) { _, _ in
+            preconditionFailure("secure input")
+        } == .retry)
+        print("PASS candidate insertion, unsupported editor fallback, secure input and uncertain write")
+    }
+
     static func checkSpotlight() {
         func owner(_ id: String, layer: Int = 23, width: Double = 640,
                    height: Double = 57, alpha: Double = 1) -> pid_t? {
