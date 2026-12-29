@@ -601,6 +601,20 @@ class DeviceOps:
         progress_cb,
     ) -> dict:
         """Execute Linux arm64 APFS + Mach-O inventory + KC + BOOT.BIN + GKI v4 raw boot assembly."""
+        def _emit(pct: int, eta_s: int) -> None:
+            if progress_cb is not None:
+                progress_cb(3, pct, eta_s)
+
+        # Clean stale assembly artifacts from any prior failed attempt in the same RAM session:
+        # upstream build_volumes.empty() ('xb'), build_volumes.overlay() ('x'), and packed_ramdisk.pack() ('xb')
+        # open outputs exclusively and fail with [Errno 17] File exists if proj-build/ or asm-work/ is reused.
+        stale_scratch_mnt = work_dir / "ufs-scratch"
+        if stale_scratch_mnt.exists() and os.path.ismount(stale_scratch_mnt):
+            subprocess.run(["umount", "-l", str(stale_scratch_mnt)], check=False)
+        if work_dir.exists():
+            shutil.rmtree(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+
         upstream = self.cfg.upstream_repo
         elden_repo = self.cfg.elden_repo
         cfg_toml = tomllib.loads((elden_repo / "config/elden_config.toml").read_text(encoding="utf-8"))
@@ -640,19 +654,25 @@ class DeviceOps:
         ipsw_src, members = up_tablet.apple_members(build_ver)
         kc_member = members["KernelCache"]
         kc_archive = up_tablet.download_member(ipsw_src, kc_member, downloads_dir, up_tablet.Progress(None, "download", kc_member["compressed"]), mirror_str)
-        progress_cb(3, 55, 180)
+        _emit(55, 180)
 
         # Build containerless APFS project.img + DBRDISK1 scratch-project.img
         proj_tmp = work_dir / "proj-build"
+        if proj_tmp.exists():
+            shutil.rmtree(proj_tmp)
         proj_tmp.mkdir(parents=True, exist_ok=True)
         proj_img = proj_tmp / "project.img"
-        build_volumes.empty(proj_img, max(256, build_volumes.project_size_mib(profile_dict)) << 20)
-        apfs_vm.run([tools.mkapfs(), "-L", "Project", "-u", build_volumes.UUID["Project"], proj_img])
-        build_volumes.project(tools, proj_img, proj_tmp, profile_dict)
         scratch_proj = work_dir / "scratch-project.img"
         scratch_proj.unlink(missing_ok=True)
-        packed_ramdisk.pack(proj_img, scratch_proj)
-        progress_cb(3, 68, 120)
+        try:
+            build_volumes.empty(proj_img, max(256, build_volumes.project_size_mib(profile_dict)) << 20)
+            apfs_vm.run([tools.mkapfs(), "-L", "Project", "-u", build_volumes.UUID["Project"], proj_img])
+            build_volumes.project(tools, proj_img, proj_tmp, profile_dict)
+            packed_ramdisk.pack(proj_img, scratch_proj)
+        finally:
+            # Release the ~256+ MiB uncompressed project.img from RAM tmpfs immediately
+            shutil.rmtree(proj_tmp, ignore_errors=True)
+        _emit(68, 120)
 
         anchor = work_dir / "disk.json"
         seed = work_dir / "scratch-disk.img"
@@ -723,6 +743,9 @@ class DeviceOps:
                 ufs_cache = scratch_mnt / "apple"
                 ufs_work = scratch_mnt / "work"
                 ufs_cache.mkdir(parents=True, exist_ok=True)
+                # Always start ufs_work fresh on reused scratch ext4 (build_volumes.original_settings/overlay use 'xb'/'x')
+                if ufs_work.exists():
+                    shutil.rmtree(ufs_work)
                 ufs_work.mkdir(parents=True, exist_ok=True)
                 ufs_tools = apfs_vm.Local(ufs_work, str(self.cfg.apfs_ko), str(self.cfg.programs_dir))
 
@@ -741,6 +764,10 @@ class DeviceOps:
                 images: dict[str, Path] = {}
                 for comp in ("OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"):
                     m = members[comp]
+                    plain = ufs_cache / m["plain"] if comp != "OS" and m.get("plain") else None
+                    if plain is not None and up_tablet._have(plain, m["plain_bytes"], m["plain_sha256"]):
+                        images[comp] = plain
+                        continue
                     arc = up_tablet.download_member(
                         ipsw_src, m, ufs_cache,
                         up_tablet.Progress(None, "download", m["compressed"]), mirror_str,
@@ -748,13 +775,13 @@ class DeviceOps:
                     key = up_tablet.decryption_key(m, arc, mirror_str)
                     if comp == "OS":
                         up_tablet.decrypt(m, arc, key, disk_loop, main_geom[0], up_tablet.Progress(None, "assemble", m["plain_bytes"]))
-                        arc.unlink(missing_ok=True)
                     else:
-                        plain = ufs_cache / m["plain"]
+                        assert plain is not None
+                        plain.unlink(missing_ok=True)
                         up_tablet.decrypt(m, arc, key, plain, 0, up_tablet.Progress(None, "assemble", m["plain_bytes"]))
                         arc.unlink(missing_ok=True)
                         images[comp] = plain
-                progress_cb(3, 75, 100)
+                _emit(75, 100)
 
                 disk_bytes = logical
                 layout_record = build_volumes.system(
@@ -778,7 +805,9 @@ class DeviceOps:
                 # The final layout replaces disk.json. Bind both inventories to that exact file.
                 up_tablet.bind(work_dir / "root-inventory.json", anchor)
                 inventory = up_tablet.bind(work_dir / "inventory.json", anchor)
-                build_volumes.check(tools, disk_loop, final_layout, work_dir / "apfsck-work")
+                apfsck_work = work_dir / "apfsck-work"
+                apfsck_work.mkdir(parents=True, exist_ok=True)
+                build_volumes.check(tools, disk_loop, final_layout, apfsck_work)
                 up_tablet.detach(disk_loop)
                 disk_loop = None
                 up_tablet.store_commit(partition, pages, (workspace, {p for p in written if p >= workspace}))
@@ -798,7 +827,7 @@ class DeviceOps:
 
         graphics_tc = work_dir / "graphics.trustcache"
         graphics_tc.write_bytes(trust_gate.make_trust(inventory["records"], apple_tc_path.read_bytes()))
-        progress_cb(3, 82, 60)
+        _emit(82, 60)
 
         # Decompress KernelCache -> desktop_collection.bin & link elden kernelcollection-persistent.bin
         up_tablet.base_collection(kc_archive, hydrated_out)
@@ -1054,7 +1083,9 @@ def run_on_device_install(
                     cfg.lun0_dev, board_toml=board_toml, android_userdata_gib=ud_gib
                 )
             carve_layout = plan["layout"]
-            (ram_backup_dir / "gpt_primary_orig.bin").write_bytes(plan["original_primary_gpt_bytes"])
+            gpt_orig_backup = ram_backup_dir / "gpt_primary_orig.bin"
+            if not gpt_orig_backup.is_file():
+                gpt_orig_backup.write_bytes(plan["original_primary_gpt_bytes"])
             ti.apply_carved_gpt(cfg.lun0_dev, plan, dry_run=cfg.dry_run)
             if not cfg.dry_run:
                 ops.refresh_partlabels()
@@ -1163,7 +1194,7 @@ def run_on_device_install(
             downloads_dir=downloads_dir,
             work_dir=cfg.work_root / "asm-work",
             esp_scan_dir=esp_scan_copy,
-            progress_cb=emit,
+            progress_cb=lambda _step, pct, eta: emit(steps_map["assemble"], pct, eta),
         )
         # Stage locally extracted erhai-sensors.pack (Pitfall #82: auto-rotation + ALS) if present and valid
         sensors_pack_sha: str | None = None
@@ -1177,7 +1208,10 @@ def run_on_device_install(
             sensors_pack_sha = sp_info["sha256"]
 
         # Stage local TB322FC touch FW to EFI/UniXNU/touch.bin for 3K rotated graphical picker touch input
-        touch_fw_src = verified_fw.get("touch")
+        touch_fw_src = (
+            verified_fw.get("Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin")
+            or verified_fw.get("touch")
+        )
         if touch_fw_src is not None and Path(touch_fw_src).is_file():
             assembled["touch_fw"] = Path(touch_fw_src)
 

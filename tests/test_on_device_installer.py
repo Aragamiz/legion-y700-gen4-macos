@@ -1201,6 +1201,135 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertIn('"scripts/elden_sensor_pack.py"', ib_src)
             self.assertIn("--persist-dev /dev/disk/by-partlabel/persist", ib_src)
 
+    def test_pitfall117_on_device_retry_cleanup_apfsck_dir_and_touch_fw(self) -> None:
+        """Pitfall #117: retrying assembly in the same RAM session must clean stale asm-work/proj-build
+        and ufs-scratch/work so exclusive-create ('xb'/'x') build_volumes calls never fail with
+        [Errno 17] File exists, apfsck-work must be created before build_volumes.check(), and
+        EFI/UniXNU/touch.bin must resolve the verified novatek_ts_csot_3k_fw.bin key."""
+        eng_src = (REPO_ROOT / "scripts/installer/elden_on_device_engine.py").read_text(encoding="utf-8")
+        lin_src = (REPO_ROOT / "scripts/elden-assemble-linux.py").read_text(encoding="utf-8")
+
+        # 1. Source-level invariants for ufs-scratch/work reset, apfsck-work mkdir, and touch_fw key
+        self.assertIn("shutil.rmtree(ufs_work)", eng_src)
+        self.assertIn("apfsck_work = work_dir / \"apfsck-work\"", eng_src)
+        self.assertIn("apfsck_work.mkdir(parents=True, exist_ok=True)", eng_src)
+        self.assertIn("apfsck_work = vol_work / \"apfsck-work\"", lin_src)
+        self.assertIn("apfsck_work.mkdir(parents=True, exist_ok=True)", lin_src)
+        self.assertIn('verified_fw.get("Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin")', eng_src)
+
+        # 2. Functional retry test: pre-populate stale asm-work/proj-build/{project.img,overlay.tar}
+        # and verify build_project_and_system wipes them cleanly before invoking exclusive-create empty().
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work_dir = root / "asm-work"
+            proj_tmp = work_dir / "proj-build"
+            proj_tmp.mkdir(parents=True)
+            stale_proj = proj_tmp / "project.img"
+            stale_ovl = proj_tmp / "overlay.tar"
+            stale_proj.write_bytes(b"STALE_PROJECT_IMG")
+            stale_ovl.write_bytes(b"STALE_OVERLAY_TAR")
+
+            # Minimal synthetic upstream modules mirroring build_volumes.empty('xb') + overlay('x')
+            up_dir = root / "up"
+            (up_dir / "pins").mkdir(parents=True)
+            (up_dir / "pins/kernel-build.lock.toml").write_text('[desktop_collection]\nbuild = "26C62"\n')
+
+            created_exclusively: list[str] = []
+
+            class _FakeApfsVm:
+                class Local:
+                    def __init__(self, w, ko, prog):
+                        self.w = Path(w)
+                        self.w.mkdir(parents=True, exist_ok=True)
+                    def mkapfs(self):
+                        return "/bin/true"
+                @staticmethod
+                def run(cmd):
+                    return None
+
+            class _FakeBuildVolumes:
+                UUID = {"Project": "5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3"}
+                @staticmethod
+                def project_size_mib(_prof):
+                    return 64
+                @staticmethod
+                def empty(path: Path, size: int):
+                    # Exact upstream exclusive-create 'xb' behavior that threw [Errno 17]
+                    with path.open("xb") as f:
+                        f.write(b"\x00" * 4096)
+                    created_exclusively.append(path.name)
+                @staticmethod
+                def project(_tools, _proj_img: Path, tmp: Path, _prof):
+                    ovl = tmp / "overlay.tar"
+                    with ovl.open("xb") as f:
+                        f.write(b"OVL")
+                    created_exclusively.append(ovl.name)
+
+            class _FakePackedRamdisk:
+                @staticmethod
+                def pack(src: Path, dst: Path):
+                    with dst.open("xb") as f:
+                        f.write(b"DBRDISK1")
+                    created_exclusively.append(dst.name)
+
+            class _FakeTablet:
+                @staticmethod
+                def apple_members(_ver):
+                    return "https://example.invalid", {"KernelCache": {"compressed": 1, "file": "kc"}}
+                @staticmethod
+                def Progress(*_a, **_kw):
+                    return None
+                @staticmethod
+                def download_member(_src, _m, _dl, _prog, _mir):
+                    p = root / "kc.bin"
+                    p.write_bytes(b"KC")
+                    return p
+
+            class _FakeAsmMod:
+                @staticmethod
+                def compute_boot_args(_cfg, _prof, _flag):
+                    return "boot-args", [], True, False
+                @staticmethod
+                def build_elden_recipe_files(**_kw):
+                    return {}, [], []
+
+            cfg = ENG.EngineConfig(
+                mode="update",
+                upstream_repo=up_dir,
+                elden_repo=REPO_ROOT,
+                work_root=root,
+            )
+            ops = ENG.DeviceOps(cfg)
+
+            fake_mods = {
+                "apfs_vm": _FakeApfsVm,
+                "build_volumes": _FakeBuildVolumes,
+                "packed_ramdisk": _FakePackedRamdisk,
+                "system_disk": object(),
+                "tablet": _FakeTablet,
+                "trust_gate": object(),
+            }
+            orig_load = ENG._load_mod
+            with mock.patch.dict(sys.modules, fake_mods), mock.patch.object(
+                ENG, "_load_mod", side_effect=lambda name, path: _FakeAsmMod if name == "elden_assemble_macos" else orig_load(name, path)
+            ):
+                # Expect clean stop at update-mode missing disk.json AFTER proj-build succeeded & freed RAM!
+                with self.assertRaisesRegex(RuntimeError, "missing EFI/DARWIN/scan/disk.json"):
+                    ops.build_project_and_system(
+                        mode="update",
+                        hydrated_out=root / "hyd",
+                        verified_fw={},
+                        recipe_toml=root / "recipe.toml",
+                        downloads_dir=root / "dl",
+                        work_dir=work_dir,
+                        esp_scan_dir=None,
+                        progress_cb=None,
+                    )
+
+            self.assertEqual(created_exclusively, ["project.img", "overlay.tar", "scratch-project.img"])
+            self.assertTrue((work_dir / "scratch-project.img").is_file())
+            self.assertFalse(proj_tmp.exists(), "proj-build/ should be removed after packing to free RAM tmpfs")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1534,3 +1534,17 @@ guards = [
   "tools/EldenOta/elden-self-update.py::calibrate_scan_dir_for_live_tablet",
   "test_elden_wizard.py::test_tablet_self_updater_firmware_collection_and_diskless_cmd",
 ]
+
+[[pitfalls]]
+id = 117
+workspace_ids = []
+severity = "P0"
+subsystem = "on_device_installer_retry_and_apfsck_dir"
+summary = "Upstream build_volumes.empty() ('xb'), build_volumes.overlay() ('x'), and packed_ramdisk.pack() ('xb') create outputs exclusively, while apfs_vm.local_job() opens work/apfsck.log without creating parent directories. Previously, elden_on_device_engine.py neither created work_dir/apfsck-work before build_volumes.check() (triggering FileNotFoundError on full install/reinstall) nor wiped asm-work / proj-build / ufs-scratch/work between retries in the same RAM session (triggering [Errno 17] File exists: '/run/elden-install-work/asm-work/proj-build/project.img' after tapping Back and retrying). Fix: wipe asm-work (after unmounting any stale ufs-scratch) at build_project_and_system() entry, free proj-build/ right after packing, wipe ufs-scratch/work while preserving ufs-scratch/apple downloads and reusing verified plain Cryptex images, create apfsck-work before build_volumes.check() in both on-device and Linux assemblers, and fix verified_fw touch.bin lookup."
+enforcement = "automated_guard"
+guards = [
+  "scripts/installer/elden_on_device_engine.py::token:shutil.rmtree(ufs_work)",
+  "scripts/installer/elden_on_device_engine.py::token:apfsck_work.mkdir(parents=True, exist_ok=True)",
+  "scripts/elden-assemble-linux.py::token:apfsck_work.mkdir(parents=True, exist_ok=True)",
+  "test_on_device_installer.py::test_pitfall117_on_device_retry_cleanup_apfsck_dir_and_touch_fw",
+]

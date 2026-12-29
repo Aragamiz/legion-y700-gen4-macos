@@ -636,7 +636,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         disk_json.write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
         sysdisk_mod.empty_seed(scratch_disk, args.disk_size_mib * MIB)
-        build_volumes_mod.check(apfs_tools, disk_img, layout, vol_work / "apfsck-work")
+        apfsck_work = vol_work / "apfsck-work"
+        apfsck_work.mkdir(parents=True, exist_ok=True)
+        build_volumes_mod.check(apfs_tools, disk_img, layout, apfsck_work)
 
     proj_tmp = vol_work / "proj-tmp"
     if proj_tmp.exists():
