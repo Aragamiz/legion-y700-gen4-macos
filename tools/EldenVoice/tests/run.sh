@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 set -euo pipefail
 cd "$(dirname "$0")/.."
+bash tests/build_replacement.sh
 mkdir -p build
 out="$(mktemp -d "$PWD/build/voice-tests.XXXXXX")"
 trap 'rm -rf "$out"' EXIT

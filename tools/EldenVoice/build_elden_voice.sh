@@ -8,7 +8,20 @@ fi
 unset SDKROOT
 mkdir -p build
 stage="$(mktemp -d "$PWD/build/stage.XXXXXX")"
-trap 'rm -rf "$stage"' EXIT
+previous="$stage/previous.app"
+output=build/EldenVoice.app
+published=0
+cleanup() {
+    if [[ "$published" == 0 && ( -e "$previous" || -L "$previous" ) ]]; then
+        # Don't overwrite a concurrent build or delete the only working copy.
+        if [[ -e "$output" || -L "$output" ]] || ! mv "$previous" "$output"; then
+            printf 'Previous build preserved at %s\n' "$previous" >&2
+            return
+        fi
+    fi
+    rm -rf "$stage"
+}
+trap cleanup EXIT
 app="$stage/EldenVoice.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/AppIcon.iconset"
 cp Info.plist "$app/Contents/"
@@ -20,6 +33,7 @@ iconutil -c icns "$stage/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.ic
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict --deep "$app"
-if [[ -e build/EldenVoice.app ]]; then mv build/EldenVoice.app "$stage/previous.app"; fi
+if [[ -e "$output" || -L "$output" ]]; then mv "$output" "$previous"; fi
 mv "$app" build/
+published=1
 echo "Built $PWD/build/EldenVoice.app"
