@@ -2,10 +2,11 @@
 
 # AI Agent 端到端刷机与排障执行手册（`TB322FC` / `elden`）
 
-[返回中文首页](../README.md) · [English Home](../README.en.md) · [首次安装指南](FIRST_INSTALL.md) · [多系统教程](MULTI_OS_GUIDE.zh.md) · [排错与黑匣子](TROUBLESHOOTING.md) · [安全红线](../SECURITY.md) · [贡献指南](../CONTRIBUTING.md)
+[返回中文首页](../README.md) · [English Home](../README.en.md) · [首次安装指南](FIRST_INSTALL.md) · [多系统教程](MULTI_OS_GUIDE.zh.md) · [第三方移植包/Root 参考](THIRD_PARTY_ANDROID_PORTS.md) · [排错与黑匣子](TROUBLESHOOTING.md) · [安全红线](../SECURITY.md) · [贡献指南](../CONTRIBUTING.md)
 
-> **适用对象**：任意具备终端 / 脚本执行能力的 AI 编程助手（Claude Code / Cursor / Codex / Antigravity / Gemini CLI 等），用于全流程协助用户完成联想拯救者 Y700 四代（`TB322FC` / `SM8750P`）的 **只读体检 → 9008 安全备份 → 原生 macOS 27.3 单/双/三系统安装 → 工具箱与双系统配置 → 常见故障闭环排障**。  
-> **设计原则**：状态机推进 + 硬门禁拦截（Hard Gates）。**每进入下一阶段前，必须核对当前阶段的「退出门禁」全部 PASS，禁止凭猜测跳过步骤或盲目重刷。**
+> **适用对象**：任意具备终端 / 脚本执行能力的 AI 编程助手（Claude Code / Cursor / Codex / Antigravity / Gemini CLI 等），用于全流程协助用户完成联想拯救者 Y700 四代（`TB322FC` / `SM8750P`）基于 **原厂 ZUXOS** 的 **只读体检 → 9008 安全备份 → （按需 LUN4 重签）→ 原生 macOS 27.3 单/双/三系统安装 → 工具箱与触控锁屏配置 → 常见故障闭环排障**。  
+> **设计原则**：状态机推进 + 硬门禁拦截（Hard Gates）。**每进入下一阶段前，必须核对当前阶段的「退出门禁」全部 PASS，禁止凭猜测跳过步骤或盲目重刷。**  
+> **范围说明**：本手册主流程仅覆盖**原厂 ZUXOS** 标准路径；若涉及澎湃 OS（HyperOS）/ ColorOS 等第三方 Android 移植包或 Android 免解锁 Root，请先查阅独立社区参考文档 [`THIRD_PARTY_ANDROID_PORTS.md`](THIRD_PARTY_ANDROID_PORTS.md)（非官方实验路线，不保证兼容）。
 
 ---
 
@@ -50,16 +51,17 @@ dumpsys battery | grep -E "level:|temperature:"
 
 > **极其容易遗漏的检查点**：务必看清 **`SLOT`** 是 `_a` 还是 `_b`！不少出厂或 OTA 后的平板当前运行在 **B 槽（`_b`）**，后续备份、重签与刷入安装器必须以真实活动槽为准。
 
-### 1.3 路线决策矩阵（AI 根据体检结果自动路由）
+### 1.3 原厂 ZUXOS 路线决策矩阵（AI 根据体检结果自动路由）
 
 | 维度 | 实测情况 | AI 推荐执行路径 |
 | --- | --- | --- |
 | **装机方式** | Windows（无 WSL2）或任意平台新手（**默认首选**） | **路线 A：平板机内 3K 触控安装器（6 秒刷入）**，通过 `Elden一键向导` 或 `scripts/elden-installer-prep.py` 部署，免装 WSL2、免手动提固件 |
 | **装机方式** | macOS 或 Linux / WSL2-KVM 进阶离线定制 | **路线 B：本地预编译组装**（`scripts/elden-assemble-macos.py` / `scripts/elden-assemble-linux.py`），完整步骤见 [`FIRST_INSTALL.md`](FIRST_INSTALL.md) |
-| **原厂 AVB 路线** | ZUXOS `.096` / `.063` / `.073` / `.138`（`pubkey_sha1 = 2597c218...` AOSP `testkey`） | **直通绿锁**（`.063`/`.073` 继承 `rollback_index = 1738713600`） |
-| **原厂 AVB 路线** | ZUXOS `.259` / `.358`（`pubkey_sha1 = 8fcb864f...` 联想 OEM 密钥） | **优先免降级 LUN4 三分区 testkey 重签**（`scripts/elden_resign_testkey_chain.py` 或 `LTBox`，不动 `xbl`/`tz`/`super`/LUN0）。⚠️ **不要盲目全量降级旧 Android 15 9008 包**（锁 BL 易触发 Issue #4 A 槽不开机） |
+| **原厂 AVB 路线** | ZUXOS `.096` / `.063` / `.073` / `.138`（`pubkey_sha1 = 2597c218...` AOSP `testkey`） | **直通绿锁**（`.063`/`.073` 继承 `rollback_index = 1738713600`），阶段 1 备份后直接进入阶段 3 |
+| **原厂 AVB 路线** | ZUXOS `.259` / `.358`（`pubkey_sha1 = 8fcb864f...` 联想 OEM 密钥，锁 BL） | **先执行阶段 2 免降级 LUN4 三分区 testkey 重签**（`scripts/elden_resign_testkey_chain.py`，不动 `xbl`/`tz`/`super`/LUN0）。⚠️ **不要盲目全量降级旧 Android 15 9008 包**（锁 BL 易触发 Issue #4 A 槽不开机） |
 | **原厂 AVB 路线** | 已解锁 Bootloader（`flash.locked=0`） | 传 `--allow-unlocked`（配合 9008 加 `--unlocked-9008`），跳过绿锁签名与回滚限制 |
-| **多系统顺序** | 计划使用**第三方 Android 移植包**（如 HyperOS / ColorOS）+ macOS 双系统 | **必须先完成 Android 移植包刷写并双清开机验证，再装 macOS 双系统，最后再按需给 Android 补免解 Root** |
+
+> 若平板运行的是澎湃 OS（HyperOS）/ ColorOS 等第三方 Android 移植包，请先按 [`THIRD_PARTY_ANDROID_PORTS.md`](THIRD_PARTY_ANDROID_PORTS.md) 核查兼容风险与刷前审计后再决定是否继续。
 
 **阶段 0 退出门禁**：已锁定目标机 `<SERIAL>`、容量（256G/512G/1TB）、真实活动槽（`_a`/`_b`）、BL/AVB 路线，且平板电量 ≥ 50%。
 
@@ -96,13 +98,18 @@ python3 scripts/elden_gpt_carve.py --gpt-main <备份的gpt_main0.bin> --inspect
 
 ---
 
-## 3. 阶段 2（可选）：先刷第三方 Android 移植包时的刷前审计
+## 3. 阶段 2（仅锁 BL `.259`/`.358` 需要）：免降级 LUN4 三分区 testkey 重签
 
-若用户选择在安装 macOS 前先更换 Android 侧系统（如 HyperOS / ColorOS 移植包），AI 在写盘前必须强制执行以下 4 项审计：
-1. **分区 LBA 一致性核对**：对比刷机包 `rawprogram0..5.xml` 中全部写入项与本机实测 6 个 LUN GPT 坐标，确认 100% 匹配，无越界。
-2. **底层 ARB 防回滚检查**：核对包内 `xbl` / `tz` / `hyp` 版本，避免未知跨代或高版本熔丝风险。
-3. **敏感分区保护**：审计 XML 中是否包含擦除/覆写 `persist` / `proinfo` / `modemst*` 的条目；若有，**生成剔除敏感分区的安全版 XML** 后再过 `qdl -n` 空跑。
-4. **跨 ROM 首次开机清数据**：不同 Android ROM 切换时，旧加密 `userdata` 与 `metadata` 会导致开机在「优化应用」后无限重启。刷完后若出现此现象，进 Recovery 执行一次 **`Factory data reset`**（或在 9008 下写入该包配套的空白 `metadata` + `userdata` 初始化镜像），确认**成功进入新 Android 桌面、三码与绿锁完好**后再进入阶段 3。
+> 若平板为 `.096`/`.063`/`.073`/`.138`（`pubkey_sha1 = 2597c218...`）或已解锁 Bootloader，**直接跳过本阶段进入阶段 3**。
+
+锁 BL 的 ZUXOS `.259` / `.358` 设备在完成阶段 1 原厂只读备份后、准备安装器之前，必须先按 [`FIRST_INSTALL.md §1.3`](FIRST_INSTALL.md) 完成免降级 LUN4 重签：
+1. 使用 `scripts/elden_resign_testkey_chain.py`（传入活动槽 `_a`/`_b`、`--gpt4`、原厂 `vbmeta` / `boot` 及 testkey `abl`）生成：
+   - 活动槽 AOSP testkey 签名链：`boot_<slot>_testkey.img`、`vbmeta_<slot>_testkey.img`、`abl_<slot>_testkey.elf`；
+   - 刷写与回滚 XML：`flash_testkey_chain_lun4.xml` 与 `restore_stock_lun4.xml`。
+2. 进 9008 先 `qdl -n` 空跑校验，通过后再刷入 `flash_testkey_chain_lun4.xml`（仅写 LUN4 三分区，不动 `xbl`/`tz`/`super`/LUN0）。
+3. **重启做 Android 开机冒烟验证**：确认平板在锁 BL 绿锁下能正常冷开机进入原厂 Android 桌面，且妥善保留 `boot_<slot>_testkey.img`（供阶段 3 作为 `--stock-boot`）以及 `restore_stock_lun4.xml` + 阶段 1 原始 OEM 备份（供 §6.4 回滚）。
+
+**阶段 2 退出门禁**：锁 BL `.259`/`.358` 设备已完成 LUN4 testkey 重签并通过原厂 Android 开机冒烟验证。
 
 ---
 
@@ -111,10 +118,10 @@ python3 scripts/elden_gpt_carve.py --gpt-main <备份的gpt_main0.bin> --inspect
 > 如采用 Mac / Linux(KVM) 离线预编译组装路线，请直接按 [`FIRST_INSTALL.md`](FIRST_INSTALL.md) 与 [`MULTI_OS_GUIDE.zh.md`](MULTI_OS_GUIDE.zh.md) 执行，严守 `elden_gpt_carve.py` 输出的 `--disk-size-mib`（已扣除 store 头与位图块）与 `erhai-sensors.pack` 必备门禁。
 
 ### 4.1 准备并刷入 3K 触控安装器（~6 秒）
-1. **同步备份当前 Android 引导（含非活动槽 `boot`）**：如果阶段 2 刚换过 Android ROM，务必先 9008 只读备份**当前正在运行的 Android** 的 `boot`、`init_boot`、`vbmeta`、`gpt_main0`、`gpt_main4`；**若准备使用 `--seed-inactive-boot`，必须同时先只读备份非活动槽原 `boot` 并校验 SHA-256 留存**（因该参数会直接覆写非活动槽 `boot`）。
-2. **下载并校验最新 Release 镜像**：从 GitHub Releases 下载最新 `elden-installer-gki-v4.img` 并严格核对 SHA-256（建议优先使用已包含最新多批次触控 PID 修复的 Release）。
+1. **核对双槽 `boot` 备份**：确认阶段 1 已完整备份当前活动槽与非活动槽 `boot` 并校验 SHA-256（**若准备使用 `--seed-inactive-boot`，必须已先只读备份非活动槽原 `boot`**，因该参数会直接覆写非活动槽 `boot`）。
+2. **下载并校验最新 Release 镜像**：从 GitHub Releases 下载最新 `elden-installer-gki-v4.img` 并严格核对 SHA-256（确保包含多批次触控 PID 修复）。
 3. **使用向导或 CLI 生成签名镜像与 XML**：
-   - **锁 BL `.259`/`.358` 重签路线特别注意**：`scripts/elden-installer-prep.py` 会拒绝原厂联想 OEM 签名（`8fcb864f...`）的 `--stock-boot`。在完成阶段 0 规定的 LUN4 三分区 testkey 重签后，此处 `--stock-boot` **必须传入重签链路生成的 AOSP testkey 版 `boot` 镜像**（同时妥善保留原厂 OEM `boot`/`vbmeta`/`abl` 备份供日后还原）。
+   - **锁 BL `.259`/`.358` 重签路线注意**：`scripts/elden-installer-prep.py` 会拒绝原厂联想 OEM 签名（`8fcb864f...`）的 `--stock-boot`。此处 `--stock-boot` **必须传入阶段 2 重签产出的 `boot_<slot>_testkey.img`**（原始 OEM `boot`/`vbmeta`/`abl` 备份保留用于回滚）。
    ```bash
    # 示例：当前 Android 运行在 A 槽，需保留原厂绿锁时（使用 --seed-inactive-boot 前确保已备份非活动槽 boot）：
    python3 scripts/elden-installer-prep.py \
@@ -126,7 +133,7 @@ python3 scripts/elden_gpt_carve.py --gpt-main <备份的gpt_main0.bin> --inspect
      --seed-inactive-boot \
      --out <工作目录>
    ```
-   > **⚠️ 关键防坑点 `--seed-inactive-boot`**：该参数原用于非活动槽为空的设备；如果平板曾发生过跨槽刷机（例如原厂在 B 槽运行旧版 ZUXOS，后来在 A 槽刷了新系统），在**已先备份原非活动槽 `boot` 并校验 SHA-256** 的前提下，传入 `--seed-inactive-boot` 可将当前活动 Android 的 `boot` 种入非活动槽，防止机内安装器后续合成双系统 Stage 0 引导时错抓残留的旧系统内核！
+   > **⚠️ 关键防坑点 `--seed-inactive-boot`**：该参数原用于非活动槽为空的设备；若平板曾发生过跨槽 OTA/刷机，在**已先备份原非活动槽 `boot` 并校验 SHA-256** 的前提下，传入 `--seed-inactive-boot` 可将当前活动 Android 的 `boot` 种入非活动槽，防止机内安装器后续合成双系统 Stage 0 引导时错抓残留的旧系统内核。
 4. **先空跑再实刷**：执行 `qdl -n` 干测通过后实刷（通常约 2–6 秒），平板将自动重启进入 3K 触控安装器界面。
 
 ### 4.2 平板端 3K 触控安装器操作门禁
@@ -149,16 +156,24 @@ python3 scripts/elden_gpt_carve.py --gpt-main <备份的gpt_main0.bin> --inspect
 ### 5.1 开启 SSH（强烈推荐 AI 第一步引导用户开启）
 在平板 macOS「系统设置 → 通用 → 共享」打开 **远程登录（SSH）**，确认局域网 IP `<tablet-lan-ip>`。开启 SSH 后，AI 可直接远程完成工具箱安装、日志抓取、参数修复与紧急系统切换，**极大降低触控操作或锁屏卡死的风险**。
 
-### 5.2 安装配套工具箱与配置权限
-从对应 Release 下载预编译 `toolkit` 包（或使用新版 `EldenToolbox`），解压后执行统一管理脚本：
+### 5.2 安装完整配套工具箱、启用触控锁屏与配置权限
+从对应 Release 下载最新预编译 `toolkit` 包，解压后执行统一管理脚本（**纯触控平板推荐直接装齐全部 7 件套，包含 `toolbox` 管理中心与 `unlock` 触控锁屏插件**）：
 ```bash
-# 推荐先装核心组件并启用登录自启（是否启用 unlock 请先核对对应 Release 的锁屏修复说明）：
-bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota,haptics --autostart
+# 推荐：安装全部 7 件套（toolbox + status + keyboard + powerkey + ota + haptics + unlock）并启用安全自启
+bash tools/install_elden_toolkit.sh --install all --autostart
+
+# 若平板仅配合实体键盘使用或明确关闭了锁屏密码，也可只安装常用 5 件套：
+# bash tools/install_elden_toolkit.sh --install toolbox,status,keyboard,powerkey,ota --autostart
 ```
-随后必须完成 **TCC 权限授权与软键盘切换**：
-1. 在「系统设置 → 隐私与安全性 → **辅助功能** / **输入监控** / **系统与 App 保护覆盖**」中，点击 `+` 号加入 `/Applications/Elden*.app` 并开启开关（AI 可通过 SSH 运行 `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` 直接把设置页弹到平板前台）。
+> **关于 `EldenUnlock`（`unlock`）的安全机制**：安装 `unlock` 本身**默认不强制改写系统 AuthorizationDB**；在打开 `/Applications/EldenUnlock.app` 首次设置触控 PIN / 图案后才会安全启用自绘锁屏，并在应用内提供带密码校验的随时开关（也可随时通过 `/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh` 回退到原生锁屏）。最新版已自动在 LoginWindow 侧抑制原生无障碍键盘叠加（Pitfall #123）。
+
+随后必须完成 **TCC 权限授权、触控锁屏启用与软键盘切换**：
+1. **优先用 `EldenToolbox.app` 自检权限**：打开 `/Applications/EldenToolbox.app` 一键检查各组件权限与状态，或在「系统设置 → 隐私与安全性 → **辅助功能** / **输入监控** / **系统与 App 保护覆盖**」中点击 `+` 号加入 `/Applications/Elden*.app` 并开启开关（AI 可通过 SSH 运行 `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` 直接把设置页弹到平板前台）。
 2. **SSH 下重启 GUI App 的正确姿势**：SSH 会话中直接 `open -a` 容易报 `-600`，改用 `launchctl kickstart -k gui/$(id -u)/<LaunchAgentLabel>` 刷新生效。
-3. **关闭原生黑色无障碍键盘的安全顺序**：苹果自带的无障碍键盘（`Assistive Control`）仅用于装机兜底，在横屏下无法输入数字且不易点击关闭。**必须先让用户在任意输入框确认 `EldenKeyboard` 液态玻璃软键盘已正常弹出打字后**，再关闭原生无障碍键盘（`virtualKeyboardOnOff = 0` 并结束 `Assistive Control`），切忌提前关闭导致无键盘可用！
+3. **关闭原生黑色无障碍键盘的安全红线**：
+   - `EldenKeyboard` 属于用户级进程，macOS 原生 LoginWindow 锁屏界面无法拉起它；而苹果自带的无障碍键盘（`Assistive Control`）仅用于装机兜底，在横屏下不便日常使用。
+   - **严禁在「未启用 `EldenUnlock` 且开启锁屏密码」的情况下关闭原生无障碍键盘**，否则平板一旦锁屏将没有任何软键盘可输入密码！
+   - 正确顺序：**先在桌面确认 `EldenKeyboard` 正常弹出打字，再打开 `EldenUnlock.app` 设好触控 PIN/图案并启用自绘锁屏**（开启后系统会自动抑制 LoginWindow 的无障碍键盘）；仅在已启用 `EldenUnlock`（或用户明确关闭锁屏密码 / 仅外接实体键盘）的前提下，才关闭桌面侧的原生无障碍键盘（`virtualKeyboardOnOff = 0` 并结束 `Assistive Control`）。
 
 ### 5.3 首次切回 Android 对齐缩容分区（仅含 Android 的双/三系统需要）
 1. 在顶部 `EldenStatus` 菜单栏选择切回 Android 并重启，或在终端/SSH 执行（`boot-switch` 仅设置下次启动目标，**必须随后执行 `sudo reboot` 重启**）：
@@ -169,27 +184,15 @@ bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota,hapti
    > `boot-switch` 支持目标：`macos` / `linux` / `android` / `menu` / `fastboot`（不支持直接跳 `recovery`）。
 2. 重启进入 Android / Recovery 后，由于双系统安装缩容了 LUN0 `userdata`，首次切回 Android 时系统会提示数据损坏或自动进入 Recovery——按音量键选择 **`Factory data reset`** 格式化一次即可对齐（**只清 Android `userdata`，绝不影响 `macos_esp` 与 `macos` 分区**）。
 
-**阶段 4 退出门禁**：macOS 桌面与工具箱正常；**若选择了含 Android 的双/三系统布局**，Android 缩容后顺利开机并可双向自由切换。
+**阶段 4 退出门禁**：macOS 桌面、工具箱与锁屏输入链路（`EldenUnlock` 或实体键盘/无密码策略）均验证正常；**若选择了含 Android 的双/三系统布局**，Android 缩容后顺利开机并可双向自由切换。
 
 ---
 
-## 6. 阶段 5（可选）：双系统下的 Android 免解锁 Root 安全守则
-
-若用户在双系统就绪后希望给 Android 侧添加免解锁 Root（如 KernelSU / SukiSU）与 LSPosed，AI 必须严守以下 4 条安全门禁：
-1. **绝不覆盖 `boot_a`（或当前活动槽 `boot`）**：双系统建立后，活动槽 `boot` 存放的是 **macOS Stage 0 引导**。Android 侧 Root **只能采用仅修改 `init_boot` + `vbmeta` 的 LKM 方案**。
-2. **刷 `vbmeta` 前先解析 AVB 描述符**：确认新 `vbmeta` 对 `boot`、`recovery`、`vbmeta_system` 仍保持与原厂/testkey 一致的 `CHAIN` 描述符，仅更新 `init_boot` 哈希；若不慎改成 `HASH` 或破坏公钥链，会直接破坏绿锁或 macOS 引导。
-3. **万一误覆盖 `boot` 导致 macOS 启动菜单消失**：无需重装！**macOS 系统盘与数据完好无损**，只需进 9008 仅重新写回 Stage 0 `boot` 即可恢复。
-4. **KernelSU 3.x 模块安装顺序与 UAPI 核对**：
-   - 先安装 Metamodule（如 `Magic Mount-rs`），**必须先重启一次使元模块生效**，否则 `ksud` 会阻止继续安装后续模块；
-   - 安装 Zygisk 实现前，先查当前 `ksud` / 内核的 **UAPI 版本**，选择匹配该 UAPI 版本的 Zygisk 发布版（例如 UAPI 6 不可强刷要求 UAPI ≥ 7 的版本）。
-
----
-
-## 7. 阶段 6：AI Agent 故障签名与自动化排障速查表
+## 6. 阶段 5：AI Agent 故障签名与自动化排障速查表
 
 遇到任何异常时，**先采集精确可观测信号，再按表对号入座，严禁在不明根因时盲目重刷**。
 
-### 7.1 9008、刷写与重启循环类
+### 6.1 9008、刷写与重启循环类
 
 | 故障现象 / 日志签名 | 根因 | AI 诊断与修复动作 |
 | --- | --- | --- |
@@ -197,26 +200,26 @@ bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota,hapti
 | **`qdl` 报 `Sahara Fail` 或无法握手** | 进 9008 超过握手超时窗口、经由 USB Hub、插了短边口或驱动冲突 | 确认长边口 + 主板原生 USB + 未叠装多套驱动；彻底拔线重进 9008 后**立刻**执行 `qdl` |
 | **首次开机停在 `NativeRamBlock: persistent store refused` 或 `rootvnode is not set`**（Pitfall #74 / #118） | `--disk-size-mib` 未扣除 store 头块与位图块；或 Windows QFIL/`fh_loader` 刷旧版含 `> 4 GiB` `DONT_CARE` 空洞的 `disk.sparse` 触发 32 位溢出 | 用最新版 `scripts/elden_gpt_carve.py` 与 `scripts/prepare_stage2b.py` 重新打包并通过 `verify_release.py`，优先改用 `qdl` 刷写 |
 | **macOS 正常，切回 Android 触发 `188101c.remoteproc-spss` CrashDump**（Pitfall #115） | LUN0 存在 `0700` GUID 分区，破坏了 `SPSSDxe` 全盘唯一 `0700`（`modem_a`）的硬校验 | 移除 LUN0 `0700` 类型（共享盘改用 Linux 文件系统 GUID），仅重刷 44 KiB LUN0 GPT 即可恢复，不动系统盘 |
-| **跨刷 Android 移植包或双系统首次切回 Android 无限重启** | 旧系统加密 `userdata` / `metadata` 未清除或缩容未对齐 | 进 Recovery 执行 `Factory data reset`；若无法进 Recovery，在 9008 下仅清空/初始化 `metadata` 与 `userdata`（严禁碰 `macos` 分区） |
+| **双系统首次切回 Android 无限重启** | 缩容后 `userdata` / `metadata` 未重新对齐（第三方移植包跨 ROM 另见 [`THIRD_PARTY_ANDROID_PORTS.md`](THIRD_PARTY_ANDROID_PORTS.md)） | 进 Recovery 执行 `Factory data reset`；若无法进 Recovery，在 9008 下仅清空/初始化 `metadata` 与 `userdata`（严禁碰 `macos` 分区） |
 
-### 7.2 机内 3K 触控安装器类
+### 6.2 机内 3K 触控安装器类
 
 | 故障现象 / 日志签名 | 根因 | AI 诊断与修复动作 |
 | --- | --- | --- |
-| **3K 安装器亮屏、固件 `14/14` 全绿，但触控完全无响应** | 常见于新批次 Novatek 触控固件 PID（如 `.251`/HyperOS 的 `0x609f`）在旧版 `v1.0.2-elden` 安装器驱动中被硬编码 `0x6097` 拒载（返回 `-19`） | **不要盲目重刷！** 检查宿主机是否枚举出安装器 USB CDC ACM 诊断串口（`installer-server`），只读拉取 `dmesg` 与 `/run/erhai/setup.log` 核实驱动报错；升级到含多批次 PID 修复的最新安装器镜像（Issue #55 已在主分支修复），或临时外接 USB 鼠标完成安装 |
-| **双系统安装后无法进入新刷的 Android** | 刷安装器前未加 `--seed-inactive-boot`，机内安装器抓了非活动槽残余的旧内核 | 进 9008 恢复当前 Android 的 `boot` 验证，或在重刷安装器时显式传入 `--seed-inactive-boot` |
+| **3K 安装器亮屏、固件 `14/14` 全绿，但触控完全无响应** | 常见于新批次 Novatek 触控固件 PID（如 `0x609f`）在旧版 `v1.0.2-elden` 安装器驱动中被硬编码 `0x6097` 拒载（返回 `-19`） | **不要盲目重刷！** 检查宿主机是否枚举出安装器 USB CDC ACM 诊断串口（`installer-server`），只读拉取 `dmesg` 与 `/run/erhai/setup.log` 核实驱动报错；升级到含多批次 PID 修复的最新安装器镜像（Issue #55 已修复），或临时外接 USB 鼠标完成安装 |
+| **双系统安装后无法进入原活动槽 Android** | 刷安装器前未加 `--seed-inactive-boot`，机内安装器错抓了非活动槽残留的旧内核 | 进 9008 恢复当前 Android 的 `boot` 验证，或在备份非活动槽 `boot` 后重刷安装器并显式传入 `--seed-inactive-boot` |
 
-### 7.3 macOS 运行、电源、显示与锁屏类
+### 6.3 macOS 运行、电源、显示与锁屏类
 
 | 故障现象 / 日志签名 | 根因 | AI 诊断与修复动作 |
 | --- | --- | --- |
 | **插着快充头依然充不进电甚至净放电** | 常见于**长边连着电脑 USB 口**（仅 5V / 500–900 mA）同时短边插快充头，高通 ADSP 强制「长边优先」取电导致短边不供电；或开启了固件 80% 限充 | 运行 `ioreg -rc ErhaiPower` 核查功率与 `FirmwareChargeCtrlEnable`；拔掉连电脑的 USB 线，单口直插 PD 快充（调试传文件改用 Wi-Fi SSH + 单口 PD 快充）。详见 [`TROUBLESHOOTING.md §8`](TROUBLESHOOTING.md#dual-usbc-charging) |
-| **锁屏后点密码框弹不出软键盘** | `EldenKeyboard` 是用户级进程，macOS LoginWindow 无法拉起它；若同时关闭了原生无障碍键盘且未启用自绘锁屏，则无法输入密码 | **不要直接强刷**：通过 SSH 连入平板调整锁屏策略或执行 `sudo /usr/local/bin/boot-switch next android` 脱困；日常需触控锁屏请升级到包含最新 `EldenUnlock` 修复的版本并启用自绘锁屏，或过渡期在「系统设置 → 锁定屏幕」关闭熄屏立即要求密码 |
-| **息屏/休眠唤醒有背光黑屏或莫名硬重启** | 可能由旧版 `EldenUnlock` AuthDB / 休眠唤醒异常或外设睡眠冲突引起 | 重新开机进桌面后**第一时间**跑 `sudo bash scripts/collect_blackbox_logs.sh` 导出三大硬件黑匣子（`sm8750_last_reset` / `sm8750_last_panic` / `sm8750_last_console`）；无法进桌面时通过长边口连接 `ERHAIDBG1` / `ERHAIDBG3` 实时硬件串口取日志（见 [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md)） |
+| **锁屏后点密码框弹不出软键盘** | `EldenKeyboard` 是用户级进程，原生 LoginWindow 无法拉起它；常见于未安装/未启用 `EldenUnlock` 却提前关闭了原生无障碍键盘 | **不要直接强刷**：通过 SSH 连入平板安装并启用最新 `EldenUnlock`（`bash tools/install_elden_toolkit.sh --install unlock` 并在 `EldenUnlock.app` 设 PIN/图案），或临时关闭锁屏密码 / 外接 USB 键盘解锁；必要时可 `sudo /usr/local/bin/boot-switch next android && sudo reboot` 切回 Android |
+| **息屏/休眠唤醒有背光黑屏或异常硬重启** | 休眠唤醒链路、显示拓扑切换或外设睡眠状态异常 | 重新开机进桌面后**第一时间**跑 `sudo bash scripts/collect_blackbox_logs.sh` 导出三大硬件黑匣子（`sm8750_last_reset` / `sm8750_last_panic` / `sm8750_last_console`）；无法进桌面时通过长边口连接 `ERHAIDBG1` / `ERHAIDBG3` 实时硬件串口取日志（见 [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md)） |
 | **自动旋转与自动亮度失效**（Pitfall #82） | `macos_esp` 缺少 `EFI/DARWIN/erhai-sensors.pack` | 用 `ioreg -rc Sm8750Sensors -d 1` 确认 `sm8750-sensors-pack`；按 [`TROUBLESHOOTING.md §7.5`](TROUBLESHOOTING.md#fresh-install-sensors-pack) 在 macOS 机内原地补写（免 9008、不动系统盘） |
 | **系统设置改密码失败**（Pitfall #79） | 旧版 `board.toml` 缺 `no-effaceable-storage = 1` 遗留孤儿 `secureaccesstoken.plist` | 更新含修复的 `BOOT.BIN` 后按 [`TROUBLESHOOTING.md §7.4`](TROUBLESHOOTING.md#stage2b-store-and-uefi-fb) 无损清理孤儿 token 并重启 `opendirectoryd` |
 
-### 7.4 终极安全兜底：1 分钟无损还原原厂 Android
+### 6.4 终极安全兜底：1 分钟无损还原原厂 Android
 只要保留了阶段 1 的原厂主备 GPT（`gpt_main0.bin` + `gpt_backup0.bin`）与原厂引导备份，无论处于何种软件故障态，进 9008 按对应版本路线即可还原原厂单系统 Android（务必同时传 `--restore-gpt` 与 `--gpt-backup` 保持主备 GPT 一致）：
 ```bash
 # 1. AOSP testkey 原厂备份（.096 / .073 / .063）：
@@ -240,15 +243,15 @@ scripts/restore_android_boot.sh \
   --restore-gpt <原厂gpt_main0.bin> \
   --gpt-backup <原厂gpt_backup0.bin>
 ```
-> **⚠️ `.259` / `.358` 走过「LUN4 三分区 testkey 重签路线」时的还原必读**：  
+> **⚠️ `.259` / `.358` 走过阶段 2「LUN4 三分区 testkey 重签路线」时的还原必读**：  
 > 该路线同时替换了活动槽的 `boot`、`vbmeta` 与 `abl` 三个分区。**切勿只用 `restore_android_boot.sh` 单独写回 OEM `boot`**（否则会与留在 LUN4 的 testkey `vbmeta`/`abl` 信任链不匹配导致锁 BL 无法开机）！  
-> 正确做法：在 9008 下使用 `scripts/elden_resign_testkey_chain.py` 自动生成的回滚 XML（`restore_stock_lun4.xml`，确保与原厂活动槽位 `_a`/`_b` 一致）**将备份的原厂 OEM `boot`、`vbmeta`、`abl` 三个分区一并写回**，并同步写回原厂 `gpt_main0.bin` + `gpt_backup0.bin`。
+> 正确做法：先将阶段 1 校验通过的原厂 OEM 备份按 `restore_stock_lun4.xml` 预期文件名（`stock_abl_<slot>.elf`、`stock_vbmeta_<slot>.img`、`stock_boot_<slot>.img`）复制或链接到 `restore_stock_lun4.xml` 同目录（脚本不会自动拷贝原始备份文件），再在 9008 下通过 `qdl -n` 空跑校验并写回 `restore_stock_lun4.xml`（确保槽位 `_a`/`_b` 一致），同时写回原厂 `gpt_main0.bin` + `gpt_backup0.bin`。
 
 恢复原厂主备 GPT 后，在 Android Recovery 执行一次 `Factory data reset` 即可恢复满容量原厂存储。
 
 ---
 
-## 8. 向社区提交排障日志或新任务前的 AI 自检清单
+## 7. 向社区提交排障日志或新任务前的 AI 自检清单
 
 1. **先跑脱敏日志采集**：`sudo bash scripts/collect_blackbox_logs.sh`（或 `--skip-system-log` 极速采集三大硬件黑匣子）。
 2. **隐私二次扫描**：确认日志与正文不含真实设备 SN、私网 IP、硬件 MAC、Wi-Fi SSID、个人路径或账号密码。
