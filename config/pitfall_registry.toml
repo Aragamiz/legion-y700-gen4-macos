@@ -2006,3 +2006,17 @@ guards = [
   "scripts/elden_gpt_carve.py::token:_SCRIPT_DIR = Path(__file__).resolve().parent",
   "test_elden_gui_and_bundled_key.py::test_isolated_python_subprocess_cli_imports_for_windows_embed",
 ]
+
+[[pitfalls]]
+id = 149
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_aosp_testkey"
+summary = "elden-installer-build.py previously defaulted --aosp-testkey to None and did not require opt/erhai/keys/aosp_testkey_rsa4096.pem in compliance or QEMU smoke gates, allowing v1.0.4-elden installer builds invoked without --aosp-testkey to ship missing the public AOSP testkey and abort locked-BL Route 1 on-device installs during preflight. Fix: default to <elden-repo>/keys/aosp_testkey_rsa4096.pem via stage_public_aosp_testkey(), enforce require_public_aosp_testkey=True in audit_initramfs_compliance(), and assert the staged key in PYTHON_SMOKE."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-installer-build.py::stage_public_aosp_testkey",
+  "scripts/builder/elden-installer-build.py::token:audit_initramfs_compliance(root, require_public_aosp_testkey=True)",
+  "scripts/builder/elden-installer-build.py::token:assert Path('/opt/erhai/keys/aosp_testkey_rsa4096.pem').is_file()",
+  "test_on_device_installer.py::test_pitfall149_installer_builder_defaults_and_requires_public_aosp_testkey",
+]

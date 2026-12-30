@@ -2479,6 +2479,42 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             arcnames = {a for a, _, _ in items}
             self.assertIn("toolbox/EldenToolbox.app/Contents/MacOS/EldenToolbox", arcnames)
 
+    def test_pitfall149_installer_builder_defaults_and_requires_public_aosp_testkey(self) -> None:
+        """Pitfall #149: elden-installer-build.py must default --aosp-testkey to bundled keys/aosp_testkey_rsa4096.pem
+        and fail closed in both audit_initramfs_compliance(require_public_aosp_testkey=True) and PYTHON_SMOKE if absent."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Default resolution points to bundled repo public AOSP testkey
+            resolved = BLD.resolve_aosp_testkey_path(None, REPO_ROOT)
+            self.assertEqual(resolved, REPO_ROOT / "keys/aosp_testkey_rsa4096.pem")
+            self.assertTrue(resolved.is_file())
+
+            # 2. Missing key fails closed when require_public_aosp_testkey=True
+            missing_errs = BLD.audit_initramfs_compliance(root, require_public_aosp_testkey=True)
+            self.assertTrue(any("MISSING_KEY" in e and BLD.ALLOWED_PUBLIC_KEY_REL in e for e in missing_errs), missing_errs)
+
+            # 3. Staging with default (None) copies verified public AOSP testkey and passes compliance audit
+            staged = BLD.stage_public_aosp_testkey(root, REPO_ROOT, None)
+            self.assertEqual(staged, root / BLD.ALLOWED_PUBLIC_KEY_REL)
+            self.assertTrue(BLD.verify_public_aosp_testkey_pem(staged))
+            self.assertEqual(BLD.audit_initramfs_compliance(root, require_public_aosp_testkey=True), [])
+
+            # 4. Wrong/corrupt key is rejected by both staging and strict compliance audit
+            bad_key = root / "bad_testkey.pem"
+            bad_key.write_text("-----BEGIN RSA PRIVATE KEY-----\nnot-a-valid-key\n-----END RSA PRIVATE KEY-----\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                BLD.stage_public_aosp_testkey(root, REPO_ROOT, bad_key)
+            staged.write_bytes(bad_key.read_bytes())
+            bad_errs = BLD.audit_initramfs_compliance(root, require_public_aosp_testkey=True)
+            self.assertTrue(any("MISSING_KEY" in e for e in bad_errs), bad_errs)
+
+        # 5. Source-level contract: build_in_container unconditionally stages + requires key, and PYTHON_SMOKE asserts it
+        bld_src = (REPO_ROOT / "scripts/builder/elden-installer-build.py").read_text(encoding="utf-8")
+        self.assertIn('stage_public_aosp_testkey(root, elden_repo, options.get("aosp_testkey"))', bld_src)
+        self.assertIn("audit_initramfs_compliance(root, require_public_aosp_testkey=True)", bld_src)
+        self.assertIn("/opt/erhai/keys/aosp_testkey_rsa4096.pem", BLD.PYTHON_SMOKE)
+        compile(BLD.PYTHON_SMOKE, "installer-smoke", "exec")
+
 
 if __name__ == "__main__":
     unittest.main()

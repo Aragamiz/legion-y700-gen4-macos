@@ -117,10 +117,12 @@ STDLIB_DROP = (
 )
 PYTHON_SMOKE = """
 import ctypes, os, sys, ssl, lzma
+from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 AESGCM(bytes(32)).encrypt(bytes(12), b'', b'')
 ctypes.CDLL('liblzfse.so.1')
+assert Path('/opt/erhai/keys/aosp_testkey_rsa4096.pem').is_file(), 'missing /opt/erhai/keys/aosp_testkey_rsa4096.pem'
 sys.path.insert(0, '/opt/erhai/elden/scripts/installer')
 sys.path.insert(0, '/opt/erhai/elden/scripts')
 import elden_fw_extract, elden_tablet_install, elden_on_device_engine, elden_setup_server, elden_gpt_carve, elden_sensor_pack
@@ -133,6 +135,7 @@ print('PYTHON_SMOKE_OK')
 
 PUBLIC_AOSP_TESTKEY_SHA1 = "2597c218aae470a130f61162feaae70afd97f011"
 ALLOWED_PUBLIC_KEY_REL = "opt/erhai/keys/aosp_testkey_rsa4096.pem"
+BUNDLED_AOSP_TESTKEY_REL = "keys/aosp_testkey_rsa4096.pem"
 
 
 def _extract_rsa_ne_from_pem(pem_bytes: bytes) -> tuple[int, int] | None:
@@ -221,9 +224,33 @@ def audit_novatek_module_pid_guard(ko_path: Path) -> list[str]:
     return []
 
 
-def audit_initramfs_compliance(root: Path) -> list[str]:
+def resolve_aosp_testkey_path(aosp_testkey: Path | str | None, elden_repo: Path) -> Path:
+    """Resolve explicit --aosp-testkey or default to the repo's bundled public AOSP testkey."""
+    return Path(aosp_testkey) if aosp_testkey else (Path(elden_repo) / BUNDLED_AOSP_TESTKEY_REL)
+
+
+def stage_public_aosp_testkey(root: Path, elden_repo: Path, aosp_testkey: Path | str | None = None) -> Path:
+    """Stage the SHA-1-verified public AOSP RSA-4096 testkey into opt/erhai/keys/aosp_testkey_rsa4096.pem."""
+    kp = resolve_aosp_testkey_path(aosp_testkey, elden_repo)
+    if not kp.is_file() or not verify_public_aosp_testkey_pem(kp):
+        raise ValueError(f"--aosp-testkey does not match public AOSP testkey SHA-1 {PUBLIC_AOSP_TESTKEY_SHA1}: {kp}")
+    key_dst = root / ALLOWED_PUBLIC_KEY_REL
+    key_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(kp, key_dst)
+    os.chmod(key_dst, 0o644)
+    return key_dst
+
+
+def audit_initramfs_compliance(root: Path, *, require_public_aosp_testkey: bool = False) -> list[str]:
     """Fail-closed compliance & privacy audit over the staged initramfs tree."""
     errors: list[str] = []
+    if require_public_aosp_testkey:
+        key_p = root / ALLOWED_PUBLIC_KEY_REL
+        if not key_p.is_file() or not verify_public_aosp_testkey_pem(key_p):
+            errors.append(
+                f"MISSING_KEY: required public AOSP testkey missing or invalid at {ALLOWED_PUBLIC_KEY_REL} "
+                f"(expected SHA-1 {PUBLIC_AOSP_TESTKEY_SHA1})"
+            )
     nvt_ko = root / "lib/modules/novatek-nvt36xxx-spi.ko"
     if nvt_ko.is_file():
         errors.extend(audit_novatek_module_pid_guard(nvt_ko))
@@ -1025,16 +1052,9 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             dirs_exist_ok=True,
         )
-    # Optional: stage verified public AOSP testkey (SHA-1 2597c218...) for standalone Route 1 locked-BL boot_a signing
-    aosp_key = options.get("aosp_testkey")
-    if aosp_key:
-        kp = Path(aosp_key)
-        if not kp.is_file() or not verify_public_aosp_testkey_pem(kp):
-            raise ValueError(f"--aosp-testkey does not match public AOSP testkey SHA-1 {PUBLIC_AOSP_TESTKEY_SHA1}: {kp}")
-        key_dst = root / ALLOWED_PUBLIC_KEY_REL
-        key_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(kp, key_dst)
-        os.chmod(key_dst, 0o644)
+    # Always stage verified public AOSP testkey (SHA-1 2597c218...) for Route 1 locked-BL boot_{a,b} signing.
+    # Defaults to <elden-repo>/keys/aosp_testkey_rsa4096.pem when --aosp-testkey is omitted.
+    stage_public_aosp_testkey(root, elden_repo, options.get("aosp_testkey"))
     stage_assembly_sources(root, up_repo, elden_repo)
 
     # 9. Board config, release metadata, PREBUILT-SHA256SUMS, and TB322FC /init
@@ -1071,8 +1091,8 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     init_p.write_text(generate_elden_init_script(options["session_seconds"]), encoding="utf-8")
     os.chmod(init_p, 0o755)
 
-    # 10. MANDATORY GATE 1: Zero-proprietary-firmware & privacy compliance audit
-    comp_errs = audit_initramfs_compliance(root)
+    # 10. MANDATORY GATE 1: Zero-proprietary-firmware, required public AOSP testkey & privacy compliance audit
+    comp_errs = audit_initramfs_compliance(root, require_public_aosp_testkey=True)
     if comp_errs:
         raise RuntimeError("Initramfs compliance audit FAILED:\n  - " + "\n  - ".join(comp_errs))
     print("PASS ✅ Initramfs compliance audit: 0 proprietary FW, 0 Apple files, 0 personal paths", flush=True)
@@ -1375,7 +1395,7 @@ def main() -> int:
     ap.add_argument("--version", default="v1.0.5-elden")
     ap.add_argument("--release-url", default=DEFAULT_RELEASE_URL)
     ap.add_argument("--session-seconds", type=int, default=1800)
-    ap.add_argument("--aosp-testkey", type=Path, default=None, help="Optional public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...) for standalone locked-BL boot_a signing")
+    ap.add_argument("--aosp-testkey", type=Path, default=None, help="Public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...; defaults to <elden-repo>/keys/aosp_testkey_rsa4096.pem)")
     ap.add_argument("--gki-v4-image", type=Path, default=None, help="Optional uncompressed ARM64 Image-gki-v4 (with embedded initramfs & DTB) to emit dist/elden-installer-gki-v4.img directly")
     ap.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 4))
     args = ap.parse_args()
