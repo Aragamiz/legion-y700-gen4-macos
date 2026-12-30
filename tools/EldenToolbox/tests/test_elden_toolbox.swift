@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host unit tests for EldenToolbox permission evaluation, probe parsing, and Settings routing.
 import Foundation
+import CryptoKit
 
 @main
 struct TestEldenToolbox {
@@ -53,7 +54,7 @@ struct TestEldenToolbox {
         precondition(!FileManager.default.fileExists(atPath: plist.path))
     }
 
-    static func testComponentUpdates() throws {
+    static func testComponentUpdates() async throws {
         let revision = String(repeating: "a", count: 64)
         let digest = String(repeating: "b", count: 64)
         let revisions = Dictionary(uniqueKeysWithValues: ToolCode.allCases.map { ($0.rawValue, revision) })
@@ -65,6 +66,28 @@ struct TestEldenToolbox {
         let line = "# elden-components-v1 \(String(decoding: json, as: UTF8.self))\n"
         let package = try ComponentPackage.parseRelease(Data((sums + line).utf8))
         precondition(package.zipDigest == digest)
+        let body = Data((sums + line).utf8)
+        let hash = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        let releaseJSON = try JSONSerialization.data(withJSONObject: [
+            "tag_name": package.catalog.tag, "assets": [["name": "SHA256SUMS.txt", "digest": "sha256:" + hash]]
+        ])
+        let recovered = try await ComponentPackage.latest { url in
+            switch url.host {
+            case "github.com": throw URLError(.timedOut)
+            case "api.github.com": return releaseJSON
+            case "gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
+            case "wget.la": return body
+            default: fatalError("Unexpected source")
+            }
+        }
+        precondition(recovered.catalog == package.catalog)
+        do {
+            _ = try await ComponentPackage.latest { url in
+                if url.host == "github.com" { throw URLError(.timedOut) }
+                return url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
+            }
+            fatalError("Accepted unverified mirror metadata")
+        } catch is UpdateError {}
         for invalid in [sums, line, sums + sums + line, sums + line + line, sums + line.replacingOccurrences(of: "ota", with: "x")] {
             precondition((try? ComponentPackage.parseRelease(Data(invalid.utf8))) == nil)
         }
@@ -169,8 +192,8 @@ struct TestEldenToolbox {
         print("PASS: missing OTA, old installs, newer components, partial failure and retry")
     }
 
-    static func main() throws {
-        try testComponentUpdates()
+    static func main() async throws {
+        try await testComponentUpdates()
         try testAlignment()
         try testAutostart()
         // 1. Parse probe JSON cleanly (including noisy leading stdout lines)
