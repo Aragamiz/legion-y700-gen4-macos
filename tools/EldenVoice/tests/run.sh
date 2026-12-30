@@ -9,7 +9,8 @@ trap 'rm -rf "$out"' EXIT
 swiftc -parse-as-library VoiceHold.swift VoiceControls.swift tests/HoldTests.swift -o "$out/holds"
 "$out/holds"
 if [[ "${1:-}" == --ui ]]; then
-    swiftc -parse-as-library VoiceHold.swift VoiceControls.swift VoiceSystem.swift VoicePanel.swift VoiceWindows.swift \
+    source ../TinyASR/native.sh
+    swiftc "${tiny_flags[@]}" ../EldenKeyboard/FocusPolicy.swift -parse-as-library VoiceHold.swift VoiceControls.swift VoiceSystem.swift VoicePanel.swift VoiceWindows.swift \
         ../EldenKeyboard/FocusProbe.swift tests/WindowTests.swift -o "$out/windows"
     "$out/windows"
 fi

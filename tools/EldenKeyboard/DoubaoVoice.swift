@@ -65,7 +65,26 @@ final class ShortcutPress {
     private(set) var id: String?
     private(set) var owner: Owner?
 
+    @ObservationIgnored let speech = Dictation()
+
+    func beginSpeech(owner: Owner, language: String, valid: @escaping () -> Bool) {
+        stop()
+        id = Shortcut.voice.id
+        self.owner = owner
+        speech.begin(language: language, target: SpeechTarget(), valid: valid)
+    }
+
+    // Only a confirmed end or second accessibility action may commit audio.
+    // Gesture cancellation, focus loss and view teardown call stop instead.
+    func finish() {
+        guard speech.active else { stop(); return }
+        owner = nil
+        id = nil
+        speech.release()
+    }
+
     func stop() {
+        if speech.active { speech.cancel() }
         task?.cancel()
         task = nil
         output?.release()
@@ -99,7 +118,8 @@ final class ShortcutPress {
                     return
                 }
                 var ticks = 0
-                while ready() {
+                let start = ProcessInfo.processInfo.systemUptime
+                while ready() && ProcessInfo.processInfo.systemUptime - start < 120 {
                     try await Task.sleep(for: .milliseconds(100))
                     ticks += 1
                     // Y700's virtual HID clears held keys after 3 seconds of silence.

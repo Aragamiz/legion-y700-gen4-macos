@@ -2277,8 +2277,28 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             return
         }
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
-        let editor = lastEditor
-        if item.isVoice && AXIsProcessTrusted() && (editor == nil || target != app) {
+        if item.isVoice && model.prefs.localVoice == true, let owner {
+            shortcutPress.speech.changed = { [weak self] state in
+                guard let self else { return }
+                noticeTask?.cancel()
+                switch state {
+                case .idle: model.shortcutNotice = nil
+                case .waiting: model.shortcutNotice = "请按住"
+                case .listening: model.shortcutNotice = "正在录音 · 松开识别"
+                case .recognizing: model.shortcutNotice = "本机识别中…"
+                case .failed(let text): shortcutNotice(text)
+                }
+            }
+            shortcutPress.beginSpeech(owner: owner, language: model.prefs.speechLanguage ?? "auto") { [weak self] in
+                guard let self else { return false }
+                return panel.isVisible && !sleeping && !screenLocked && !model.secure && model.raw.isEmpty
+                    && model.prefs.localVoice == true && NSWorkspace.shared.frontmostApplication == app
+            }
+            return
+        }
+        let voiceTarget = item.isVoice ? SpeechTarget() : nil
+        if item.isVoice && !AXIsProcessTrusted() { shortcutNotice("请开启辅助功能"); return }
+        if voiceTarget?.valid() == false {
             shortcutNotice("请先点输入框")
             return
         }
@@ -2286,7 +2306,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             guard let self, panel.isVisible, !sleeping, !screenLocked, !model.secure, model.raw.isEmpty,
                   !Self.isLoginWindowOrLockedSession(), !IsSecureEventInputEnabled(),
                   NSWorkspace.shared.frontmostApplication == app else { return false }
-            return !item.isVoice || lastEditor == editor
+            return voiceTarget?.valid() != false
         }, current: { InputSourceHelper.current().id }, select: DoubaoVoice.select,
            press: { KeyInjector.shortcut(code, flags: item.flags, hold: item.isHold) },
            message: { [weak self] in self?.shortcutNotice($0) })

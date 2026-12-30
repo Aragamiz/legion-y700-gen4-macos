@@ -18,6 +18,7 @@ import SwiftUI
     private var settings = VoiceSettings.read()
     private var prefsWindow: NSWindow?
     private var trial: VoiceTrial?
+    private let speech = Dictation()
     private let hold = VoiceHold()
     private let edit = VoiceEdit()
     private var tickTimer: Timer?
@@ -33,7 +34,8 @@ import SwiftUI
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureMenu()
         pad.onDown = { [weak self] in self?.begin() }
-        pad.onUp = { [weak self] in self?.stop() }
+        pad.onUp = { [weak self] inside in self?.stop(inside: inside) }
+        speech.changed = { [weak self] state in self?.speechChanged(state) }
         pad.onEditDown = { [weak self] key in self?.beginEdit(key) }
         pad.onEditUp = { [weak self] inside in self?.endEdit(inside: inside) }
         pad.onSettings = { [weak self] in self?.showSettings() }
@@ -121,7 +123,7 @@ import SwiftUI
     }
     @objc private func quit() { cancel(); NSApp.terminate(nil) }
     @objc private func appChanged() {
-        if edit.key != nil { cancel() }
+        if edit.key != nil || speech.active { cancel() }
         if hold.phase != .idle { tick() }
     }
     private func refresh() {
@@ -201,7 +203,7 @@ import SwiftUI
     @objc private func showSettings() {
         cancel()
         let editor = VoicePreferences(settings: settings,
-            enabled: Set(VoiceSource.allCases.filter { VoiceInput.source($0) != nil }),
+            enabled: Set(VoiceSource.allCases.filter { $0 != .tiny && VoiceInput.source($0) != nil }),
             close: { [weak self] in self?.prefsWindow?.close() },
             save: { [weak self] value in
                 guard let self else { return }
@@ -213,6 +215,7 @@ import SwiftUI
                 if self.trial?.window.isVisible == true { self.trial?.show() }
             })
         let controller = NSHostingController(rootView: editor)
+        controller.sizingOptions = [.preferredContentSize, .minSize, .maxSize]
         if prefsWindow == nil {
             let window = NSWindow(contentViewController: controller)
             window.styleMask = [.titled, .closable]
@@ -230,7 +233,7 @@ import SwiftUI
     private func idleFace() {
         switch access {
         case .ready:
-            pad.face = VoiceFace(title: "按住说", hint: settings.source.name + " · " + (settings.chord?.label ?? ""),
+            pad.face = VoiceFace(title: "按住说", hint: settings.source.name + " · " + (settings.chord?.label ?? SpeechPack.name(settings.speechLanguage)),
                                  icon: "mic.fill", state: .ready)
         case .relaunch:
             pad.face = VoiceFace(title: "点此重启", hint: "授权已开启", icon: "arrow.clockwise", state: .waiting)
@@ -247,19 +250,43 @@ import SwiftUI
                                       userInfo: nil, repeats: false)
     }
 
+    private func speechChanged(_ state: Dictation.State) {
+        switch state {
+        case .idle: idleFace()
+        case .waiting: pad.face = VoiceFace(title: "请按住", hint: "TinyASR", icon: "mic.fill", state: .waiting)
+        case .listening: pad.face = VoiceFace(title: "松开识别", hint: "本机录音", icon: "waveform", state: .active)
+        case .recognizing: pad.face = VoiceFace(title: "正在识别", hint: "TinyASR", icon: "hourglass", state: .waiting)
+        case .failed(let text):
+            pad.face = VoiceFace(title: text, hint: "TinyASR", icon: "exclamationmark.circle", state: .trouble)
+            notice?.invalidate()
+            notice = Timer.scheduledTimer(timeInterval: 4, target: self, selector: #selector(clearNotice),
+                                          userInfo: nil, repeats: false)
+        }
+    }
+
     private func begin() {
         guard visible, !suspended, edit.key == nil else { pad.finish(); return }
         notice?.invalidate()
         notice = nil
         guard access == .ready else { resolveAccess(); return }
         let io = MacVoiceIO { [weak self] in self?.trial?.focused == true }
+        if settings.source == .tiny {
+            let target = SpeechTarget { [weak self] in self?.trial?.focusedEditor }
+            speech.begin(language: settings.speechLanguage, target: target) { [weak self] in
+                guard let self else { return false }
+                return visible && !suspended && access == .ready
+            }
+            startTicks()
+            return
+        }
+        do { try io.check(editor: true) } catch { editFailed(error); return }
         hold.begin(settings, io: io, now: now)
         pad.face = VoiceFace(title: "请按住", hint: settings.source.name + "输入法", icon: "mic.fill", state: .waiting)
         startTicks()
     }
 
     private func beginEdit(_ key: VoiceEditKey) {
-        guard visible, !suspended, hold.phase == .idle else { pad.finish(); return }
+        guard visible, !suspended, !speech.active, hold.phase == .idle else { pad.finish(); return }
         guard access == .ready else { pad.finish(); resolveAccess(); return }
         notice?.invalidate()
         notice = nil
@@ -295,7 +322,7 @@ import SwiftUI
         if pad.trackingMouse && NSEvent.pressedMouseButtons & 1 == 0 {
             // A slow AX focus read can leave a real mouseUp queued behind this
             // timer. Only that event has the location needed to confirm Return.
-            if edit.key == .enter {
+            if edit.key == .enter || speech.active {
                 if missingMouseUpSince == nil { missingMouseUpSince = now }
                 if let since = missingMouseUpSince, now - since < 0.15 { return }
             }
@@ -308,6 +335,7 @@ import SwiftUI
             catch { editFailed(error) }
             return
         }
+        if settings.source == .tiny { return }
         hold.tick(now)
         switch hold.phase {
         case .idle:
@@ -321,14 +349,21 @@ import SwiftUI
         default: break
         }
     }
-    private func stop() {
+    private func stop(inside: Bool = false) {
         tickTimer?.invalidate()
         tickTimer = nil
         hold.end()
+        if settings.source == .tiny {
+            if speech.active {
+                if inside { speech.release() } else { speech.cancel() }
+            }
+            return
+        }
         if notice == nil { idleFace() }
     }
     private func cancel() {
         edit.cancel()
+        speech.cancel()
         pad.finish()
         notice?.invalidate()
         notice = nil

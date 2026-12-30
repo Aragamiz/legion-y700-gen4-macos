@@ -69,7 +69,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 | ✅ | **3K 165Hz Panel** | Native `3040×1904` 16:10 Retina display, **native System Settings 60 / 90 / 120 / 144 / 165Hz switching**, persistent fixed-Hz sync, tear-free scaling (incl. 250% HiDPI) & ghost-free cursor |
 | ✅ | **Metal 4 Graphics** | Native Adreno 830 **Metal 4** GPU acceleration with crash-quarantined shader warmup for smooth desktop animations and graphics apps |
 | ✅ | **Brightness, Night Shift & Rotation** | Brightness control, auto-brightness, fail-open independent panel blanking, hardware Night Shift, smart power-saving VRR & 4-way auto-rotation |
-| ✅ | **Touchscreen & On-Screen Keyboard** | Fast direct multi-touch with palm rejection & instant wake, paired with **EldenKeyboard `v3.4`** 6-row liquid-glass keyboard (auto-hides with physical keyboards; Chromium/Electron/Spotlight ready; zero Accessibility popups) |
+| ✅ | **Touchscreen & On-Screen Keyboard** | Fast direct multi-touch with palm rejection & instant wake, paired with **EldenKeyboard `v3.4`** 6-row liquid-glass keyboard (auto-hides with physical keyboards; Chromium/Electron/Spotlight ready) |
 | ✅ | **Active Stylus** | Lenovo **AP501U** stylus support (Bluetooth-free, with pressure and tilt) |
 | ✅ | **External 2K Display** | Single-cable USB-C monitor or dock on the long-edge port for 2K 60Hz dual-display extension & external audio, with automatic rollback on failed mode switches and built-in touch isolation |
 
@@ -107,12 +107,12 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 On existing installations, download **EldenToolbox** from the [latest release](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest). Open **组件与自启** → **一键对齐** to update installed tools, then check for system updates. Fresh installs include the toolbox.
 
 - **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for 60–165Hz refresh rate, separate battery/AC display & sleep policies, touchpad mode, 80%/bypass charging, firmware charge-limit unlock, 4-level flashlight, rotation lock, live dual-port wattage & temperature, and a default-off experimental NPU toggle.
-- **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens (auto-hides when a physical keyboard is attached; Chromium/Electron/Spotlight focus support; zero Accessibility popups).
+- **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens (auto-hides when a physical keyboard is attached; Chromium/Electron/Spotlight focus support).
 - **EldenOta** ([tools/EldenOta](tools/EldenOta)): Safe on-device updater & automatic rollback — no 9008 cable needed for daily updates.
 - **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)): Keeps physical power-button screen-off and instant lock working even while docked or with system sleep disabled.
 - **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)) & **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)): Touch-friendly PIN/pattern lockscreen and dual linear-motor haptics utility.
 
-Build [EldenKeyboard](tools/EldenKeyboard) from source for nine-key Pinyin, a number pad, custom shortcuts and Doubao dictation. Build [EldenVoice](tools/EldenVoice) separately for push-to-talk with Doubao or WeChat Input, plus Backspace and Return.
+Source builds of EldenKeyboard and [EldenVoice](tools/EldenVoice) support [TinyASR offline dictation](tools/TinyASR), with Chinese and English recommended.
 
 ---
 

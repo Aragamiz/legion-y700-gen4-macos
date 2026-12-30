@@ -25,9 +25,11 @@ trap cleanup EXIT
 app="$stage/EldenVoice.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/AppIcon.iconset"
 cp Info.plist "$app/Contents/"
-swiftc -O -parse-as-library -target arm64-apple-macos26.0 -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
+source ../TinyASR/native.sh
+cp "$tiny_src/LICENSE" "$app/Contents/Resources/TinyASR-LICENSE.txt"
+swiftc "${tiny_flags[@]}" -O -parse-as-library -target arm64-apple-macos26.0 -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
     VoiceHold.swift VoiceControls.swift VoiceSystem.swift VoicePanel.swift VoiceWindows.swift EldenVoice.swift \
-    ../EldenKeyboard/FocusProbe.swift -o "$app/Contents/MacOS/EldenVoice"
+    ../EldenKeyboard/FocusProbe.swift ../EldenKeyboard/FocusPolicy.swift -o "$app/Contents/MacOS/EldenVoice"
 swift AppIcon.swift "$stage/AppIcon.iconset"
 iconutil -c icns "$stage/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 plutil -lint "$app/Contents/Info.plist"

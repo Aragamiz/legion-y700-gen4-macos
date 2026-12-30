@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cat > "$work/build_elden_voice.sh" <<'STUBS'
+source() { tiny_src="$PWD"; tiny_flags=(mock); touch "$PWD/LICENSE"; }
 xcrun() { echo mock-sdk; }
 swiftc() {
     if [[ "$scenario" == compile-fail ]]; then return 31; fi

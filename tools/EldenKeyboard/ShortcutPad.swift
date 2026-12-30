@@ -9,7 +9,7 @@ extension KeyboardState {
         switch event {
         case .activate:
             if owner == .accessibility(button) {
-                shortcutPress.stop()
+                shortcutPress.finish()
             } else if case .gesture = owner {
                 return
             } else {
@@ -34,7 +34,8 @@ struct ShortcutButton<Content: View>: View {
     @GestureState private var holding = false
 
     private var helpText: String {
-        (shortcut.isVoice ? "豆包语音" : shortcut.name) + " · " + (shortcut.isHold ? "按住 " : "点按 ") + shortcut.description
+        if shortcut.isVoice && model.prefs.localVoice == true { return "按住使用 TinyASR 本机识别" }
+        return (shortcut.isVoice ? "豆包语音" : shortcut.name) + " · " + (shortcut.isHold ? "按住 " : "点按 ") + shortcut.description
     }
 
     private var holdButton: some View {
@@ -42,6 +43,11 @@ struct ShortcutButton<Content: View>: View {
         let fill: Color = holding || activated ? Color.accentColor.opacity(0.28) : .clear
         let drag = DragGesture(minimumDistance: 0).updating($holding) { value, held, _ in
             held = hypot(value.translation.width, value.translation.height) < 20
+        }
+        .onEnded { value in
+            guard model.shortcutPress.owner == .gesture(buttonID),
+                  hypot(value.translation.width, value.translation.height) < 20 else { return }
+            model.shortcutPress.finish()
         }
         return content().contentShape(Rectangle())
             .background(fill, in: RoundedRectangle(cornerRadius: 9))
@@ -108,14 +114,24 @@ struct ShortcutPad: View {
 struct ShortcutConfiguration: View {
     @ObservedObject var model: KeyboardState
     var body: some View {
-        Section("豆包语音") {
-            let voice = model.prefs.voiceShortcut
-            HStack {
-                Text((voice.isHold ? "按住说话" : "点按触发") + "   " + voice.description)
-                Spacer()
-                Button("配置语音…") { model.editing = voice }
+        Section("语音输入") {
+            Picker("语音引擎", selection: Binding(get: { model.prefs.localVoice == true },
+                                              set: { model.prefs.localVoice = $0 })) {
+                Text("豆包输入法").tag(false)
+                Text("TinyASR · 本机").tag(true)
+            }.pickerStyle(.segmented)
+            if model.prefs.localVoice == true {
+                SpeechPackPicker(language: Binding(get: { model.prefs.speechLanguage ?? "auto" },
+                                                  set: { model.prefs.speechLanguage = $0 }))
+            } else {
+                let voice = model.prefs.voiceShortcut
+                HStack {
+                    Text((voice.isHold ? "按住说话" : "点按触发") + "   " + voice.description)
+                    Spacer()
+                    Button("配置语音…") { model.editing = voice }
+                }
+                Text("仅顶栏「语音」自动切换到豆包。下方按钮直接作用于当前应用。").foregroundStyle(.secondary)
             }
-            Text("仅顶栏「语音」自动切换到豆包。下方按钮直接作用于当前应用。").foregroundStyle(.secondary)
         }
         Section("快捷键面板") {
             Button("添加组合快捷键…", systemImage: "plus") { model.editing = Shortcut() }

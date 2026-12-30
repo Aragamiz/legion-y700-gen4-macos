@@ -129,7 +129,7 @@ struct VoiceFace: Equatable {
 
 @MainActor final class VoicePad: NSView {
     var onDown: (() -> Void)?
-    var onUp: (() -> Void)?
+    var onUp: ((Bool) -> Void)?
     var onEditDown: ((VoiceEditKey) -> Void)?
     var onEditUp: ((Bool) -> Void)?
     var onExpansion: ((Bool) -> Void)?
@@ -233,7 +233,7 @@ struct VoiceFace: Equatable {
         contact = nil
         switch finished {
         case .mic:
-            onUp?()
+            onUp?(point.map(mic.insetBy(dx: -36, dy: -42).contains) == true)
             onExpansion?(true)
         case .edit(let key):
             onEditUp?(point.map(key.rect.contains) == true)

@@ -61,7 +61,9 @@ struct Preferences: Codable, Equatable {
     var hidden = oldHidden.union(["设置", "声音", "振动", "尺寸", "Fn"])
     var shortcuts = [Shortcut]()
     var voice: Shortcut?
-    var voiceShortcut: Shortcut { voice ?? .voice }
+    var localVoice: Bool?
+    var speechLanguage: String?
+    var voiceShortcut: Shortcut { localVoice == true ? .voice : voice ?? .voice }
     var voiceButtonTitle: String { voiceShortcut.isHold ? "按住说" : "语音" }
     private var addedStarters: Bool?
 

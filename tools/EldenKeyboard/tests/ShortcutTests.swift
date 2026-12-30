@@ -29,6 +29,10 @@ private func checkToolbarVisibility() throws {
     precondition(restored.order == old.order && restored.shortcuts == old.shortcuts && !restored.auto)
     precondition(restored.voiceShortcut == tap && restored.toolbarLayouts(compact: false).isEmpty)
 
+    prefs.localVoice = true
+    prefs.speechLanguage = "zh-Hant"
+    let local = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
+    precondition(local.voiceShortcut.isHold && local.voice == tap && local.speechLanguage == "zh-Hant")
     prefs = restored
     prefs[showsTool: voice] = true
     precondition(!prefs[showsTool: nine] && prefs[showsTool: voice])

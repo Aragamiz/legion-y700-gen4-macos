@@ -83,7 +83,8 @@ import SwiftUI
         let edit = VoiceEdit()
         var down = 0, up = 0
         pad.onDown = { down += 1 }
-        pad.onUp = { up += 1 }
+        var confirmed = [Bool]()
+        pad.onUp = { inside in confirmed.append(inside); up += 1 }
         pad.onEditDown = { try! edit.begin($0, io: editor, now: 0) }
         pad.onEditUp = { try! edit.finish(inside: $0) }
         let mic = CGPoint(x: 54, y: 22), del = CGPoint(x: 98, y: 22), enter = CGPoint(x: 142, y: 22)
@@ -127,6 +128,11 @@ import SwiftUI
         precondition(edit.key == .enter && down == 1)
         pad.finish(at: enter, endedTouch: true)
         precondition(editor.codes == [kVK_Delete, kVK_Return])
+        precondition(pad.begin(mic, direct: true))
+        pad.finish(endedTouch: true)
+        precondition(pad.begin(mic, direct: true))
+        pad.finish(at: mic, endedTouch: true)
+        precondition(confirmed == [true, false, true])
         print("PASS mixed contacts: only the original pointer can move, cancel or release a press")
     }
 
@@ -141,7 +147,7 @@ import SwiftUI
             do { try edit.finish(inside: inside) } catch { failures += 1 }
         }
         pad.onDown = { voiceDown += 1 }
-        pad.onUp = { voiceUp += 1 }
+        pad.onUp = { _ in voiceUp += 1 }
         let mic = CGPoint(x: 54, y: 22), del = CGPoint(x: 98, y: 22), enter = CGPoint(x: 142, y: 22)
         func mouse(_ type: NSEvent.EventType, _ p: CGPoint) {
             let e = NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: 0,
@@ -244,7 +250,7 @@ import SwiftUI
         print("PASS regular glass, transparent window, opaque controls and hit testing")
         var down = 0, up = 0, moved = 0
         pad.onDown = { down += 1 }
-        pad.onUp = { up += 1 }
+        pad.onUp = { _ in up += 1 }
         pad.onMove = { _ in moved += 1 }
         precondition(panel.frame.size == CGSize(width: 164, height: 44))
         let origin = CGPoint(x: VoiceGeometry.grip + VoiceGeometry.button / 2, y: pad.bounds.midY)
@@ -352,6 +358,14 @@ import SwiftUI
         let window = NSWindow(contentViewController: NSHostingController(rootView: prefs))
         window.appearance = NSAppearance(named: .aqua)
         try render(window.contentView!, name: "preferences")
+        var local = VoiceSettings()
+        local.source = .tiny
+        let tiny = VoicePreferences(settings: local, enabled: [], close: {}, save: { _ in })
+        let host = NSHostingController(rootView: tiny)
+        host.sizingOptions = [.preferredContentSize, .minSize, .maxSize]
+        let localWindow = NSWindow(contentViewController: host)
+        localWindow.appearance = NSAppearance(named: .aqua)
+        try render(localWindow.contentView!, name: "tinyasr")
         print("PASS AppKit renders. No events posted and no microphone requested.")
     }
 }

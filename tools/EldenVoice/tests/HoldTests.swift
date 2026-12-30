@@ -150,7 +150,27 @@ import Foundation
         let decoded = try JSONDecoder().decode(VoiceSettings.self, from: JSONEncoder().encode(cfg))
         precondition(decoded == cfg && decoded.chord?.label == "⌥+⇧+空格")
         precondition(!VoiceChord(control: false).valid && !VoiceChord(key: "abc").valid)
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        cfg.save(defaults)
+        precondition(VoiceSettings.read(defaults) == cfg)
+        var local = cfg
+        local.source = .tiny
+        precondition(local.chord == nil && local.speechLanguage == "auto")
+        local.language = "ja"
+        local.save(defaults)
+        precondition(VoiceSettings.read(defaults) == local)
         let h = VoiceHold()
+        for when in [0.19, 0.55] {
+            let field = FakeIO()
+            h.begin(settings, io: field, now: 0)
+            h.tick(0.15)
+            if when > 0.2 { h.tick(0.20) }
+            field.edit = false
+            h.tick(when)
+            precondition(h.phase == .idle && h.issue == .editor && field.held.releaseCount == 1)
+        }
         let full = ["ctrl-down", "z-down", "z-up", "ctrl-up"]
 
         let fast = FakeIO()

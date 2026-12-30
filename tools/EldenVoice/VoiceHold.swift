@@ -11,10 +11,11 @@ enum VoiceAccess {
 }
 
 enum VoiceSource: String, CaseIterable, Codable {
+    case tiny = "TinyASR"
     case doubao = "com.bytedance.inputmethod.doubaoime.pinyin"
     case weixin = "com.tencent.inputmethod.wetype.pinyin"
 
-    var name: String { self == .doubao ? "豆包" : "微信" }
+    var name: String { self == .tiny ? "TinyASR" : (self == .doubao ? "豆包" : "微信") }
 }
 
 struct VoiceChord: Codable, Equatable {
@@ -48,16 +49,18 @@ struct VoiceSettings: Codable, Equatable {
     var source = VoiceSource.doubao
     var doubao = VoiceChord()
     var weixin: VoiceChord?
-    var chord: VoiceChord? { source == .doubao ? doubao : weixin }
+    var language: String?
+    var speechLanguage: String { language ?? "auto" }
+    var chord: VoiceChord? { source == .tiny ? nil : (source == .doubao ? doubao : weixin) }
 
     private static let key = "VoiceSettings.v1"
     static func read(_ defaults: UserDefaults = .standard) -> Self {
         guard let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode(Self.self, from: data),
-              saved.chord?.valid == true else { return Self() }
+              saved.source == .tiny || saved.chord?.valid == true else { return Self() }
         return saved
     }
     func save(_ defaults: UserDefaults = .standard) {
-        guard chord?.valid == true else { return }
+        guard source == .tiny || chord?.valid == true else { return }
         defaults.set(try? JSONEncoder().encode(self), forKey: Self.key)
     }
 }
@@ -170,11 +173,13 @@ enum VoiceIssue: Error, Equatable {
                 held.modifiersDown()
                 nextCheck = now + 0.024
             case .modifiers:
+                try io.check(editor: true)
                 phase = .holding
                 output?.mainDown()
                 nextCheck = now + 0.10
             case .holding:
-                nextCheck = now + 0.10
+                try io.check(editor: true)
+                nextCheck = now + 0.25
             case .idle: break
             }
         } catch {

@@ -212,6 +212,7 @@ enum SpotlightPanel {
 // One instance per foreground app. The delegate allows only one check in flight.
 struct FocusProbe {
     private var web = WebAccessibility()
+    var isChromium: Bool { web.chromium }
 
     mutating func sample(_ pid: pid_t, bundle: URL?, auto: Bool) -> InputFocus<AXUIElement> {
         if auto, let search = SpotlightPanel.visibleOwner() {
