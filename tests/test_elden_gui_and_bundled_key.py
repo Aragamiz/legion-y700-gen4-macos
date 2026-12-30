@@ -1298,6 +1298,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
     def test_isolated_python_subprocess_cli_imports_for_windows_embed(self) -> None:
         """Regression guard (Pitfall #148): Windows python-embed ._pth omits script dir from sys.path."""
         import ast
+        import os
         import subprocess
         from _gpt_fixtures import make_gpt4, make_synthetic_stock_lun0_gpt
         import elden_restore
@@ -1329,6 +1330,27 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, f"Isolated verify_release.py failed:\n{res.stdout}\n{res.stderr}")
+
+            # 1b. verify_release.py must not crash with UnicodeEncodeError under legacy cp1252 stdio
+            cp_env = dict(os.environ, PYTHONIOENCODING="cp1252")
+            cp_env.pop("PYTHONUTF8", None)
+            res_cp = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts/verify_release.py"),
+                    "--config",
+                    str(REPO_ROOT / "config/elden_config.toml"),
+                    "--xml",
+                    str(xml_p),
+                    "--allow-boot-a",
+                    "--gpt4",
+                    str(gpt4),
+                ],
+                env=cp_env,
+                capture_output=True,
+            )
+            self.assertEqual(res_cp.returncode, 0, f"cp1252 verify_release.py failed:\n{res_cp.stderr.decode('utf-8', 'replace')}")
+            self.assertIn("PASS ✅", res_cp.stdout.decode("utf-8"))
 
             # 2. elden_gpt_carve.py must import multiboot.os_catalog under python -I (isolated sys.path)
             prim = make_synthetic_stock_lun0_gpt()
@@ -1385,9 +1407,10 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
                 missing_sys_path.append(py.name)
         self.assertEqual(missing_sys_path, [], f"Standalone scripts importing siblings without sys.path: {missing_sys_path}")
 
-        # 4. Windows embeddable ._pth & CI smoke check must guard bundled script paths
+        # 4. Windows embeddable ._pth, UTF-8 sitecustomize & CI smoke check must guard bundled script paths
         wf_txt = (REPO_ROOT / ".github/workflows/build-wizard-apps.yml").read_text(encoding="utf-8")
         self.assertIn(r"..\app\scripts", wf_txt)
+        self.assertIn("sitecustomize.py", wf_txt)
         self.assertIn("scripts/verify_release.py", wf_txt)
         self.assertIn("--gpt4", wf_txt)
 

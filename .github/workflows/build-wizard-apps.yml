@@ -163,6 +163,19 @@ jobs:
           python -m pip install --only-binary=:all: --platform win_amd64 --python-version 312 `
             --target "$pyDir\Lib\site-packages" cryptography
 
+          # Force UTF-8 stdio in embedded Python (python*._pth ignores PYTHONUTF8=1 on Windows,
+          # which otherwise crashes CLI scripts printing Unicode/Chinese on cp1252/cp936 consoles).
+          $siteCustomize = @'
+          import sys
+          for _s in (sys.stdout, sys.stderr):
+              if _s is not None and hasattr(_s, "reconfigure"):
+                  try:
+                      _s.reconfigure(encoding="utf-8", errors="replace")
+                  except Exception:
+                      pass
+          '@
+          Set-Content -Path "$pyDir\Lib\site-packages\sitecustomize.py" -Value $siteCustomize -Encoding ASCII
+
           # 2. Official qualcomm/qdl v2.9.1 Windows x64 binary (BSD-3-Clause)
           $qdlZip = "$env:RUNNER_TEMP\qdl-win.zip"
           Invoke-WebRequest -Uri "https://github.com/qualcomm/qdl/releases/download/$env:QDL_VERSION/qdl-binary-windows-x64-$env:QDL_VERSION.zip" -OutFile $qdlZip
@@ -237,7 +250,7 @@ jobs:
                       '--xml', str(app_dir / 'templates/qdl/flash_esp.xml'),
                       '--gpt4', str(dummy_gpt4),
                   ],
-                  capture_output=True, text=True,
+                  capture_output=True, text=True, encoding='utf-8', errors='replace',
               )
               assert gpt4_res.returncode != 0, gpt4_res
               assert 'ModuleNotFoundError' not in gpt4_res.stderr and 'Traceback' not in gpt4_res.stderr, gpt4_res.stderr

@@ -492,6 +492,12 @@ def build_esp_fat(
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work-dir", type=Path, required=True, help="Output directory for Stage 2B flash artifacts")
     ap.add_argument("--boot-bin", type=Path, required=True, help="Path to built BOOT.BIN")

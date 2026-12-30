@@ -445,6 +445,12 @@ def prepare_unlocked_bl_installer(
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Prepare TB322FC Plan B on-device installer (elden-installer.img)")
     ap.add_argument("--installer", type=Path, required=True, help="Path to downloaded elden-installer.img")
     ap.add_argument("--stock-boot", type=Path, default=None, help="Path to backed-up stock boot_a.img (required for Route 1 locked BL)")

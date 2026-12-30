@@ -1009,6 +1009,12 @@ def update_elden_config_targets(config_path: Path, layout: dict) -> None:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gpt-main", type=Path, required=True, help="Backed-up LUN0 primary GPT binary (gpt_main0.bin)")
     ap.add_argument("--board-toml", type=Path, default=DEFAULT_BOARD_TOML, help="Path to boards/elden/board.toml")
