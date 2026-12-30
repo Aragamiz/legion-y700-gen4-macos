@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+import AppKit
 import CryptoKit
 import Foundation
 
@@ -197,7 +198,7 @@ struct OfficialRelease: Decodable {
     }
 
     static func latest() async throws -> Self {
-        let data = try await ComponentPackage.fetch(URL(string: origin + "/api/v1/downloads/manifest")!)
+        let data = try await ComponentPackage.readMetadata(URL(string: origin + "/api/v1/downloads/manifest")!)
         guard let release = try JSONDecoder().decode(Index.self, from: data).releases.first else {
             throw UpdateError("官网镜像暂时没有可用版本。")
         }
@@ -227,6 +228,7 @@ struct DownloadSlot {
         defer { close(fd) }
         do { return try await operation() }
         catch is CancellationError { throw CancellationError() }
+        catch let error as URLError where error.code == .cancelled { throw CancellationError() }
         catch { throw UpdateSource.Failure(source, error.localizedDescription) }
     }
 }
@@ -268,8 +270,25 @@ struct ComponentPackage: Sendable {
         return Self(catalog: catalog, zipDigest: String(digest))
     }
 
-    fileprivate static func fetch(_ url: URL) async throws -> Data {
-        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+    private static let mirrors = ["https://gh-proxy.org/", "https://wget.la/", "https://hk.gh-proxy.org/"]
+
+    private static func fetch<T>(_ url: URL, load: (URL) async throws -> T) async throws -> T {
+        let sources = [url] + mirrors.compactMap { URL(string: $0 + url.absoluteString) }
+        var lastError: Error = UpdateError("没有可用的下载源。")
+        for source in sources {
+            try Task.checkCancellation()
+            do {
+                return try await load(source)
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    fileprivate static func readMetadata(_ url: URL) async throws -> Data {
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw UpdateError("无法获取组件更新清单。")
@@ -277,25 +296,72 @@ struct ComponentPackage: Sendable {
         return data
     }
 
+    // Both the selected source and the approved alternative failed. The
+    // third-party proxy list requires separate consent, outside the file lock.
+    @MainActor
+    private static func withSources<T: Sendable>(
+        _ preferred: UpdateSource,
+        primary: (UpdateSource) async throws -> T,
+        fallback: () async throws -> T
+    ) async throws -> T {
+        do {
+            return try await preferred.retrying { source in
+                try await DownloadSlot.transfer(source) { try await primary(source) }
+            }
+        } catch let error as UpdateSource.Failure {
+            let alert = NSAlert()
+            alert.messageText = "两个下载源都失败了，尝试备用线路？"
+            alert.informativeText = error.localizedDescription + "\n将依次尝试 GitHub 指定版本和 " +
+                mirrors.compactMap { URL(string: $0)?.host }.joined(separator: "、") + "。"
+            alert.addButton(withTitle: "尝试备用线路")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { throw CancellationError() }
+            return try await DownloadSlot.transfer(.direct, fallback)
+        }
+    }
+
     static func latest(selection: UpdateSource) async throws -> Self {
         let preferred = selection == .official ? UpdateSource.official : .direct
-        return try await preferred.retrying { source in
-            try await DownloadSlot.transfer(source) {
-                var package: Self
-                if source == .official {
-                    let index = try await OfficialRelease.latest()
-                    let (url, sha) = try index.asset("SHA256SUMS.txt")
-                    let data = try await fetch(url)
-                    guard sha256(data) == sha else { throw UpdateError("官网组件清单校验失败。") }
-                    package = try parseRelease(data)
-                    guard package.catalog.tag == index.tag else { throw UpdateError("官网组件清单版本不一致。") }
-                } else {
-                    package = try parseRelease(await fetch(releases.appendingPathComponent("latest/download/SHA256SUMS.txt")))
-                }
-                package.source = source
-                return package
+        return try await withSources(preferred) { source in
+            if source == .official {
+                let index = try await OfficialRelease.latest()
+                return try await mirroredRelease(index: index, read: readMetadata)
             }
+            let direct = releases.appendingPathComponent("latest/download/SHA256SUMS.txt")
+            return try parseRelease(await readMetadata(direct))
+        } fallback: {
+            try await mirroredRelease(read: readMetadata)
         }
+    }
+
+    static func mirroredRelease(index: OfficialRelease? = nil, read: (URL) async throws -> Data) async throws -> Self {
+        // The installer runs with admin rights. Anchor mirrored metadata in GitHub's release digest.
+        struct Release: Decodable {
+            struct Asset: Decodable { let name: String; let digest: String? }
+            let tag_name: String
+            let assets: [Asset]
+        }
+        let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases/latest")!
+        let info = try JSONDecoder().decode(Release.self, from: try await read(api))
+        guard let digest = info.assets.first(where: { $0.name == "SHA256SUMS.txt" })?.digest else {
+            throw UpdateError("官方发布记录缺少组件清单摘要。")
+        }
+        func verified(_ source: URL) async throws -> Self {
+            let data = try await read(source)
+            guard "sha256:" + sha256(data) == digest else { throw UpdateError("组件清单与官方摘要不一致。") }
+            let package = try parseRelease(data)
+            guard package.catalog.tag == info.tag_name else { throw UpdateError("组件清单版本不匹配。") }
+            return package
+        }
+        if let index {
+            let (url, sha) = try index.asset("SHA256SUMS.txt", tag: info.tag_name)
+            guard "sha256:" + sha == digest else { throw UpdateError("官网组件清单与官方摘要不一致。") }
+            var package = try await verified(url)
+            package.source = .official
+            return package
+        }
+        let pinned = releases.appendingPathComponent("download/\(info.tag_name)/SHA256SUMS.txt")
+        return try await fetch(pinned, load: verified)
     }
 
     private static func sha256(_ data: Data) -> String {
@@ -310,25 +376,28 @@ struct ComponentPackage: Sendable {
 
     private func download(to directory: URL, digest: String) async throws -> URL {
         let name = Self.zipName(catalog.tag)
-        let zip = try await source.retrying { selected in
-            try await DownloadSlot.transfer(selected) {
-                if selected == .official {
-                    let index = try await OfficialRelease.latest()
-                    return try await index.downloadZip(name, tag: catalog.tag, digest: digest)
+        let url = Self.releases.appendingPathComponent("download/\(catalog.tag)/\(name)")
+        func verified(_ source: URL) async throws -> URL {
+            let (file, response) = try await URLSession.shared.download(for: URLRequest(url: source, timeoutInterval: 30))
+            do {
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    throw UpdateError("工具箱下载失败，请稍后重试。")
                 }
-                let url = Self.releases.appendingPathComponent("download/\(catalog.tag)/\(name)")
-                let (zip, response) = try await URLSession.shared.download(from: url)
-                do {
-                    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                        throw UpdateError("工具箱下载失败，请稍后重试。")
-                    }
-                    try Self.verify(zip, digest: digest)
-                    return zip
-                } catch {
-                    try? FileManager.default.removeItem(at: zip)
-                    throw error
-                }
+                try Self.verify(file, digest: digest)
+                return file
+            } catch {
+                try? FileManager.default.removeItem(at: file)
+                throw error
             }
+        }
+        let zip = try await Self.withSources(source) { selected in
+            if selected == .official {
+                let index = try await OfficialRelease.latest()
+                return try await index.downloadZip(name, tag: catalog.tag, digest: digest)
+            }
+            return try await verified(url)
+        } fallback: {
+            try await Self.fetch(url, load: verified)
         }
         defer { try? FileManager.default.removeItem(at: zip) }
         return try unpack(zip, into: directory)

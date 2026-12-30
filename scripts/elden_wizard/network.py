@@ -20,7 +20,7 @@ from .state import WizardState
 OFFICIAL_SITE = "https://elden.0v0.live"
 OFFICIAL_INDEX = OFFICIAL_SITE + "/api/v1/downloads/manifest"
 GITHUB_REPO = "chenyuhao0628/legion-y700-gen4-macos"
-DEFAULT_RELEASE_TAG = "v1.0.3-elden"
+DEFAULT_RELEASE_TAG = "v1.0.4-elden"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 
@@ -169,7 +169,8 @@ def candidate_mirror_modes(state: WizardState) -> list[str]:
     return out
 
 
-def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = None) -> Path:
+def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = None,
+                            progress_cb: Callable[[int, int], None] | None = None) -> Path:
     opener = _build_url_opener(state)
     req = urllib.request.Request(url, headers={"User-Agent": "elden-wizard/1.0"})
     with opener.open(req, timeout=30) as resp, dst.open("wb") as out:
@@ -178,7 +179,9 @@ def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = 
         while chunk := resp.read(256 * 1024):
             out.write(chunk)
             done += len(chunk)
-            if total > 0 and sys.stdout.isatty():
+            if progress_cb:
+                progress_cb(done, total)
+            elif total > 0 and sys.stdout.isatty():
                 pct = min(100, int(done * 100 / total))
                 print(f"\r  下载 {dst.name}: {pct:3d}% ({done / (1 << 20):.1f}/{total / (1 << 20):.1f} MiB)", end="", flush=True)
         if total and done != total:
@@ -188,7 +191,8 @@ def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = 
     return dst
 
 
-def _download_ranges(url: str, dst: Path, state: WizardState, size: int) -> None:
+def _download_ranges(url: str, dst: Path, state: WizardState, size: int,
+                     progress_cb: Callable[[int, int], None] | None = None) -> None:
     """Fetch a known-size mirror file sequentially through the same download slot."""
     opener = _build_url_opener(state)
     block = 4 << 20
@@ -203,23 +207,26 @@ def _download_ranges(url: str, dst: Path, state: WizardState, size: int) -> None
                 if len(data) != end - start + 1:
                     raise ValueError(f"{dst.name} 分段下载不完整。")
                 out.write(data)
-            if sys.stdout.isatty():
+            if progress_cb:
+                progress_cb(end + 1, size)
+            elif sys.stdout.isatty():
                 print(f"\r  下载 {dst.name}: {(end + 1) * 100 // size:3d}%", end="", flush=True)
     if sys.stdout.isatty():
         print()
 
 
 def download_verified(url: str, dst: Path, *, state: WizardState,
-                      expected_sha256: str | None = None, validator: Callable[[Path], bool] | None = None,
+                      expected_sha256: str | None = None, validator: Callable[[Path], object] | None = None,
+                      progress_cb: Callable[[int, int], None] | None = None,
                       mirrored_size: int | None = None) -> Path:
     """Fetch exactly one URL, publishing the staged file only after validation."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".download-") as tmp:
         staged = Path(tmp) / dst.name
         if mirrored_size and mirrored_size > 4 << 20:
-            _download_ranges(url, staged, state, mirrored_size)
+            _download_ranges(url, staged, state, mirrored_size, progress_cb)
         else:
-            _download_with_progress(url, staged, state=state)
+            _download_with_progress(url, staged, state=state, progress_cb=progress_cb)
         if expected_sha256 is not None and _sha256_file(staged) != expected_sha256:
             raise RuntimeError(f"下载文件 {dst.name} SHA-256 校验失败，请切换镜像源后重试。")
         if validator is not None and not validator(staged):
@@ -234,7 +241,8 @@ def _download_github_with_fallback(
     *,
     state: WizardState,
     expected_sha256: str | None = None,
-    validator: Callable[[Path], bool] | None = None,
+    validator: Callable[[Path], object] | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Download a GitHub asset with automatic mirror failover and optional integrity check.
 
@@ -242,13 +250,16 @@ def _download_github_with_fallback(
     SHA-256 mismatch, falls back across `MIRROR_FALLBACK_ORDER` (unless explicit proxy/custom/offline)
     and persists the working mirror so subsequent files reuse it immediately.
     """
+    if state.mirror_mode == "offline":
+        raise RuntimeError("离线模式下无法下载，请检查本地文件。")
     modes = candidate_mirror_modes(state)
     last_err: Exception | None = None
     for idx, mode in enumerate(modes):
         url = rewrite_github_url(raw_url, mode, state.custom_mirror_prefix)
         eff_state = replace(state, mirror_mode=mode)
         try:
-            download_verified(url, dst, state=eff_state, expected_sha256=expected_sha256, validator=validator)
+            download_verified(url, dst, state=eff_state, expected_sha256=expected_sha256,
+                              validator=validator, progress_cb=progress_cb)
             if mode != state.mirror_mode:
                 state.mirror_mode = mode
                 state.save()
