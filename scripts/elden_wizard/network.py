@@ -17,6 +17,8 @@ import urllib.request
 from .console import c_yellow
 from .state import WizardState
 
+OFFICIAL_SITE = "https://elden.0v0.live"
+OFFICIAL_INDEX = OFFICIAL_SITE + "/api/v1/downloads/manifest"
 GITHUB_REPO = "chenyuhao0628/legion-y700-gen4-macos"
 DEFAULT_RELEASE_TAG = "v1.0.3-elden"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -140,6 +142,8 @@ def mirror_status_label(state: WizardState) -> str:
         return f"本地代理 ({state.proxy_url})"
     if m == "custom" and state.custom_mirror_prefix:
         return f"自定义镜像 ({state.custom_mirror_prefix})"
+    if m == "official":
+        return "官网镜像（elden.0v0.live）"
     if m == "offline":
         return "纯离线模式"
     return MIRROR_PRESETS.get(m, {}).get("label", m)
@@ -184,6 +188,46 @@ def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = 
     return dst
 
 
+def _download_ranges(url: str, dst: Path, state: WizardState, size: int) -> None:
+    """Fetch a known-size mirror file sequentially through the same download slot."""
+    opener = _build_url_opener(state)
+    block = 4 << 20
+    with dst.open("wb") as out:
+        for start in range(0, size, block):
+            end = min(size, start + block) - 1
+            req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+            with opener.open(req, timeout=30) as resp:
+                if resp.status != 206 or resp.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
+                    raise ValueError(f"{dst.name} 分段响应不匹配。")
+                data = resp.read(block + 1)
+                if len(data) != end - start + 1:
+                    raise ValueError(f"{dst.name} 分段下载不完整。")
+                out.write(data)
+            if sys.stdout.isatty():
+                print(f"\r  下载 {dst.name}: {(end + 1) * 100 // size:3d}%", end="", flush=True)
+    if sys.stdout.isatty():
+        print()
+
+
+def download_verified(url: str, dst: Path, *, state: WizardState,
+                      expected_sha256: str | None = None, validator: Callable[[Path], bool] | None = None,
+                      mirrored_size: int | None = None) -> Path:
+    """Fetch exactly one URL, publishing the staged file only after validation."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".download-") as tmp:
+        staged = Path(tmp) / dst.name
+        if mirrored_size and mirrored_size > 4 << 20:
+            _download_ranges(url, staged, state, mirrored_size)
+        else:
+            _download_with_progress(url, staged, state=state)
+        if expected_sha256 is not None and _sha256_file(staged) != expected_sha256:
+            raise RuntimeError(f"下载文件 {dst.name} SHA-256 校验失败，请切换镜像源后重试。")
+        if validator is not None and not validator(staged):
+            raise RuntimeError(f"镜像源返回的 {dst.name} 内容无效，请切换镜像源后重试。")
+        staged.replace(dst)
+    return dst
+
+
 def _download_github_with_fallback(
     raw_url: str,
     dst: Path,
@@ -199,20 +243,12 @@ def _download_github_with_fallback(
     and persists the working mirror so subsequent files reuse it immediately.
     """
     modes = candidate_mirror_modes(state)
-    dst.parent.mkdir(parents=True, exist_ok=True)
     last_err: Exception | None = None
     for idx, mode in enumerate(modes):
         url = rewrite_github_url(raw_url, mode, state.custom_mirror_prefix)
         eff_state = replace(state, mirror_mode=mode)
         try:
-            with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".download-") as tmp:
-                staged = Path(tmp) / dst.name
-                _download_with_progress(url, staged, state=eff_state)
-                if expected_sha256 is not None and _sha256_file(staged) != expected_sha256:
-                    raise RuntimeError(f"下载文件 {dst.name} SHA-256 校验失败，请切换镜像源后重试。")
-                if validator is not None and not validator(staged):
-                    raise RuntimeError(f"镜像源返回的 {dst.name} 内容无效，请切换镜像源后重试。")
-                staged.replace(dst)
+            download_verified(url, dst, state=eff_state, expected_sha256=expected_sha256, validator=validator)
             if mode != state.mirror_mode:
                 state.mirror_mode = mode
                 state.save()

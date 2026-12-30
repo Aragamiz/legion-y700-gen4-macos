@@ -169,7 +169,51 @@ struct TestEldenToolbox {
         print("PASS: missing OTA, old installs, newer components, partial failure and retry")
     }
 
-    static func main() throws {
+    @MainActor
+    static func testDownloads() async throws {
+        let tag = "v1.0.3-elden"
+        let sha = String(repeating: "a", count: 64)
+        let name = "EldenToolbox-\(tag)-macos-arm64.zip"
+        let path = "/downloads/\(tag)/\(sha)/\(name)"
+        func release(_ path: String?) -> OfficialRelease {
+            OfficialRelease(tag: tag, assets: [.init(name: name, path: path, sha256: sha, size: 1234)])
+        }
+        let (url, _) = try release(path).asset(name, tag: tag, digest: sha)
+        precondition(url.absoluteString == OfficialRelease.origin + path)
+        precondition((try? release(nil).asset(name)) == nil)
+        precondition((try? release("https://example.org" + path).asset(name)) == nil)
+        precondition((try? release(path).asset(name, tag: "v1.0.2-elden")) == nil)
+        precondition((try? release(path).asset(name, digest: String(repeating: "b", count: 64))) == nil)
+        precondition(UpdateSource.official.arguments == ["--mirror", "official"])
+        precondition(UpdateSource.configured.arguments.isEmpty)
+
+        var attempts = [UpdateSource]()
+        do {
+            try await UpdateSource.official.retrying(ask: { _ in false }) { source -> Void in
+                attempts.append(source)
+                throw UpdateSource.Failure(source, "timeout")
+            }
+            fatalError("cancel should stop the download")
+        } catch is CancellationError {}
+        precondition(attempts == [.official])
+        attempts.removeAll()
+        try await UpdateSource.direct.retrying(ask: { $0.alternative == .official }) { source in
+            attempts.append(source)
+            if source == .direct { throw UpdateSource.Failure(source, "timeout") }
+        }
+        precondition(attempts == [.direct, .official])
+        let lock = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: lock) }
+        let first = try DownloadSlot.acquire(lock)
+        precondition((try? DownloadSlot.acquire(lock)) == nil)
+        close(first)
+        close(try DownloadSlot.acquire(lock))
+        print("PASS: pinned official assets, cancellation, approved retry and shared download lock")
+    }
+
+    @MainActor
+    static func main() async throws {
+        try await testDownloads()
         try testComponentUpdates()
         try testAlignment()
         try testAutostart()

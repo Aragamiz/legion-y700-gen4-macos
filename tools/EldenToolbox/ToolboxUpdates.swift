@@ -130,11 +130,113 @@ enum ComponentStatus {
     }
 }
 
+struct OfficialRelease: Decodable {
+    struct Asset: Decodable {
+        let name: String
+        let path: String?
+        let sha256: String?
+        let size: Int
+    }
+    struct Index: Decodable { let releases: [OfficialRelease] }
+    static let origin = "https://elden.0v0.live"
+    let tag: String
+    let assets: [Asset]
+
+    func asset(_ name: String, tag requested: String? = nil, digest expected: String? = nil) throws -> (URL, String) {
+        guard tag.wholeMatch(of: #/v[0-9]+(?:\.[0-9]+)*-elden/#) != nil,
+              requested == nil || requested == tag,
+              let asset = assets.first(where: { $0.name == name }),
+              let sha = asset.sha256, sha.wholeMatch(of: #/[a-f0-9]{64}/#) != nil,
+              expected == nil || expected == sha,
+              let path = asset.path, path == "/downloads/\(tag)/\(sha)/\(name)",
+              let url = URL(string: Self.origin + path) else {
+            throw UpdateError("官网镜像尚未同步所需版本，或文件摘要与发布清单不符。")
+        }
+        return (url, sha)
+    }
+
+    // Sequential ranges avoid long-lived CDN connections. Never append an
+    // unbounded 200 response or a range from another version.
+    func downloadZip(_ name: String, tag: String, digest: String) async throws -> URL {
+        let (url, _) = try asset(name, tag: tag, digest: digest)
+        guard let size = assets.first(where: { $0.name == name })?.size, (1...(2 << 30)).contains(size) else {
+            throw UpdateError("官网工具箱大小异常。")
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".zip")
+        try Data().write(to: file, options: .withoutOverwriting)
+        do {
+            let output = try FileHandle(forWritingTo: file)
+            defer { try? output.close() }
+            let block = 4 << 20
+            for start in stride(from: 0, to: size, by: block) {
+                let end = min(start + block, size) - 1
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+                request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                let (part, response): (URL, URLResponse)
+                do {
+                    (part, response) = try await URLSession.shared.download(for: request)
+                } catch let error as URLError where error.code == .networkConnectionLost {
+                    // Retry just this range once on a dropped connection, on the same origin.
+                    (part, response) = try await URLSession.shared.download(for: request)
+                }
+                defer { try? FileManager.default.removeItem(at: part) }
+                guard let http = response as? HTTPURLResponse, http.statusCode == 206,
+                      http.value(forHTTPHeaderField: "Content-Range") == "bytes \(start)-\(end)/\(size)" else {
+                    throw UpdateError("官网镜像返回的工具箱分段不匹配。")
+                }
+                let bytes = try Data(contentsOf: part, options: .mappedIfSafe)
+                guard bytes.count == end - start + 1 else { throw UpdateError("工具箱分段下载不完整。") }
+                try output.write(contentsOf: bytes)
+            }
+            try ComponentPackage.verify(file, digest: digest)
+            return file
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+    }
+
+    static func latest() async throws -> Self {
+        let data = try await ComponentPackage.fetch(URL(string: origin + "/api/v1/downloads/manifest")!)
+        guard let release = try JSONDecoder().decode(Index.self, from: data).releases.first else {
+            throw UpdateError("官网镜像暂时没有可用版本。")
+        }
+        return release
+    }
+}
+
+// flock is shared with elden-self-update, including checks launched from EldenStatus.
+struct DownloadSlot {
+    static var path: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/EldenSelfUpdate/.download.lock")
+    }
+    static func acquire(_ file: URL = path) throws -> Int32 {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fd = open(file.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw UpdateError("无法打开更新下载锁。") }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            throw UpdateError("已有系统或组件更新正在进行，请等待完成。")
+        }
+        return fd
+    }
+
+    static func transfer<T: Sendable>(_ source: UpdateSource, _ operation: () async throws -> T) async throws -> T {
+        let fd = try acquire()
+        defer { close(fd) }
+        do { return try await operation() }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw UpdateSource.Failure(source, error.localizedDescription) }
+    }
+}
+
 struct ComponentPackage: Sendable {
     static let resources = "Contents/Resources/Toolkit/tools"
     private static let releases = URL(string: "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases")!
     let catalog: ComponentCatalog
     let zipDigest: String?
+    var source: UpdateSource = .direct
 
     static func bundled(in app: URL = Bundle.main.bundleURL) -> Self? {
         let tools = app.appendingPathComponent(resources)
@@ -166,14 +268,34 @@ struct ComponentPackage: Sendable {
         return Self(catalog: catalog, zipDigest: String(digest))
     }
 
-    static func latest() async throws -> Self {
-        let url = releases.appendingPathComponent("latest/download/SHA256SUMS.txt")
+    fileprivate static func fetch(_ url: URL) async throws -> Data {
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw UpdateError("无法获取组件更新清单。")
         }
-        return try parseRelease(data)
+        return data
+    }
+
+    static func latest() async throws -> Self {
+        let preferred = UpdateSource.selected == .official ? UpdateSource.official : .direct
+        return try await preferred.retrying { source in
+            try await DownloadSlot.transfer(source) {
+                var package: Self
+                if source == .official {
+                    let index = try await OfficialRelease.latest()
+                    let (url, sha) = try index.asset("SHA256SUMS.txt")
+                    let data = try await fetch(url)
+                    guard sha256(data) == sha else { throw UpdateError("官网组件清单校验失败。") }
+                    package = try parseRelease(data)
+                    guard package.catalog.tag == index.tag else { throw UpdateError("官网组件清单版本不一致。") }
+                } else {
+                    package = try parseRelease(await fetch(releases.appendingPathComponent("latest/download/SHA256SUMS.txt")))
+                }
+                package.source = source
+                return package
+            }
+        }
     }
 
     private static func sha256(_ data: Data) -> String {
@@ -188,12 +310,27 @@ struct ComponentPackage: Sendable {
 
     private func download(to directory: URL, digest: String) async throws -> URL {
         let name = Self.zipName(catalog.tag)
-        let url = Self.releases.appendingPathComponent("download/\(catalog.tag)/\(name)")
-        let (zip, response) = try await URLSession.shared.download(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw UpdateError("工具箱下载失败，请稍后重试。")
+        let zip = try await source.retrying { selected in
+            try await DownloadSlot.transfer(selected) {
+                if selected == .official {
+                    let index = try await OfficialRelease.latest()
+                    return try await index.downloadZip(name, tag: catalog.tag, digest: digest)
+                }
+                let url = Self.releases.appendingPathComponent("download/\(catalog.tag)/\(name)")
+                let (zip, response) = try await URLSession.shared.download(from: url)
+                do {
+                    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                        throw UpdateError("工具箱下载失败，请稍后重试。")
+                    }
+                    try Self.verify(zip, digest: digest)
+                    return zip
+                } catch {
+                    try? FileManager.default.removeItem(at: zip)
+                    throw error
+                }
+            }
         }
-        try Self.verify(zip, digest: digest)
+        defer { try? FileManager.default.removeItem(at: zip) }
         return try unpack(zip, into: directory)
     }
 

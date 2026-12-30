@@ -78,6 +78,9 @@ final class ToolboxViewModel: ObservableObject {
                 aligning = false
                 showBanner("组件已更新。请重新打开正在运行的应用。")
                 checkSystem()
+            } catch is CancellationError {
+                aligning = false
+                showBanner("已取消下载，未执行对齐。")
             } catch {
                 aligning = false
                 showBanner("对齐未完成，刷新后可继续。\(error.localizedDescription)", isError: true)
@@ -100,11 +103,12 @@ final class ToolboxViewModel: ObservableObject {
                     componentMessage = "内置版本较新，使用 \(local.catalog.tag)"
                 } else {
                     package = remote
-                    componentMessage = "已检查线上版本 · \(remote.catalog.tag)"
+                    componentMessage = "\(remote.source.title) · \(remote.catalog.tag)"
                 }
             } catch {
                 package = local
-                componentMessage = error.localizedDescription + (local.map { " 使用内置版本 \($0.catalog.tag)" } ?? " 请下载完整工具箱。")
+                let reason = error is CancellationError ? "已取消换源。" : error.localizedDescription
+                componentMessage = reason + (local.map { " 使用内置版本 \($0.catalog.tag)" } ?? " 请下载完整工具箱。")
             }
         }
     }
@@ -130,6 +134,8 @@ final class ToolboxViewModel: ObservableObject {
                 let action = uninstall ? "已卸载" : (tool.installed ? "已更新" : "已安装")
                 let restart = !uninstall && tool.running && tool.code.appPath != nil
                 showBanner("\(action)\(tool.code.displayName)。" + (restart ? "重新打开应用后生效。" : ""))
+            } catch is CancellationError {
+                showBanner("已取消组件下载。")
             } catch {
                 showBanner(error.localizedDescription, isError: true)
             }
@@ -662,6 +668,7 @@ private struct PermissionRow: View {
 private struct ToolsPage: View {
     let snap: ToolboxSnapshot
     @ObservedObject var vm: ToolboxViewModel
+    @AppStorage(UpdateSource.key, store: UpdateSource.preferences) private var source = UpdateSource.configured
 
     var body: some View {
         ScrollView {
@@ -677,6 +684,18 @@ private struct ToolsPage: View {
                         vm.checkComponents()
                     }
                     .disabled(vm.busy)
+                }
+                HStack {
+                    Picker("更新下载源", selection: $source) {
+                        ForEach(UpdateSource.allCases, id: \.self) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .frame(maxWidth: 240)
+                    .disabled(vm.busy)
+                    .onChange(of: source) { vm.checkComponents() }
+                    Text(source == .configured ? "组件直连 GitHub，系统沿用机内更新设置。" : "用于组件和系统更新。")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
                 if !vm.componentMessage.isEmpty {
                     Text(vm.componentMessage).font(.callout).foregroundStyle(.secondary)
