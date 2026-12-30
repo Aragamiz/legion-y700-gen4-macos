@@ -6,6 +6,20 @@ struct Suggestion: Equatable {
     let consumed: Int
 }
 
+enum NineKey {
+    // Keep the key legends and the dictionary encoding in sync. Pinyin uses v for ü.
+    static let groups = ["", "", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ"]
+    private static let digits = Dictionary(uniqueKeysWithValues: groups.enumerated().flatMap { digit, letters in
+        letters.lowercased().utf8.map { ($0, UInt8(48 + digit)) }
+    })
+
+    static func encode(_ reading: String) -> String? {
+        let bytes = reading.utf8.compactMap { digits[$0] }
+        guard !bytes.isEmpty, bytes.count == reading.utf8.count else { return nil }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+}
+
 struct Lexicon: Sendable {
     static let pairs = ["zh/z", "ch/c", "sh/s", "n/l", "f/h", "an/ang", "en/eng", "in/ing"]
     private struct Entry: Sendable {
@@ -13,6 +27,10 @@ struct Lexicon: Sendable {
         let frequency: Int
     }
     private var index = [String: [Entry]]()
+    // Index readings once. Never expand a digit string into all possible letter combinations.
+    private var readings = [String: [String]]()
+    // Prefixes with no selectable syllable yet, but at least one valid continuation.
+    private var pendingDigits = Set<String>()
     private var gestures = [String: [String]]()
     private var english = [String: [String]]()
 
@@ -31,6 +49,21 @@ struct Lexicon: Sendable {
         // always see the highest-frequency entries first (matching candidate ranking).
         for key in index.keys {
             index[key]?.sort { $0.frequency > $1.frequency }
+        }
+        for code in index.keys {
+            if let digits = NineKey.encode(code) { readings[digits, default: []].append(code) }
+        }
+        let entries = index
+        for digits in readings.keys {
+            for length in 1..<digits.count {
+                let prefix = String(digits.prefix(length))
+                if readings[prefix] != nil { break }
+                pendingDigits.insert(prefix)
+            }
+            readings[digits]?.sort {
+                let a = entries[$0]!.first!.frequency, b = entries[$1]!.first!.frequency
+                return a == b ? $0 < $1 : a > b
+            }
         }
         // The system word list stays on the Mac. Prefer everyday words when paths tie.
         let common =
@@ -81,7 +114,7 @@ struct Lexicon: Sendable {
 
     // Find a complete phrase without discarding shorter, selectable prefixes.
     // Costs are negative log probabilities with a small per-word penalty.
-    private func phrase(_ code: String) -> String? {
+    private func phrase(_ code: String, nineKey: Bool = false) -> String? {
         let letters = Array(code.utf8)
         var best = Array(repeating: Double.infinity, count: letters.count + 1)
         var text = Array(repeating: "", count: letters.count + 1)
@@ -89,7 +122,8 @@ struct Lexicon: Sendable {
         for start in letters.indices where best[start].isFinite {
             for end in (start + 1)...letters.count {
                 let key = String(decoding: letters[start..<end], as: UTF8.self)
-                guard let match = index[key]?.first else { continue }
+                let reading = nineKey ? readings[key]?.first : key
+                guard let reading, let match = index[reading]?.first else { continue }
                 let cost = best[start] + log(2_000_000 / Double(max(1, match.frequency)))
                 if cost < best[end] {
                     best[end] = cost
@@ -100,16 +134,40 @@ struct Lexicon: Sendable {
         return best.last!.isFinite ? text.last : nil
     }
 
+    func canContinueDigits(_ digits: String) -> Bool {
+        pendingDigits.contains(digits)
+    }
+
+    // Longer prefixes come first. Selecting a shorter reading consumes only its own digits.
+    func spellings(for digits: String) -> [String] {
+        guard (1...30).contains(digits.count), digits.utf8.allSatisfy({ (50...57).contains($0) }) else { return [] }
+        return (1...digits.count).reversed().flatMap { readings[String(digits.prefix($0))] ?? [] }
+    }
+
+    func lookupDigits(_ digits: String, spelling: String? = nil, traditional: Bool) -> [Suggestion] {
+        guard (1...30).contains(digits.count), digits.utf8.allSatisfy({ (50...57).contains($0) }) else { return [] }
+        if let spelling {
+            guard let prefix = NineKey.encode(spelling), digits.hasPrefix(prefix) else { return [] }
+            return lookup(spelling, rules: [], traditional: traditional).filter { $0.consumed == spelling.count }
+        }
+        return candidates(digits, rules: [], traditional: traditional, nineKey: true)
+    }
+
     func lookup(_ code: String, rules: Set<String>, traditional: Bool) -> [Suggestion] {
+        candidates(code, rules: rules, traditional: traditional, nineKey: false)
+    }
+
+    private func candidates(_ code: String, rules: Set<String>, traditional: Bool, nineKey: Bool) -> [Suggestion] {
         guard !code.isEmpty, code.count <= 30 else { return [] }
         var seen = Set<String>()
         var result = [Suggestion]()
         for length in (1...code.count).reversed() {
             let prefix = String(code.prefix(length))
-            let matches = variants(prefix, rules: rules).enumerated().flatMap { position, key in
-                (index[key] ?? []).prefix(96).map { ($0.word, $0.frequency / (position == 0 ? 1 : 4)) }
+            let keys = nineKey ? (readings[prefix] ?? []) : variants(prefix, rules: rules)
+            let matches = keys.enumerated().flatMap { position, key in
+                (index[key] ?? []).prefix(96).map { ($0.word, $0.frequency / (nineKey || position == 0 ? 1 : 4)) }
             }.sorted { $0.1 > $1.1 }
-            if length == code.count, matches.isEmpty, let sentence = phrase(code) {
+            if length == code.count, matches.isEmpty, let sentence = phrase(code, nineKey: nineKey) {
                 let text =
                     traditional
                     ? sentence.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? sentence : sentence

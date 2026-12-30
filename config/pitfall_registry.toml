@@ -1958,3 +1958,19 @@ guards = [
   "test_update_paths.py::test_menu_repair_matches_running_release_and_only_applies_uefi",
   "scripts/installer/elden_boot_source.py::saved_android_reference",
 ]
+
+[[pitfalls]]
+id = 146
+workspace_ids = []
+severity = "P2"
+subsystem = "eldenvoice_touch_panel"
+summary = "Interactive glass on macOS 27 can square off the pressed capsule. Disable interactive glass, keep the microphone fixed while folding and prevent a voice press from triggering an edit."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenVoice/VoicePanel.swift::token:glass.effectIsInteractive = false",
+  "tools/EldenVoice/tests/WindowTests.swift::token:precondition(!glass.effectIsInteractive)",
+  "tools/EldenVoice/tests/WindowTests.swift::token:testVisibleFold()",
+  "tools/EldenVoice/tests/WindowTests.swift::token:testMixedContacts()",
+  "tools/EldenVoice/tests/HoldTests.swift::token:VoiceFold.duration == 0.28",
+  "tools/EldenVoice/tests/run.sh::token:tests/WindowTests.swift",
+]

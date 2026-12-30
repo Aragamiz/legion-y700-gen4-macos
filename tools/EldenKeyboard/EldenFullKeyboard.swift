@@ -41,7 +41,7 @@ private enum KeyAction {
     case modifier(ModKind)
     case capsLock
     case globe
-    case tool(String), text(String)
+    case tool(String), text(String), nineKey(Int)
 }
 
 private enum ModKind: CaseIterable {
@@ -130,6 +130,36 @@ private enum StickyState {
     case off
     case oneShot
     case locked
+}
+
+private extension NumberPadLayout.Key {
+    // Reuse the physical number keys without their Shift or long-press legends.
+    private static let codes = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
+                                kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+
+    var definition: KeyDef {
+        switch self {
+        case .digit(let n):
+            return KeyDef("n\(n)", String(n), action: .vk(CGKeyCode(Self.codes[n])))
+        case .operation(let symbol):
+            // Center the math glyphs on the caps, but type ASCII.
+            let label = ["-": "−", "*": "∗"][symbol] ?? symbol
+            return KeyDef(symbol, label, action: .text(symbol), style: .function)
+        case .decimal:
+            // Numeric punctuation must stay ASCII even with Chinese punctuation on.
+            return KeyDef("dot", ".", action: .text("."))
+        case .symbols:
+            return KeyDef("符号", "符号", action: .tool(Board.symbols.rawValue), style: .function)
+        case .back:
+            return KeyDef("九宫格", "返回", action: .tool(Board.nine.rawValue))
+        case .erase:
+            return KeyDef("bs", symbol: "delete.left", action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true)
+        case .space:
+            return KeyDef("space", "空格", action: .vk(CGKeyCode(kVK_Space)), style: .function, repeat: true)
+        case .enter:
+            return KeyDef("ret", "发送", action: .vk(CGKeyCode(kVK_Return)), style: .accent)
+        }
+    }
 }
 
 // MARK: - Keyboard feedback
@@ -396,11 +426,11 @@ private final class KernelHidBridge: @unchecked Sendable {
         pkt[reportLen - 1] = cs
     }
 
-    func sendKeyTap(mods: UInt8, usage: UInt8) -> Bool {
+    func sendKeyTap(mods: UInt8, usage: UInt8, hold: Bool = false) -> Bool {
         guard usage >= 0x04 && usage <= 0xDF else { return false }
         var pkt = [UInt8](repeating: 0, count: Self.reportLen)
         pkt[0] = Self.reportId
-        pkt[1] = (Self.version << 4) | Self.opKeyTap
+        pkt[1] = (Self.version << 4) | (hold ? Self.opSetKeyState : Self.opKeyTap)
         pkt[2] = mods
         pkt[3] = usage
         Self.finalize(&pkt)
@@ -488,6 +518,24 @@ private final class KernelHidBridge: @unchecked Sendable {
 private final class KeyInjector {
     private let queue = DispatchQueue(label: "org.elden.keyboard.post", qos: .userInteractive)
 
+    @MainActor static func shortcut(_ code: CGKeyCode, flags: CGEventFlags, hold: Bool) -> ShortcutPress.Output? {
+        let bridge = KernelHidBridge.shared
+        let mods = KernelHidBridge.hidModifiers(from: flags)
+        if let usage = KernelHidBridge.hidUsage(from: code),
+           bridge.sendKeyTap(mods: mods, usage: usage, hold: hold) {
+            if !hold { return .init(release: {}) } // Driver releases a tap automatically.
+            return .init(refresh: { bridge.sendKeyTap(mods: mods, usage: usage, hold: true) },
+                         release: { _ = bridge.sendClearAll() })
+        }
+        guard CGPreflightPostEventAccess(), let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else { return nil }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        return .init(release: { up.post(tap: .cghidEventTap) })
+    }
+
     func releaseAllStuckModifiers() {
         queue.async {
             if KernelHidBridge.shared.sendClearAll() {
@@ -531,20 +579,23 @@ private final class KeyInjector {
         }
     }
 
-    func text(_ value: String) {
+    func text(_ value: String) -> Bool {
         let chunks = UnicodeTextChunker.chunks(of: value)
-        guard !chunks.isEmpty else { return }
-        queue.async {
-            let source = CGEventSource(stateID: .privateState)
-            for units in chunks {
-                for down in [true, false] {
-                    guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { return }
-                    event.flags = []
-                    event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                    event.post(tap: .cghidEventTap)
-                }
+        guard !chunks.isEmpty, let source = CGEventSource(stateID: .privateState) else { return false }
+        var events = [CGEvent]()
+        for units in chunks {
+            for down in [true, false] {
+                guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { return false }
+                event.flags = []
+                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                events.append(event)
             }
         }
+        // Submit complete Unicode events at the session level, in key order.
+        queue.sync {
+            for event in events { event.post(tap: .cgSessionEventTap) }
+        }
+        return true
     }
 
     func tapMediaKey(_ key: MediaKeyType) {
@@ -882,12 +933,18 @@ private final class ActiveTouchSlot {
 
 @MainActor
 private final class FullKeyboardCanvasView: NSView {
-    var model:KeyboardState!
+    var model: KeyboardState! {
+        didSet {
+            model.action = { [weak self] in self?.performTool($0) }
+            model.pick = { [weak self] in self?.choose($0) }
+            model.filterSpelling = { [weak self] in self?.refreshChoices(spelling: $0) }
+        }
+    }
     var lexicon:Lexicon?
     var external:((String)->Void)?
     private var group = 0, selecting = false
     private let trail = CAShapeLayer()
-    private let injector = KeyInjector()
+    private let injector: KeyInjector?
     private let sound = KeyClickPlayer()
     private let haptics = KeyHaptics()
 
@@ -934,11 +991,18 @@ private final class FullKeyboardCanvasView: NSView {
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override init(frame frameRect: NSRect) {
+    init(frame frameRect: NSRect, preview: Bool = false) {
+        // No event transport in preview, including shortcuts, media and modifier cleanup.
+        injector = preview ? nil : KeyInjector()
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         allowedTouchTypes = [.direct]
+        if preview {
+            sound.enabled = false
+            haptics.enabled = false
+            return
+        }
         _ = capsTracker.syncSystemCapsLock(
             CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
         )
@@ -1005,7 +1069,7 @@ private final class FullKeyboardCanvasView: NSView {
             name: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
             object: nil
         )
-        injector.releaseAllStuckModifiers()
+        injector?.releaseAllStuckModifiers()
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
@@ -1022,10 +1086,13 @@ private final class FullKeyboardCanvasView: NSView {
         sourceID = source.id
         model.sourceName = source.name
         model.sourceMode = source.mode
+        // Nine-key Pinyin is independent of the system input source.
+        if model.board == .nine && model.panel.isEmpty && !model.raw.isEmpty { return }
         switchPage()
     }
 
     private func cycleSource() {
+        guard model.previewText == nil else { return }
         InputSourceHelper.cycleInputSource()
         inputSourceChanged()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
@@ -1041,6 +1108,10 @@ private final class FullKeyboardCanvasView: NSView {
     private func recomputeRects() {
         keyRects.removeAll(keepingCapacity: true)
         guard model != nil else { return }
+        if model.showsNumberPad {
+            keyRects = NumberPadLayout(in: bounds).cells.map { ($0.key.definition, $0.rect) }
+            return
+        }
         if layoutRows.isEmpty { layoutRows = rows() }
         let rows = layoutRows
         let padX: CGFloat = 10
@@ -1110,6 +1181,8 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private func hitKeyAndRect(at pt: CGPoint) -> (KeyDef, CGRect)? {
+        // Resolve a visible key first, even when the operator gaps are narrow.
+        if model.showsNumberPad, let exact = keyRects.first(where: { $0.1.contains(pt) }) { return exact }
         for (k, rect) in keyRects {
             if rect.insetBy(dx: -2, dy: -2).contains(pt) { return (k, rect) }
         }
@@ -1154,16 +1227,32 @@ private final class FullKeyboardCanvasView: NSView {
         markHeldModifiersAsChordUsed()
 
         if fnMode, let fvk = key.fnVk {
-            injector.tapKey(fvk, flags: flags)
+            injector?.tapKey(fvk, flags: flags)
             clearOneShotStickyModifiers()
             return
         }
 
         switch key.action {
+        case .nineKey(let digit):
+            let pid = model.previewText == nil ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
+            model.appendDigit(digit, owner: pid, lexicon: lexicon)
         case .tool(let id):performTool(id)
         case .text(let text):_ = commit(text)
         case .vk(let vk):
             if intercept(key,flags:flags) { clearOneShotStickyModifiers(); return }
+            if model.previewText != nil {
+                switch key.id {
+                case "bs": _ = model.previewText?.popLast()
+                case "space": model.previewText?.append(" ")
+                case "ret": model.previewText?.append("\n")
+                case "tab": model.previewText?.append("\t")
+                default:
+                    if key.label.count == 1 && !key.repeatable {
+                        model.previewText?.append(contentsOf: displayText(for: key))
+                    }
+                }
+                return
+            }
             var finalFlags = flags
             let hasShortcutMod = finalFlags.contains(.maskCommand) || finalFlags.contains(.maskControl)
             if capsTracker.shouldInsertShiftForLetter(
@@ -1174,15 +1263,15 @@ private final class FullKeyboardCanvasView: NSView {
                     finalFlags.insert(.maskShift)
                 }
             }
-            injector.tapKey(vk, flags: finalFlags)
+            injector?.tapKey(vk, flags: finalFlags)
             clearOneShotStickyModifiers()
 
         case .combo(let vk, let presetFlags):
-            injector.tapKey(vk, flags: presetFlags.union(flags))
+            injector?.tapKey(vk, flags: presetFlags.union(flags))
             clearOneShotStickyModifiers()
 
         case .media(let m):
-            injector.tapMediaKey(m)
+            injector?.tapMediaKey(m)
 
         case .capsLock:
             if capsTracker.pressDown(isRepeat: false) {
@@ -1257,6 +1346,7 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private func pointerDown(token: Int, point: CGPoint) {
+        model.shortcutPress.stop()
         if model.strip != .normal { model.strip = .normal }
         if let prev = activeSlots.removeValue(forKey: token) {
             prev.stopRepeat()
@@ -1277,7 +1367,8 @@ private final class FullKeyboardCanvasView: NSView {
         if track(slot,point) || slot.gliding || slot.scrubbing { return }
         if let cur = slot.key {
             if case .modifier = cur.action { return }
-            if slot.rect.insetBy(dx: -2,dy: -2).contains(point) { return }
+            let margin: CGFloat = model.showsNumberPad ? 0 : 2
+            if slot.rect.insetBy(dx: -margin, dy: -margin).contains(point) { return }
         }
         let hit = hitKeyAndRect(at: point)
         guard hit?.0.id != slot.key?.id else { return }
@@ -1310,6 +1401,10 @@ private final class FullKeyboardCanvasView: NSView {
               !held || slot.rect.insetBy(dx: -2, dy: -2).contains(point) else {
             return
         }
+        // Sliding off a digit onto the tall Return key must not send a message.
+        if model.showsNumberPad && key.id == "ret" {
+            guard slot.origin == "ret", slot.rect.contains(point) else { return }
+        }
 
         switch key.action {
         case .modifier(let m):
@@ -1333,7 +1428,7 @@ private final class FullKeyboardCanvasView: NSView {
         default:
             if !slot.didAutoRepeat {
                 if held, let alternate = key.hold {
-                    if model.mode != .pinyin || !CGPreflightPostEventAccess() { injector.tapKey(alternate.code, flags: alternate.flags) }
+                    if model.mode != .pinyin || !CGPreflightPostEventAccess() { injector?.tapKey(alternate.code, flags: alternate.flags) }
                     else if !model.raw.isEmpty, let n = Int(alternate.legend), (1...model.pageSize).contains(n),
                             model.choices.indices.contains(model.page*model.pageSize+n-1) {
                         choose(model.page*model.pageSize+n-1)
@@ -1447,7 +1542,7 @@ private final class FullKeyboardCanvasView: NSView {
                     withAttributes: attrs
                 )
             } else if let sym = (sticky == .locked ? (key.activeSfSymbol ?? key.sfSymbol) : key.sfSymbol) {
-                if let sub = key.subLabel {
+                if let sub = key.subLabel, fnMode || drawRect.height >= 28 {
                     if fnMode {
                         // In fn mode, emphasize F1..F12 in center
                         let attrs: [NSAttributedString.Key: Any] = [
@@ -1481,7 +1576,9 @@ private final class FullKeyboardCanvasView: NSView {
             } else {
                 let alternate = heldIds.contains(key.id)
                 let legend = shiftActive ? nil : holdLegend(key)
-                let top = alternate ? nil : legend
+                // On the phone pad only the small digit belongs above a legend.
+                // Comma and period still support their long-press alternatives.
+                let top = alternate ? nil : (key.subLabel ?? (model.board == .nine ? nil : legend))
                 let mainText = alternate ? (legend ?? displayText(for: key)) : displayText(for: key)
                 if !mainText.isEmpty {
                     let scale: CGFloat = alternate ? 0.55 : (key.style == .function ? 0.33 : 0.41)
@@ -1524,7 +1621,7 @@ private final class FullKeyboardCanvasView: NSView {
         switchPage()
         sound.stop()
         releaseFlashKeyIds.removeAll()
-        injector.releaseAllStuckModifiers()
+        injector?.releaseAllStuckModifiers()
     }
 }
 
@@ -1578,6 +1675,7 @@ private extension FullKeyboardCanvasView {
             ].map { row in row.map { button($0, active: $0 == "扩选中") } }
         default: break
         }
+        let back = model.prefs.letters == .nine ? button(Board.nine.rawValue) : button("ABC")
         switch model.board {
         case .full: return base
         case .touch:
@@ -1586,17 +1684,34 @@ private extension FullKeyboardCanvasView {
                 [key("lshift")] + Array(base[4][1...7]) + [key("bs")],
                 [button("123"), button("表情"), key("comma"), key("space"), key("dot"), key("ret")],
             ]
+        case .nine:
+            func pad(_ digit: Int) -> KeyDef {
+                KeyDef("t9-\(digit)", NineKey.groups[digit], sub: String(digit), action: .nineKey(digit))
+            }
+            let erase = KeyDef("bs", symbol: "delete.left", w: 0.78, action: .vk(CGKeyCode(kVK_Delete)),
+                               style: .function, repeat: true)
+            func side(_ title: String) -> KeyDef {
+                KeyDef(title, title, w: 0.78, action: .tool(title), style: .function)
+            }
+            return [
+                [KeyDef("符号", "符号", sub: "1", action: .tool("符号")), pad(2), pad(3), erase],
+                [pad(4), pad(5), pad(6), side("取消")],
+                [pad(7), pad(8), pad(9), side("123")],
+                [key("comma"), KeyDef("space", "空格", action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true),
+                 key("dot"), KeyDef("ret", symbol: "return", w: 0.78, action: .vk(CGKeyCode(kVK_Return)), style: .accent)],
+            ]
         case .digits:
+            if model.showsNumberPad { return [] } // Independent columns are laid out in recomputeRects().
             return [
                 [key("n7"), key("n8"), key("n9"), key("bs")],
                 [key("n4"), key("n5"), key("n6"), key("minus")],
                 [key("n1"), key("n2"), key("n3"), key("ret")],
-                [button("ABC"), key("n0"), key("dot"), button("符号")],
+                [back, key("n0"), key("dot"), button("符号")],
             ]
         case .symbols:
             return [
                 text("，。？！：；、…—～"), text("（）【】《》「」“”"), text("+-×÷=<>%#@"),
-                text("~^&*|_$€¥£"), [button("ABC"), button("123"), key("space"), key("bs"), key("ret")],
+                text("~^&*|_$€¥£"), [back, button("123"), key("space"), key("bs"), key("ret")],
             ]
         }
     }
@@ -1632,10 +1747,10 @@ private extension FullKeyboardCanvasView {
     func performTool(_ id: String) {
         if let (code, flags) = Self.edits[id] {
             let move = [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow].contains(code)
-            injector.tapKey(CGKeyCode(code), flags: selecting && move ? flags.union(.maskShift) : flags)
+            injector?.tapKey(CGKeyCode(code), flags: selecting && move ? flags.union(.maskShift) : flags)
             if !move && selecting { selecting = false; layoutRows = rows(); recomputeRects(); needsDisplay = true }
-        } else if let item = model.prefs.shortcuts.first(where: { $0.id == id }), let code = model.keys[item.key] {
-            injector.tapKey(code, flags: item.flags)
+        } else if let item = model.prefs.shortcuts.first(where: { $0.id == id }) {
+            if !item.isHold { model.shortcutDown?(item, nil) }
         } else if model.panel != "表情" || model.strip == .layouts, let layout = Board(rawValue: id) {
             model.panel = ""
             if layout == model.board { switchPage() } else { model.prefs.board = layout }
@@ -1655,16 +1770,21 @@ private extension FullKeyboardCanvasView {
                 recomputeRects()
                 needsDisplay = true
             case "选左词", "选右词":
-                injector.tapKey(
+                injector?.tapKey(
                     CGKeyCode(id == "选左词" ? kVK_LeftArrow : kVK_RightArrow), flags: [.maskShift, .maskAlternate])
             case "选整行":
-                injector.tapKey(CGKeyCode(kVK_LeftArrow), flags: .maskCommand)
-                injector.tapKey(CGKeyCode(kVK_RightArrow), flags: [.maskCommand, .maskShift])
+                injector?.tapKey(CGKeyCode(kVK_LeftArrow), flags: .maskCommand)
+                injector?.tapKey(CGKeyCode(kVK_RightArrow), flags: [.maskCommand, .maskShift])
             case "键盘": model.strip = .layouts
-            case "返回", "选择", "表情":
+            case "返回", "选择", "表情", "快捷键":
                 model.panel = id == "返回" || model.panel == id ? "" : id
                 switchPage()
-            case "模式": cycleSource()
+            case "模式":
+                if model.board == .nine {
+                    model.prefs.board = .touch
+                    if model.sourceMode != .pinyin { return }
+                }
+                cycleSource()
             case "声音": model.prefs.sounds.toggle()
             case "振动": model.prefs.haptics.toggle()
             case "简繁": model.prefs.traditional.toggle()
@@ -1678,22 +1798,46 @@ private extension FullKeyboardCanvasView {
     }
 
     func commit(_ value: String) -> Bool {
-        guard !model.secure, !value.isEmpty, CGPreflightPostEventAccess() else {
-            model.needsAccess = true
-            model.requiresPosting = true
+        guard !model.secure, !value.isEmpty else { return false }
+        if model.previewText != nil {
+            model.previewText?.append(contentsOf: value)
+            return true
+        }
+        model.commitHint = nil
+        guard !IsSecureEventInputEnabled(), let app = NSWorkspace.shared.frontmostApplication else {
+            model.commitHint = "请点输入框"
             return false
         }
-        // Keep each Unicode event within the Quartz UTF-16 limit without
-        // splitting a composed emoji or surrogate pair.
-        var chunk = ""
-        for scalar in value {
-            if chunk.utf16.count + String(scalar).utf16.count > 20 {
-                injector.text(chunk)
-                chunk = ""
-            }
-            chunk.append(scalar)
+        if let owner = model.nineKeyOwner, owner != app.processIdentifier {
+            model.clear()
+            return false
         }
-        injector.text(chunk)
+        if app.processIdentifier == getpid() {
+            guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isEditable else {
+                model.commitHint = "请点输入框"
+                return false
+            }
+            editor.insertText(value, replacementRange: editor.selectedRange())
+            return true
+        }
+        if model.mode == .pinyin {
+            switch CandidateInsertion.insertAtCaret(value, target: app) {
+            case .inserted: return true
+            case .retry:
+                model.commitHint = "请检查输入框"
+                return false
+            case .useKeyboard: break
+            }
+        }
+        guard CGPreflightPostEventAccess() else {
+            model.needsAccess = true
+            return false
+        }
+        guard NSWorkspace.shared.frontmostApplication == app, !IsSecureEventInputEnabled(),
+              injector?.text(value) == true else {
+            model.commitHint = "请点输入框"
+            return false
+        }
         return true
     }
     func choose(_ index: Int) {
@@ -1704,7 +1848,12 @@ private extension FullKeyboardCanvasView {
         model.raw = String(model.raw.dropFirst(item.consumed))
         refreshChoices()
     }
-    func refreshChoices() {
+    func refreshChoices(spelling: String? = nil) {
+        if model.board == .nine {
+            model.refreshDigits(lexicon: lexicon, spelling: spelling)
+            return
+        }
+        if model.commitHint != nil { model.commitHint = nil }
         model.page = 0
         model.choices =
             model.raw.isEmpty
@@ -1722,7 +1871,7 @@ private extension FullKeyboardCanvasView {
         guard model.mode != .system, model.panel.isEmpty else { return false }
         // Leave ordinary layout keystrokes and unsupported input sources to macOS.
         if model.mode == .english && model.raw.isEmpty { return false }
-        if model.raw.isEmpty && !CGPreflightPostEventAccess() { return false }
+        if model.previewText == nil && model.raw.isEmpty && !CGPreflightPostEventAccess() { return false }
         if !flags.intersection([.maskCommand, .maskAlternate, .maskControl]).isEmpty {
             model.clear()
             return false
@@ -1779,7 +1928,7 @@ private extension FullKeyboardCanvasView {
                 markHeldModifiersAsChordUsed()
                 slot.scrubbing = true
                 for _ in 0..<min(12, abs(steps - slot.steps)) {
-                    injector.tapKey(
+                    injector?.tapKey(
                         CGKeyCode(steps > slot.steps ? kVK_RightArrow : kVK_LeftArrow), flags: effectiveFlags())
                 }
                 slot.steps = steps
@@ -1818,7 +1967,6 @@ private extension FullKeyboardCanvasView {
         let words = lexicon.glide(
             path: slot.path + [point], ends: slot.origin + String(end), centers: centers, chinese: chinese)
         guard let first = words.first else { return }
-        model.requiresPosting = !CGPreflightPostEventAccess()
         model.raw = first
         model.page = 0
         if chinese {
@@ -1844,6 +1992,21 @@ private extension FullKeyboardCanvasView {
     }
 }
 
+// Keep the Pinyin and numeric pages legible over busy windows, including
+// when the user changes appearance with the panel already open.
+@MainActor
+private final class KeyboardContentView: NSView {
+    var nine = false {
+        didSet { if oldValue != nine { needsDisplay = true } }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard nine else { return }
+        NSColor.controlBackgroundColor.withAlphaComponent(0.96).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 18, yRadius: 18).fill()
+    }
+}
+
 @MainActor
 private final class HeaderBarView: NSView {
     let model: KeyboardState
@@ -1859,8 +2022,7 @@ private final class HeaderBarView: NSView {
     required init?(coder: NSCoder) { fatalError() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     func refreshTrustState() {
-        model.requiresPosting = !CGPreflightPostEventAccess()
-        model.needsAccess = model.requiresPosting || (model.prefs.auto && !AXIsProcessTrusted())
+        model.needsAccess = !CGPreflightPostEventAccess() || (model.prefs.auto && !AXIsProcessTrusted())
     }
     func setSizeTitle(_ title: String) { model.size = title }
     override func setFrameSize(_ newSize: NSSize) {
@@ -1877,6 +2039,8 @@ private final class KeyboardGrip: NSView {
     private var touchID: NSObjectProtocol?
     private var lastTouch: CFTimeInterval = 0
     var corner: KeyboardGeometry.Corner?
+    var nine = false
+    var previewHeight: CGFloat = 0
     var onResize: ((CGSize) -> Void)?
     var onRelease: (() -> Void)?
     var dragging: Bool { drag != nil }
@@ -1938,7 +2102,8 @@ private final class KeyboardGrip: NSView {
         let point = window.convertPoint(toScreen: convert(location, to: nil))
         if let corner {
             let delta = CGPoint(x: point.x - drag.point.x, y: point.y - drag.point.y)
-            let frame = KeyboardGeometry.resized(drag.frame, corner: corner, delta: delta, in: drag.limit)
+            let frame = KeyboardGeometry.resized(drag.frame, corner: corner, delta: delta, in: drag.limit,
+                                                 nine: nine, previewHeight: previewHeight)
             if keyboard.frame != frame { keyboard.setFrame(frame, display: false) }
             return
         }
@@ -1994,32 +2159,6 @@ private final class KeyboardGrip: NSView {
 
 // MARK: - Window Controller & App Delegate
 
-private enum PanelSizePreset: Int, CaseIterable {
-    case compact = 0
-    case standard = 1
-    case wide = 2
-
-    var title: String {
-        switch self {
-        case .compact:  return "紧凑"
-        case .standard: return "标准"
-        case .wide:     return "宽屏"
-        }
-    }
-
-    func size(for screen: NSScreen) -> NSSize {
-        let vf = screen.visibleFrame
-        switch self {
-        case .compact:
-            return NSSize(width: min(vf.width - 32, 740), height: min(vf.height * 0.36, 300))
-        case .standard:
-            return NSSize(width: min(vf.width - 28, 920), height: min(vf.height * 0.41, 350))
-        case .wide:
-            return NSSize(width: min(vf.width - 20, 1140), height: min(vf.height * 0.45, 390))
-        }
-    }
-}
-
 // MARK: - Lock-Screen Floating Trigger Pill (Visible only on Lock Screen / LoginWindow)
 
 @MainActor
@@ -2063,9 +2202,51 @@ private final class LockTriggerPillView: NSView {
     }
 }
 
+// The scratchpad is part of the normal floating panel, only in --preview-t9 mode.
+private struct PreviewResult: View {
+    @ObservedObject var model: KeyboardState
+    var body: some View {
+        HStack {
+            let value = model.previewText ?? ""
+            Text(value.isEmpty ? "试打预览 · 文字只显示在这里" : value)
+                .font(.system(size: value.isEmpty ? 15 : 22))
+                .foregroundStyle(value.isEmpty ? Color.secondary : Color.primary)
+                .lineLimit(1).truncationMode(.head)
+            Spacer()
+            Button("清空") {
+                model.clear()
+                model.previewText = ""
+            }.disabled(value.isEmpty && model.raw.isEmpty)
+        }.padding(.horizontal, 16).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.background, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 10).padding(.top, 8)
+    }
+}
+
+@MainActor
+private func loadLexicon(for cv: FullKeyboardCanvasView) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak cv] in
+        let lexicon = Bundle.main.url(forResource: "Pinyin", withExtension: "txt").flatMap {
+            try? Lexicon(url: $0)
+        }
+        DispatchQueue.main.async { [weak cv] in
+            cv?.lexicon = lexicon
+            if CommandLine.arguments.contains("--input-status"), let cv, cv.model.previewText == nil {
+                let status: [String: Any] = ["source": cv.model.sourceMode.rawValue, "lexicon": lexicon != nil,
+                    "autoShow": cv.model.prefs.auto, "axTrusted": AXIsProcessTrusted(),
+                    "postAccess": CGPreflightPostEventAccess(), "glide": cv.model.prefs.glide,
+                    "layout": cv.model.board.rawValue, "secure": cv.model.secure]
+                UserDefaults.standard.set(status, forKey: "LastInputStatus")
+            }
+            cv?.model.loading = false
+            cv?.refreshChoices()
+        }
+    }
+}
+
 @main
 @MainActor
-final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
+final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: FloatingKeyboardPanel!
     private var gripPanel: FloatingKeyboardPanel!
     private var corners = [KeyboardGrip]()
@@ -2077,6 +2258,39 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private let model = KeyboardState()
     private var settings: NSWindow?
     private var lastEditor: AXUIElement?
+    private var shortcutPress: ShortcutPress { model.shortcutPress }
+    private var noticeTask: Task<Void, Never>?
+
+    private func shortcutNotice(_ text: String) {
+        noticeTask?.cancel()
+        model.shortcutNotice = text
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { self?.model.shortcutNotice = nil }
+        }
+    }
+
+    private func runShortcut(_ item: Shortcut, owner: ShortcutPress.Owner?) {
+        guard !model.secure, model.raw.isEmpty, let code = model.keys[item.key] else { return }
+        if model.previewText != nil {
+            shortcutNotice((item.isVoice ? "仅预览 " : "试打 ") + item.description)
+            return
+        }
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
+        let editor = lastEditor
+        if item.isVoice && AXIsProcessTrusted() && (editor == nil || target != app) {
+            shortcutNotice("请先点输入框")
+            return
+        }
+        shortcutPress.begin(item, owner: owner, valid: { [weak self] in
+            guard let self, panel.isVisible, !sleeping, !screenLocked, !model.secure, model.raw.isEmpty,
+                  !Self.isLoginWindowOrLockedSession(), !IsSecureEventInputEnabled(),
+                  NSWorkspace.shared.frontmostApplication == app else { return false }
+            return !item.isVoice || lastEditor == editor
+        }, current: { InputSourceHelper.current().id }, select: DoubaoVoice.select,
+           press: { KeyInjector.shortcut(code, flags: item.flags, hold: item.isHold) },
+           message: { [weak self] in self?.shortcutNotice($0) })
+    }
 
     private func restartKeyboard() {
         guard !model.restarting, !screenLocked else { return }
@@ -2109,6 +2323,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
                 contentRect: NSRect(x: 0, y: 0, width: 540, height: 510),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
             window.title = "触控键盘设置"
+            window.delegate = self
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: KeyboardSettings(model: model))
             window.contentMinSize = NSSize(width: 480, height: 410)
@@ -2120,14 +2335,33 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate()
         settings?.makeKeyAndOrderFront(nil)
     }
-    private var sizePreset =
-        PanelSizePreset(rawValue: UserDefaults.standard.object(forKey: "PanelSize") as? Int ?? 1) ?? .standard
-    private var customSize: NSSize? = UserDefaults.standard.string(forKey: "CustomPanelSize").map(NSSizeFromString)
-    private var usingCustom = UserDefaults.standard.bool(forKey: "UsesCustomSize")
-    private var sizeTitle: String { usingCustom && customSize != nil ? "自定" : sizePreset.title }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settings, model.previewText != nil else { return }
+        showPanel()
+        canvas.performTool("快捷键")
+    }
+    private var fullSizing = PanelSizing(nine: false)
+    private var nineSizing = PanelSizing(nine: true)
+    private var sizing: PanelSizing {
+        get { model.usesNineSize ? nineSizing : fullSizing }
+        set {
+            if model.usesNineSize { nineSizing = newValue } else { fullSizing = newValue }
+            if model.previewText == nil { newValue.save(nine: model.usesNineSize) }
+            headerBar?.setSizeTitle(newValue.title)
+        }
+    }
+    private var sizeTitle: String { sizing.title }
+    private var previewHeight: CGFloat { model.previewText == nil ? 0 : 48 }
+    private var layoutAnchor: CGPoint?
+
     private func preferredSize(for screen: NSScreen) -> NSSize {
-        let preferred = usingCustom ? customSize ?? sizePreset.size(for: screen) : sizePreset.size(for: screen)
-        return KeyboardGeometry.fit(preferred, in: screen.visibleFrame.insetBy(dx: 8, dy: 8).size)
+        let frame = screen.visibleFrame
+        var size = sizing.preset.size(for: frame.size, nine: model.usesNineSize)
+        if sizing.usingCustom, let custom = sizing.custom { size = custom }
+        size.height += previewHeight
+        return KeyboardGeometry.fit(size, in: frame.insetBy(dx: 8, dy: 8).size,
+                                    nine: model.usesNineSize, previewHeight: previewHeight)
     }
     private var trustPollTimer: Timer?
     private var screenLocked: Bool = false
@@ -2171,6 +2405,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private var sleeping = false
 
     private func resetFocus() {
+        shortcutPress.stop()
         epoch &+= 1
         lastEditor = nil
         model.clear()
@@ -2239,7 +2474,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         if target != app {
             target = app
             probe = FocusProbe()
-            model.clear()
+            lastEditor = nil
+            model.focusChanged(to: app.processIdentifier, attaching: true)
         }
         let pid = app.processIdentifier
         let bundle = app.bundleURL
@@ -2269,8 +2505,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
                     self.setSecure(secure)
                 }
                 if editor != self.lastEditor {
+                    self.model.focusChanged(to: pid, attaching: self.lastEditor == nil && editor != nil)
                     self.lastEditor = editor
-                    self.model.clear()
                 }
                 guard self.autoEnabled, !self.externalConnected else { return }
                 switch self.focus.update(editor, visible: self.panel.isVisible) {
@@ -2319,7 +2555,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         let delegate = EldenKeyboardAppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
-        app.run()
+        withExtendedLifetime(delegate) { app.run() }
     }
 
     private static func isLoginWindowOrLockedSession() -> Bool {
@@ -2331,6 +2567,19 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if CommandLine.arguments.contains("--preview-t9") {
+            model.previewText = ""
+            model.prefs = Preferences()
+            model.prefs.addStarterKeys()
+            model.prefs.board = .nine
+            model.prefs.alternate = false
+            model.prefs.spaceCursor = false
+            model.prefs.sounds = false
+            model.prefs.haptics = false
+            buildPanel()
+            showPanel()
+            return
+        }
         buildPanel()
         buildLockPill()
         buildStatusItem()
@@ -2348,8 +2597,6 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(onScreenUnlocked),
             name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil
         )
-        NotificationCenter.default.addObserver(self, selector: #selector(refit),
-            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         if Self.isLoginWindowOrLockedSession() {
             screenLocked = true
             setSecure(true)
@@ -2405,9 +2652,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
 
     private func setSecure(_ value:Bool) {
         guard model.secure != value else { return }
+        shortcutPress.stop()
+        let wasNine = model.usesNineSize
         model.secure = value
         model.panel = ""
         canvas.switchPage()
+        if model.usesNineSize != wasNine { fitPanel(animate: false) }
     }
 
     @objc private func onScreenLocked() {
@@ -2433,6 +2683,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        shortcutPress.stop()
+        if model.previewText != nil { return }
         IOHIDManagerUnscheduleFromRunLoop(keyboards, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         focusTimer?.invalidate()
         canvas.cleanup()
@@ -2456,8 +2708,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         p.hasShadow = true
         p.isFloatingPanel = true
         p.hidesOnDeactivate = false
-        p.canBecomeVisibleWithoutLogin = true
-        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
+        p.canBecomeVisibleWithoutLogin = model.previewText == nil
+        p.level = model.previewText == nil ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow))) : .floating
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         let container: NSView
@@ -2478,40 +2730,51 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             container = vfx
         }
 
+        let preview = model.previewText != nil
+        let resultH = previewHeight
         let headerH: CGFloat = 44
+        let keyHeight = sz.height - headerH - resultH
         let hb = HeaderBarView(
-            frame: NSRect(x: 0, y: sz.height - headerH, width: sz.width, height: headerH), model: model)
+            frame: NSRect(x: 0, y: keyHeight, width: sz.width, height: headerH), model: model)
         hb.autoresizingMask = [.width, .minYMargin]
         model.updatePageSize(for: sz.width)
         hb.setSizeTitle(sizeTitle)
         let saveSize: (CGSize) -> Void = { [weak self] size in
             guard let self else { return }
-            self.customSize = size
-            self.usingCustom = true
-            UserDefaults.standard.set(NSStringFromSize(size), forKey: "CustomPanelSize")
-            UserDefaults.standard.set(true, forKey: "UsesCustomSize")
-            self.headerBar.setSizeTitle(self.sizeTitle)
+            self.layoutAnchor = nil
+            var sizing = self.sizing
+            sizing.custom = CGSize(width: size.width, height: size.height - resultH)
+            sizing.usingCustom = true
+            self.sizing = sizing
         }
-        let cv = FullKeyboardCanvasView(frame: NSRect(x: 0, y: 0, width: sz.width, height: sz.height - headerH))
+        let cv = FullKeyboardCanvasView(frame: NSRect(x: 0, y: 0, width: sz.width, height: keyHeight), preview: preview)
         cv.autoresizingMask = [.width, .height]
         cv.model = model
-        cv.inputSourceChanged()
+        if preview { cv.switchPage() } else { cv.inputSourceChanged() }
         cv.soundEnabled = model.prefs.sounds
         cv.hapticEnabled = model.prefs.haptics
         let names = [
             "bs": "⌫", "del": "⌦", "esc": "Esc", "space": "Space", "ret": "Return", "tab": "Tab", "up": "↑",
             "down": "↓", "left": "←", "right": "→",
         ]
+        model.keys = ["Home": CGKeyCode(kVK_Home), "End": CGKeyCode(kVK_End),
+                      "Page Up": CGKeyCode(kVK_PageUp), "Page Down": CGKeyCode(kVK_PageDown)]
         for key in FullMacLayout.rows.flatMap({ $0 }) {
-            if case .vk(let code) = key.action { model.keys[names[key.id] ?? key.label.uppercased()] = code }
+            if case .vk(let code) = key.action {
+                let name = names[key.id] ?? key.label.uppercased()
+                if !name.isEmpty { model.keys[name] = code }
+            }
             if let code = key.fnVk, let name = key.subLabel { model.keys[name] = code }
         }
-        model.action = { [weak cv] id in cv?.performTool(id) }
-        model.pick = { [weak cv] index in cv?.choose(index) }
         cv.external = { [weak self] id in
             switch id {
+            case "添加快捷键", "配置快捷键":
+                self?.model.settingsTab = 4
+                self?.openSettings()
+                if id == "添加快捷键" { self?.model.editing = Shortcut() }
             case "输入名称": self?.togglePanel()
             case "结束命名": self?.hidePanel()
+            case "退出试打" where preview: NSApp.terminate(nil)
             case "收起": self?.dismissManually()
             case "设置": self?.openSettings()
             case "重启输入法": self?.restartKeyboard()
@@ -2543,33 +2806,42 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             {
                 cv.switchPage()
             }
-        }
-        DispatchQueue.global(qos: .userInitiated).async { [weak cv] in
-            let lexicon = Bundle.main.url(forResource: "Pinyin", withExtension: "txt").flatMap {
-                try? Lexicon(url: $0)
-            }
-            DispatchQueue.main.async { [weak cv] in
-                cv?.lexicon = lexicon
-                if CommandLine.arguments.contains("--input-status"), let cv {
-                    let status: [String: Any] = ["source": cv.model.sourceMode.rawValue, "lexicon": lexicon != nil,
-                        "autoShow": cv.model.prefs.auto, "axTrusted": AXIsProcessTrusted(),
-                        "postAccess": CGPreflightPostEventAccess(), "glide": cv.model.prefs.glide,
-                        "layout": cv.model.board.rawValue, "secure": cv.model.secure]
-                    UserDefaults.standard.set(status, forKey: "LastInputStatus")
-                }
-                cv?.model.loading = false
-                cv?.refreshChoices()
+            if !self.model.secure && prefs.usesNineSize != previous.usesNineSize {
+                self.fitPanel(animate: true)
             }
         }
+        loadLexicon(for: cv)
 
-        let content = NSView(frame: NSRect(origin: .zero, size: sz))
+        let content = KeyboardContentView(frame: NSRect(origin: .zero, size: sz))
+        content.nine = model.usesNineSize
         content.autoresizingMask = [.width, .height]
         content.addSubview(hb)
         content.addSubview(cv)
+        let pad = NSHostingView(rootView: ShortcutPad(model: model))
+        pad.sizingOptions = []
+        pad.frame = cv.frame
+        pad.autoresizingMask = [.width, .height]
+        pad.isHidden = true
+        content.addSubview(pad)
+        model.showPad = { [weak self, weak pad, weak cv] visible in
+            self?.shortcutPress.stop()
+            self?.model.shortcutNotice = nil
+            cv?.isHidden = visible
+            pad?.isHidden = !visible
+        }
+        model.shortcutDown = { [weak self] in self?.runShortcut($0, owner: $1) }
+        if preview {
+            let result = NSHostingView(rootView: PreviewResult(model: model))
+            result.frame = NSRect(x: 0, y: hb.frame.maxY, width: sz.width, height: resultH)
+            result.autoresizingMask = [.width, .minYMargin]
+            content.addSubview(result)
+        }
         for corner in KeyboardGeometry.Corner.allCases {
             let view = KeyboardGrip(frame: NSRect(x: corner.left ? 0 : sz.width - 26,
                                                   y: corner.top ? sz.height - 26 : 0, width: 26, height: 26))
             view.corner = corner
+            view.nine = model.usesNineSize
+            view.previewHeight = resultH
             view.toolTip = "拖动调整键盘大小"
             view.autoresizingMask = [corner.left ? .maxXMargin : .minXMargin,
                                      corner.top ? .minYMargin : .maxYMargin]
@@ -2595,12 +2867,17 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         handle.hasShadow = false
         handle.isFloatingPanel = true
         handle.hidesOnDeactivate = false
-        handle.canBecomeVisibleWithoutLogin = true
+        handle.canBecomeVisibleWithoutLogin = !preview
         handle.level = p.level
         handle.collectionBehavior = p.collectionBehavior
         handle.contentView = grip
         gripPanel = handle
-        grip.onRelease = { [weak self] in self?.positionGrip() }
+        grip.onRelease = { [weak self] in
+            self?.layoutAnchor = nil
+            self?.positionGrip()
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(refit),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(positionGrip), name: name, object: p)
         }
@@ -2639,26 +2916,42 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func refit() {
-        guard let screen = panel.screen ?? NSScreen.main else { return }
-        let f = screen.visibleFrame
-        let size = preferredSize(for: screen)
-        let x = max(f.minX+8, min(panel.frame.midX-size.width/2, f.maxX-size.width-8))
-        let y = max(f.minY+8, min(panel.frame.minY, f.maxY-size.height-8))
-        panel.setFrame(NSRect(origin: NSPoint(x:x,y:y),size:size), display:true)
+        layoutAnchor = nil
+        fitPanel(animate: false)
+    }
+
+    private func fitPanel(animate: Bool) {
+        guard let panel, let screen = panel.screen ?? NSScreen.main else { return }
+        (canvas.superview as? KeyboardContentView)?.nine = model.usesNineSize
+        for corner in corners { corner.nine = model.usesNineSize }
+        headerBar.setSizeTitle(sizeTitle)
+        // Keep the unclamped anchor until the user moves or resizes the panel.
+        // A wider layout touching the display edge must not shift the next narrow one.
+        let anchor = layoutAnchor ?? CGPoint(x: panel.frame.midX, y: panel.frame.minY)
+        layoutAnchor = anchor
+        let frame = KeyboardGeometry.frame(size: preferredSize(for: screen), bottomCenter: anchor,
+                                           in: screen.visibleFrame.insetBy(dx: 8, dy: 8))
+        if panel.frame != frame {
+            let motion = animate && panel.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            panel.setFrame(frame, display: true, animate: motion)
+        }
+        positionGrip()
         if screenLocked { showLockPill() }
     }
 
     private func showPanel() {
         refit()
-        canvas.inputSourceChanged()
-        canvas.prepareSound()
-        headerBar.refreshTrustState()
+        if model.previewText == nil {
+            canvas.inputSourceChanged()
+            canvas.prepareSound()
+            headerBar.refreshTrustState()
+        }
         panel.orderFrontRegardless()
         positionGrip()
         if gripPanel.parent == nil { panel.addChildWindow(gripPanel, ordered: .above) }
         gripPanel.orderFrontRegardless()
         updateIcon()
-        if !CGPreflightPostEventAccess() && trustPollTimer == nil {
+        if model.previewText == nil && !CGPreflightPostEventAccess() && trustPollTimer == nil {
             trustPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
                     guard let self else { t.invalidate(); return }
@@ -2673,6 +2966,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func hidePanel() {
+        shortcutPress.stop()
         lockPanel.hide()
         trustPollTimer?.invalidate()
         trustPollTimer = nil
@@ -2690,26 +2984,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func cycleSize() {
-        let all = PanelSizePreset.allCases
-        if usingCustom {
-            usingCustom = false
-            sizePreset = .compact
-        } else if sizePreset == .wide && customSize != nil {
-            usingCustom = true
-        } else {
-            sizePreset = all[(sizePreset.rawValue + 1) % all.count]
-        }
-        UserDefaults.standard.set(usingCustom,forKey:"UsesCustomSize")
-        UserDefaults.standard.set(sizePreset.rawValue, forKey: "PanelSize")
-        headerBar.setSizeTitle(sizeTitle)
-        let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first!
-        let newSz = preferredSize(for: screen)
-        let oldF = panel.frame
-        let newX = min(max(oldF.midX - newSz.width / 2, screen.visibleFrame.minX + 8),
-                       screen.visibleFrame.maxX - newSz.width - 8)
-        let newY = min(max(oldF.minY, screen.visibleFrame.minY + 8),
-                       screen.visibleFrame.maxY - newSz.height - 8)
-        panel.setFrame(NSRect(x: newX, y: newY, width: newSz.width, height: newSz.height), display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        sizing.cycle()
+        fitPanel(animate: true)
     }
 
     private func openAccessibilitySettings() {
