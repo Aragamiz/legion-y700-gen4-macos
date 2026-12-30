@@ -3,6 +3,9 @@ name: Credit Contributor Hall of Fame
 on:
   issue_comment:
     types: [created]
+  pull_request_target:
+    types: [closed]
+    branches: [main]
 
 permissions:
   contents: write
@@ -12,7 +15,7 @@ permissions:
 jobs:
   credit:
     runs-on: ubuntu-latest
-    if: github.event.sender.type != 'Bot' && contains(github.event.comment.body, '/credit')
+    if: github.event_name == 'issue_comment' && github.event.sender.type != 'Bot' && contains(github.event.comment.body, '/credit')
     steps:
       - name: Parse /credit command and verify maintainer permission
         id: parse
@@ -197,3 +200,113 @@ jobs:
               issue_number: issueNumber,
               body: `🏆 感谢 @${targetUser} 的贡献！已自动发起荣誉墙更新 PR：${prUrl}（合并后即展示在 \`CONTRIBUTORS.md\`）。`,
             });
+
+  credit-merged-pr:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.user.type != 'Bot' &&
+      !endsWith(github.event.pull_request.user.login, '[bot]') &&
+      github.event.pull_request.user.login != github.repository_owner &&
+      github.event.pull_request.user.login != 'chenyuhao0628'
+    permissions:
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: credit-contributors-main
+      cancel-in-progress: false
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read merged PR changed files
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const pr = context.payload.pull_request;
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              ...context.repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+            const { data: details } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: pr.number,
+            });
+            core.exportVariable('API_CHANGED_FILES_COUNT', String(details.changed_files));
+            const changed = files.map((f) => ({
+              filename: f.filename,
+              previous_filename: f.previous_filename || null,
+            }));
+            fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'credit-pr-files.json'), JSON.stringify(changed));
+
+      - name: Commit contributor credit to main
+        env:
+          CREDIT_USER: ${{ github.event.pull_request.user.login }}
+          CREDIT_SUMMARY: ${{ github.event.pull_request.title }}
+          CREDIT_REF: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          fetch_main() {
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          }
+
+          prepare_credit() {
+            python3 scripts/update_contributors.py --merged-pr \
+              --github="$CREDIT_USER" \
+              --summary="$CREDIT_SUMMARY" \
+              --ref="$CREDIT_REF" \
+              --changed-files="$RUNNER_TEMP/credit-pr-files.json" \
+              --changed-files-count="$API_CHANGED_FILES_COUNT"
+            python3 scripts/update_contributors.py --check
+            if ! git diff --quiet HEAD -- config/contributors.toml CONTRIBUTORS.md; then
+              local role
+              role="$(python3 -c 'import json, os, sys; sys.path.insert(0, "scripts"); from update_contributors import role_for_changed_files; f = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "credit-pr-files.json"), encoding="utf-8")); print(role_for_changed_files(f, int(os.environ["API_CHANGED_FILES_COUNT"])))')"
+              git add -- config/contributors.toml CONTRIBUTORS.md
+              git commit -m "docs(contributors): credit @$CREDIT_USER ($role, #$CREDIT_REF) [skip ci]"
+            fi
+          }
+
+          fetch_main
+          git checkout -B main origin/main
+          git reset --hard origin/main
+          prepare_credit
+
+          for attempt in 1 2 3 4 5; do
+            if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
+              echo "No contributor changes to push for #$CREDIT_REF."
+              exit 0
+            fi
+
+            if git push origin HEAD:refs/heads/main; then
+              echo "Pushed contributor credit for #$CREDIT_REF."
+              exit 0
+            fi
+
+            if [ "$attempt" -eq 5 ]; then
+              break
+            fi
+            echo "Push failed; fetching latest main and retrying (attempt $attempt/5)." >&2
+            sleep $((attempt * 2))
+            fetch_main
+            # Reapply on the latest main to keep generated files consistent.
+            git reset --hard origin/main
+            prepare_credit
+          done
+
+          echo "[ERROR] Failed to push contributor credit after 5 attempts." >&2
+          exit 1
