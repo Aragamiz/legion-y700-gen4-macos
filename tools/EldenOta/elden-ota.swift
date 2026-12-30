@@ -963,7 +963,8 @@ func cmdStatus() throws {
     let hasMailbox = (mbSvc != 0)
     if mbSvc != 0 { IOObjectRelease(mbSvc) }
     let fm = FileManager.default
-    let healthyAgent = fm.fileExists(atPath: "/Library/LaunchAgents/org.erhai.boot-healthy.plist")
+    let healthyAgent = fm.fileExists(atPath: "/System/Library/LaunchAgents/org.erhai.boot-healthy.plist")
+        || fm.fileExists(atPath: "/Library/LaunchAgents/org.erhai.boot-healthy.plist")
         || fm.fileExists(atPath: "/Library/LaunchAgents/org.elden.boot-healthy.plist")
 
     print("EldenEspDisk : \(dev.devPath) (LBA \(dev.firstLba)..\(dev.firstLba + dev.blocks - 1), \((dev.blocks * 4096) >> 20) MiB)")
@@ -1248,7 +1249,8 @@ func cmdApplyUefi(_ efiPath: String, expectedSha: String?, touchFwPath: String?,
         let bootaa64Prev = bootDir.appendingPathComponent("BOOTAA64.PREV.EFI")
         let unixnuDst = uxDir.appendingPathComponent("UniXNU.efi")
 
-        if fm.fileExists(atPath: bootaa64.path) {
+        let currentBoot = fm.fileExists(atPath: bootaa64.path) ? try sha256Hex(file: bootaa64, noCache: true) : nil
+        if let currentBoot, currentBoot != efiSha {
             try renewEspRwLease(seconds: 120)
             let ptmp = bootDir.appendingPathComponent("BOOTAA64.PREV.TMP")
             if fm.fileExists(atPath: ptmp.path) { try fm.removeItem(at: ptmp) }
@@ -1258,6 +1260,7 @@ func cmdApplyUefi(_ efiPath: String, expectedSha: String?, touchFwPath: String?,
         }
 
         for dst in [bootaa64, unixnuDst] {
+            if fm.fileExists(atPath: dst.path), try sha256Hex(file: dst, noCache: true) == efiSha { continue }
             try renewEspRwLease(seconds: 120)
             let tmp = dst.appendingPathExtension("tmp")
             if fm.fileExists(atPath: tmp.path) { try fm.removeItem(at: tmp) }

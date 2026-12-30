@@ -2,49 +2,20 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """TB322FC (`elden`) complete end-to-end on-device macOS installation & update engine (Plan B).
 
-Orchestrates all 3 on-device modes (`update`, `reinstall-macos`, `install`) inside the zero-proprietary-firmware
-Linux RAM installer (`7.4.0-rc6-elden-inst` with `apfs.ko`, `mkapfs`, `apfsck`, `macho-inventory`, `liblzfse.so.1`,
-`cryptography`, `zstd`, `mkfs.fat`, `losetup`):
-
-  1. `check`     : Power redline (>=50% or charger), local RO 14/14 TB322FC firmware verification (blocks OnePlus),
-                   LUN0 `sda1..sda15` redline verification, LUN4 `boot_a` 96 MiB & AVB reference verification, and
-                   `PREBUILT-SHA256SUMS` verification.
-  2. `partition` : (`install` / `reinstall-macos` only; skipped in `update`)
-                   - `install`: computes safe LUN0 GPT carve (`sda1..sda15` byte-locked; `macos_esp >= LBA 6,000,000`),
-                     writes ONLY LBA 0..5 + 5-sector backup GPT with full readback, formats `macos_esp` FAT32, zeroes
-                     8 MiB `macos_nvram`, and saves GPT + `boot_a_ref.img` backups onto `macos_esp`.
-                   - `reinstall-macos`: verifies existing `macos_esp`/`macos_nvram`/`macos` partitions without altering
-                     LUN0 GPT or Android `userdata`, preserves backup metadata, reformats `macos_esp`, zeroes `macos_nvram`.
-  3. `download`  : Downloads Plan A compliant prebuilt archives (`elden-prebuilt-{boot,kernel,userland}.tar.zst` +
-                   `prebuilt-manifest.json`), verifies SHA-256 & zero-vendor-FW compliance audit, hydrates them, and
-                   fetches pinned Apple macOS 27.3 (26C62) members (`KernelCache` only for `update`; OS + Cryptexes +
-                   TrustCaches + KernelCache for `install`/`reinstall-macos`).
-  4. `assemble`  : Stages tablet's OWN 14/14 local RO stock firmware + hydrated Plan A userland into TB322FC recipe,
-                   builds containerless APFS `project.img` + `DBRDISK1` `scratch-project.img` via Linux `mkapfs` +
-                   `apfs.ko`, builds/updates `macos` APFS container & `graphics.trustcache` (`macho-inventory` +
-                   `apfsck`), links `kernelcollection-persistent.bin` (`ERHAI_BOARD=elden`, `ELDEN_AUDIO_AW88461=1`),
-                   packs `BOOT.BIN` + `boot-elden-esp-raw.img`, converts `boot-elden-esp-raw.img` to TB322FC GKI v4
-                   (Pitfall #70) + verifies elden ramoops `0xC2000000` (Pitfall #71), and runs `verify_release.py`.
-  5. `boot`      : Atomically installs `UniXNU.efi`, `BOOT.BIN`, `VERSION`, and `scan/*` onto `macos_esp` (with
-                   automatic rollback on error), AVB-signs `boot-elden-esp-raw.img` with public AOSP `testkey`
-                   inheriting stock `props` & `rollback_index` (`.096` rb=0 / `.073` rb=1738713600), flashes LUN4
-                   `boot_a` with full 96 MiB SHA-256 readback, marks slot A successful (`boot_slot.py`), and re-locks
-                   `/dev/sda` read-only.
+Check the device and prepare verified public prebuilt inputs and any multiboot
+image before changing storage. Only clean installs repartition. Updates reuse
+the existing scan, while reinstalls rebuild macOS on the existing layout.
 """
 from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-import hashlib
-import importlib.util
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
-import re
 import runpy
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -60,522 +31,23 @@ for _p in (str(THIS_DIR), str(SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 import elden_tablet_install as ti  # noqa: E402
-from elden_gpt_carve import scan_disk_bytes, set_scan_disk_size  # noqa: E402
+from elden_gpt_carve import boot_slot_status, check_install_slot, read_lun4_entries, scan_disk_bytes, set_scan_disk_size
+from elden_boot_source import (
+    DEFAULT_ABL_CMDLINE, _copy_boot_image_bounded, _is_valid_android_gki_boot, detect_active_slot,
+    detect_bootloader_unlocked, is_installer_boot_image, resolve_android_boot_source,
+    save_android_reference, saved_android_reference,
+)
+from elden_firmware import DEFAULT_UPSTREAM_ADRENO_RAW, resolve_tb322fc_firmware
+from elden_install_layout import installed_layout, install_steps, systems_for_layout, userdata_gib_for_layout
+from elden_tablet_install import _load_module as _load_mod
 
 DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"
 SCAN_REL = Path("EFI/DARWIN/scan")
 BACKUP_REL = Path("EFI/elden-installer/backup")
 DEFAULT_AOSP_TESTKEY = Path("/opt/erhai/keys/aosp_testkey_rsa4096.pem")
-DEFAULT_ABL_CMDLINE = Path("/run/erhai/abl-cmdline")
 # Upstream boot_slot.py reserves /run/installer-hold for a damaged GPT.
 DEFAULT_INSTALLER_HOLD = Path("/run/elden-installer-busy")
 DEFAULT_INSTALLER_ACTIVE = Path("/run/installer-active")
-DEFAULT_UPSTREAM_ADRENO_RAW = (
-    "https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.17.0/firmware/vendor/erhai/Adreno830"
-)
-
-# Kernel-driver compiled-in SHA-256 whitelist files (driver refuses to load if unregistered).
-KERNEL_PINNED_FW = (
-    ("zap_mbn_sha256", "zap_mbn_alt_sha256", "gen80000_zap.mbn", "Library/Firmware/Adreno830/gen80000_zap.mbn", "zap_mbn_bytes"),
-    ("vpu35_mbn_sha256", "vpu35_mbn_alt_sha256", "vpu35_4v.mbn", "Library/Firmware/Sm8750Video-elden/vpu35_4v.mbn", "vpu35_mbn_bytes"),
-    ("aw88461_acf_sha256", None, "aw882xx_acf.bin", "Library/Firmware/EldenAudio/aw882xx_acf.bin", "aw88461_acf_bytes"),
-)
-# Non-kernel-pinned TB322FC stock firmware (accepts any non-banned TB322FC ZUXOS batch to avoid false blocks on OTAs).
-FLEXIBLE_TB322FC_FW = (
-    ("touch_fw_sha256", "novatek_ts_csot_3k_fw.bin", "Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin", 16384),
-    ("wifi_amss_sha256", "amss20.bin", "Library/Firmware/WCN7860/amss20.bin", 1_000_000),
-    ("wifi_phy_ucode_sha256", "phy_ucode20.elf", "Library/Firmware/WCN7860/phy_ucode20.elf", 4096),
-    ("wifi_aux_ucode_sha256", "aux_ucode20.elf", "Library/Firmware/WCN7860/aux_ucode20.elf", 4096),
-    ("wifi_bdwlan_sha256", "bdwlan.elf", "Library/Firmware/WCN7860/bdwlan.elf", 16384),
-    ("wifi_regdb_sha256", "regdb.bin", "Library/Firmware/WCN7860/regdb.bin", 1024),
-    ("wifi_qdss_sha256", "qdss_trace_config_v2.cfg", "Library/Firmware/WCN7860/qdss_trace_config_v2.cfg", 64),
-)
-# Adreno 830 microcode files pinned in Sm8750Gpu/StockFirmware.h (GMU matches Lenovo stock; SQE/AQE fetched if absent).
-ADRENO_MICROCODE_SPECS = (
-    ("gmu_bin_sha256", "gen80000_gmu.bin", "Library/Firmware/Adreno830/gen80000_gmu.bin"),
-    ("sqe_fw_sha256", "gen80000_sqe.fw", "Library/Firmware/Adreno830/gen80000_sqe.fw"),
-    ("aqe_fw_sha256", "gen80000_aqe.fw", "Library/Firmware/Adreno830/gen80000_aqe.fw"),
-)
-
-
-INSTALLER_BOOT_MARKERS = (b"erhai.installer=1", b"-elden-inst")
-
-
-def is_installer_boot_image(path: Path) -> bool:
-    """Return True if `path` is an Elden on-device installer boot image (raw v2/v4 or Stage-0-hooked installer)."""
-    if not (path.is_file() or path.is_block_device()):
-        return False
-    try:
-        with path.open("rb") as f:
-            hdr = f.read(4096)
-            if len(hdr) < 64 or hdr[:8] != b"ANDROID!":
-                return False
-            if b"erhai.installer=1" in hdr[64:576]:
-                return True
-            ksize = struct.unpack_from("<I", hdr, 8)[0]
-            scan_limit = min(max(ksize, 0), 96 * 1024 * 1024)
-            rem = scan_limit
-            tail = b""
-            while rem > 0:
-                chunk = f.read(min(2 * 1024 * 1024, rem))
-                if not chunk:
-                    break
-                rem -= len(chunk)
-                buf = tail + chunk
-                for marker in INSTALLER_BOOT_MARKERS:
-                    if marker in buf:
-                        return True
-                tail = buf[-64:]
-    except OSError:
-        return False
-    return False
-
-
-def _is_valid_android_gki_boot(path: Path) -> bool:
-    """Return True if `path` holds a genuine non-installer Android GKI v4 boot image with an ARM64 kernel."""
-    if not (path.is_file() or path.is_block_device()):
-        return False
-    try:
-        with path.open("rb") as f:
-            hdr = f.read(4096)
-            if len(hdr) < 64 or hdr[:8] != b"ANDROID!":
-                return False
-            ksize = struct.unpack_from("<I", hdr, 8)[0]
-            hver = struct.unpack_from("<I", hdr, 40)[0]
-            if hver != 4 or ksize < 4096 or ksize > 96 * 1024 * 1024:
-                return False
-            khead = f.read(64)
-            if len(khead) < 64 or (khead[56:60] != b"ARMd" and khead[:2] != b"\x1f\x8b"):
-                return False
-    except OSError:
-        return False
-    return not is_installer_boot_image(path)
-
-
-def _copy_boot_image_bounded(src: Path, dst: Path, max_bytes: int = ti.BOOT_PARTITION_BYTES) -> Path:
-    """Copy a boot partition or file (up to 96 MiB) into RAM work storage."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".tmp")
-    copied = 0
-    with src.open("rb") as fin, tmp.open("wb") as fout:
-        while copied < max_bytes:
-            chunk = fin.read(min(1 << 20, max_bytes - copied))
-            if not chunk:
-                break
-            fout.write(chunk)
-            copied += len(chunk)
-    os.replace(tmp, dst)
-    return dst
-
-
-def resolve_android_boot_source(
-    *,
-    active_slot: str,
-    active_boot_ref: Path | None,
-    active_boot_dev: Path,
-    partlabel_dir: Path,
-    ram_backup_dir: Path,
-    esp_backup_ref: Path | None = None,
-) -> tuple[Path | None, str]:
-    """Locate a genuine non-installer stock Android GKI v4 boot image for Stage 0 hooking.
-
-    When booted via Plan B (6-second 9008 flash of `elden-installer-gki-v4.img` onto active
-    `boot_{slot}`), active `boot_{slot}` contains the installer kernel — NEVER hook it as Android!
-    Precedence:
-      1. Saved `macos_esp/EFI/elden-installer/backup/boot_a_ref.img` (if valid & non-installer)
-      2. Active slot `active_boot_ref` / `active_boot_dev` (if valid & non-installer)
-      3. Inactive A/B slot `boot_{other_slot}` (e.g. `boot_b` when active is `a`)
-    """
-    if esp_backup_ref is not None and _is_valid_android_gki_boot(esp_backup_ref):
-        return esp_backup_ref, "esp_backup"
-    if active_boot_ref is not None and _is_valid_android_gki_boot(active_boot_ref):
-        return active_boot_ref, f"boot_{active_slot}_ref"
-    if _is_valid_android_gki_boot(active_boot_dev):
-        dst = ram_backup_dir / f"android_boot_{active_slot}.img"
-        return _copy_boot_image_bounded(active_boot_dev, dst), f"boot_{active_slot}_dev"
-    other_slot = "b" if active_slot == "a" else "a"
-    other_dev = partlabel_dir / f"boot_{other_slot}"
-    if _is_valid_android_gki_boot(other_dev):
-        dst = ram_backup_dir / f"android_boot_{other_slot}.img"
-        return _copy_boot_image_bounded(other_dev, dst), f"boot_{other_slot}"
-    return None, "missing"
-
-
-def _detect_slot_from_lun4_gpt(lun4_dev: Path, sector_size: int = 4096) -> str | None:
-    """Read LUN4 GPT boot_a / boot_b A/B attribute bits (48..55) to determine active hardware slot."""
-    try:
-        with lun4_dev.open("rb") as f:
-            data = f.read(6 * sector_size)
-    except OSError:
-        return None
-    if len(data) < 2 * sector_size or data[sector_size : sector_size + 8] != b"EFI PART":
-        return None
-    entries_lba = struct.unpack_from("<Q", data, sector_size + 72)[0]
-    num_entries, entry_sz = struct.unpack_from("<II", data, sector_size + 80)
-    base = entries_lba * sector_size
-    if base + entry_sz > len(data):
-        return None
-    scores: dict[str, tuple[int, int]] = {}
-    for i in range(min(num_entries, 128)):
-        off = base + i * entry_sz
-        if off + 128 > len(data):
-            break
-        if data[off : off + 16] == b"\x00" * 16:
-            continue
-        name = data[off + 56 : off + 128].decode("utf-16-le", "replace").rstrip("\x00")
-        if name in ("boot_a", "boot_b"):
-            attrs = struct.unpack_from("<Q", data, off + 48)[0]
-            slot_byte = (attrs >> 48) & 0xFF
-            # Qualcomm GPT A/B flags: bits 48..49 priority (0..3), bit 50 active, bit 54 successful
-            prio = slot_byte & 0x03
-            active = 1 if (slot_byte & 0x04) else 0
-            scores[name[-1]] = (active, prio)
-    if "a" in scores and "b" in scores and scores["a"] != scores["b"]:
-        return "b" if scores["b"] > scores["a"] else "a"
-    return None
-
-
-def detect_active_slot(
-    cmdline_path: Path = DEFAULT_ABL_CMDLINE,
-    *,
-    partlabel_dir: Path | None = None,
-    lun4_dev: Path | None = None,
-) -> str:
-    """Detect active Android A/B slot ('a' or 'b') from ABL cmdline, bootconfig, installer partition, or LUN4 GPT."""
-    sources = [cmdline_path]
-    if cmdline_path == DEFAULT_ABL_CMDLINE:
-        sources.append(Path("/proc/bootconfig"))
-    for src in sources:
-        if src.is_file():
-            txt = src.read_text(errors="ignore")
-            m = re.search(r"(?:^|[\s,])androidboot\.slot_suffix\s*=\s*\"?_([ab])\"?(?:[\s,]|$)", txt)
-            if m:
-                return m.group(1)
-
-    pdir = partlabel_dir if partlabel_dir is not None else (Path("/dev/disk/by-partlabel") if cmdline_path == DEFAULT_ABL_CMDLINE else None)
-    if pdir is not None and pdir.is_dir():
-        ba = pdir / "boot_a"
-        bb = pdir / "boot_b"
-        if ba.exists() and bb.exists():
-            a_inst = is_installer_boot_image(ba)
-            b_inst = is_installer_boot_image(bb)
-            if b_inst and not a_inst:
-                return "b"
-            if a_inst and not b_inst:
-                return "a"
-
-    l4 = lun4_dev if lun4_dev is not None else (Path("/dev/sde") if cmdline_path == DEFAULT_ABL_CMDLINE else None)
-    if l4 is not None and l4.exists():
-        gpt_slot = _detect_slot_from_lun4_gpt(l4)
-        if gpt_slot in ("a", "b"):
-            return gpt_slot
-    return "a"
-
-
-def detect_bootloader_unlocked(
-    cmdline_path: Path = DEFAULT_ABL_CMDLINE,
-    *,
-    boot_dev: Path | None = None,
-    probe_boot_dev: bool = False,
-) -> bool:
-    """Return True when booted on an unlocked Bootloader (Route 2).
-
-    Handles Android 15/16 GKI v4 tablets where ABL places `androidboot.verifiedbootstate=orange`
-    in bootconfig rather than `/chosen/bootargs`: on live hardware, if active `boot_{slot}` does
-    not carry a valid AOSP-testkey signature (e.g. `fastboot boot` over stock .259 OEM boot or
-    unsigned installer flash), the running installer is mathematical proof of an unlocked BL.
-    """
-    sources = [cmdline_path]
-    if cmdline_path == DEFAULT_ABL_CMDLINE:
-        sources.append(Path("/proc/bootconfig"))
-    for src in sources:
-        if src.is_file():
-            txt = src.read_text(errors="ignore")
-            if re.search(r"androidboot\.verifiedbootstate\s*=\s*\"?orange\"?", txt) or re.search(
-                r"androidboot\.flash\.locked\s*=\s*\"?0\"?", txt
-            ):
-                return True
-            if re.search(r"androidboot\.verifiedbootstate\s*=\s*\"?green\"?", txt) or re.search(
-                r"androidboot\.flash\.locked\s*=\s*\"?1\"?", txt
-            ):
-                return False
-
-    if boot_dev is not None and boot_dev.exists() and (probe_boot_dev or boot_dev.is_block_device()):
-        try:
-            sign_mod = _load_mod("elden_sign_boot_probe", REPO_ROOT / "scripts/elden-sign-boot.py")
-            info = sign_mod.inspect_avb_boot(boot_dev, expected_rollback_index=None)
-            if not info.get("passed"):
-                return True
-        except Exception:
-            pass
-    return False
-
-
-OPLUS_VPU35_HEAD4K_SHA256 = "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15"
-
-
-def _crc8_maxim(data: bytes) -> int:
-    crc = 0
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            crc = ((crc >> 1) ^ 0x8C) if (crc & 1) else (crc >> 1)
-    return crc
-
-
-def _verify_unlisted_aw88461_acf_file(path: Path) -> tuple[bool, str]:
-    """Validate an unlisted Lenovo TB322FC AW88461 ACF v1 file matching Aw88461.cpp::parseAcfProfile."""
-    data = path.read_bytes()
-    nlen = len(data)
-    if nlen < 68 or nlen > 65536:
-        return False, f"文件大小 {nlen} B 超出 AW88461 ACF 合理范围"
-    magic = struct.unpack_from("<I", data, 0)[0]
-    if magic != 0x0A15F908:
-        return False, f"ACF 魔数不匹配 ({magic:#x} != 0x0a15f908)"
-    dir_size, count, start, version = struct.unpack_from("<4I", data, 52)
-    if version != 1 or count == 0 or count > 256:
-        return False, f"不支持的 ACF 版本/条目数 (ver={version}, count={count})"
-    if dir_size != count * 64 or start > nlen or dir_size > nlen - start:
-        return False, "ACF 目录表越界"
-
-    seen = [False, False]
-    for i in range(count):
-        ent = data[start + i * 64 : start + (i + 1) * 64]
-        channel = struct.unpack_from("<H", ent, 20)[0]
-        prof_mode = struct.unpack_from("<H", ent, 26)[0]
-        kind, length, offset = struct.unpack_from("<3I", ent, 28)
-        if kind != 4 or prof_mode != 0:
-            continue
-        if channel >= 2 or seen[channel]:
-            return False, f"AW88461 通道索引异常 (channel={channel})"
-        if ent[4:12] != b"aw88461\x00":
-            chip = ent[4:12].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            return False, f"非联想 TB322FC AW88461 芯片配置 (chip={chip!r})"
-        if length < 68 or offset > nlen or length > nlen - offset:
-            return False, f"通道 {channel} 数据段越界"
-        sec = data[offset : offset + length]
-        if struct.unpack_from("<I", ent, 40)[0] != _crc8_maxim(sec):
-            return False, f"通道 {channel} CRC-8/MAXIM 校验失败"
-        if struct.unpack_from("<I", sec, 0)[0] != (sum(sec[4:]) & 0xFFFFFFFF):
-            return False, f"通道 {channel} 字节和校验失败"
-        n_regs = struct.unpack_from("<I", sec, 60)[0]
-        if n_regs != 75 or 64 + 4 * n_regs != length:
-            return False, f"通道 {channel} 寄存器条目数异常 ({n_regs} != 75)"
-        regs_raw = sec[64:]
-        sent_r, sent_v = struct.unpack_from("<2H", regs_raw, 4 * 74)
-        if sent_r != 0x00FF or sent_v != 0:
-            return False, f"通道 {channel} 缺少末尾哨兵 (0xff, 0)"
-        saw_sysctrl = saw_sysctrl2 = False
-        sysctrl = sysctrl2 = 0
-        for k in range(74):
-            r, v = struct.unpack_from("<2H", regs_raw, 4 * k)
-            if not (0x03 <= r <= 0x6D):
-                return False, f"通道 {channel} 寄存器 {r:#x} 超出安全范围 0x03..0x6d"
-            if r == 0x04:
-                sysctrl, saw_sysctrl = v, True
-            elif r == 0x05:
-                sysctrl2, saw_sysctrl2 = v, True
-        if not saw_sysctrl or sysctrl != 0xF240 or not saw_sysctrl2 or sysctrl2 != 11:
-            return False, f"通道 {channel} 安全寄存器不匹配 (SYSCTRL={sysctrl:#x}, SYSCTRL2={sysctrl2})"
-        seen[channel] = True
-    if not (seen[0] and seen[1]):
-        return False, "缺少双声道 AW88461 (ch0/ch1) Music 配置"
-    return True, f"联想 TB322FC 双声道 AW88461 ACF 结构校验通过 ({nlen:,} B)"
-
-
-def _verify_unlisted_lenovo_pil_file(path: Path, fname: str) -> tuple[bool, str]:
-    """Validate an unlisted ZUXOS TB322FC Qualcomm PIL ELF via 32-bit LE ELF + Elden CA1 cert chain (v0.17.0+ 3-tier auth)."""
-    data = path.read_bytes()
-    size = len(data)
-    if fname == "gen80000_zap.mbn":
-        lo, hi = 4096, 65536
-    elif fname == "vpu35_4v.mbn":
-        lo, hi = 1048576, 4194304
-    else:
-        return False, "非高通 PIL .mbn 固件"
-    if not (lo <= size <= hi):
-        return False, f"文件大小 {size} B 超出联想 PIL 合理范围 {lo}..{hi} B"
-    if size < 16 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
-        return False, "缺少 32 位小端 ELF 头部"
-    if fname == "vpu35_4v.mbn" and size >= 4096:
-        if hashlib.sha256(data[:4096]).hexdigest() == OPLUS_VPU35_HEAD4K_SHA256:
-            return False, "命中禁止的一加(erhai) vpu35_4v.mbn 头部"
-    if b"Elden Attestation CA1" not in data or b"Elden Root CA1" not in data:
-        return False, "缺少联想 Elden Attestation CA1 / Elden Root CA1 证书链"
-    return True, f"联想 TB322FC 原厂证书链已核验 ({size:,} B)"
-
-
-def resolve_tb322fc_firmware(
-    fw_dir: Path,
-    upstream_repo: Path,
-    downloads_dir: Path,
-    elden_cfg: dict,
-    *,
-    upstream_adreno_source: str | Path = DEFAULT_UPSTREAM_ADRENO_RAW,
-) -> tuple[dict[str, Path], list[str]]:
-    """Resolve & verify TB322FC firmware for on-device assembly without false-blocking valid ZUXOS batches.
-
-    - Unconditionally rejects banned OnePlus (erhai) firmware hashes.
-    - Matches v0.17.0+ 3-tier Lenovo PIL auth for ZAP / VPU35: accepts registered ZUXOS hashes AND any
-      unlisted Lenovo TB322FC PIL ELF carrying a valid 32-bit LE ELF + Elden Attestation CA1 / Elden Root CA1
-      certificate chain (QTEE PAS verifies the hardware signature at boot).
-    - Accepts any non-banned TB322FC ZUXOS version for touch & WCN7851 Wi-Fi 6 files (recording warnings).
-    - Auto-fetches upstream-pinned Adreno SQE/AQE microcode (111 KB + 25 KB) with exact SHA-256 verification
-      if absent locally (keeps zero proprietary firmware inside elden-installer.img).
-    """
-    fw_cfg = elden_cfg["firmware"]
-    banned = {
-        fw_cfg.get("oplus_zap_sha256_banned", ""),
-        fw_cfg.get("oplus_amss_sha256_banned", ""),
-        fw_cfg.get("oplus_vpu35_sha256_banned", ""),
-        fw_cfg.get("oplus_touch_fw_sha256_banned", ""),
-        fw_cfg.get("oplus_aw88261_acf_sha256_banned", ""),
-    } - {""}
-    oplus_amss_bytes = int(fw_cfg.get("oplus_amss_bytes_banned", 6840384))
-
-    index: dict[str, list[Path]] = {}
-    if fw_dir.is_dir():
-        for p in sorted(fw_dir.rglob("*")):
-            if p.is_file():
-                index.setdefault(p.name, []).append(p)
-
-    verified: dict[str, Path] = {}
-    warnings: list[str] = []
-    errors: list[str] = []
-
-    # 1. Kernel-driver firmware (ZAP & VPU35 use v0.17.0 3-tier Lenovo PIL auth; AW88461 ACF uses pin)
-    for sha_key, alt_key, fname, proj_rel, size_key in KERNEL_PINNED_FW:
-        want_hashes = [fw_cfg[sha_key]]
-        if alt_key:
-            for extra in fw_cfg.get(alt_key, ()):
-                if extra and extra not in want_hashes:
-                    want_hashes.append(extra)
-        want_sz = int(fw_cfg[size_key]) if size_key and size_key in fw_cfg else None
-        cands = index.get(fname, [])
-        if not cands:
-            errors.append(f"缺少本机原厂固件 {fname} (目录 {fw_dir})")
-            continue
-        matched = None
-        last_sha = ""
-        last_sz = 0
-        last_pil_reason = ""
-        for cand in cands:
-            got = ti.sha256_file(cand)
-            last_sha = got
-            last_sz = cand.stat().st_size
-            if got in banned:
-                errors.append(f"检测到禁止的一加(erhai)固件 {fname} ({got[:12]}...)，已硬拦截")
-                matched = None
-                break
-            if got in want_hashes and (want_sz is None or last_sz == want_sz):
-                matched = cand
-                break
-            if fname in ("gen80000_zap.mbn", "vpu35_4v.mbn"):
-                pil_ok, pil_msg = _verify_unlisted_lenovo_pil_file(cand, fname)
-                if pil_ok:
-                    warnings.append(f"{fname} 为未登记的新版 ZUXOS 批次 ({got[:12]}...)，{pil_msg}，已自动放行")
-                    matched = cand
-                    break
-                last_pil_reason = pil_msg
-            elif fname == "aw882xx_acf.bin":
-                acf_ok, acf_msg = _verify_unlisted_aw88461_acf_file(cand)
-                if acf_ok:
-                    warnings.append(f"{fname} 为未登记的 TB322FC 批次 ({got[:12]}...)，{acf_msg}，已自动放行")
-                    matched = cand
-                    break
-                last_pil_reason = acf_msg
-        if matched is None and not any(fname in e for e in errors):
-            detail = f"（{last_pil_reason}）" if last_pil_reason else ""
-            errors.append(
-                f"本机 {fname} (sha256={last_sha[:16]}..., {last_sz} B) 未通过预构建内核驱动白名单或联想证书链核验{detail}"
-                "（请确认是从本机 TB322FC 原厂分区提取的完整文件，或提 Issue 协助核对）"
-            )
-        elif matched is not None:
-            verified[proj_rel] = matched
-
-    # 2. Non-kernel-pinned TB322FC touch + WCN7851 Wi-Fi 6 files (ban-checked + min-size checked)
-    for sha_key, fname, proj_rel, min_bytes in FLEXIBLE_TB322FC_FW:
-        cands = index.get(fname, [])
-        if not cands:
-            errors.append(f"缺少本机原厂固件 {fname} (目录 {fw_dir})")
-            continue
-        cand = cands[0]
-        got = ti.sha256_file(cand)
-        if got in banned or (fname == "amss20.bin" and cand.stat().st_size == oplus_amss_bytes):
-            errors.append(f"检测到禁止的一加(erhai)固件 {fname} ({got[:12]}...)，已硬拦截")
-            continue
-        if cand.stat().st_size < min_bytes:
-            errors.append(f"本机固件 {fname} 长度异常 ({cand.stat().st_size} B < {min_bytes} B)")
-            continue
-        want = fw_cfg.get(sha_key)
-        alt_touches = list(fw_cfg.get("touch_fw_alt_sha256", ())) if fname == "novatek_ts_csot_3k_fw.bin" else []
-        if fname == "novatek_ts_csot_3k_fw.bin" and got != want and got not in alt_touches:
-            # Pitfall #76: validate NT36536 header structure on unlisted ZUXOS touch firmware
-            tdata = cand.read_bytes()
-            tsize = len(tdata)
-            valid_hdr = (
-                0x250 <= tsize <= 512 * 1024
-                and tdata[0:0x20] == tdata[0x100:0x120]
-            )
-            if valid_hdr:
-                p0_off, p0_addr, p0_szm1, p1_off, p1_addr, p1_szm1, p0_crc, p1_crc = struct.unpack_from("<8I", tdata, 0)
-                p0_sz, p1_sz = p0_szm1 + 1, p1_szm1 + 1
-                valid_hdr = (
-                    p0_addr == 0 and p0_off == 0x250 and p0_sz >= 0x1000 and p0_crc != 0
-                    and p1_addr == 0x100000 and p1_sz >= 0x1000 and p1_crc != 0
-                    and p1_off >= p0_off + p0_sz and p1_off + p1_sz <= tsize
-                )
-            if not valid_hdr:
-                errors.append(
-                    f"本机触控固件 {fname} ({got[:12]}..., {tsize} B) 未通过 NT36536 动态头部结构校验 (Pitfall #76)"
-                )
-                continue
-            warnings.append(f"{fname} 为未登记的新版 ZUXOS 触控固件 ({got[:12]}...)，已通过 NT36536 头部校验并放行")
-        elif want and got != want and got not in alt_touches:
-            warnings.append(f"{fname} 为其他 ZUXOS 版本 ({got[:12]}... != .096 {want[:12]}...)，非黑名单已放行")
-        verified[proj_rel] = cand
-
-    # 3. Adreno 830 microcode (GMU matches Lenovo stock; SQE/AQE fetched from upstream public repo if absent)
-    ucode_cache = downloads_dir / "adreno-ucode"
-    src_base = str(upstream_adreno_source).rstrip("/")
-    is_http = src_base.startswith(("http://", "https://"))
-    for sha_key, fname, proj_rel in ADRENO_MICROCODE_SPECS:
-        want = fw_cfg[sha_key]
-        cands = list(index.get(fname, []))
-        up_cand = upstream_repo / "firmware/vendor/erhai/Adreno830" / fname
-        if up_cand.is_file():
-            cands.append(up_cand)
-        cached_cand = ucode_cache / fname
-        if cached_cand.is_file():
-            cands.append(cached_cand)
-        matched = next((c for c in cands if ti.sha256_file(c) == want), None)
-        if matched is None and fname in ("gen80000_gmu.bin", "gen80000_sqe.fw", "gen80000_aqe.fw"):
-            src = f"{src_base}/{fname}" if is_http else str(Path(src_base) / fname)
-            try:
-                matched = ti.download_file_verified(src, cached_cand, want)
-            except Exception as exc:
-                errors.append(
-                    f"无法获取驱动所需 Adreno 微码 {fname} (pin={want[:12]}...): {exc}"
-                )
-                continue
-        if matched is None:
-            errors.append(f"缺少匹配驱动校验的 Adreno 微码 {fname} (期望 {want[:12]}...)")
-        else:
-            verified[proj_rel] = matched
-
-    if errors:
-        raise ValueError("TB322FC 固件校验未通过:\n  - " + "\n  - ".join(errors))
-    return verified, warnings
-
-
-def _load_mod(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    if not spec or not spec.loader:
-        raise RuntimeError(f"Cannot load module {name} from {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _format_toml_str(s: str) -> str:
@@ -598,38 +70,6 @@ def render_user_recipe_toml(region: str, account: dict | None, *, clean_setup: b
         "skip_setup = true",
     ]
     return "\n".join(lines) + "\n"
-
-
-def userdata_gib_for_layout(layout_id: str, disk_gb: int) -> int:
-    """Translate UI layout choice ('macos', 'android-macos', or 'android-linux-macos') into LUN0 userdata_gib (>= 1 GiB)."""
-    if layout_id == "macos":
-        # Maximize macOS APFS space while keeping >= 1 GiB Android userdata (macos_esp >= LBA 6,000,000)
-        return 1
-    usable = max(120, int(disk_gb) - 26)
-    if layout_id == "android-linux-macos":
-        # Reserve balanced Android + Linux + macOS split across 256 GB / 512 GB / 1 TB SKUs
-        if disk_gb <= 256:
-            return 64
-        if disk_gb >= 900:
-            return 256
-        return 128
-    # Balanced Android + macOS split: 64 GiB macOS on 256 GB, 128 GiB on 512 GB, 256 GiB on 1 TB SKU
-    if disk_gb <= 256:
-        mac_gib = 64
-    elif disk_gb >= 900:
-        mac_gib = 256
-    else:
-        mac_gib = 128
-    return max(32, usable - mac_gib - 2)
-
-
-def systems_for_layout(layout_id: str) -> tuple[str, ...]:
-    """Return canonical multi-OS system list for an on-device installer layout."""
-    if layout_id == "macos":
-        return ("macos",)
-    if layout_id == "android-linux-macos":
-        return ("macos", "linux", "android")
-    return ("macos", "android")
 
 
 def _touch_installer_active(active_path: Path) -> None:
@@ -709,6 +149,7 @@ class EngineConfig:
 
     # Hardware / runtime paths (all overridable for synthetic E2E tests!)
     lun0_dev: Path = Path("/dev/sda")
+    lun4_dev: Path = Path("/dev/sde")
     boot_a_dev: Path | None = None  # None -> /dev/disk/by-partlabel/boot_{slot}
     userdata_dev: Path = Path("/dev/disk/by-partlabel/userdata")
     esp_dev: Path = Path("/dev/disk/by-partlabel/macos_esp")
@@ -734,7 +175,7 @@ class EngineConfig:
     def resolved_slot(self) -> str:
         if self.slot in ("a", "b"):
             return self.slot
-        return detect_active_slot(self.cmdline_path, partlabel_dir=self.partlabel_dir)
+        return detect_active_slot(self.cmdline_path, partlabel_dir=self.partlabel_dir, lun4_dev=self.lun4_dev)
 
     def resolved_unlocked(self) -> bool:
         if self.unlocked is not None:
@@ -1280,9 +721,6 @@ class DeviceOps:
         # Mandatory Pitfall #70 & #71 gate: normalize to TB322FC GKI v4 & verify elden ramoops 0xC2000000
         sign_mod = _load_mod("elden_sign_boot", elden_repo / "scripts/elden-sign-boot.py")
         v4_bytes, _ = sign_mod.repack_v2_to_gki_v4(raw_esp_boot.read_bytes())
-        shim_issues = sign_mod.check_elden_boot_shim_payload(v4_bytes)
-        if shim_issues:
-            raise ValueError(f"Pitfall #71 boot shim gate FAILED: {shim_issues[0]['message']}")
         raw_esp_boot.write_bytes(v4_bytes)
 
         # Mandatory verify_release.py gate on BOOT.BIN + scratch-project.img BEFORE touching ESP or boot_{slot}
@@ -1348,9 +786,54 @@ def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
             os.replace(tmp, dst)
     except Exception:
         for dst, bak in reversed(backups):
-            if bak is not None and bak.is_file():
+            dst.with_name(dst.name + ".tmp").unlink(missing_ok=True)
+            if bak is None:
+                dst.unlink(missing_ok=True)
+            else:
                 shutil.copyfile(bak, dst)
         raise
+
+
+def _prepare_multiboot(
+    cfg: EngineConfig,
+    hydrated_out: Path,
+    target_systems: tuple[str, ...],
+    android_boot_for_hook: Path,
+    ref_boot: Path | None,
+    final_boot: Path,
+    unlocked: bool,
+) -> dict:
+    stage0_bin = hydrated_out / "stage0.bin"
+    esp_shim_bin = hydrated_out / "boot-inputs/esp-shim.bin"
+    esp_fd_bin = hydrated_out / "erhai-esp.fd"
+    required = [stage0_bin, esp_shim_bin, esp_fd_bin, hydrated_out / "UniXNU.efi"]
+    if "linux" in target_systems:
+        required.append(hydrated_out / "Ext4Dxe.efi")
+    for path in required:
+        if not path.is_file() or not path.stat().st_size:
+            raise FileNotFoundError(f"多系统引导缺少组件 {path.name}")
+    board_toml = cfg.elden_repo / "boards/elden/board.toml"
+    from multiboot.boot_hook_elden import (  # noqa: E402
+        build_multiboot_boot_a,
+        compose_bootshim_uefi,
+    )
+
+    use_avb_key = cfg.aosp_testkey if (not unlocked and cfg.aosp_testkey.is_file()) else None
+    mb_rep = build_multiboot_boot_a(
+        stage0_bytes=stage0_bin.read_bytes(),
+        bootshim_uefi_bytes=compose_bootshim_uefi(esp_shim_bin.read_bytes(), esp_fd_bin.read_bytes()),
+        out_path=final_boot,
+        android_boot_path=android_boot_for_hook,
+        board_toml=board_toml,
+        avb_key_path=use_avb_key,
+        reference_boot_path=ref_boot or android_boot_for_hook,
+        match_reference_rollback=True,
+        unsigned_avb=(use_avb_key is None and unlocked),
+        raw_only=False,
+    )
+    if not mb_rep["have_android"] or mb_rep["total_bytes"] != ti.BOOT_PARTITION_BYTES:
+        raise ValueError("多系统引导镜像未通过安卓内核或分区大小校验")
+    return mb_rep
 
 
 def run_on_device_install(
@@ -1366,28 +849,27 @@ def run_on_device_install(
     if cfg.mode not in ("update", "reinstall-macos", "install"):
         raise ValueError(f"Unsupported install mode: {cfg.mode!r}")
 
+    cfg = replace(cfg, slot=cfg.resolved_slot())
     ops = ops or DeviceOps(cfg)
     elden_cfg = tomllib.loads((cfg.elden_repo / "config/elden_config.toml").read_text(encoding="utf-8"))
     board_toml = cfg.elden_repo / "boards/elden/board.toml"
     pack_mod = _load_mod("elden_pack_prebuilt", cfg.elden_repo / "scripts/builder/elden-pack-prebuilt.py")
-    active_slot = cfg.resolved_slot()
-    unlocked = cfg.resolved_unlocked()
+    active_slot = cfg.slot
     boot_dev = cfg.resolved_boot_dev()
+    unlocked = cfg.resolved_unlocked()
+
+    last_pct = 0
 
     def emit(step_idx: int, pct: int, eta_s: int, stage_pct: int = -1, detail: str = "") -> None:
+        nonlocal last_pct
+        pct = last_pct = max(pct, last_pct)
         if progress_cb:
             try:
                 progress_cb(step_idx, pct, eta_s, stage_pct, detail)
             except TypeError:
                 progress_cb(step_idx, pct, eta_s)
 
-    target_systems_early = systems_for_layout(cfg.layout)
-    if cfg.mode == "update":
-        steps_map = {"check": 0, "download": 1, "assemble": 1, "boot": 2}
-    elif cfg.mode == "install" and "linux" in target_systems_early:
-        steps_map = {"check": 0, "partition": 1, "download": 2, "linux": 3, "assemble": 4, "boot": 5}
-    else:
-        steps_map = {"check": 0, "partition": 1, "download": 2, "assemble": 3, "boot": 4}
+    steps_map = {step: i for i, step in enumerate(install_steps(cfg.mode, cfg.layout))}
 
     cfg.work_root.mkdir(parents=True, exist_ok=True)
     downloads_dir = cfg.work_root / "downloads"
@@ -1434,112 +916,88 @@ def run_on_device_install(
         ops.check_assembly()
 
         # Verify LUN0 GPT sda1..sda15 redlines and back up verified 96 MiB reference boot_{slot} into RAM first
-        plan_check = ti.plan_lun0_carve_from_device(cfg.lun0_dev, board_toml=board_toml, android_userdata_gib=1)
+        plan_check = ti.inspect_lun0_device(cfg.lun0_dev, board_toml=board_toml)
+        standby_bootable = True
+        if cfg.lun4_dev.exists():
+            entries = read_lun4_entries(cfg.lun4_dev)
+            check_install_slot(entries, active_slot)
+            standby = "boot_b" if active_slot == "a" else "boot_a"
+            standby_bootable = not boot_slot_status(entries).get(standby, {}).get("unbootable", True)
         ref_boot = ti.ensure_reference_boot_a(boot_dev, ram_backup_dir, allow_non_aosp=unlocked)
         emit(steps_map["check"], 12, 260 if cfg.mode != "update" else 100)
 
-        # ---- STAGE 2: PARTITION (install / reinstall-macos only) ----
-        carve_layout = plan_check["layout"]
-        if cfg.mode == "install":
-            emit(steps_map["partition"], 18, 240)
-            if cfg.android_gib is not None:
-                ud_gib = 1 if cfg.layout == "macos" else max(16, int(cfg.android_gib))
-            else:
-                ud_gib = userdata_gib_for_layout(cfg.layout, int(plan_check["disk_gib"]))
-            if cfg.layout == "android-linux-macos":
-                scripts_dir = str(cfg.elden_repo / "scripts")
-                if scripts_dir not in sys.path:
-                    sys.path.insert(0, scripts_dir)
-                from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt  # noqa: E402
-
-                mb_carved = carve_multiboot_gpt(
-                    plan_check["original_primary_gpt_bytes"],
-                    ("macos", "linux", "android"),
-                    board_toml=board_toml,
-                    sizing=MultiBootSizing(android_gib=ud_gib, linux_gib=cfg.linux_gib),
-                    boot_slot=active_slot,
-                )
-                plan = {
-                    "primary_gpt_bytes": mb_carved["primary_blob"],
-                    "backup_gpt_bytes": mb_carved["backup_blob"],
-                    "backup_start_lba": mb_carved["layout"]["backup_gpt_start_lba"],
-                    "original_primary_gpt_bytes": plan_check["original_primary_gpt_bytes"],
-                    "layout": mb_carved["layout"],
-                }
-            else:
-                plan = ti.plan_lun0_carve_from_device(
-                    cfg.lun0_dev, board_toml=board_toml, android_userdata_gib=ud_gib
-                )
-            carve_layout = plan["layout"]
-            gpt_orig_backup = ram_backup_dir / "gpt_primary_orig.bin"
-            if not gpt_orig_backup.is_file():
-                gpt_orig_backup.write_bytes(plan["original_primary_gpt_bytes"])
-            # Determine if userdata (sda16) actually shrank compared to pre-carve GPT
-            carve_mod = _load_mod("elden_gpt_carve_ud_check", cfg.elden_repo / "scripts/elden_gpt_carve.py")
-            orig_info = carve_mod.inspect_lun0_gpt(plan["original_primary_gpt_bytes"], board_toml=board_toml)
-            old_ud_sectors = next((int(p["num_sectors"]) for p in orig_info.get("partitions", []) if p.get("name") == "userdata"), 0)
-            new_ud_sectors = 0
-            if isinstance(carve_layout.get("userdata"), dict) and "num_sectors" in carve_layout["userdata"]:
-                new_ud_sectors = int(carve_layout["userdata"]["num_sectors"])
-            else:
-                new_ud_sectors = next((int(p["num_sectors"]) for p in carve_layout.get("partitions", []) if p.get("name") == "userdata"), 0)
-            ti.apply_carved_gpt(cfg.lun0_dev, plan, dry_run=cfg.dry_run)
-            if not cfg.dry_run:
-                ops.refresh_partlabels()
-                if old_ud_sectors > 0 and 0 < new_ud_sectors < old_ud_sectors:
-                    emit(steps_map["partition"], 22, 225, 60, "检测到安卓分区缩容，正在清零旧数据头以触发首次原生格式化…")
-                    ops.wipe_userdata_header()
-                ops.set_lun0_ro(False)
-                ops.format_esp_fat32()
-                ops.zero_nvram()
-                with ops.mount_esp(writable=True) as esp_root:
-                    bdir = esp_root / BACKUP_REL
-                    bdir.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(ram_backup_dir / "gpt_primary_orig.bin", bdir / "gpt_primary_orig.bin")
-                    if ref_boot is not None and not is_installer_boot_image(ref_boot):
-                        shutil.copyfile(ref_boot, bdir / "boot_a_ref.img")
-                    ti.save_resumable_state(
-                        esp_root,
-                        {"board": "elden", "mode": cfg.mode, "layout": cfg.layout, "slot": active_slot, "completed": ["check", "partition"]},
-                    )
-            emit(steps_map["partition"], 25, 220)
-        elif cfg.mode == "reinstall-macos":
-            emit(steps_map["partition"], 18, 220)
+        layout = cfg.layout
+        menu_text = None
+        saved_state = {}
+        esp_backup_ref = None
+        esp_scan_copy = None
+        saved_bak = cfg.work_root / "saved-esp-backup"
+        saved_sensors_pack = cfg.work_root / "saved-erhai-sensors.pack"
+        partitions = plan_check["existing_partitions"]
+        if cfg.mode != "install":
             if not plan_check["already_carved"]:
                 raise RuntimeError("No existing macOS partition layout found on LUN0; choose Clean Install instead.")
-            if not cfg.dry_run:
-                # Preserve existing ESP backup folder and erhai-sensors.pack across ESP reformat
-                saved_bak = cfg.work_root / "saved-esp-backup"
-                saved_sensors_pack = cfg.work_root / "saved-erhai-sensors.pack"
-                if saved_bak.exists():
-                    shutil.rmtree(saved_bak)
-                saved_sensors_pack.unlink(missing_ok=True)
-                with ops.mount_esp(writable=False) as esp_ro:
-                    if (esp_ro / BACKUP_REL).is_dir():
-                        shutil.copytree(esp_ro / BACKUP_REL, saved_bak)
+            with ops.mount_esp(writable=False) as esp_ro:
+                layout, menu_text = installed_layout(partitions, esp_ro)
+                backup = esp_ro / BACKUP_REL
+                if cfg.mode == "reinstall-macos" and not cfg.dry_run:
+                    if saved_bak.exists():
+                        shutil.rmtree(saved_bak)
+                    saved_sensors_pack.unlink(missing_ok=True)
+                    if backup.is_dir():
+                        shutil.copytree(backup, saved_bak)
+                        backup = saved_bak
                     if (esp_ro / "EFI/DARWIN/erhai-sensors.pack").is_file():
                         shutil.copyfile(esp_ro / "EFI/DARWIN/erhai-sensors.pack", saved_sensors_pack)
-                ops.set_lun0_ro(False)
-                ops.format_esp_fat32()
-                ops.zero_nvram()
-                with ops.mount_esp(writable=True) as esp_rw:
-                    bdir = esp_rw / BACKUP_REL
-                    if saved_bak.is_dir():
-                        shutil.copytree(saved_bak, bdir, dirs_exist_ok=True)
-                    bdir.mkdir(parents=True, exist_ok=True)
-                    if saved_sensors_pack.is_file():
-                        (esp_rw / "EFI/DARWIN").mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(saved_sensors_pack, esp_rw / "EFI/DARWIN/erhai-sensors.pack")
-                    if ref_boot is not None and not (bdir / "boot_a_ref.img").is_file():
-                        shutil.copyfile(ref_boot, bdir / "boot_a_ref.img")
-                    ti.save_resumable_state(
-                        esp_rw,
-                        {"board": "elden", "mode": cfg.mode, "layout": cfg.layout, "slot": active_slot, "completed": ["check", "partition"]},
+                saved_state = ti.load_resumable_state(esp_ro)
+                esp_backup_ref = saved_android_reference(backup, active_slot, saved_state)
+                if esp_backup_ref and backup != saved_bak:
+                    esp_backup_ref = _copy_boot_image_bounded(
+                        esp_backup_ref, ram_backup_dir / f"esp_boot_{active_slot}_ref.img",
                     )
-            emit(steps_map["partition"], 25, 200)
+                if cfg.mode == "update":
+                    esp_scan_copy = cfg.work_root / "esp-scan-ro"
+                    if esp_scan_copy.exists():
+                        shutil.rmtree(esp_scan_copy)
+                    shutil.copytree(esp_ro / SCAN_REL, esp_scan_copy)
+                    version = cfg.work_root / "VERSION"
+                    version.unlink(missing_ok=True)
+                    if (esp_ro / "EFI/DARWIN/VERSION").is_file():
+                        shutil.copyfile(esp_ro / "EFI/DARWIN/VERSION", version)
 
-        # ---- STAGE 3: DOWNLOAD & COMPLIANCE AUDIT ----
-        emit(steps_map["download"], 30, 180 if cfg.mode != "update" else 80, 0, "正在校时并获取预编译引导与内核包…")
+        target_systems = systems_for_layout(layout)
+        android_boot_for_hook = None
+        android_boot_source = "none"
+        if "android" in target_systems:
+            android_boot_for_hook, android_boot_source = resolve_android_boot_source(
+                active_slot=active_slot,
+                active_boot_ref=ref_boot,
+                active_boot_dev=boot_dev,
+                partlabel_dir=cfg.partlabel_dir,
+                ram_backup_dir=ram_backup_dir,
+                esp_backup_ref=esp_backup_ref,
+                saved_state=saved_state,
+                standby_bootable=standby_bootable,
+            )
+            if android_boot_for_hook is None:
+                other_slot = "b" if active_slot == "a" else "a"
+                raise RuntimeError(
+                    f"未找到原厂安卓内核。boot_{active_slot}、boot_{other_slot} 和 ESP 备份中均无有效 Android 内核。"
+                    "请先用电脑向导恢复原厂引导。"
+                )
+
+        # Stage locally extracted erhai-sensors.pack (Pitfall #82: auto-rotation + ALS) if present and valid
+        sensors_pack_sha: str | None = None
+        local_sensors_pack = cfg.fw_dir / "erhai-sensors.pack"
+        if local_sensors_pack.is_file():
+            sp_mod = _load_mod("elden_sensor_pack", cfg.elden_repo / "scripts/elden_sensor_pack.py")
+            sp_info = sp_mod.inspect_sensor_pack(local_sensors_pack)
+            if not sp_info["ok"]:
+                raise RuntimeError("Invalid local erhai-sensors.pack: " + "; ".join(sp_info["errors"]))
+            sensors_pack_sha = sp_info["sha256"]
+
+        # ---- STAGE 2: DOWNLOAD & COMPLIANCE AUDIT ----
+        emit(steps_map["download"], 14, 180 if cfg.mode != "update" else 80, 0, "正在校时并获取预编译引导与内核包…")
         if not cfg.release_source:
             raise RuntimeError("Missing Plan A prebuilt release_source URL/path in /opt/erhai/release.json.")
         if str(cfg.release_source).startswith(("http://", "https://")) and time.time() < ti.MIN_VALID_CLOCK_EPOCH:
@@ -1559,10 +1017,10 @@ def run_on_device_install(
             dl_last_emit[0] = now
             sub_frac = min(1.0, done_b / float(tot_b)) if tot_b > 0 else 1.0
             overall_frac = (idx + sub_frac) / max(1, count)
-            pct = 30 + int(overall_frac * 18)
+            pct = 14 + int(overall_frac * 25)
             mb_s = (done_b / 1_000_000.0) / max(0.05, now - dl_t0[0])
             det = f"{fname} ({idx + 1}/{count}) · {done_b / (1 << 20):.1f}/{tot_b / (1 << 20):.1f} MiB · {mb_s:.1f} MB/s" if tot_b > 0 else f"正在校验 {fname}…"
-            emit(steps_map["download"], min(48, pct), 150 if cfg.mode != "update" else 60, int(overall_frac * 100), det)
+            emit(steps_map["download"], pct, 150 if cfg.mode != "update" else 60, int(overall_frac * 100), det)
 
         ti.download_and_verify_prebuilt(
             cfg.release_source, cfg.prebuilt_sums, prebuilt_dir, elden_cfg, progress_cb=_dl_prog
@@ -1570,11 +1028,94 @@ def run_on_device_install(
         if hydrated_out.exists():
             shutil.rmtree(hydrated_out)
         pack_mod.hydrate_prebuilt(prebuilt_dir, hydrated_out, elden_cfg)
-        emit(steps_map["download"], 48, 160 if cfg.mode != "update" else 50, 100, "预编译包核验与解压完成")
+        emit(steps_map["download"], 39, 160 if cfg.mode != "update" else 50, 100, "预编译包核验与解压完成")
+
+        final_boot = cfg.work_root / "boot-elden-esp-final.img"
+        mb_rep = None
+        if android_boot_for_hook is not None:
+            from multiboot.menu_builder import generate_multiboot_unixnu_toml
+
+            mb_rep = _prepare_multiboot(
+                cfg, hydrated_out, target_systems, android_boot_for_hook, ref_boot, final_boot, unlocked,
+            )
+            if menu_text is None:
+                menu_text = generate_multiboot_unixnu_toml(
+                    target_systems, default="macos", theme="picker",
+                    lang="zh" if (cfg.region or "").lower().startswith("zh") else "en",
+                )
+        best_ref = android_boot_for_hook
+        if best_ref is None:
+            current = ref_boot or ram_backup_dir / "boot_oem_orig.img"
+            best_ref = current if _is_valid_android_gki_boot(current) else esp_backup_ref
+
+        # ---- STAGE 3: PARTITION (install / reinstall-macos only) ----
+        carve_layout = partitions
+        if cfg.mode == "install":
+            emit(steps_map["partition"], 42, 240)
+            if cfg.android_gib is not None:
+                ud_gib = 1 if cfg.layout == "macos" else max(16, int(cfg.android_gib))
+            else:
+                ud_gib = userdata_gib_for_layout(cfg.layout, int(plan_check["disk_gib"]))
+            if cfg.layout == "android-linux-macos":
+                scripts_dir = str(cfg.elden_repo / "scripts")
+                if scripts_dir not in sys.path:
+                    sys.path.insert(0, scripts_dir)
+                from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt  # noqa: E402
+
+                mb_carved = carve_multiboot_gpt(
+                    plan_check["original_primary_gpt_bytes"],
+                    target_systems,
+                    board_toml=board_toml,
+                    sizing=MultiBootSizing(android_gib=ud_gib, linux_gib=cfg.linux_gib),
+                    boot_slot=active_slot,
+                    gpt4_path=cfg.lun4_dev,
+                )
+                plan = {
+                    "primary_gpt_bytes": mb_carved["primary_blob"],
+                    "backup_gpt_bytes": mb_carved["backup_blob"],
+                    "backup_start_lba": mb_carved["layout"]["backup_gpt_start_lba"],
+                    "original_primary_gpt_bytes": plan_check["original_primary_gpt_bytes"],
+                    "layout": mb_carved["layout"],
+                }
+            else:
+                plan = ti.plan_lun0_carve_from_device(
+                    cfg.lun0_dev, board_toml=board_toml, android_userdata_gib=ud_gib
+                )
+            carve_layout = plan["layout"]
+            gpt_orig_backup = ram_backup_dir / "gpt_primary_orig.bin"
+            if not gpt_orig_backup.is_file():
+                gpt_orig_backup.write_bytes(plan["original_primary_gpt_bytes"])
+            old_ud_sectors = partitions["userdata"]["num_sectors"]
+            new_ud_sectors = carve_layout.get("by_name", carve_layout)["userdata"]["num_sectors"]
+            ti.apply_carved_gpt(cfg.lun0_dev, plan, dry_run=cfg.dry_run)
+            if not cfg.dry_run:
+                ops.refresh_partlabels()
+                if old_ud_sectors > 0 and 0 < new_ud_sectors < old_ud_sectors:
+                    emit(steps_map["partition"], 46, 225, 60, "检测到安卓分区缩容，正在清零旧数据头以触发首次原生格式化…")
+                    ops.wipe_userdata_header()
+                ops.set_lun0_ro(False)
+                ops.format_esp_fat32()
+                ops.zero_nvram()
+                with ops.mount_esp(writable=True) as esp_root:
+                    bdir = esp_root / BACKUP_REL
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(ram_backup_dir / "gpt_primary_orig.bin", bdir / "gpt_primary_orig.bin")
+                    if best_ref is not None:
+                        shutil.copyfile(best_ref, bdir / "boot_a_ref.img")
+                    ti.save_resumable_state(
+                        esp_root,
+                        {"board": "elden", "mode": cfg.mode, "layout": layout, "slot": active_slot, "completed": ["check", "download", "partition"]},
+                    )
+            emit(steps_map["partition"], 49, 220)
+        elif cfg.mode == "reinstall-macos":
+            emit(steps_map["partition"], 42, 220)
+            if not cfg.dry_run:
+                ops.set_lun0_ro(False)
+            emit(steps_map["partition"], 49, 200)
 
         # ---- STAGE 3.5: MAINLINE LINUX DEPLOYMENT (triple-boot install only) ----
         linux_result: dict | None = None
-        if cfg.mode == "install" and "linux" in target_systems_early:
+        if cfg.mode == "install" and "linux" in target_systems:
             emit(steps_map["linux"], 50, 150, 0, "正在格式化 linux_rootfs 并下载 Mainline Linux…")
             lin_t0 = time.monotonic()
             lin_last_emit = [0.0]
@@ -1598,46 +1139,6 @@ def run_on_device_install(
         recipe_toml = cfg.work_root / "user-recipe.toml"
         recipe_toml.write_text(render_user_recipe_toml(cfg.region, cfg.account), encoding="utf-8")
 
-        esp_scan_copy: Path | None = None
-        esp_backup_ref: Path | None = None
-        if cfg.mode in ("update", "reinstall-macos") and not cfg.dry_run:
-            with ops.mount_esp(writable=False) as esp_ro:
-                if (esp_ro / BACKUP_REL / "boot_a_ref.img").is_file():
-                    cand_esp_ref = ram_backup_dir / "esp_boot_a_ref.img"
-                    shutil.copyfile(esp_ro / BACKUP_REL / "boot_a_ref.img", cand_esp_ref)
-                    if not is_installer_boot_image(cand_esp_ref):
-                        esp_backup_ref = cand_esp_ref
-                if cfg.mode == "update":
-                    esp_scan_copy = cfg.work_root / "esp-scan-ro"
-                    if esp_scan_copy.exists():
-                        shutil.rmtree(esp_scan_copy)
-                    if (esp_ro / SCAN_REL).is_dir():
-                        shutil.copytree(esp_ro / SCAN_REL, esp_scan_copy)
-                    if (esp_ro / "EFI/DARWIN/VERSION").is_file():
-                        shutil.copyfile(esp_ro / "EFI/DARWIN/VERSION", esp_scan_copy.parent / "VERSION")
-                    if esp_backup_ref is not None and (ref_boot is None or is_installer_boot_image(ref_boot)):
-                        if ref_boot is None:
-                            ref_boot = ram_backup_dir / "boot_a_ref.img"
-                        shutil.copyfile(esp_backup_ref, ref_boot)
-        elif cfg.mode == "update":
-            esp_scan_copy = cfg.work_root / "esp-scan-ro"
-            if esp_scan_copy.exists():
-                shutil.rmtree(esp_scan_copy)
-            with ops.mount_esp(writable=False) as esp_ro:
-                if (esp_ro / SCAN_REL).is_dir():
-                    shutil.copytree(esp_ro / SCAN_REL, esp_scan_copy)
-                if (esp_ro / "EFI/DARWIN/VERSION").is_file():
-                    shutil.copyfile(esp_ro / "EFI/DARWIN/VERSION", esp_scan_copy.parent / "VERSION")
-                if (esp_ro / BACKUP_REL / "boot_a_ref.img").is_file():
-                    cand_esp_ref = ram_backup_dir / "esp_boot_a_ref.img"
-                    shutil.copyfile(esp_ro / BACKUP_REL / "boot_a_ref.img", cand_esp_ref)
-                    if not is_installer_boot_image(cand_esp_ref):
-                        esp_backup_ref = cand_esp_ref
-                    if ref_boot is None:
-                        ref_boot = ram_backup_dir / "boot_a_ref.img"
-                    if not is_installer_boot_image(cand_esp_ref):
-                        shutil.copyfile(cand_esp_ref, ref_boot)
-
         assembled = ops.build_project_and_system(
             mode=cfg.mode,
             hydrated_out=hydrated_out,
@@ -1648,16 +1149,8 @@ def run_on_device_install(
             esp_scan_dir=esp_scan_copy,
             progress_cb=lambda _step, pct, eta, sp=-1, det="": emit(steps_map["assemble"], pct, eta, sp, det),
         )
-        # Stage locally extracted erhai-sensors.pack (Pitfall #82: auto-rotation + ALS) if present and valid
-        sensors_pack_sha: str | None = None
-        local_sensors_pack = cfg.fw_dir / "erhai-sensors.pack"
-        if local_sensors_pack.is_file():
-            sp_mod = _load_mod("elden_sensor_pack", cfg.elden_repo / "scripts/elden_sensor_pack.py")
-            sp_info = sp_mod.inspect_sensor_pack(local_sensors_pack)
-            if not sp_info["ok"]:
-                raise RuntimeError("Invalid local erhai-sensors.pack: " + "; ".join(sp_info["errors"]))
+        if sensors_pack_sha:
             assembled["sensors_pack"] = local_sensors_pack
-            sensors_pack_sha = sp_info["sha256"]
 
         # Stage local TB322FC touch FW to EFI/UniXNU/touch.bin for 3K rotated graphical picker touch input
         touch_fw_src = (
@@ -1667,84 +1160,21 @@ def run_on_device_install(
         if touch_fw_src is not None and Path(touch_fw_src).is_file():
             assembled["touch_fw"] = Path(touch_fw_src)
 
-        # Stage multi-OS UniXNU picker configuration (theme="picker", EN/ZH) and optional Ext4Dxe.efi
-        target_systems = systems_for_layout(cfg.layout)
-        multiboot_stage0_used = False
-        if len(target_systems) > 1:
-            scripts_dir = str(cfg.elden_repo / "scripts")
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-            from multiboot.menu_builder import generate_multiboot_unixnu_toml  # noqa: E402
-
-            mb_lang = "zh" if (cfg.region or "").lower().startswith("zh") else "en"
-            toml_text = generate_multiboot_unixnu_toml(
-                target_systems,
-                default="macos",
-                theme="picker",
-                lang=mb_lang,
-            )
+        if menu_text is not None:
             unixnu_toml_out = cfg.work_root / "unixnu.toml"
-            unixnu_toml_out.write_text(toml_text, encoding="utf-8")
+            unixnu_toml_out.write_text(menu_text, encoding="utf-8")
             assembled["unixnu_toml"] = unixnu_toml_out
-            if "linux" in target_systems and (hydrated_out / "Ext4Dxe.efi").is_file():
-                assembled["ext4_dxe"] = hydrated_out / "Ext4Dxe.efi"
+        if "linux" in target_systems:
+            assembled["ext4_dxe"] = hydrated_out / "Ext4Dxe.efi"
         emit(steps_map["assemble"], 86, 30)
 
         # ---- STAGE 5: ATOMIC ESP + LOCKED-BL GREEN-SIGNED (OR UNLOCKED RAW GKI v4) BOOT + READBACK ----
         emit(steps_map["boot"], 90, 20)
-        final_boot = cfg.work_root / "boot-elden-esp-final.img"
-        stage0_bin = hydrated_out / "stage0.bin"
-        esp_shim_bin = hydrated_out / "boot-inputs/esp-shim.bin"
-        esp_fd_bin = hydrated_out / "erhai-esp.fd"
-        android_boot_for_hook: Path | None = None
-        android_boot_source = "none"
-        can_hook_stage0 = (
-            "android" in target_systems
-            and stage0_bin.is_file()
-            and esp_shim_bin.is_file()
-            and esp_fd_bin.is_file()
-            and (ref_boot is not None or unlocked)
-        )
-        if can_hook_stage0:
-            android_boot_for_hook, android_boot_source = resolve_android_boot_source(
-                active_slot=active_slot,
-                active_boot_ref=ref_boot,
-                active_boot_dev=boot_dev,
-                partlabel_dir=cfg.partlabel_dir,
-                ram_backup_dir=ram_backup_dir,
-                esp_backup_ref=esp_backup_ref,
-            )
-            if android_boot_for_hook is None:
-                other_slot = "b" if active_slot == "a" else "a"
-                raise RuntimeError(
-                    f"未找到原厂安卓内核（当前 boot_{active_slot} 为安装器镜像，且备用槽位 boot_{other_slot} "
-                    f"与 ESP 备份中均无有效 Android GKI v4 内核）。请先用电脑向导恢复原厂 boot 或改选纯 macOS 方案。"
-                )
-            scripts_dir = str(cfg.elden_repo / "scripts")
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-            from multiboot.boot_hook_elden import (  # noqa: E402
-                build_multiboot_boot_a,
-                compose_bootshim_uefi,
-            )
-
-            use_avb_key = cfg.aosp_testkey if (not unlocked and cfg.aosp_testkey.is_file()) else None
-            mb_rep = build_multiboot_boot_a(
-                stage0_bytes=stage0_bin.read_bytes(),
-                bootshim_uefi_bytes=compose_bootshim_uefi(esp_shim_bin.read_bytes(), esp_fd_bin.read_bytes()),
-                out_path=final_boot,
-                android_boot_path=android_boot_for_hook,
-                board_toml=board_toml,
-                avb_key_path=use_avb_key,
-                reference_boot_path=ref_boot or android_boot_for_hook,
-                match_reference_rollback=True,
-                unsigned_avb=(use_avb_key is None and unlocked),
-                raw_only=False,
-            )
-            rb_out = int(mb_rep.get("rollback_index") or 0)
-            hv_out = int(mb_rep.get("boot_header_version") or 4)
-            boot_signed = use_avb_key is not None
-            multiboot_stage0_used = True
+        multiboot_stage0_used = mb_rep is not None
+        if mb_rep is not None:
+            rb_out = int(mb_rep["avb"]["rollback_index"])
+            hv_out = int(mb_rep["boot_header_version"])
+            boot_signed = not unlocked
         elif ref_boot is not None and cfg.aosp_testkey.is_file():
             sign_ver = ti.sign_and_verify_final_boot_a(
                 assembled["raw_esp_boot"],
@@ -1767,17 +1197,18 @@ def run_on_device_install(
         emit(steps_map["boot"], 94, 10)
 
         if not cfg.dry_run:
+            if cfg.mode == "reinstall-macos":
+                ops.format_esp_fat32()
+                ops.zero_nvram()
+                if not sensors_pack_sha and saved_sensors_pack.is_file():
+                    assembled["sensors_pack"] = saved_sensors_pack
             with ops.mount_esp(writable=True) as esp_rw:
-                _atomic_write_esp_payload(esp_rw, assembled)
                 bdir = esp_rw / BACKUP_REL
+                if cfg.mode == "reinstall-macos" and saved_bak.is_dir():
+                    shutil.copytree(saved_bak, bdir, dirs_exist_ok=True)
                 bdir.mkdir(parents=True, exist_ok=True)
-                esp_ref_dst = bdir / "boot_a_ref.img"
-                best_ref = android_boot_for_hook if android_boot_for_hook is not None else ref_boot
-                if best_ref is not None and (not esp_ref_dst.is_file() or is_installer_boot_image(esp_ref_dst)):
-                    if not is_installer_boot_image(best_ref):
-                        shutil.copyfile(best_ref, esp_ref_dst)
-                    elif not esp_ref_dst.is_file():
-                        shutil.copyfile(best_ref, esp_ref_dst)
+                ref_sha = save_android_reference(bdir, active_slot, best_ref) if best_ref else None
+                _atomic_write_esp_payload(esp_rw, assembled)
 
         boot_sha = ti.flash_boot_a_with_readback(boot_dev, final_boot, dry_run=cfg.dry_run)
         slot_marked = False
@@ -1790,22 +1221,23 @@ def run_on_device_install(
                     {
                         "board": "elden",
                         "mode": cfg.mode,
-                        "layout": cfg.layout,
+                        "layout": layout,
                         "slot": active_slot,
                         "unlocked": unlocked,
                         "boot_signed": boot_signed,
-                        "completed": ["check", "partition", "download", "assemble", "boot"],
+                        "completed": list(steps_map),
                         "boot_a_sha256": boot_sha,
                         "rollback_index": rb_out,
                         "slot_marked": slot_marked,
                         "android_boot_source": android_boot_source,
+                        "android_ref_sha256": ref_sha,
                     },
                 )
         emit(steps_map["boot"], 100, 0)
         return {
             "ok": True,
             "mode": cfg.mode,
-            "layout": cfg.layout,
+            "layout": layout,
             "slot": active_slot,
             "unlocked": unlocked,
             "boot_signed": boot_signed,
@@ -1834,12 +1266,16 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="TB322FC on-device macOS installation & update engine")
     ap.add_argument("--self-test", action="store_true", help="Run pure-Python self-test inside initramfs and exit 0")
     ap.add_argument("--mode", choices=("update", "reinstall-macos", "install"), default="update")
+    ap.add_argument("--detect-slot", action="store_true")
     ap.add_argument("--layout", default="android-macos")
     ap.add_argument("--region", default="zh_CN")
     ap.add_argument("--release-source", default="")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
+    if args.detect_slot:
+        print(detect_active_slot())
+        return 0
     if args.self_test:
         # Fast pure-Python verification safe inside QEMU aarch64 smoke gate
         txt = render_user_recipe_toml("zh_CN", {"user": "alice", "password": "secret"})

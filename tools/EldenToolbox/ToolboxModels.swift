@@ -111,12 +111,14 @@ enum ToolCode: String, CaseIterable, Identifiable {
 struct ToolRecord: Identifiable, Sendable {
     var id: String { code.rawValue }
     let code: ToolCode
-    let installed: Bool
+    var installed: Bool
     let running: Bool
     let autostartEnabled: Bool
-    let detail: String
+    var detail: String
     let primaryPath: String
     let extras: [String]
+    var needsRepair = false
+    var catalog: ComponentCatalog?
 }
 
 enum PermissionStatus: String, Sendable, Equatable {

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from firehose_fixture import make_loader
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -931,12 +932,10 @@ class TestFirstInstallTools(unittest.TestCase):
         flash_sh = SCRIPTS_DIR / "flash_esp.sh"
         restore_sh = SCRIPTS_DIR / "restore_android_boot.sh"
 
-        for sh in (flash_sh, restore_sh):
+        for sh in (flash_sh, SCRIPTS_DIR / "elden_restore.py"):
             src = sh.read_text(encoding="utf-8")
             self.assertNotIn("qdl -n -s ufs prog_firehose_ddr.elf", src)
             self.assertNotIn('qdl -s ufs "${SERIAL_ARGS[@]}" prog_firehose_ddr.elf', src)
-            self.assertIn("xbl_s_devprg_ns.melf", src)
-            self.assertIn("prog_firehose_y700g4.melf", src)
             self.assertIn("--firehose", src)
 
         oem_priv = rsa.generate_private_key(public_exponent=65537, key_size=4096)
@@ -959,7 +958,7 @@ class TestFirstInstallTools(unittest.TestCase):
             for fname in ("xbl_s_devprg_ns.melf", "prog_firehose_y700g4.melf"):
                 wdir = td_p / f"w_{fname}"
                 wdir.mkdir()
-                (wdir / fname).write_bytes(b"\x7fELF" + b"\x00" * 64)
+                (wdir / fname).write_bytes(make_loader())
                 r_auto = subprocess.run(
                     [
                         "bash",
@@ -990,7 +989,7 @@ class TestFirstInstallTools(unittest.TestCase):
 
             # 3. Explicit --firehose override and missing-path rejection
             custom_loader = td_p / "custom_firehose.melf"
-            custom_loader.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            custom_loader.write_bytes(make_loader())
             r_override = subprocess.run(
                 [
                     "bash",

@@ -220,7 +220,13 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg), [])
 
             hydrated = root / "hydrated"
+            previous = hydrated / "toolbox/EldenToolbox.app"
+            previous.mkdir(parents=True)
+            (previous / "removed").write_text("stale")
             PREBUILT.hydrate_prebuilt(dist, hydrated, self.cfg)
+            self.assertFalse(previous.exists())
+            for name in ("PREBUILT-SHA256SUMS", "prebuilt-manifest.json"):
+                self.assertEqual((hydrated / name).read_bytes(), (dist / name).read_bytes())
             self.assertTrue((hydrated / "erhai-esp.fd").is_file())
             self.assertTrue((hydrated / "builder/out/k27/kernel.macho").is_file())
             self.assertTrue((hydrated / "native-kexts/ErhaiAudio/Aw88461.o").is_file())
@@ -229,6 +235,52 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             self.assertTrue((utilities / "usr/local/bin/gop-shot").is_file())
             for rel in (*oneplus_files, "Library/LaunchAgents/org.erhai.osk.plist"):
                 self.assertFalse((utilities / rel).exists(), rel)
+
+    def test_verify_rejects_incomplete_factory_toolbox(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            dist = root / "dist"
+            manifest = PREBUILT.pack_prebuilt(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
+            manifest["toolbox_components_sha256"] = "0" * 64
+            (dist / PREBUILT.MANIFEST_NAME).write_text(json.dumps(manifest))
+            names = [PREBUILT.MANIFEST_NAME, *PREBUILT.ARCHIVE_NAMES.values()]
+            (dist / PREBUILT.SUMS_NAME).write_text("".join(
+                f"{PREBUILT.sha256_file(dist / name)}  {name}\n" for name in names
+            ))
+            violations = PREBUILT.verify_prebuilt_dist(dist, self.cfg)
+            self.assertTrue(any("Incomplete toolbox component payload" in problem for problem in violations), violations)
+
+    def test_driver_check_distinguishes_current_build_from_legacy_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            dist = root / "dist"
+            args = dict(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
+            PREBUILT.pack_prebuilt(**args)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg), [])
+            issues = PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True)
+            self.assertEqual(len(issues), 6, issues)
+            for feature in ("#46", "#48", "#50", "Wi-Fi TX recovery", "AWDL packet preparation", "hidden AWDL service"):
+                self.assertIn(feature, " ".join(issues))
+
+            (repo / "VERSION").write_text("1.0.0\n")
+            audio = out / "native-kexts/ErhaiAudioOutput/Sm8750AudioDevice.o"
+            audio.write_bytes(b"__ZNK17Sm8750AudioDevice8controlsEv")
+            previous = (dist / "prebuilt-manifest.json").read_bytes()
+            with self.assertRaisesRegex(ValueError, "Stale kernel drivers"):
+                PREBUILT.pack_prebuilt(**args)
+            self.assertEqual((dist / "prebuilt-manifest.json").read_bytes(), previous)
+
+            audio.write_bytes(b"__ZNK17Sm8750AudioDevice8controlsEjb")
+            (out / "native-kexts/Sm8750Dp/Sm8750Dp.o").write_bytes(b"elden-dp-1080p120")
+            (out / "native-kexts/Sm8750Bluetooth/Sm8750Bluetooth.o").write_bytes(b"sm8750-bt-le-reconnect")
+            (out / "native-kexts/Sm8750Wifi/Sm8750Wifi.o").write_bytes(b"Sm8750WifiTxRecoveryV1")
+            airlink = out / "native-kexts/Sm8750AirLink"
+            (airlink / "Sm8750SkywalkQueues.o").write_bytes(b"Sm8750SkywalkPacketPool")
+            (airlink / "Sm8750AirLinkInterface.o").write_bytes(b"HiddenInterface")
+            PREBUILT.pack_prebuilt(**args)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
 
     def test_rejects_compile_time_acf_or_aw88261_in_audio_object(self) -> None:
         with tempfile.TemporaryDirectory() as td:

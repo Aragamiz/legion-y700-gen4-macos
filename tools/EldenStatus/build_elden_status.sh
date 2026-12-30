@@ -53,7 +53,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key><string>2.3.0</string>
   <key>CFBundleVersion</key><string>230</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
-  <key>NSAppleEventsUsageDescription</key><string>点按电源菜单后显示系统的重新启动或关机确认窗口。</string>
+  <key>NSAppleEventsUsageDescription</key><string>显示重启或关机确认窗口，并在确认安装系统更新后打开终端显示进度。</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -64,7 +64,7 @@ swiftc -O -target arm64-apple-macos15.0 \
   -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration \
   -import-objc-header "$DIR/../EldenLockSwitch.h" \
   "$DIR/../EldenLockBackdrop.swift" "$DIR/NPU.swift" "$DIR/SleepPolicy.swift" "$DIR/BootSwitch.swift" \
-  "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
+  "$DIR/../SystemUpdate.swift" "$DIR/LockWakeState.swift" "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
 
 ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$ICON_DIR"' EXIT

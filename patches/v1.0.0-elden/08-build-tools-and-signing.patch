@@ -887,6 +887,19 @@ index fac2e6b3..319f4ce4 100644
      }
      state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
      pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+diff --git a/tools/build-support/wifi-kexts.py b/tools/build-support/wifi-kexts.py
+index e74fbbc..00292d6 100644
+--- a/tools/build-support/wifi-kexts.py
++++ b/tools/build-support/wifi-kexts.py
+@@ -54,6 +54,8 @@ subprocess.run([sys.executable, AWDL_ABI, 'check-object', '--class', 'Sm8750AirL
+                 airlink_objs / 'Sm8750AirLinkInterface.o'], check=True)
+ subprocess.run([sys.executable, AWDL_ABI, 'check-object', '--class', 'Sm8750AirLinkInfra',
+                 airlink_objs / 'Sm8750AirLinkInfra.o'], check=True)
++subprocess.run([sys.executable, AWDL_ABI, 'check-object', '--class', 'Sm8750SkywalkPacketPool',
++                airlink_objs / 'Sm8750SkywalkQueues.o'], check=True)
+ subprocess.run([sys.executable, AWDL_ABI, 'check-imports',
+                 '--descriptor', ERHAI / 'Sm8750AirLink.json',
+                 '--kernel', driver['WORK'] / 'out/k27/kernel.macho', BASE_KC,
 diff --git a/tools/build-support/wifi.py b/tools/build-support/wifi.py
 index fbca7d8e..cc14adc0 100644
 --- a/tools/build-support/wifi.py

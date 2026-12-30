@@ -67,6 +67,10 @@ Audit of all 10 TB322FC vendor firmware files in [`config/elden_config.toml`](..
 
 ### 2.3 Deliverable A2 — Compliant Prebuilt Packer (`scripts/builder/elden-pack-prebuilt.py`)
 
+The CLI, GUI and on-tablet updater share [wizard services](../scripts/elden_wizard/). Change mirror policy in `network.py`, release selection and cache updates in `releases.py`, and source preparation in `upstream.py`. The [patch series](../patches/v1.0.0-elden/series) maps each driver to its patch.
+
+Before publishing a v1 bundle, run `python3 scripts/builder/elden-pack-prebuilt.py verify --dist <dir> --require-current-drivers` on the assembled assets. This checks the DP, display audio, BLE, Wi-Fi and AirLink objects even when only userland was replaced. Ordinary verification also supports older installations.
+
 - Packs only active-profile `elden` open-source/self-built outputs from `$OUT` into deterministic `.tar.zst` archives (`uid=0, gid=0, mtime=0`).
 - **Hard compliance scanner** (runs automatically before writing `PREBUILT-SHA256SUMS` and independently in unit tests):
   - Rejects all banned substrings (`kernelcollection`, `boot.bin`, `disk.img`, `trustcache`, `macosx`, `iphoneos`, `kdk`, `library/firmware/`, `firmware/vendor/`, `gen80000_`, `vpu35_4v`, `amss20`, `bdwlan`, `novatek_ts`, `aw882xx_acf`, `identity.bin`, `erhai-sensors.pack`) and banned suffixes (`.dmg`, `.ipsw`, `.pkg`, `.aea`, `.mbn`, `.mdt`, `.elf` outside approved `erhai-*` ELF/Mach-O).
@@ -132,6 +136,8 @@ Port upstream `tools/installer-build` + `tools/build-support/tablet.py` + `tools
   - Single zero-write host command `fastboot boot elden-installer.img` (identical to OnePlus UX).
 
 ### 3.2 On-Tablet Pipeline & TB322FC-Specific Hardening
+
+In [scripts/installer](../scripts/installer/), the setup server and installation engine share `elden_install_layout.py` for sizes and menu recovery, `elden_boot_source.py` for slot and boot selection, `elden_firmware.py` for firmware staging and `elden_clock.py` for time synchronization. The image builder stages these modules together.
 
 1. **Kernel & 96 MiB Budget**: Minimal SM8750P arm64 mainline kernel + `elden` DTB from `refs/elden-linux` supporting CSOT 3K panel (`1904×3040` simpledrm/MSM), NT36536 touch, WCN7851 Wi-Fi, UFS 4.1, and battery/charger telemetry, plus matching arm64 `apfs.ko` + static `mkapfs`/`apfsck`/`macho-inventory` + Python 3.12 + `erhai-installer-ui`, strictly bounded to `< 92 MiB` so AVB v1.0 footer fits within `96 MiB` (`100,663,296 B`).
 2. **Automatic Read-Only Stock Firmware Extraction**: Instead of manual PC extraction, the on-tablet installer mounts `vendor_a` and `modem_a` **strictly read-only**, reads all 10 TB322FC firmware files (including `aw882xx_acf.bin`), verifies every SHA-256 against [`config/elden_config.toml`](../config/elden_config.toml) (rejecting banned OnePlus hashes), and stages them into `project.img`.

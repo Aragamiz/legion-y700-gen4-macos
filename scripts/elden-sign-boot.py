@@ -109,11 +109,28 @@ def round_up(val: int, align: int) -> int:
     return ((val + align - 1) // align) * align
 
 
+STAGE0_META_MAGIC = b"STAGE0-META-V1\x00\x00"
+
+
+def _extract_stage0_uefi_slice(kernel: bytes) -> bytes | None:
+    """If kernel is a Stage 0 multiboot image (`STAGE0-META-V1`), return its exact embedded UEFI blob."""
+    if STAGE0_META_MAGIC not in kernel:
+        return None
+    # Share the layout with the standalone release gate, including under python -I.
+    scripts = str(Path(__file__).resolve().parent)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from verify_release import boot_uefi_region
+
+    return boot_uefi_region(kernel)
+
+
 def check_elden_boot_shim_payload(payload: bytes) -> list[dict]:
     """Detect OnePlus erhai ramoops (0xAFFFA0000/0xAFFF00000) inside a UEFI shim boot image (Pitfall #71).
 
     Only inspects images carrying the UEFI shim (`UEFI SHIM armed` or `_FVH` in kernel payload),
-    leaving stock Android kernels untouched.
+    leaving stock Android kernels untouched. For Stage 0 multiboot images, slices the exact
+    `uefi_off..uefi_off+uefi_size` blob so neither #71 nor #77 is skewed by the prepended Android kernel.
     """
     if len(payload) < BLOCK_SIZE + 64 or payload[:8] != b"ANDROID!":
         return []
@@ -121,10 +138,16 @@ def check_elden_boot_shim_payload(payload: bytes) -> list[dict]:
     if k_sz == 0 or BLOCK_SIZE + k_sz > len(payload):
         return []
     kernel = payload[BLOCK_SIZE : BLOCK_SIZE + k_sz]
-    fvh_pos = kernel.find(b"_FVH")
-    if UEFI_SHIM_MARKER not in kernel and fvh_pos < 0:
+    try:
+        stage0_uefi = _extract_stage0_uefi_slice(kernel)
+    except ValueError as exc:
+        return [_issue("invalid_stage0_uefi", str(exc), "Rebuild the Stage 0 image with the multiboot toolkit.")]
+    uefi_blob = stage0_uefi if stage0_uefi is not None else kernel
+    expected_uefi_size = len(uefi_blob)
+    fvh_pos = uefi_blob.find(b"_FVH")
+    if UEFI_SHIM_MARKER not in uefi_blob and fvh_pos < 0:
         return []
-    shim = kernel[: max(0, fvh_pos - 40)] if fvh_pos >= 40 else kernel[: min(len(kernel), 32768)]
+    shim = uefi_blob[: max(0, fvh_pos - 40)] if fvh_pos >= 40 else uefi_blob[: min(len(uefi_blob), 32768)]
     issues: list[dict] = []
     if ERHAI_RAMOOPS_CONSOLE_U64 in shim or ERHAI_RAMOOPS_BASE_U64 in shim:
         issues.append(
@@ -144,21 +167,21 @@ def check_elden_boot_shim_payload(payload: bytes) -> list[dict]:
                 "Rebuild esp-shim.bin with ERHAI_BOARD=elden (CONSOLE_BASE=0xC2000000) or use the updated elden-prebuilt-boot.tar.zst.",
             )
         )
-    if k_sz >= 4096 and len(shim) >= 64 and shim[56:60] == b"ARM\x64":
+    if expected_uefi_size >= 4096 and len(shim) >= 64 and shim[56:60] == b"ARM\x64":
         image_bytes = struct.unpack_from("<Q", shim, 16)[0]
-        if image_bytes < k_sz:
+        if image_bytes < expected_uefi_size:
             compiled_fd_bytes = image_bytes - len(shim)
             issues.append(
                 _issue(
                     "shim_fd_bytes_truncated",
                     f"UEFI esp-shim.bin ARM64 IMAGE_BYTES={image_bytes:#x} does not cover embedded UEFI FD "
-                    f"(kernel_size={k_sz:#x}, compiled FD_BYTES={compiled_fd_bytes} B; enter_fd copies only a truncated "
+                    f"(uefi_size={expected_uefi_size:#x}, compiled FD_BYTES={compiled_fd_bytes} B; enter_fd copies only a truncated "
                     f"prefix to 0xA7000000 -> instant Qualcomm CrashDump; Pitfall #77)",
                     "Re-download the fixed elden-prebuilt-boot.tar.zst (v0.17.0-elden-toolkit5.3+) or rebuild "
                     "compile_esp_parts against the real ~2.78 MiB erhai-esp.fd file (not a directory) with ERHAI_BOARD=elden.",
                 )
             )
-    fb_imms = _scan_simplefb_movz_imms(kernel)
+    fb_imms = _scan_simplefb_movz_imms(uefi_blob)
     if fb_imms is not None:
         if {3392, 2400}.issubset(fb_imms) or 13568 in fb_imms:
             issues.append(
@@ -186,8 +209,16 @@ def repack_v2_to_gki_v4(payload: bytes) -> tuple[bytes, bool]:
 
     TB322FC locked-BL ABL requires GKI v4 (`header_version=4`, `header_size=1584`, `ramdisk_size=0`,
     zero embedded DTB — matching stock boot.img and verified boot-elden-esp-v0.14.0-signed.img).
-    Returns `(normalized_payload, was_repacked)`.
+    Check the resulting shim even if the input is already v4. Returns (payload, was_repacked).
     """
+    output, changed = _normalize_boot_header(payload)
+    issues = check_elden_boot_shim_payload(output)
+    if issues:
+        raise ValueError(issues[0]["message"])
+    return output, changed
+
+
+def _normalize_boot_header(payload: bytes) -> tuple[bytes, bool]:
     if len(payload) < BLOCK_SIZE or payload[:8] != b"ANDROID!":
         return payload, False
     hv = struct.unpack_from("<I", payload, 40)[0]
@@ -212,11 +243,7 @@ def repack_v2_to_gki_v4(payload: bytes) -> tuple[bytes, bool]:
         4,  # header_version
     )
     pad = (-len(kernel)) % BLOCK_SIZE
-    out_v4 = bytes(hdr) + kernel + (b"\x00" * pad)
-    shim_issues = check_elden_boot_shim_payload(out_v4)
-    if shim_issues:
-        raise ValueError(shim_issues[0]["message"])
-    return out_v4, True
+    return bytes(hdr) + kernel + (b"\x00" * pad), True
 
 
 def encode_avb_pubkey(pub) -> bytes:
@@ -238,12 +265,16 @@ def _issue(code: str, message: str, hint: str) -> dict:
 def inspect_avb_boot(
     path: Path,
     expected_rollback_index: int | None = EXPECTED_ROLLBACK_INDEX,
+    *,
+    check_shim_payload: bool = True,
 ) -> dict:
     """Parse an Android boot_a AVB v1.0 image without early-exiting on policy mismatches.
 
     Always populates as much metadata as structurally readable (especially rollback_index,
     pubkey_sha1, pubkey_matches_aosp_testkey, signature_valid, payload_hash_valid, and props)
     and records every violation with an actionable troubleshooting hint in `issues`.
+    Pass `check_shim_payload=False` ONLY when validating an AVB reference image whose old payload
+    is about to be replaced (retains all AVB crypto/geometry checks; Pitfall #138).
     """
     data = path.read_bytes()
     size = len(data)
@@ -281,7 +312,8 @@ def inspect_avb_boot(
                 "Re-pack with `python3 scripts/elden-sign-boot.py sign` (now auto-converts v2 -> GKI v4) "
                 "or `repack-v4` before flashing boot_a (Issue #8 / Pitfall #70).",
             ))
-        issues.extend(check_elden_boot_shim_payload(data))
+        if check_shim_payload:
+            issues.extend(check_elden_boot_shim_payload(data))
 
     if size != PARTITION_BYTES:
         issues.append(_issue(
@@ -521,8 +553,17 @@ def inspect_avb_boot(
     return info
 
 
-def parse_avb_boot(path: Path, expected_rollback_index: int = EXPECTED_ROLLBACK_INDEX) -> dict:
-    info = inspect_avb_boot(path, expected_rollback_index=expected_rollback_index)
+def parse_avb_boot(
+    path: Path,
+    expected_rollback_index: int = EXPECTED_ROLLBACK_INDEX,
+    *,
+    check_shim_payload: bool = True,
+) -> dict:
+    info = inspect_avb_boot(
+        path,
+        expected_rollback_index=expected_rollback_index,
+        check_shim_payload=check_shim_payload,
+    )
     if not info["passed"]:
         summary = "; ".join(it["message"] for it in info["issues"])
         raise ValueError(summary)
@@ -562,21 +603,21 @@ def sign_boot(
     if allow_unlocked:
         target_rb = EXPECTED_ROLLBACK_INDEX
         if ref_path is not None and ref_path.is_file():
-            ref = inspect_avb_boot(ref_path, expected_rollback_index=None)
+            ref = inspect_avb_boot(ref_path, expected_rollback_index=None, check_shim_payload=False)
             ref_props = dict(ref.get("props") or {})
             if match_reference_rollback and ref.get("rollback_index") is not None:
                 target_rb = int(ref["rollback_index"])
     elif ref_path is None:
         raise ValueError("Route 1 locked-BL signing requires --reference <stock_boot.img>")
     elif match_reference_rollback:
-        ref = inspect_avb_boot(ref_path, expected_rollback_index=None)
+        ref = inspect_avb_boot(ref_path, expected_rollback_index=None, check_shim_payload=False)
         if not ref["passed"]:
             summary = "; ".join(it["message"] for it in ref["issues"])
             raise ValueError(f"Reference stock boot_a failed AVB validation: {summary}")
         ref_props = dict(ref["props"])
         target_rb = int(ref["rollback_index"])
     else:
-        ref = parse_avb_boot(ref_path, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
+        ref = parse_avb_boot(ref_path, expected_rollback_index=EXPECTED_ROLLBACK_INDEX, check_shim_payload=False)
         ref_props = dict(ref["props"])
         target_rb = EXPECTED_ROLLBACK_INDEX
 
@@ -586,11 +627,7 @@ def sign_boot(
     if hashlib.sha1(pk_blob).hexdigest() != EXPECTED_PUBKEY_SHA1:
         raise ValueError("Provided private key does NOT match expected AOSP testkey!")
 
-    payload = raw_path.read_bytes()
-    payload, repacked_v4 = repack_v2_to_gki_v4(payload)
-    shim_issues = check_elden_boot_shim_payload(payload)
-    if shim_issues:
-        raise ValueError(shim_issues[0]["message"])
+    payload, _ = repack_v2_to_gki_v4(raw_path.read_bytes())
     orig_size = len(payload)
     vb_off = round_up(orig_size, BLOCK_SIZE)
 
@@ -733,6 +770,7 @@ def main() -> int:
                 ref_info = inspect_avb_boot(
                     args.reference,
                     expected_rollback_index=None if use_ref_rb else exp_rb,
+                    check_shim_payload=False,
                 )
                 if not ref_info["passed"]:
                     print(json.dumps(ref_info, indent=2))

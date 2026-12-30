@@ -279,9 +279,23 @@ class TestResignTestkeyChain(unittest.TestCase):
                 self.assertTrue(all(p.attrib["physical_partition_number"] == "4" for p in progs))
                 self.assertTrue(all(p.attrib["file_sector_offset"] == "0" for p in progs))
 
-                # 3. Stage B: macOS raw ESP boot
+                # Reusing a faulty shim as the output must fail before writing an image.
+                from test_multiboot_toolkit import make_synthetic_bootshim
+                from multiboot.boot_hook_elden import _write_gki_v4
+
+                old_payload = _write_gki_v4(make_synthetic_bootshim(poison_erhai=True))
+                stock_boot.write_bytes(_make_signed_boot_partition(oem_priv, oem_pub, old_payload, rb=1738713600))
+                rejected = root / "bad_payload"
+                with self.assertRaisesRegex(ValueError, "Pitfall #71"):
+                    resign.build_testkey_chain_bundle(
+                        stock_vbmeta=stock_vbmeta, stock_boot=stock_boot, testkey_abl=good_abl,
+                        avb_key=root / "testkey.pem", out_dir=rejected,
+                    )
+                self.assertFalse((rejected / "boot_a_testkey.img").exists())
+
+                # 3. Stage B replaces that same payload while inheriting its verified metadata.
                 raw_esp = root / "boot-elden-esp-raw.img"
-                raw_esp.write_bytes(b"ANDROID!" + b"\x99" * 8184)
+                raw_esp.write_bytes(_write_gki_v4(make_synthetic_bootshim()))
                 out_b = root / "out_stage_b"
                 man_b = resign.build_testkey_chain_bundle(
                     stock_vbmeta=stock_vbmeta,

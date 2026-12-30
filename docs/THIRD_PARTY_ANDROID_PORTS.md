@@ -37,8 +37,8 @@
 
 | 现象 / 差异点 | 原因说明 | 建议处理方式 |
 | --- | --- | --- |
-| **3K 安装器触控无响应** | 部分移植包（如含新批次/HyperOS Novatek 固件 PID `0x609f`）在旧版安装器中被硬编码 PID `0x6097` 拒载（返回 `-19`） | 务必使用已包含多批次触控 PID 修复（Issue #55）的最新安装器镜像；排查时可通过 USB CDC ACM 诊断串口只读拉取 `dmesg` 与 `/run/erhai/setup.log`，或临时外接 USB 鼠标 |
-| **`vendor_a` 多 extent 固件提取失败** | 部分 ColorOS / OTA / 移植包的 `vendor_a` 采用多 extent 布局，旧版提取逻辑可能报错 | 使用最新主线版安装器镜像（已改用原生 Linux DM ioctl + RAM 回退挂载 `vendor_a`） |
+| **3K 安装器触控无响应** | 部分移植包（如含新批次/HyperOS Novatek 固件 PID `0x609f`）会被旧版安装器中的单一 PID 检查拒载（返回 `-19`） | 使用通过多批次 PID 构建检查的 GKI v4 安装器镜像；按 SHA-256 核对实际镜像，版本号相同不代表内容相同。排查时可通过 USB CDC ACM 诊断串口只读拉取 `dmesg` 与 `/run/erhai/setup.log`，或临时外接 USB 鼠标 |
+| **`vendor_a` 多 extent 固件提取失败** | 部分 ColorOS / OTA / 移植包的 `vendor_a` 采用多 extent 布局，旧版提取逻辑可能报错 | 使用包含原生 Linux DM ioctl 与 RAM 回退挂载逻辑的安装器镜像，并按 SHA-256 核对实际镜像 |
 | **双系统安装后无法进入新刷的移植包** | 跨槽刷过不同 ROM，刷安装器前未加 `--seed-inactive-boot`，机内安装器错抓了非活动槽残留的旧系统内核 | 先只读备份原非活动槽 `boot` 并校验 SHA-256，再在 `scripts/elden-installer-prep.py` 显式传入 `--seed-inactive-boot` |
 | **AVB / 绿锁状态差异** | 部分移植包要求已解锁 BL，或改动了 `vbmeta` / `boot` 签名链 | 已解锁 BL 设备统一走 `--allow-unlocked` / `--unlocked-9008` 路线；锁 BL 绿锁路线请先用 `scripts/elden-sign-boot.py inspect` 核实签名公钥与 `rollback_index` |
 

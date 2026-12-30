@@ -70,7 +70,7 @@ APP_PATH="$REPO_ROOT/tools/EldenWizard/build/EldenWizard.app"
 BUILD_SH="$REPO_ROOT/tools/EldenWizard/build_elden_wizard.sh"
 SWIFT_SRC="$REPO_ROOT/tools/EldenWizard/EldenWizard.swift"
 
-if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
+if [[ "$(uname -s)" == "Darwin" && -f "$BUILD_SH" && -f "$SWIFT_SRC" ]] && command -v swiftc >/dev/null 2>&1; then
   if [[ ! -d "$APP_PATH" || "$SWIFT_SRC" -nt "$APP_PATH/Contents/MacOS/EldenWizard" ]]; then
     echo "正在构建原生 macOS 窗口应用（首次约 2 秒）..."
     bash "$BUILD_SH"

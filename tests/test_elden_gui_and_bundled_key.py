@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from firehose_fixture import make_loader
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -19,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import elden as wiz  # noqa: E402
 import elden_gui as gui  # noqa: E402
+from elden_wizard import edl  # noqa: E402
 
 
 class TestBundledPublicAospTestkey(unittest.TestCase):
@@ -115,15 +117,12 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn(self.token, html)
 
     def test_boot_image_classifier_and_cache_cleanup_preserves_backups(self) -> None:
-        import struct
+        from test_multiboot_toolkit import make_synthetic_android_v4_boot
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             # 1. Synthetic stock Android v4 boot image
-            stock = bytearray(16384)
-            stock[:8] = b"ANDROID!"
-            struct.pack_into("<I", stock, 8, 4096)   # kernel_size
-            struct.pack_into("<I", stock, 40, 4)     # header_version = 4
-            stock[4096:4128] = b"Linux version 6.6.30-android15"
+            stock, _ = make_synthetic_android_v4_boot()
             p_stock = root / "stock_boot_a.img"
             p_stock.write_bytes(stock)
             c_stock = gui.classify_boot_image_content(p_stock)
@@ -141,7 +140,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
 
             # 3. Synthetic single-OS macOS UEFI boot image
             uefi = bytearray(stock)
-            uefi[4096:4111] = b"UEFI SHIM armed"
+            uefi[4224:4239] = b"UEFI SHIM armed"
             p_uefi = root / "macos_single.img"
             p_uefi.write_bytes(uefi)
             c_uefi = gui.classify_boot_image_content(p_uefi)
@@ -187,6 +186,17 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("scripts/elden_runtime.py ensure", wf_txt)
         self.assertIn("Contents/Resources/python", wf_txt)
         self.assertIn("MAC_BUNDLE_SMOKE_OK", wf_txt)
+        self.assertIn("patches/v1.0.0-elden", wf_txt)
+        self.assertIn("tools/EldenOta/elden-self-update.py", wf_txt)
+        self.assertIn("ensure_patched_upstream", wf_txt)
+        secret = "sample password ' $"
+        command = gui.macos_assembly_command(["python3", "--password", secret], {})
+        self.assertIn("with administrator privileges", command[2])
+        self.assertEqual(command[-1], secret)
+        self.assertNotIn(secret, wiz.display_command(command))
+        job = gui.JobRecord("test", "pc_install")
+        job.run_subproc(command, dry_run=True)
+        self.assertNotIn(secret, "".join(job.lines))
         self.assertIn("codesign --verify --deep --strict", wf_txt)
 
         cmd_txt = (REPO_ROOT / "Elden一键向导.command").read_text(encoding="utf-8")
@@ -219,13 +229,11 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             self.assertEqual(raw[22:30], b"\x89PNG\r\n\x1a\n")
 
             # Verify pure-Python Windows restore boot XML passes verify_release.py redline gate
-            xml_p = Path(td) / "restore_boot_a.xml"
-            gui._write_pure_python_restore_boot_xml(
-                xml_p,
-                boot_filename="boot_a.img",
-                boot_start_sector=113318,
-                slot="a",
-            )
+            import elden_restore
+            stock = Path(td) / "stock.img"
+            with stock.open("wb") as stream:
+                stream.truncate(96 << 20)
+            xml_p = elden_restore.stage_plan(Path(td), "a", stock, None, None, None)
             import subprocess
             res = subprocess.run(
                 [
@@ -241,18 +249,15 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"Pure-Python restore XML failed gate: {res.stdout}\n{res.stderr}")
 
     def test_scan_rom_directory_auto_imports_9008_and_guides_third_party_ports(self) -> None:
-        import struct
+        from test_multiboot_toolkit import make_synthetic_android_v4_boot
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             # Case A: Extracted 9008 ROM folder (nested under images/)
             rom_dir = root / "lenovo_9008_rom"
             (rom_dir / "images").mkdir(parents=True)
-            (rom_dir / "prog_firehose_ddr.elf").write_bytes(b"\x7fELF" + b"\x00" * 64)
-            stock = bytearray(16384)
-            stock[:8] = b"ANDROID!"
-            struct.pack_into("<I", stock, 8, 4096)
-            struct.pack_into("<I", stock, 40, 4)
-            stock[4096:4128] = b"Linux version 6.6.30-android15"
+            (rom_dir / "prog_firehose_ddr.elf").write_bytes(make_loader())
+            stock, _ = make_synthetic_android_v4_boot()
             (rom_dir / "images/boot.img").write_bytes(stock)
             (rom_dir / "images/gpt_main0.bin").write_bytes(b"\x00" * 24576)
             (rom_dir / "images/gpt_backup0.bin").write_bytes(b"\x00" * 20480)
@@ -275,6 +280,36 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             self.assertEqual(code2, 200)
             self.assertTrue(res2["is_third_party_or_fastboot_rom"])
             self.assertIn("橘子 / ColorOS", res2["note"])
+
+    def test_layout_inspection_reports_broken_slot_and_mismatched_tail(self):
+        from test_multiboot_toolkit import make_synthetic_stock_lun0_gpt
+        from test_on_device_installer import make_gpt4
+        import elden_gpt_carve as gpt
+        from elden_wizard import backup
+
+        paths = {key: self.work_dir / f"{key}.bin" for key in ("gpt_main0", "gpt_backup0", "gpt_main4")}
+        payload = {key: str(path) for key, path in paths.items()}
+        pair = gpt.carve_lun0_gpt(make_synthetic_stock_lun0_gpt())
+        paths["gpt_main0"].write_bytes(pair["primary_blob"])
+        paths["gpt_backup0"].write_bytes(pair["backup_blob"])
+        table = paths["gpt_main4"]
+        make_gpt4(table, "a", unbootable=True)
+        code, result = self._post("/api/inspect", {**payload, "slot": "a"}, token=self.token)
+        self.assertEqual(code, 200)
+        self.assertTrue(result["gpt"]["backup_checked"])
+        self.assertEqual(result["gpt"]["existing_systems"], ["macos"])
+        self.assertFalse(result["lun4"]["ok"])
+        self.assertTrue(result["lun4"]["slots"]["boot_a"]["unbootable"])
+        self.assertEqual(result["lun4"]["slots"]["boot_a"]["retries"], 6)
+        with self.assertRaisesRegex(ValueError, "unbootable"):
+            backup.check_install_backups("a", table)
+        make_gpt4(table, "b")
+        with self.assertRaisesRegex(ValueError, "B 槽"):
+            backup.check_install_backups("a", table)
+        paths["gpt_backup0"].write_bytes(bytes(gpt.BACKUP_GPT_BYTES))
+        code, result = self._post("/api/inspect", {**payload, "slot": "b"}, token=self.token)
+        self.assertFalse(result["gpt"]["ok"])
+        self.assertTrue(result["lun4"]["ok"])
 
     def test_bootstrap_reports_bundled_key_and_mirrors(self) -> None:
         code, body = self._get("/api/bootstrap")
@@ -314,6 +349,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
     def test_dry_run_jobs_complete_cleanly(self) -> None:
         for action, extra in (
             ("backup_9008", {"slot": "a"}),
+            ("update_macos", {"ota_channel": "dbg3", "ssh_host": "user@tablet.local"}),
             ("tablet_installer", {"slot": "a", "unlocked_bl": False}),
             ("pc_install", {"preset": "android-linux-macos", "android_gib": 128, "linux_gib": 96, "include_linux_rootfs": True}),
             ("restore_android", {"slot": "a", "restore_gpt": True}),
@@ -339,6 +375,9 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             self.assertEqual(final["status"], "done", f"job {action} failed: {final}")
             self.assertEqual(final["percent"], 100)
             self.assertTrue(len(final["lines"]) >= 1, f"job {action} produced no log lines")
+            if action == "update_macos":
+                push, = [line for line in final["lines"] if "ota_push.sh" in line]
+                self.assertIn("--host user@tablet.local --dbg3 --reboot", push)
             if action == "backup_9008":
                 # Every read-only backup qdl call MUST pass -R (--skip-reset) so tablet stays in 9008!
                 qdl_lines = [ln for ln in final["lines"] if "qdl" in ln]
@@ -360,10 +399,50 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"job {action} timed out")
 
+    def test_firehose_selection_and_job_start_reject_renamed_abl(self) -> None:
+        from test_avb_downgrade_diag import _build_synthetic_abl_pe
+
+        loader = self.work_dir / "prog_firehose_ddr.elf"
+        cfg = {"firehose_path": str(loader)}
+        loader.write_bytes(make_loader())
+        code, result = self._post("/api/inspect", cfg, token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(result["firehose"], {"ok": True, "size": loader.stat().st_size, "pinned": False})
+
+        compressed, _ = _build_synthetic_abl_pe(False, False)
+        loader.write_bytes(make_loader(b"_FVH" + compressed))
+        code, result = self._post("/api/inspect", cfg, token=self.token)
+        self.assertEqual(code, 200)
+        self.assertFalse(result["firehose"]["ok"])
+        self.assertIn("LinuxLoader", result["firehose"]["error"])
+        before = self.ctrl.state.firehose_path
+        for action in ("backup_9008", "pc_install", "tablet_installer", "restore_android"):
+            with self.subTest(action=action):
+                code, result = self._post("/api/job/start", {"action": action, "config": cfg}, token=self.token)
+                self.assertEqual(code, 400, result)
+                self.assertIn("prog_firehose_ddr.elf", result["error"])
+                self.assertEqual(self.ctrl.jobs, {})
+                self.assertEqual(self.ctrl.state.firehose_path, before)
+
+        job = self._run_job_to_completion("update_macos", dict(cfg, dry_run=True, ota_channel="local_only"))
+        self.assertEqual(job["status"], "done", job)
+        self.assertEqual(self.ctrl.state.firehose_path, before)
+
+    def test_firehose_discovery_skips_invalid_first_candidate(self) -> None:
+        bad = self.work_dir / "prog_firehose_ddr.elf"
+        bad.write_bytes(make_loader(b"LinuxLoader"))
+        self.assertNotIn("firehose_path", gui.scan_rom_directory(self.work_dir)["found"])
+        good = self.work_dir / "xbl_s_devprg_ns.melf"
+        good.write_bytes(make_loader(elf64=True))
+        self.assertEqual(wiz.auto_discover_firehose([self.work_dir]), good.resolve())
+        code, result = self._post("/api/scan-rom-dir", {"path": str(self.work_dir)}, token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(result["found"]["firehose_path"], str(good.resolve()))
+
     def test_unlocked_bl_tablet_installer_with_and_without_firehose(self) -> None:
         # 1. Unlocked BL + Firehose provided -> MUST use --unlocked-9008 and proceed to qdl dry-run/flash!
         fake_fh = self.work_dir / "prog_firehose_ddr.elf"
-        fake_fh.write_bytes(b"\x7fELF" + b"\x00" * 60)
+        fake_fh.write_bytes(make_loader())
         st_9008 = self._run_job_to_completion(
             "tablet_installer",
             {"slot": "a", "unlocked_bl": True, "firehose_path": str(fake_fh), "dry_run": True},
@@ -384,6 +463,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertEqual(st_fb["status"], "done", st_fb)
         joined_fb = "\n".join(st_fb["lines"])
         self.assertIn("--unlocked-9008", joined_fb)
+        self.assertIn("--image-only", joined_fb)
         self.assertIn("未选取高通 9008 引导文件", st_fb["summary"])
         self.assertIn("fastboot boot", st_fb["summary"])
         self.assertIn("elden-installer-unlocked.img", st_fb["summary"])
@@ -414,6 +494,9 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
 
         cfg = tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text(encoding="utf-8"))
         out_dir = self.work_dir / "prep-unlocked-a"
+        fastboot = prep.prepare_unlocked_bl_installer(inst_path, out_dir, cfg=cfg, slot="b", image_only=True)
+        self.assertIsNone(fastboot["qdl_xml"])
+        self.assertEqual(Path(fastboot["signed_image"]).stat().st_size, 96 << 20)
         res = prep.prepare_unlocked_bl_installer(inst_path, out_dir, cfg=cfg, slot="a")
         self.assertEqual(res["route"], "unlocked_bl_9008")
         self.assertTrue(res["avb_signed"])
@@ -483,25 +566,31 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         cn_dir = self.work_dir / "刷机匣高通资源包-2025.11.9"
         cn_dir.mkdir(parents=True, exist_ok=True)
         cn_fh = cn_dir / "Legion_Y700-4_devprg"
-        cn_fh.write_bytes(b"\x7fELF_TEST_LOADER")
+        cn_fh.write_bytes(make_loader())
         stage_dir = self.work_dir / "qdl-stage"
         rel_name = gui._stage_firehose_for_qdl(cn_fh, stage_dir, dry_run=False)
         self.assertTrue(rel_name.isascii())
-        self.assertEqual((stage_dir / rel_name).read_bytes(), b"\x7fELF_TEST_LOADER")
+        self.assertEqual((stage_dir / rel_name).read_bytes(), make_loader())
 
-        # 4. One-click WinUSB switch script must invoke official newdev.dll UpdateDriverForPlugAndPlayDevicesW
-        ps1 = gui._build_windows_winusb_switch_ps1(
+        # 4. One-click WinUSB switch script must prefer direct WHQL qcserlib.inf via pnputil (NO /force!)
+        #    and invoke official newdev.dll UpdateDriverForPlugAndPlayDevicesW
+        staged_inf = self.work_dir / "qcserlib" / "qcserlib.inf"
+        ps1 = edl._build_windows_winusb_switch_ps1(
             self.work_dir / "qcom_usb_userspace_drivers_x64.exe",
             self.work_dir / "switch.log",
+            staged_inf_path=staged_inf,
         )
         self.assertIn("newdev.dll", ps1)
         self.assertIn("UpdateDriverForPlugAndPlayDevicesW", ps1)
         self.assertIn("USB\\VID_05C6&PID_9008", ps1)
         self.assertIn("qcserlib.inf", ps1)
         self.assertIn("DEVPKEY_Device_HardwareIds", ps1)
+        self.assertIn('pnputil.exe /add-driver "$stagedInf" /install', ps1)
+        self.assertNotIn("/add-driver \"$stagedInf\" /install /force", ps1)
+        self.assertIn("pnputil.exe /scan-devices", ps1)
 
         # 5. One-click COM revert script must be locale-independent (no hardcoded oemXX.inf) & handle offline tablet
-        rev_ps1 = gui._build_windows_com_revert_ps1(self.work_dir / "revert.log")
+        rev_ps1 = edl._build_windows_com_revert_ps1(self.work_dir / "revert.log")
         self.assertIn("qcwdfser.inf_*", rev_ps1)
         self.assertIn("qcusbser.inf_*", rev_ps1)
         self.assertIn("pnputil.exe /enum-drivers", rev_ps1)
@@ -515,6 +604,62 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("winDriverState", win_cs)
         self.assertIn("/api/revert-win-driver", win_cs)
         self.assertIn("OnWizardFormClosing", win_cs)
+
+    def test_pitfall131_windows_whql_qcserlib_direct_extract_qusb_bulk_and_uac_quoting(self) -> None:
+        import io
+        import zipfile
+
+        # 1. Direct extraction of WHQL qcserlib.inf + qcserlib.cat from a signed self-extracting .exe payload
+        #    (even with PE prefix + trailing Authenticode signature bytes after ZIP EOCD)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "drivers\\qcserlib.inf",
+                "[Version]\nCatalogFile = qcserlib.cat\n[libusb_Install]\nInclude = winusb.inf\n"
+                "%QcomDevice90080% = libusb_Install, USB\\VID_05C6&PID_9008\n",
+            )
+            zf.writestr("drivers\\qcserlib.cat", b"FAKE_WHQL_CATALOG_DER_BYTES")
+            zf.writestr("drivers\\qcfilter.inf", "[Version]\n; must NOT be extracted\n")
+        fake_exe = self.work_dir / "qcom_usb_userspace_drivers_x64.exe"
+        fake_exe.write_bytes(b"MZ" + b"\x00" * 128 + buf.getvalue() + b"AUTHENTICODE_SIG_TAIL" * 8)
+
+        out_dir = self.work_dir / "extracted_qcserlib"
+        extracted_inf = edl._extract_qcserlib_from_qcom_exe(fake_exe, out_dir)
+        self.assertEqual(extracted_inf, out_dir / "qcserlib.inf")
+        self.assertTrue((out_dir / "qcserlib.cat").is_file())
+        self.assertFalse((out_dir / "qcfilter.inf").exists())
+
+        # 2. Driverless QUSB_BULK 9008 device (SPDRP_SERVICE == "") MUST require WinUSB and NEVER turn green
+        self.assertEqual(edl._classify_windows_9008_driver("QUSB_BULK_CID:045A_SN:BD22DCAA", ""), (True, True))
+        self.assertEqual(edl._classify_windows_9008_driver("Qualcomm HS-USB QDLoader 9008 (COM3)", "qcusbser"), (True, False))
+        self.assertEqual(edl._classify_windows_9008_driver("Qualcomm HS-USB QDLoader 9008 (COM3)", ""), (True, False))
+        self.assertEqual(edl._classify_windows_9008_driver("Qualcomm HS-USB QDLoader 9008", "WinUSB"), (False, False))
+        self.assertEqual(edl._classify_windows_9008_driver("Qualcomm HS-USB QDLoader 9008", "libusbK"), (False, False))
+
+        parsed_bulk = edl._parse_windows_usb_enum_text(
+            "Instance ID: USB\\VID_05C6&PID_9008\\5&1234\nDevice Description: QUSB_BULK_CID:045A_SN:BD22DCAA\n"
+        )
+        self.assertTrue(parsed_bulk["connected"])
+        self.assertTrue(parsed_bulk["needs_winusb"])
+        self.assertTrue(parsed_bulk["driver_missing"])
+
+        parsed_com = edl._parse_windows_usb_enum_text(
+            "Instance ID: USB\\VID_05C6&PID_9008\\5&1234\nDevice Description: Qualcomm HS-USB QDLoader 9008 (COM6)\n"
+        )
+        self.assertTrue(parsed_com["connected"])
+        self.assertTrue(parsed_com["needs_winusb"])
+        self.assertFalse(parsed_com["driver_missing"])
+
+        # 3. Elevated Start-Process wrapper must double-quote paths with spaces and map zh-CN/en-US UAC cancel to 1223
+        spaced_ps1 = Path(r"C:\Users\My Name\AppData\Local\Temp\elden-win-drv\switch_9008_winusb.ps1")
+        runas_cmd = edl._build_elevated_ps1_runas_cmd(spaced_ps1)
+        self.assertIn(f'\'"{spaced_ps1}"\'', runas_cmd)
+        self.assertIn("NativeErrorCode", runas_cmd)
+        self.assertIn("exit 1223", runas_cmd)
+        self.assertTrue(edl._is_windows_uac_cancelled(1223, ""))
+        self.assertTrue(edl._is_windows_uac_cancelled(1, "Start-Process : 操作已被用户取消。"))
+        self.assertTrue(edl._is_windows_uac_cancelled(1, "The operation was canceled by the user"))
+        self.assertFalse(edl._is_windows_uac_cancelled(1, "Access denied"))
 
 
 if __name__ == "__main__":

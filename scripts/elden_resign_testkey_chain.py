@@ -472,7 +472,10 @@ def build_testkey_chain_bundle(
         )
 
     # 2. Inspect stock boot_{slot} to inherit exact rollback_index & props (accepts OEM-signed stock boot)
-    stock_boot_info = sign_mod.inspect_avb_boot(stock_boot, expected_rollback_index=None)
+    # The Android smoke image reuses the original payload, so it must pass output checks.
+    stock_boot_info = sign_mod.inspect_avb_boot(
+        stock_boot, expected_rollback_index=None, check_shim_payload=raw_esp_boot is None
+    )
     if stock_boot_info["rollback_index"] is None or stock_boot_info["original_image_size"] is None:
         raise ValueError(f"Stock {boot_part} is missing valid AVB footer: {stock_boot_info['issues']}")
 

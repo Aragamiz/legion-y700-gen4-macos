@@ -28,12 +28,12 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
-import tomllib
 import uuid
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
+import elden_gpt_carve as gpt
 from .os_catalog import (
     GUID_ANDROID_USERDATA,
     GUID_APPLE_APFS,
@@ -81,12 +81,6 @@ def _align_up(lba: int, step: int = ALIGN_SECTORS) -> int:
     return ((lba + step - 1) // step) * step
 
 
-def _decode_gpt_name(raw72: bytes) -> str:
-    txt = raw72.decode("utf-16-le", errors="replace")
-    nul = txt.find("\x00")
-    return txt[:nul] if nul >= 0 else txt
-
-
 def _encode_gpt_name(name: str) -> bytes:
     enc = name.encode("utf-16-le")
     if len(enc) > 72:
@@ -121,141 +115,20 @@ def _pack_entry(
     )
 
 
-def _unpack_entry(raw128: bytes, index_1based: int) -> dict | None:
-    t_le, u_le, first_lba, last_lba, attrs, name_raw = struct.unpack("<16s16sQQQ72s", raw128)
-    if t_le == b"\x00" * 16:
-        return None
-    return {
-        "number": index_1based,
-        "type_guid": str(uuid.UUID(bytes_le=t_le)).upper(),
-        "unique_guid": str(uuid.UUID(bytes_le=u_le)).upper(),
-        "first_lba": first_lba,
-        "last_lba": last_lba,
-        "num_sectors": last_lba - first_lba + 1,
-        "attrs": attrs,
-        "name": _decode_gpt_name(name_raw),
-        "raw": raw128,
-    }
-
-
 def load_protected_contract(board_toml: Path = DEFAULT_BOARD_TOML) -> list[dict]:
-    cfg = tomllib.loads(board_toml.read_text(encoding="utf-8"))
-    prot = cfg.get("installer", {}).get("protected", [])
-    if len(prot) != 15:
-        raise ValueError(f"{board_toml}: expected 15 [[installer.protected]] entries, found {len(prot)}")
-    return prot
+    return gpt.load_protected_contract(board_toml)
 
 
 def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOML) -> dict:
-    """Cryptographically inspect a TB322FC LUN0 primary GPT and verify sda1..sda15."""
-    if len(gpt_main_bytes) < PRIMARY_GPT_BYTES or len(gpt_main_bytes) % SECTOR_SIZE != 0:
-        raise ValueError(
-            f"GPT image size {len(gpt_main_bytes)} must be >= {PRIMARY_GPT_BYTES} B and 4096-byte aligned"
-        )
-    mbr = gpt_main_bytes[:SECTOR_SIZE]
-    if mbr[510:512] != b"\x55\xaa":
-        raise ValueError("Missing Protective MBR signature 0x55AA at LBA 0 offset 510")
-
-    hdr_sector = gpt_main_bytes[SECTOR_SIZE : 2 * SECTOR_SIZE]
-    (
-        sig,
-        rev,
-        hdr_size,
-        hdr_crc,
-        reserved,
-        current_lba,
-        backup_lba,
-        first_usable,
-        last_usable,
-        disk_guid_le,
-        part_entry_lba,
-        num_entries,
-        entry_size,
-        entries_crc,
-    ) = struct.unpack(GPT_HEADER_FMT, hdr_sector[:GPT_HEADER_SIZE])
-
-    if sig != b"EFI PART":
-        raise ValueError(f"Missing 'EFI PART' signature at LBA 1; got {sig!r}")
-    if hdr_size != GPT_HEADER_SIZE:
-        raise ValueError(f"Unexpected GPT header_size={hdr_size} (expected {GPT_HEADER_SIZE})")
-
-    zeroed_hdr = hdr_sector[:16] + b"\x00\x00\x00\x00" + hdr_sector[20:hdr_size]
-    calc_hdr_crc = _crc32(zeroed_hdr)
-    if calc_hdr_crc != hdr_crc:
-        raise ValueError(f"Primary GPT header CRC32 mismatch: got {calc_hdr_crc:#010x}, expected {hdr_crc:#010x}")
-
-    if current_lba != 1 or first_usable != PROTECTED_FIRST_LBA or part_entry_lba != 2:
-        raise ValueError(
-            f"Unexpected LUN0 GPT geometry: current_lba={current_lba}, first_usable={first_usable}, "
-            f"part_entry_lba={part_entry_lba}"
-        )
-    if entry_size != GPT_ENTRY_SIZE or not (16 <= num_entries <= MAX_ENTRIES_4_SECTORS):
-        raise ValueError(f"Unsupported GPT entry table: num_entries={num_entries}, entry_size={entry_size}")
-
-    entries_raw = gpt_main_bytes[2 * SECTOR_SIZE : 2 * SECTOR_SIZE + num_entries * entry_size]
-    calc_entries_crc = _crc32(entries_raw)
-    if calc_entries_crc != entries_crc:
-        raise ValueError(
-            f"Primary GPT partition array CRC32 mismatch: got {calc_entries_crc:#010x}, expected {entries_crc:#010x}"
-        )
-
-    partitions: list[dict] = []
-    for idx in range(num_entries):
-        raw128 = entries_raw[idx * GPT_ENTRY_SIZE : (idx + 1) * GPT_ENTRY_SIZE]
-        ent = _unpack_entry(raw128, idx + 1)
-        if ent is not None:
-            partitions.append(ent)
-
-    expected_prot = load_protected_contract(board_toml)
-    if len(partitions) < 16:
-        raise ValueError(f"Expected >= 16 partitions (sda1..sda16) on TB322FC LUN0, found {len(partitions)}")
-
-    for exp, got in zip(expected_prot, partitions[:15]):
-        if (
-            got["number"] != exp["number"]
-            or got["name"] != exp["name"]
-            or got["first_lba"] != exp["first"]
-            or got["last_lba"] != exp["last"]
-        ):
-            raise ValueError(
-                f"REDLINE MISMATCH on protected partition sda{exp['number']}: "
-                f"got ({got['name']!r}, {got['first_lba']}..{got['last_lba']}), "
-                f"expected ({exp['name']!r}, {exp['first']}..{exp['last']})"
-            )
-
-    p16 = partitions[15]
-    if p16["number"] != 16 or p16["name"] != "userdata" or p16["first_lba"] != USERDATA_FIRST_LBA:
-        raise ValueError(
-            f"Unexpected sda16 entry: got ({p16['name']!r}, {p16['first_lba']}..{p16['last_lba']}), "
-            f"expected ('userdata', {USERDATA_FIRST_LBA}..)"
-        )
-    if backup_lba != last_usable + 5:
-        raise ValueError(f"Unexpected backup_lba={backup_lba} vs last_usable={last_usable}")
-
-    total_sectors = backup_lba + 1
-    if total_sectors > 180_000_000:
-        sku = "1TB"
-    elif total_sectors > 90_000_000:
-        sku = "512GB"
-    else:
-        sku = "256GB"
-    usable_after_protected_gib = ((last_usable - USERDATA_FIRST_LBA + 1) * SECTOR_SIZE) / GIB
-
-    return {
-        "sku_guess": sku,
-        "total_sectors": total_sectors,
-        "usable_after_protected_gib": round(usable_after_protected_gib, 2),
-        "revision": rev,
-        "reserved": reserved,
-        "current_lba": current_lba,
-        "backup_lba": backup_lba,
-        "first_usable_lba": first_usable,
-        "last_usable_lba": last_usable,
-        "disk_guid": str(uuid.UUID(bytes_le=disk_guid_le)).upper(),
-        "num_entries": num_entries,
-        "entry_size": entry_size,
-        "partitions": [{k: v for k, v in p.items() if k != "raw"} for p in partitions],
-    }
+    """Expose the shared GPT inspection in the planner's historical format."""
+    info = gpt.inspect_lun0_gpt(gpt_main_bytes, board_toml)
+    usable = info["last_usable_lba"] - USERDATA_FIRST_LBA + 1
+    info["usable_after_protected_gib"] = round(usable * SECTOR_SIZE / GIB, 2)
+    info["disk_guid"] = info["disk_guid"].upper()
+    for part in info["partitions"]:
+        part["type_guid"] = part["type_guid"].upper()
+        part["unique_guid"] = part["unique_guid"].upper()
+    return info
 
 
 def macos_store_capacity_mib(macos_partition_bytes: int) -> int:
@@ -408,6 +281,9 @@ def carve_multiboot_gpt(
     )
     info = inspect_lun0_gpt(gpt_main_bytes, board_toml=board_toml)
 
+    unknown = gpt.check_known_tail(info, linux_rootfs=sz.linux_rootfs_name)
+    if unknown:
+        raise ValueError(f"存在额外分区 {', '.join(unknown)}，自动重新分区会覆盖它们。")
     if sz.esp_mib < 512 or (sz.esp_mib * MIB) % ALIGN_BYTES != 0:
         raise ValueError(f"esp_mib={sz.esp_mib} must be >= 512 MiB and 8 MiB aligned")
     if sz.nvram_mib != DEFAULT_NVRAM_MIB:
@@ -601,6 +477,9 @@ def carve_multiboot_gpt(
     if keep_existing:
         existing_tail = info["partitions"][15:]
         existing_by_name = {p["name"]: p for p in existing_tail}
+        removed = existing_by_name.keys() - {p["name"] for p in placed}
+        if removed:
+            raise ValueError(f"--keep-existing refused removal of {sorted(removed)}")
         for p in placed:
             old = existing_by_name.get(p["name"])
             if old is None:
@@ -618,6 +497,7 @@ def carve_multiboot_gpt(
                 )
             # Preserve existing unique GUID verbatim
             p["unique_guid"] = old["unique_guid"]
+            p["attrs"] = old["attrs"]
 
     # Assemble primary (24,576 B) & backup (20,480 B) GPT blobs
     new_entries = bytearray(4 * SECTOR_SIZE)
@@ -692,13 +572,7 @@ def carve_multiboot_gpt(
             item["macos_disk_size_mib"] = macos_store_capacity_mib(nbytes)
         parts_summary.append(item)
 
-    import importlib.util as _ilu
-    _carve_path = _REPO_ROOT / "scripts/elden_gpt_carve.py"
-    _spec = _ilu.spec_from_file_location("_elden_gpt_carve_lun4", _carve_path)
-    assert _spec and _spec.loader
-    _cmod = _ilu.module_from_spec(_spec)
-    _spec.loader.exec_module(_cmod)
-    boot_geo = _cmod.resolve_lun4_boot_geometry(
+    boot_geo = gpt.resolve_lun4_boot_geometry(
         slot=boot_slot,
         gpt4_path=gpt4_path,
         rawprogram4_path=rawprogram4_path,

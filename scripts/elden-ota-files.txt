@@ -1,0 +1,17 @@
+elden.py
+scripts/elden_runtime.py
+scripts/elden_boot_image.py
+scripts/elden_avb_downgrade_diag.py
+scripts/multiboot/__init__.py
+scripts/multiboot/boot_hook_elden.py
+scripts/elden_gpt_carve.py
+scripts/elden-assemble-macos.py
+scripts/elden-sign-boot.py
+scripts/elden_sensor_pack.py
+scripts/verify_release.py
+scripts/builder/elden-pack-prebuilt.py
+tools/EldenOta/elden-self-update.py
+config/elden_config.toml
+boards/elden
+patches/v1.0.0-elden
+scripts/elden_wizard

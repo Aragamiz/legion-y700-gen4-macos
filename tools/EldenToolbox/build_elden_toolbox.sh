@@ -39,7 +39,8 @@ mkdir -p "$OUT_DIR"
 if [ "$SKIP_TESTS" -eq 0 ]; then
   echo "==> [0/3] Running host unit tests (EldenToolbox permission & routing engine)..."
   swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" \
-    "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/tests/test_elden_toolbox.swift" \
+    "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" \
+    "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/ToolboxScanner.swift" "$SCRIPT_DIR/tests/test_elden_toolbox.swift" \
     -o "$OUT_DIR/test_elden_toolbox"
   "$OUT_DIR/test_elden_toolbox"
 fi
@@ -49,6 +50,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "==> [1/3] Compiling EldenToolbox.app..."
 swiftc -parse-as-library -whole-module-optimization -target "$TARGET" -sdk "$SDK" -O \
+  "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" \
   "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/ToolboxScanner.swift" "$SCRIPT_DIR/EldenToolboxApp.swift" \
   -framework AppKit -framework SwiftUI -framework Foundation \
   -o "$APP/Contents/MacOS/EldenToolbox"
@@ -75,13 +77,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>1.0.3</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>103</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>确认安装系统更新后，在终端中显示进度。</string>
 </dict>
 </plist>
 PLIST

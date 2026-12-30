@@ -6,13 +6,16 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 import uuid
 import zlib
 from pathlib import Path
@@ -285,22 +288,23 @@ class TestRealUserDehardcodingAndReleaseNotes(unittest.TestCase):
             self.assertIn('start_sector="200000"', mb_xmls["flash_multiboot_esp_boot.xml"])
 
     def test_on_device_engine_accepts_unlisted_lenovo_pil_elf(self) -> None:
-        eng = _load("elden_on_device_engine_u", "scripts/installer/elden_on_device_engine.py")
+        with mock.patch.object(sys, "path", [str(REPO_ROOT / "scripts/installer"), *sys.path]):
+            import elden_firmware
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             zap = td_p / "gen80000_zap.mbn"
             vpu = td_p / "vpu35_4v.mbn"
             zap.write_bytes(_make_fake_lenovo_pil_elf(24576, b"ota-zap"))
             vpu.write_bytes(_make_fake_lenovo_pil_elf(1_500_000, b"ota-vpu"))
-            ok_z, _ = eng._verify_unlisted_lenovo_pil_file(zap, "gen80000_zap.mbn")
-            ok_v, _ = eng._verify_unlisted_lenovo_pil_file(vpu, "vpu35_4v.mbn")
+            ok_z, _ = elden_firmware._verify_unlisted_lenovo_pil_file(zap, "gen80000_zap.mbn")
+            ok_v, _ = elden_firmware._verify_unlisted_lenovo_pil_file(vpu, "vpu35_4v.mbn")
             self.assertTrue(ok_z)
             self.assertTrue(ok_v)
 
             # Non-ELF synthetic garbage must still be rejected
             bad = td_p / "bad_zap.mbn"
             bad.write_bytes(b"NOT_AN_ELF" * 2048)
-            ok_bad, _ = eng._verify_unlisted_lenovo_pil_file(bad, "gen80000_zap.mbn")
+            ok_bad, _ = elden_firmware._verify_unlisted_lenovo_pil_file(bad, "gen80000_zap.mbn")
             self.assertFalse(ok_bad)
 
     def test_assemble_macos_tunable_boot_args_and_audio_floor(self) -> None:
@@ -318,6 +322,24 @@ class TestRealUserDehardcodingAndReleaseNotes(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             asm.compute_boot_args(self.cfg, "gpu_touch_wifi_usb_v017_dpuflip", audio_atten=50)
+
+    def test_toolkit_wizard_entrypoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            subprocess.run(["bash", str(SCRIPTS_DIR / "package_toolkit_release.sh"), "--skip-build", "--out", td],
+                           check=True, capture_output=True)
+            with tarfile.open(next(out.glob("*.tar.gz"))) as archive:
+                archive.extractall(out, filter="data")
+            root = next(out.glob("*/elden.py")).parent
+            self.assertTrue((root / "scripts/ota_push.sh").is_file())
+            for entry in ("elden.py", "elden_gui.py", "tools/EldenOta/elden-self-update.py"):
+                with self.subTest(entry=entry):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(root / entry), "--help"],
+                        cwd=out, env=dict(os.environ, ELDEN_SKIP_RUNTIME_BOOTSTRAP="1", ELDEN_REPO_ROOT=str(root)),
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_package_toolkit_release_notes_are_plain_language(self) -> None:
         with tempfile.TemporaryDirectory() as td:

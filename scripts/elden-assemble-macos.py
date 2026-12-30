@@ -600,6 +600,7 @@ def compile_native_macho_inventory(
     work: Path,
     *,
     prebuilt_hint: Path | None = None,
+    allow_compile: bool = True,
 ) -> Path | None:
     """Locate prebuilt arm64 macho-inventory or compile via clang; return None to use pure-Python fallback."""
     candidates: list[Path] = []
@@ -616,7 +617,7 @@ def compile_native_macho_inventory(
             return cand
 
     src = upstream / "image/macho_inventory.c"
-    if not src.is_file():
+    if not allow_compile or not src.is_file():
         return None
     out_bin = work / "macho-inventory-macos"
     stamp = work / "macho-inventory-macos.sha256"
@@ -1112,6 +1113,9 @@ def build_elden_recipe_files(
     add(upstream / "userland/firmware-loader/org.unixnu.adreno-firmware.plist", "Library/LaunchDaemons/org.unixnu.adreno-firmware.plist")
     add(upstream / "image/project-links.sh", "opt/erhai/libexec/erhai-project-links", mode=0o755)
     add(upstream / "image/disabled-jobs", "opt/erhai/share/disabled-jobs")
+    for name in ("PREBUILT-SHA256SUMS", "prebuilt-manifest.json"):
+        if (hydrated_out / name).is_file():
+            add(hydrated_out / name, f"opt/erhai/share/elden/{name}")
     add(upstream / "image/org.erhai.project-links.plist", "System/Library/LaunchDaemons/org.erhai.project-links.plist")
     add(upstream / "image/erhai-persist.sh", "opt/erhai/libexec/erhai-persist", mode=0o755)
     add(upstream / "image/org.erhai.persist.plist", "System/Library/LaunchDaemons/org.erhai.persist.plist")
@@ -1340,6 +1344,10 @@ def stage_builtin_runtime_into_data(
         d.mkdir(parents=True, exist_ok=True)
 
     print("==> [Built-In Runtime] Staging standalone arm64 Python 3.14 into Data:/opt/elden/python...")
+    embedded = mnt_data / "Applications/EldenToolbox.app/Contents/Resources/Toolkit"
+    bundled_archive = embedded / "tools/EldenOta/runtime.tar.gz"
+    if runtime_archive is None and bundled_archive.is_file():
+        runtime_archive = bundled_archive
     rt_mod.install_builtin_python(
         dest_dir=py_dest,
         mirror_mode=runtime_mirror,
@@ -1359,45 +1367,26 @@ def stage_builtin_runtime_into_data(
         os.chmod(dst_mi, 0o755)
 
     # Copy minimal self-contained update scripts & configs into Data:/opt/elden/repo/
-    rel_files = (
-        "elden.py",
-        "scripts/elden_runtime.py",
-        "scripts/elden-assemble-macos.py",
-        "scripts/elden-sign-boot.py",
-        "scripts/elden_sensor_pack.py",
-        "scripts/verify_release.py",
-        "scripts/builder/elden-pack-prebuilt.py",
-        "tools/EldenOta/elden-self-update.py",
-        "config/elden_config.toml",
-    )
-    for rel in rel_files:
-        src = REPO_ROOT / rel
-        if src.is_file():
-            dst = repo_dir / rel
+    source = embedded if (embedded / "scripts/elden-ota-files.txt").is_file() else REPO_ROOT
+    for rel in (source / "scripts/elden-ota-files.txt").read_text().splitlines():
+        src = source / rel
+        dst = repo_dir / rel
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        else:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
-            os.chmod(dst, src.stat().st_mode & 0o777)
+            shutil.copy2(src, dst)
 
-    for rel_dir in ("boards/elden", "patches/v1.0.0-elden"):
-        src_d = REPO_ROOT / rel_dir
-        if src_d.is_dir():
-            dst_d = repo_dir / rel_dir
-            if dst_d.exists():
-                shutil.rmtree(dst_d)
-            shutil.copytree(src_d, dst_d)
-
+    ota = source / "tools/EldenOta/elden-ota"
+    if ota.is_file():
+        shutil.copy2(ota, usr_local_bin / "elden-ota")
     wrapper = usr_local_bin / "elden-self-update"
-    wrapper.write_text(
-        "#!/usr/bin/env bash\n"
-        "export ELDEN_REPO_ROOT=\"/opt/elden/repo\"\n"
-        "export PATH=\"/opt/elden/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n"
-        "if [ -x /opt/elden/python/bin/python3 ]; then\n"
-        "  exec /opt/elden/python/bin/python3 /opt/elden/repo/tools/EldenOta/elden-self-update.py \"$@\"\n"
-        "fi\n"
-        "exec /usr/bin/python3 /opt/elden/repo/tools/EldenOta/elden-self-update.py \"$@\"\n",
-        encoding="utf-8",
-    )
+    shutil.copyfile(source / "scripts/elden-self-update.sh", wrapper)
     os.chmod(wrapper, 0o755)
+    if ota.is_file() and (source / "tools/components.json").is_file():
+        receipts = mnt_data / "Library/Application Support/org.elden.Toolbox/Receipts"
+        receipts.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / "tools/components.json", receipts / "ota.json")
     subprocess.run(["chown", "-R", "0:0", str(elden_root)], check=False)
 
 
@@ -1421,6 +1410,8 @@ def resolve_factory_toolbox_app(
     for cand in candidates:
         if cand.is_dir() and (cand / "Contents/MacOS/EldenToolbox").is_file():
             return cand
+    if explicit_path is not None:
+        raise FileNotFoundError(f"Missing EldenToolbox.app executable in {explicit_path}")
     return None
 
 
@@ -2153,7 +2144,9 @@ def main() -> int:
         include_toolbox=not args.no_toolbox,
     )
 
-    scanner = compile_native_macho_inventory(upstream, work, prebuilt_hint=args.macho_inventory)
+    scanner = compile_native_macho_inventory(
+        upstream, work, prebuilt_hint=args.macho_inventory, allow_compile=not args.existing_disk_json
+    )
     if args.existing_disk_json:
         from elden_gpt_carve import scan_disk_bytes, set_scan_disk_size
 

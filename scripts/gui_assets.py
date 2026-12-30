@@ -27,6 +27,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Y700 四代安装向导</title>
+  <link rel="icon" href="data:,">
   <style>
     :root {{
       /* MANDATORY: Match macOS Light / Dark appearance natively */
@@ -863,6 +864,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     .field:last-child {{ margin-bottom: 0; }}
     .field label {{ display: block; font-size: 12.5px; font-weight: 500; margin-bottom: 4px; }}
     .hint {{ font-size: 11.5px; color: var(--text-2); margin-top: 3px; }}
+    #firehose-status.callout {{ margin: 6px 0; overflow-wrap: anywhere; }}
     .input-row {{ display: flex; gap: 8px; align-items: center; }}
 
     input[type="text"], input[type="password"], select {{
@@ -1359,8 +1361,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <div class="callout warn hidden" id="win-driver-box" style="margin-bottom:10px;">
                 <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
                   <div>
-                    <strong style="font-size:12.5px;">未检测到高通官方 9008 驱动（免 Zadig）</strong>
-                    <div class="hint" id="win-driver-msg">已内置高通 WHQL 官方数字签名驱动，点右侧按钮一键安装后即可直接读写 9008。</div>
+                    <strong id="win-driver-title" style="font-size:12.5px;">未检测到高通官方 9008 驱动（免 Zadig）</strong>
+                    <div class="hint" id="win-driver-msg">已内置微软 WHQL 签名高通 WinUSB 驱动，点右侧按钮约 2 秒静默安装后即可直接读写 9008。</div>
                   </div>
                   <button type="button" class="btn primary sm" id="btn-install-win-drv">一键安装 9008 驱动</button>
                 </div>
@@ -1380,13 +1382,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               </div>
 
               <div class="field">
-                <label for="inp-firehose">高通引导文件（prog_firehose_ddr.elf）</label>
+                <label for="inp-firehose">9008 引导文件（Firehose）</label>
                 <div class="input-row">
-                  <input type="text" id="inp-firehose" placeholder="点右侧「选取…」选中 prog_firehose_ddr.elf">
+                  <input type="text" id="inp-firehose" aria-describedby="firehose-status" placeholder="选取 prog_firehose_ddr.elf 或 xbl_s_devprg_ns.melf">
                   <button type="button" class="btn" data-pick="inp-firehose" data-kind="file">选取…</button>
                 </div>
+                <div id="firehose-status" class="hint hidden" role="status" aria-live="polite"></div>
                 <div class="hint">
-                  没有这个文件？请到 <strong>QQ 交流群 1139398175 群文件</strong>下载 <code>TB322FC</code> 专用 9008 引导文件（或从联想官方 Software Fix 线刷包解压获取）；已解锁 BL 同样推荐选取此文件并进 9008 一键免签 6 秒直刷（留空不选则仅下载安装器镜像供手动 Fastboot 启动）。
+                  没有这个文件？请到 <strong>QQ 交流群 1139398175 群文件</strong>下载 <code>TB322FC</code> 专用 9008 引导文件（或从联想官方 Software Fix 线刷包解压获取）；已解锁 BL 同样推荐选取此文件并进 9008 一键6 秒直刷（留空不选则制备安装器镜像供手动 Fastboot 启动）。
                 </div>
               </div>
 
@@ -1434,15 +1437,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               </div>
 
               <div class="field" id="fld-gpt0">
-                <label for="inp-gpt0">原厂主分区表（gpt_main0.bin）</label>
+                <label for="inp-gpt0">本机主分区表（gpt_main0.bin）</label>
                 <div class="input-row">
-                  <input type="text" id="inp-gpt0" placeholder="选取原厂 gpt_main0.bin">
+                  <input type="text" id="inp-gpt0" placeholder="选取本机 gpt_main0.bin">
                   <button type="button" class="btn" data-pick="inp-gpt0" data-kind="file">选取…</button>
                 </div>
               </div>
 
               <div class="field hidden" id="fld-gpt0-bak">
-                <label for="inp-gpt0-bak">原厂尾部分区表（gpt_backup0.bin，可选）</label>
+                <label for="inp-gpt0-bak">本机尾部分区表（gpt_backup0.bin，可选）</label>
                 <div class="input-row">
                   <input type="text" id="inp-gpt0-bak" placeholder="可选：选取 gpt_backup0.bin">
                   <button type="button" class="btn" data-pick="inp-gpt0-bak" data-kind="file">选取…</button>
@@ -1461,14 +1464,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                 <summary>高级选项：B 槽机型或已解锁 Bootloader</summary>
                 <div style="margin-top: 10px;">
                   <div class="field">
-                    <label for="sel-slot">当前安卓激活槽位（绝大多数机器默认 A 槽）</label>
+                    <label for="sel-slot">当前安卓激活槽位</label>
                     <select id="sel-slot">
                       <option value="a">A 槽（默认 boot_a）</option>
                       <option value="b">B 槽（boot_b，需提供 gpt_main4.bin）</option>
                     </select>
                   </div>
                   <div class="field hidden" id="fld-gpt4">
-                    <label for="inp-gpt4">LUN4 分区表（gpt_main4.bin）</label>
+                    <label for="inp-gpt4">本机 gpt_main4.bin（B 槽必选）</label>
                     <div class="input-row">
                       <input type="text" id="inp-gpt4" placeholder="选取 gpt_main4.bin">
                       <button type="button" class="btn" data-pick="inp-gpt4" data-kind="file">选取…</button>
@@ -1536,7 +1539,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                 <label for="sel-ota-channel">推送方式</label>
                 <select id="sel-ota-channel">
                   <option value="ssh" selected>Wi-Fi / 局域网 SSH 机内原子更新（推荐）</option>
-                  <option value="dbg3">USB 调试串口（DBG3）</option>
+                  <option value="dbg3">SSH 传输，USB 调试串口（DBG3）执行更新</option>
                   <option value="local_only">仅本地生成新版 BOOT.BIN</option>
                 </select>
               </div>
@@ -1779,14 +1782,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <dialog id="dlg-tools" aria-labelledby="dlg-tools-title">
     <h3 id="dlg-tools-title">工具箱、干净清理与排错日志</h3>
     <p style="margin:0 0 12px; font-size:12.5px; color:var(--text-2);">
-      装好 macOS 后可同步配套工具或拉取黑匣子日志；如需干净重来，可一键清空旧下载缓存（自动保护原厂备份）。
+      平板进入 macOS 后可通过 SSH 传输文件。清理下载缓存会保留原厂备份。
     </p>
     <div class="field">
       <label for="inp-tool-ssh">平板 SSH 地址</label>
       <input type="text" id="inp-tool-ssh" value="erhai@Lenovo-Legion-Y700-Gen-4.local">
     </div>
     <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px;">
-      <button type="button" class="btn primary sm" id="btn-tool-toolkit">同步配套工具到平板（需已进 macOS）</button>
+      <button type="button" class="btn primary sm" id="btn-tool-toolkit">同步状态中心到平板</button>
       <button type="button" class="btn sm" id="btn-tool-blackbox">拉取 macOS 黑匣子日志（仅已进 macOS 后用）</button>
       <button type="button" class="btn sm" id="btn-clean-cache">一键清理旧缓存（保留备份）</button>
       <button type="button" class="btn sm hidden" id="btn-tool-revert-com">一键切回原 COM 9008 驱动（给刷机匣/QFIL用）</button>
@@ -1843,6 +1846,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       state: null,
       mirrors: {{}},
       edl: {{ connected: false, details: '', lenovo_normal: false }},
+      winDrvBusy: false,
+      winDrvStickyError: false,
+      coachActionKind: 'backup',
+      firehoseCheck: null,
       jobRunning: false,
       jobMode: 'run', // 'run' | 'inline_backup'
       jobDone: false,
@@ -1971,10 +1978,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('sec-firehose').classList.toggle('hidden', isUpd);
       $('sec-backups').classList.toggle('hidden', isUpd);
       $('sec-update-inputs').classList.toggle('hidden', !isUpd);
-      $('fld-gpt0').classList.toggle('hidden', app.mode === 'tablet_installer');
-      $('fld-gpt0-bak').classList.toggle('hidden', !isRes);
+      const showTables = !isUpd && (!isRes || $('chk-restore-gpt').checked);
+      $('fld-gpt0').classList.toggle('hidden', !showTables);
+      $('fld-gpt0-bak').classList.toggle('hidden', !showTables);
       $('inline-restore-opt').classList.toggle('hidden', !isRes);
-      $('fld-gpt4').classList.toggle('hidden', $('sel-slot').value !== 'b');
+      $('fld-gpt4').classList.toggle('hidden', isUpd);
 
       const heads = {{
         tablet_installer: ['连接平板，准备好原厂引导备份', '公开 AOSP 绿锁密钥已内置免下载；没有备份可直接一键只读备份。'],
@@ -1986,6 +1994,41 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('prep-desc').textContent = heads[app.mode][1];
     }}
 
+    function checkFirehose(delay = 0) {{
+      const input = $('inp-firehose');
+      const status = $('firehose-status');
+      const path = input.value.trim();
+      clearTimeout(app.firehoseCheck?.timer);
+      const check = {{ path, ok: null }};
+      app.firehoseCheck = check;
+      input.removeAttribute('aria-invalid');
+      status.className = path ? 'hint' : 'hint hidden';
+      status.textContent = path ? '正在核验 9008 引导文件…' : '';
+      updateCoachBanners();
+      if (!path) return;
+      check.timer = setTimeout(async () => {{
+        let report;
+        try {{
+          const res = await apiPost('/api/inspect', {{ firehose_path: path }});
+          report = res.firehose;
+        }} catch (err) {{
+          report = {{ ok: false, error: err.message }};
+        }}
+        if (app.firehoseCheck !== check) return;
+        check.ok = Boolean(report?.ok);
+        input.setAttribute('aria-invalid', String(!check.ok));
+        status.className = check.ok ? 'hint' : 'callout danger';
+        status.textContent = check.ok
+          ? (report.pinned ? '✓ 与已核验的 Y700 四代 Firehose 文件一致' : '✓ 已识别 Firehose 引导文件')
+          : (report?.error || '无法核验 9008 引导文件，请重新选取。');
+        updateCoachBanners();
+      }}, delay);
+    }}
+
+    function firehoseReady(path) {{
+      return app.firehoseCheck?.ok && app.firehoseCheck.path === path;
+    }}
+
     function updateCoachBanners() {{
       // Update 9008 live radar in Step 2
       const rPrep = $('edl-radar-prep');
@@ -1994,18 +2037,29 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       if (app.edl.connected) {{
         rPrep.classList.toggle('connected', !app.edl.needs_winusb);
         if (app.edl.needs_winusb) {{
+          const isMissing = Boolean(app.edl.driver_missing);
           const svc = app.edl.driver_service || '传统 COM 串口驱动';
-          rPrepTxt.innerHTML = `<strong>⚠️ 检测到 9008 平板（${{escapeHtml(app.edl.details || '05c6:9008')}}），当前挂在传统串口驱动（${{escapeHtml(svc)}}）！</strong>点上方「一键切换 WinUSB 驱动」即可自动切换（免 Zadig、免拔线、不删原驱动）。`;
-          const drvBox = $('win-driver-box');
-          const drvMsg = $('win-driver-msg');
-          const drvBtn = $('btn-install-win-drv');
-          if (drvBox && drvMsg) {{
-            drvBox.className = 'callout warn';
-            drvMsg.textContent = `检测到 9008 平板当前使用传统串口驱动（${{svc}}，常见于刷机匣/QFIL），点右侧按钮即可一键自动切换为高通官方 WinUSB 驱动（不删原驱动、无需手动打开设备管理器或 Zadig）。`;
-            if (drvBtn) drvBtn.textContent = '一键切换 WinUSB 驱动';
+          const actLabel = isMissing ? '一键安装 9008 驱动' : '一键切换 WinUSB 驱动';
+          rPrepTxt.innerHTML = isMissing
+            ? `<strong>⚠️ 已检测到 9008 平板（${{escapeHtml(app.edl.details || 'QUSB_BULK')}}），但尚未安装 WinUSB 驱动！</strong>点上方「${{actLabel}}」（约 2 秒完成，免 Zadig、无需拔线），亮绿灯后即可备份与刷入。`
+            : `<strong>⚠️ 检测到 9008 平板（${{escapeHtml(app.edl.details || '05c6:9008')}}），当前挂在传统串口驱动（${{escapeHtml(svc)}}）！</strong>点上方「${{actLabel}}」即可自动切换（免 Zadig、免拔线、不删原驱动）。`;
+          if (!app.winDrvBusy && !app.winDrvStickyError) {{
+            const drvBox = $('win-driver-box');
+            const drvTitle = $('win-driver-title');
+            const drvMsg = $('win-driver-msg');
+            const drvBtn = $('btn-install-win-drv');
+            if (drvBox && drvMsg) {{
+              drvBox.className = 'callout warn';
+              if (drvTitle) drvTitle.textContent = isMissing ? '已检测到 9008 平板，但缺少 WinUSB 驱动（免 Zadig）' : '检测到 9008 平板当前使用传统 COM 串口驱动';
+              drvMsg.textContent = isMissing
+                ? 'Windows 当前将该平板识别为未装驱动的 QUSB_BULK 设备，点右侧按钮约 2 秒自动安装微软 WHQL 签名 WinUSB 驱动并立即绑定（无需拔线）。'
+                : `检测到 9008 平板当前使用传统串口驱动（${{svc}}，常见于刷机匣/QFIL），点右侧按钮即可一键自动切换为高通官方 WinUSB 驱动（不删原驱动、无需手动打开设备管理器或 Zadig）。`;
+              if (drvBtn) drvBtn.textContent = actLabel;
+            }}
           }}
         }} else {{
-          rPrepTxt.innerHTML = `<strong>✓ 已检测到平板（${{escapeHtml(app.edl.details || '高通 9008')}}）</strong>，现在可以直接点「一键只读备份」或继续下一步。`;
+          app.winDrvStickyError = false;
+          rPrepTxt.innerHTML = `<strong>✓ 已检测到平板（${{escapeHtml(app.edl.details || '高通 9008')}}）</strong>`;
         }}
       }} else if (app.edl.lenovo_normal) {{
         rPrep.classList.remove('connected');
@@ -2015,11 +2069,20 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         rPrepTxt.innerHTML = '<strong>正在实时监听高通 9008…</strong> 请按下方 3 步让平板进入 9008（未连上时自动锁定备份与刷机按钮）。';
       }}
 
-      // Hard-gate One-Click 9008 Backup button: require BOTH live 9008 AND Firehose path!
+      // Hard-gate One-Click 9008 Backup button: require live 9008 + WinUSB driver + Firehose path!
       const bakBtn = $('btn-backup-run');
-      const canBackup = Boolean(app.edl.connected && fhVal);
+      const edlReady = Boolean(app.edl.connected && !app.edl.needs_winusb);
+      const loaderReady = firehoseReady(fhVal);
+      const loaderRejected = fhVal && app.firehoseCheck?.ok === false;
+      const canBackup = edlReady && loaderReady;
       bakBtn.disabled = !canBackup || app.jobRunning;
-      bakBtn.textContent = !fhVal ? '请先选引导文件' : (!app.edl.connected ? '等待连上 9008…' : '一键只读备份');
+      bakBtn.textContent = !loaderReady
+        ? (loaderRejected ? '请重新选择引导文件' : (fhVal ? '正在核验引导文件…' : '请先选引导文件'))
+        : (!app.edl.connected
+            ? '等待连上 9008…'
+            : (app.edl.needs_winusb
+                ? (app.edl.driver_missing ? '请先安装 9008 驱动' : '请先切换 WinUSB 驱动')
+                : '一键只读备份'));
 
       // Prep coach banner & Next button hard gate
       const bar = $('coach-prep');
@@ -2027,6 +2090,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const txt = $('coach-prep-text');
       const actBtn = $('btn-coach-action');
       actBtn.classList.add('hidden');
+      actBtn.disabled = true;
+      app.coachActionKind = 'backup';
       let stepReady = false;
       let nextBlockReason = '';
 
@@ -2045,22 +2110,38 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         const gpt0 = $('inp-gpt0').value.trim();
         const unlocked = $('chk-unlocked-bl').checked;
         const unlockedFastbootOnly = app.mode === 'tablet_installer' && unlocked && !fhVal;
-        const needGpt = app.mode !== 'tablet_installer';
+        const needGpt = app.mode === 'pc_install' || (app.mode === 'restore_android' && $('chk-restore-gpt').checked);
         const need9008Now = (app.mode === 'tablet_installer' && !unlockedFastbootOnly) || app.mode === 'restore_android';
 
-        if (!fhVal && !unlocked) {{
+        if (fhVal && !loaderReady) {{
+          nextBlockReason = loaderRejected ? '请重新选择 9008 引导文件' : '正在核验 9008 引导文件…';
+          txt.textContent = nextBlockReason;
+          dot.textContent = '!';
+        }} else if (app.edl.connected && app.edl.needs_winusb && !unlockedFastbootOnly) {{
+          const isMissing = Boolean(app.edl.driver_missing);
+          txt.textContent = isMissing
+            ? '已检测到 9008 平板，但缺少 WinUSB 驱动！请先点右侧「立即安装 9008 驱动」（约 2 秒完成，免 Zadig）。'
+            : '已检测到 9008 平板，但当前挂在传统串口驱动！请先点右侧「一键切换 WinUSB 驱动」（免拔线、不删原驱动）。';
+          dot.textContent = '!';
+          app.coachActionKind = 'install_drv';
+          actBtn.textContent = isMissing ? '立即安装 9008 驱动' : '一键切换 WinUSB 驱动';
+          actBtn.disabled = app.winDrvBusy;
+          actBtn.classList.remove('hidden');
+          nextBlockReason = isMissing ? '请先一键安装 9008 WinUSB 驱动' : '请先一键切换 WinUSB 驱动';
+        }} else if (!fhVal && (!unlocked || app.mode === 'restore_android')) {{
           txt.textContent = '当前只需做这一步：选取 prog_firehose_ddr.elf 高通引导文件（或点下方从线刷包目录导入）。';
           dot.textContent = '1';
           nextBlockReason = '请先选取高通引导文件';
         }} else if (unlockedFastbootOnly) {{
           stepReady = true;
-          txt.textContent = '✓ 已勾选「已解锁 BL」且未选 9008 引导：下一步将仅下载安装器镜像（需自行 Fastboot 启动）；如需一键 6 秒直刷，请先在上方选好 prog_firehose_ddr.elf 并连接 9008。';
+          txt.textContent = '✓ 已勾选「已解锁 BL」且未选 9008 引导：下一步将制备安装器镜像（需自行 Fastboot 启动）；如需一键 6 秒直刷，请先在上方选好 prog_firehose_ddr.elf 并连接 9008。';
           dot.textContent = '✓';
         }} else if (!boot || (needGpt && !gpt0)) {{
-          if (app.edl.connected && fhVal && !app.jobRunning) {{
+          if (canBackup && !app.jobRunning) {{
             txt.textContent = '✓ 已连上 9008 平板！点右侧「立即一键备份」自动备份并填齐全部文件。';
             dot.textContent = '✓';
             actBtn.textContent = '立即一键备份';
+            actBtn.disabled = false;
             actBtn.classList.remove('hidden');
             nextBlockReason = '请先一键备份或选取原厂备份文件';
           }} else if (app.jobRunning && app.jobMode === 'inline_backup') {{
@@ -2072,14 +2153,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             dot.textContent = '2';
             nextBlockReason = '请先备齐原厂 boot 备份';
           }}
-        }} else if (need9008Now && !app.edl.connected) {{
+        }} else if (need9008Now && !edlReady) {{
           txt.textContent = '原厂备份已就绪！现在按下方 3 步让平板进入 9008（亮绿灯后自动解锁「下一步」）。';
           dot.textContent = '3';
           nextBlockReason = '等待平板进入 9008 模式…';
         }} else {{
           stepReady = true;
           txt.textContent = unlocked
-            ? '✓ 已解锁 BL + 9008 与原厂备份均已就绪！点右下角蓝色按钮进入最后一步免签 6 秒直刷。'
+            ? '✓ 已解锁 BL + 9008 与原厂备份均已就绪！点右下角蓝色按钮进入最后一步6 秒直刷。'
             : '✓ 9008 连接与原厂备份已全部就绪！点右下角蓝色按钮进入最后一步。';
           dot.textContent = '✓';
         }}
@@ -2155,19 +2236,25 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('btn-cancel-job').classList.add('hidden');
       btn.classList.remove('hidden');
       const btnRealText = {{
-        tablet_installer: unlockedFastbootOnly ? '仅下载安装器镜像（手动 Fastboot）' : '开始 6 秒刷入触控安装器',
+        tablet_installer: unlockedFastbootOnly ? '制备安装器镜像（手动 Fastboot）' : '开始 6 秒刷入触控安装器',
         pc_install: '开始打包并刷入平板',
         update_macos: '开始 1 分钟无损升级',
         restore_android: '开始还原原厂安卓',
       }};
 
       radar.classList.toggle('hidden', !need9008);
+      if (app.mode !== 'update_macos' && (need9008 || fhVal) && !firehoseReady(fhVal)) {{
+        btn.disabled = true;
+        btn.classList.remove('ready-pulse');
+        hint.textContent = '请返回第 2 步核验 9008 引导文件';
+        return;
+      }}
       if (!need9008) {{
         btn.disabled = false;
         btn.textContent = btnRealText[app.mode] || '开始正式执行';
         btn.classList.add('ready-pulse');
         hint.textContent = unlockedFastbootOnly
-          ? '未选 9008 引导，本次仅下载镜像不写机（返回选引导即可一键直刷）'
+          ? '未选 9008 引导，本次制备镜像不写机（返回选引导即可一键直刷）'
           : '✓ 已就绪，点击右下角开始执行';
         return;
       }}
@@ -2175,18 +2262,28 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       if (app.edl.connected) {{
         radar.classList.toggle('connected', !app.edl.needs_winusb);
         const runDrvBtn = $('btn-install-win-drv-run');
-        if (runDrvBtn) runDrvBtn.classList.toggle('hidden', !app.edl.needs_winusb);
+        if (runDrvBtn) {{
+          runDrvBtn.classList.toggle('hidden', !app.edl.needs_winusb);
+          runDrvBtn.textContent = app.edl.driver_missing ? '一键安装 9008 驱动' : '一键切换 WinUSB 驱动';
+        }}
         if (app.edl.needs_winusb) {{
+          const isMissing = Boolean(app.edl.driver_missing);
           const svc = app.edl.driver_service || '传统 COM 串口驱动';
-          rTxt.innerHTML = `<strong>⚠️ 平板 9008 当前挂在传统串口驱动（${{escapeHtml(svc)}}），请点右侧「一键切换 WinUSB 驱动」</strong>（单次授权自动切换，免 Zadig、不删原驱动，切完即可 6 秒刷入）。`;
+          if (!app.winDrvBusy && !app.winDrvStickyError) {{
+            rTxt.innerHTML = isMissing
+              ? `<strong>⚠️ 平板 9008（${{escapeHtml(app.edl.details || 'QUSB_BULK')}}）尚未安装 WinUSB 驱动，请点右侧「一键安装 9008 驱动」</strong>（单次授权约 2 秒完成，免 Zadig、无需拔线）。`
+              : `<strong>⚠️ 平板 9008 当前挂在传统串口驱动（${{escapeHtml(svc)}}），请点右侧「一键切换 WinUSB 驱动」</strong>（单次授权自动切换，免 Zadig、不删原驱动，切完即可 6 秒刷入）。`;
+          }}
         }} else {{
           rTxt.innerHTML = `<strong>✓ 平板 9008 已连接（${{escapeHtml(app.edl.details || '05c6:9008')}}）</strong>，现在可以安全开始刷写。`;
         }}
-        btn.disabled = false;
-        btn.textContent = btnRealText[app.mode] || '开始正式执行';
-        btn.classList.add('ready-pulse');
+        btn.disabled = Boolean(app.edl.needs_winusb);
+        btn.textContent = app.edl.needs_winusb
+          ? (app.edl.driver_missing ? '请先点上方安装 9008 驱动…' : '请先点上方切换 WinUSB 驱动…')
+          : (btnRealText[app.mode] || '开始正式执行');
+        btn.classList.toggle('ready-pulse', !app.edl.needs_winusb);
         hint.textContent = app.edl.needs_winusb
-          ? '⚠️ 请先点上方「一键切换 WinUSB 驱动」，切换成功后直接点右下角刷入'
+          ? (app.edl.driver_missing ? '⚠️ 请先点上方「一键安装 9008 驱动」，亮绿灯后自动解锁刷入' : '⚠️ 请先点上方「一键切换 WinUSB 驱动」，切换成功后自动解锁刷入')
           : '✓ 9008 已就绪，点击右下角开始写入';
       }} else {{
         const runDrvBtn = $('btn-install-win-drv-run');
@@ -2307,7 +2404,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const unlockedFastbootOnly = cfg.mode === 'tablet_installer' && cfg.unlocked_bl && !cfg.firehose_path;
       const titles = {{
         tablet_installer: unlockedFastbootOnly
-          ? ['仅下载触控安装器镜像（手动 Fastboot 模式）', '未选 9008 引导文件，本次仅下载并校验镜像，不会自动向平板写机；如需一键 6 秒直刷请返回上一步选取 prog_firehose_ddr.elf。']
+          ? ['制备触控安装器镜像（手动 Fastboot 模式）', '未选 9008 引导文件，本次生成并校验带 AVB 页脚的镜像，不会自动向平板写机；如需一键 6 秒直刷请返回上一步选取 prog_firehose_ddr.elf。']
           : ['准备就绪 · 6 秒送入触控安装器', '只写 1 个引导分区，绝不触碰原厂底层保护区。'],
         pc_install: ['准备就绪 · 电脑端打包并直刷', '将按你设定的空间比例组装全部镜像并通过安全体检。'],
         update_macos: ['准备就绪 · 1 分钟无损升级 macOS', '旧版会自动留存，启动异常自动回滚。'],
@@ -2325,11 +2422,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }}
 
       const items = [
-        ['绿锁签名密钥', cfg.unlocked_bl ? (cfg.firehose_path ? '已解锁 Bootloader（9008 免签 6 秒直刷）' : '已解锁 Bootloader（仅下载镜像，手动 Fastboot）') : '内置公开 AOSP 密钥（免下载）'],
+        ['绿锁签名密钥', cfg.unlocked_bl ? (cfg.firehose_path ? '已解锁 Bootloader（9008 6 秒直刷）' : '已解锁 Bootloader（制备镜像，手动 Fastboot）') : '内置公开 AOSP 密钥（免下载）'],
       ];
       if (cfg.mode !== 'update_macos') {{
         items.push(['目标槽位', cfg.slot.toUpperCase() + ' 槽']);
-        items.push(['原厂引导备份', cfg.stock_boot || (unlockedFastbootOnly ? '（未选，仅下载镜像可留空）' : '（未选，请返回上一步）')]);
+        items.push(['原厂引导备份', cfg.stock_boot || (unlockedFastbootOnly ? '（未选，制备镜像可留空）' : '（未选，请返回上一步）')]);
       }}
       if (cfg.mode === 'pc_install') {{
         const pMap = {{ 'android-macos': 'Android + macOS 双系统', 'android-linux-macos': 'Android + Linux + macOS 三系统', 'macos-only': '纯单系统 macOS' }};
@@ -2355,15 +2452,18 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         const edl = await apiGet('/api/edl');
         app.edl = edl;
         const pill = $('pill-edl');
-        pill.className = 'status-pill ' + (edl.connected ? 'ok' : 'warn');
-        pill.innerHTML = `<span class="dot"></span> ${{edl.connected ? '已连上' : '待接入'}}`;
+        const edlOk = Boolean(edl.connected && !edl.needs_winusb);
+        pill.className = 'status-pill ' + (edlOk ? 'ok' : 'warn');
+        pill.innerHTML = `<span class="dot"></span> ${{edlOk ? '已连上' : (edl.connected ? (edl.driver_missing ? '缺驱动' : '待切驱动') : '待接入')}}`;
         updateCoachBanners();
       }} catch (_e) {{}} finally {{
         app.edlInFlight = false;
       }}
     }}
 
+    let inspectionId = 0;
     async function inspectSelectedFiles() {{
+      const requestId = ++inspectionId;
       const box = $('inspect-result');
       const rescueBox = $('boot-rescue-box');
       rescueBox.classList.add('hidden');
@@ -2374,6 +2474,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       try {{
         const res = await apiPost('/api/inspect', {{
           gpt_main0: $('inp-gpt0').value.trim(),
+          gpt_backup0: $('inp-gpt0-bak').value.trim(),
+          gpt_main4: $('inp-gpt4').value.trim(),
           stock_boot: $('inp-stock-boot').value.trim(),
           fw_dir: $('inp-fw-dir').value.trim(),
           slot: $('sel-slot').value,
@@ -2381,19 +2483,42 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           stock_vbmeta: $('inp-stock-vbmeta') ? $('inp-stock-vbmeta').value.trim() : '',
           testkey_abl: $('inp-testkey-abl') ? $('inp-testkey-abl').value.trim() : '',
         }});
+        if (requestId !== inspectionId) return;
         const lines = [];
         let hasWarn = false;
         if (res.gpt) {{
           if (res.gpt.ok) {{
             app.skuGb = res.gpt.sku_gb;
             $('sel-sku').value = String(res.gpt.sku_gb);
-            lines.push(`存储体检通过：${{res.gpt.sku_gb}} GB 机型（可用 ${{res.gpt.usable_gib}} GiB，底层保护分区完好）`);
-            if (res.gpt.already_carved) {{
-              lines.push('检测到这台平板之前已分过 macOS 分区：想保留安卓数据只重装 macOS，进平板后选「重装 macOS」；想改比例或彻底重来，选「全新安装」会自动覆盖旧分区（首次改大小需在安卓 Recovery 清一次数据）。');
-            }} else {{
-              lines.push('这是干净的原厂分区表：支持保留安卓系统装双/三系统（首次缩分区前请先备份安卓个人照片和资料）。');
+            const tables = res.gpt.backup_checked ? '主表与尾表一致' : '已检查主表，尾表待核对';
+            lines.push('存储 ' + res.gpt.sku_gb + ' GB，' + tables + '。识别到 ' + res.gpt.existing_systems.join(' / ') + ' 分区' + (res.gpt.shared ? '和共享分区' : '') + '。');
+            if (res.gpt.legacy_shared_data) {{
+              hasWarn = true;
+              lines.push('检测到旧版共享分区类型。电脑端已生成主表与尾表修复副本，请核对后再恢复。');
             }}
-          }} else {{ hasWarn = true; lines.push(`分区表异常：${{res.gpt.error}}`); }}
+            if (res.gpt.unknown_partitions && res.gpt.unknown_partitions.length) {{
+              hasWarn = true;
+              lines.push('发现额外分区：' + res.gpt.unknown_partitions.join(' / ') + '。重新分区前请确认用途。');
+            }}
+            if (res.gpt.already_carved) {{
+              lines.push('已有 macOS 分区。保留现有分区请选择更新或重装 macOS。');
+            }} else {{
+              lines.push('首次缩小安卓分区前请备份个人资料。缩容后需在 Recovery 完成数据初始化。');
+            }}
+          }} else {{ hasWarn = true; lines.push('分区表异常：' + res.gpt.error); }}
+        }}
+        if (res.lun4) {{
+          if (!res.lun4.ok) {{ hasWarn = true; lines.push(res.lun4.error); }}
+          for (const [name, slot] of Object.entries(res.lun4.slots || {{}})) {{
+            const status = slot.unbootable ? '已标记不可启动' : (slot.successful ? '已记录启动成功' : '尚无启动成功标记');
+            lines.push(name + (slot.active ? '（当前）' : '') + ' · ' + status + ' · 剩余尝试 ' + slot.retries + ' 次');
+          }}
+        }} else if (res.gpt) {{
+          hasWarn = true;
+          lines.push('补充本机 gpt_main4.bin 可核对安卓槽位和引导分区位置。');
+        }}
+        if (res.gpt || res.lun4) {{
+          lines.push('使用 ColorOS 或澎湃 OS 时，请核对引导备份与当前 ROM、槽位是否一致。分区表无法确认安卓数据解密和开机状态。');
         }}
         if (res.boot) {{
           if (res.boot.ok) {{
@@ -2436,7 +2561,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               if (oem.abl_ok) {{
                 st.style.color = 'var(--green)';
                 st.textContent = '✓ ' + oem.abl_msg + ' — 现在可直接点右下角「下一步」执行免降级 6 秒刷入！';
-                hasWarn = false;
               }} else if (oem.abl_msg) {{
                 st.style.color = 'var(--red)';
                 st.textContent = '✗ ' + oem.abl_msg;
@@ -2458,6 +2582,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         box.className = 'callout ' + (hasWarn ? 'warn' : 'ok');
         box.innerHTML = lines.map((l) => `<div>• ${{escapeHtml(l)}}</div>`).join('');
       }} catch (err) {{
+        if (requestId !== inspectionId) return;
         box.className = 'callout danger';
         box.textContent = '体检失败：' + err.message;
       }}
@@ -2511,6 +2636,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           $('job-banner').classList.remove('hidden');
           $('job-banner').textContent = '无法启动任务：' + err.message;
         }}
+        if (action !== 'update_macos' && cfg.firehose_path) checkFirehose();
         updateCoachBanners();
       }}
     }}
@@ -2534,7 +2660,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             msg.classList.remove('hidden', 'ok', 'warn', 'danger');
             if (data.status === 'done') {{
               msg.classList.add('ok');
-              msg.textContent = '✓ 原厂备份完成并已自动填入下方表单！平板仍保持在 9008，现在直接点右下角「下一步」即可。';
+              msg.textContent = '已备份本机引导和分区表，请核对下方体检结果。';
               await reloadBootstrapQuiet(true);
               await inspectSelectedFiles();
             }} else if (data.status === 'cancelled') {{
@@ -2613,6 +2739,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $('sidebar-ver').textContent = `TB322FC · ${{data.release_tag}}`;
       $('host-summary').textContent = `${{env.os}} (${{env.arch}})`;
 
+      $('btn-tool-toolkit').classList.toggle('hidden', !data.status_app_available);
       const keyPill = $('pill-key');
       if (data.bundled_key && data.bundled_key.sha1_ok) {{
         keyPill.className = 'status-pill ok';
@@ -2666,14 +2793,19 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         if (isWin && winDrv.applicable) {{
           drvHdrBtn.classList.remove('hidden');
           drvHdrBtn.textContent = winDrv.installed ? '修复 9008 驱动' : '一键安装 9008 驱动';
-          drvBox.classList.toggle('hidden', Boolean(winDrv.installed));
+          if (!app.winDrvBusy && !app.winDrvStickyError) {{
+            drvBox.classList.toggle('hidden', Boolean(winDrv.installed) && !app.edl.needs_winusb);
+          }}
         }} else {{
           drvHdrBtn.classList.add('hidden');
           drvBox.classList.add('hidden');
         }}
       }}
 
-      if (st.firehose_path && (forceBackupFields || !$('inp-firehose').value)) $('inp-firehose').value = st.firehose_path;
+      if (st.firehose_path && (forceBackupFields || !$('inp-firehose').value)) {{
+        $('inp-firehose').value = st.firehose_path;
+        checkFirehose();
+      }}
       if (st.stock_boot && (forceBackupFields || !$('inp-stock-boot').value)) $('inp-stock-boot').value = st.stock_boot;
       if (st.gpt_main0 && (forceBackupFields || !$('inp-gpt0').value)) $('inp-gpt0').value = st.gpt_main0;
       if (st.gpt_backup0 && (forceBackupFields || !$('inp-gpt0-bak').value)) $('inp-gpt0-bak').value = st.gpt_backup0;
@@ -2768,20 +2900,28 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       $(id).addEventListener('change', () => updateLayoutPreview());
     }});
 
-    ['inp-firehose', 'inp-stock-boot', 'inp-gpt0', 'inp-fw-dir', 'inp-upd-fw', 'inp-upd-disk', 'inp-upd-inv', 'inp-testkey-abl', 'inp-stock-vbmeta'].forEach((id) => {{
+    $('inp-firehose').addEventListener('input', () => checkFirehose(180));
+    $('inp-firehose').addEventListener('change', () => {{
+      if ($('inp-stock-boot').value.trim()) inspectSelectedFiles();
+    }});
+    ['inp-stock-boot', 'inp-gpt0', 'inp-gpt0-bak', 'inp-gpt4', 'inp-fw-dir', 'inp-upd-fw', 'inp-upd-disk', 'inp-upd-inv', 'inp-testkey-abl', 'inp-stock-vbmeta'].forEach((id) => {{
       if (!$(id)) return;
       $(id).addEventListener('input', updateCoachBanners);
       $(id).addEventListener('change', () => {{
         updateCoachBanners();
-        if (['inp-firehose', 'inp-gpt0', 'inp-stock-boot', 'inp-fw-dir', 'inp-testkey-abl', 'inp-stock-vbmeta'].includes(id) && $(id).value.trim()) {{
+        if (['inp-gpt0', 'inp-gpt0-bak', 'inp-gpt4', 'inp-stock-boot', 'inp-fw-dir', 'inp-testkey-abl', 'inp-stock-vbmeta'].includes(id)) {{
           inspectSelectedFiles();
         }}
       }});
     }});
 
-    $('sel-slot').addEventListener('change', refreshPrepVisibility);
+    $('sel-slot').addEventListener('change', () => {{ refreshPrepVisibility(); inspectSelectedFiles(); }});
+    $('chk-restore-gpt').addEventListener('change', () => {{
+      refreshPrepVisibility();
+      updateCoachBanners();
+    }});
     $('sel-ota-channel').addEventListener('change', () => {{
-      $('fld-ssh-host').classList.toggle('hidden', $('sel-ota-channel').value !== 'ssh');
+      $('fld-ssh-host').classList.toggle('hidden', $('sel-ota-channel').value === 'local_only');
     }});
 
     $('chk-unlocked-bl').addEventListener('change', () => {{
@@ -2793,15 +2933,19 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     async function runInstallWinDriver() {{
       const box = $('win-driver-box');
+      const title = $('win-driver-title');
       const msg = $('win-driver-msg');
       const btn = $('btn-install-win-drv');
       const hdrBtn = $('btn-install-win-drv-hdr');
       const runBtn = $('btn-install-win-drv-run');
       const rRunTxt = $('edl-radar-run-text');
+      app.winDrvBusy = true;
+      app.winDrvStickyError = false;
       if (box) box.classList.remove('hidden', 'ok', 'danger');
       if (box) box.classList.add('warn');
-      if (msg) msg.textContent = '正在弹出 Windows 管理员授权并一键安装/切换高通官方 WHQL WinUSB 驱动（约 2～15 秒）…';
-      if (rRunTxt && app.edl.needs_winusb) rRunTxt.innerHTML = '<strong>正在一键切换 9008 到高通官方 WinUSB 驱动…</strong> 请在弹出的 Windows 授权窗口点「是」。';
+      if (title) title.textContent = '正在静默安装/绑定高通官方 WHQL WinUSB 9008 驱动…';
+      if (msg) msg.textContent = '请在弹出的 Windows 管理员授权窗口点「是」，约 2 秒即可完成（免 Zadig、无需拔线）。';
+      if (rRunTxt && app.edl.needs_winusb) rRunTxt.innerHTML = '<strong>正在一键安装/切换高通官方 WinUSB 9008 驱动…</strong> 请在弹出的 Windows 授权窗口点「是」。';
       if (btn) btn.disabled = true;
       if (hdrBtn) hdrBtn.disabled = true;
       if (runBtn) runBtn.disabled = true;
@@ -2811,17 +2955,24 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           WIN_BRIDGE.postMessage({{ type: 'winDriverState', switchedFromCom: true, token: TOKEN }});
         }}
         if (box) box.className = 'callout ok';
-        if (msg) msg.textContent = '✓ ' + (res.message || '高通官方 WinUSB 9008 驱动已切换完成！');
+        if (title) title.textContent = '高通官方 9008 WinUSB 驱动已就绪';
+        if (msg) msg.textContent = '✓ ' + (res.message || '高通官方 WinUSB 9008 驱动已安装/切换完成！');
+        app.winDrvBusy = false;
         await reloadBootstrapQuiet(false);
         await refreshEdl();
       }} catch (err) {{
+        app.winDrvBusy = false;
+        app.winDrvStickyError = true;
         if (box) box.className = 'callout danger';
-        if (msg) msg.textContent = '驱动切换未完成：' + err.message;
-        if (rRunTxt && app.edl.needs_winusb) rRunTxt.innerHTML = `<strong>驱动切换未完成：</strong>${{escapeHtml(err.message)}}`;
+        if (title) title.textContent = '9008 驱动安装/切换未完成';
+        if (msg) msg.textContent = err.message;
+        if (rRunTxt && app.edl.needs_winusb) rRunTxt.innerHTML = `<strong>驱动安装/切换未完成：</strong>${{escapeHtml(err.message)}}`;
       }} finally {{
+        app.winDrvBusy = false;
         if (btn) btn.disabled = false;
         if (hdrBtn) hdrBtn.disabled = false;
         if (runBtn) runBtn.disabled = false;
+        updateCoachBanners();
       }}
     }}
     if ($('btn-install-win-drv')) $('btn-install-win-drv').addEventListener('click', runInstallWinDriver);
@@ -2846,7 +2997,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         }});
         const f = res.found || {{}};
         const labels = [];
-        if (f.firehose_path) {{ $('inp-firehose').value = f.firehose_path; labels.push('Firehose 引导'); }}
+        if (f.firehose_path) {{ $('inp-firehose').value = f.firehose_path; checkFirehose(); labels.push('Firehose 引导'); }}
         if (f.stock_boot) {{ $('inp-stock-boot').value = f.stock_boot; labels.push('原厂 boot'); }}
         if (f.gpt_main0) {{ $('inp-gpt0').value = f.gpt_main0; labels.push('主分区表'); }}
         if (f.gpt_backup0) {{ $('inp-gpt0-bak').value = f.gpt_backup0; labels.push('尾部分区表'); }}
@@ -2886,8 +3037,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           const res = (NATIVE_BRIDGE || WIN_BRIDGE) ? await nativePickPath(kind) : await apiPost('/api/pick-path', {{ kind }});
           if (res && res.path) {{
             $(targetId).value = res.path;
+            if (targetId === 'inp-firehose') checkFirehose();
+            $(targetId).dispatchEvent(new Event('change'));
             updateCoachBanners();
-            if (['inp-gpt0', 'inp-stock-boot', 'inp-fw-dir'].includes(targetId)) inspectSelectedFiles();
           }} else if (res && res.unsupported) {{
             alert('当前系统未检测到图形文件弹窗，请直接把路径粘贴到输入框中。');
           }}
@@ -2903,7 +3055,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       startJob('backup_9008', {{ dry_run: false }}, {{ inlineBackup: true }});
     }}
     $('btn-backup-run').addEventListener('click', launchBackup);
-    $('btn-coach-action').addEventListener('click', launchBackup);
+    $('btn-coach-action').addEventListener('click', () => {{
+      if (app.coachActionKind === 'install_drv') {{
+        runInstallWinDriver();
+      }} else {{
+        launchBackup();
+      }}
+    }});
 
     document.querySelectorAll('.confirm-chk').forEach((chk) => {{
       chk.addEventListener('change', () => {{

@@ -23,23 +23,22 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import email.utils
 import hashlib
-import http.client
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
-import socket
-import ssl
-import struct
 import subprocess
 import sys
 import time
-import tomllib
 import urllib.error
 import urllib.request
+
+INSTALLER_DIR = Path(__file__).resolve().parent
+if str(INSTALLER_DIR) not in sys.path:
+    sys.path.insert(0, str(INSTALLER_DIR))
+from elden_clock import MIN_VALID_CLOCK_EPOCH, is_cert_time_error, sync_system_clock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BOARD = REPO_ROOT / "boards/elden/board.toml"
@@ -52,217 +51,12 @@ SECTOR_BYTES = 4096
 PRIMARY_GPT_BYTES = 24_576  # LBA 0..5 ONLY (LBA 6 starts protected sda1 proinfo)
 BACKUP_GPT_BYTES = 20_480   # 5 sectors (16 KiB entries + 4 KiB backup header)
 MIN_BATTERY_PCT = 50
-MIN_VALID_CLOCK_EPOCH = 1_767_225_600.0  # 2026-01-01 00:00:00 UTC
-_NTP_EPOCH_DELTA = 2_208_988_800
-CLOCK_SNTP_SERVERS: tuple[str, ...] = (
-    "ntp.aliyun.com",
-    "ntp.tencent.com",
-    "time.apple.com",
-    "pool.ntp.org",
-)
-CLOCK_HTTP_ENDPOINTS: tuple[str, ...] = (
-    "http://connect.rom.miui.com/generate_204",
-    "http://connectivitycheck.platform.hicloud.com/generate_204",
-    "http://www.baidu.com/",
-    "http://captive.apple.com/hotspot-detect.html",
-)
-_CLOCK_SYNCED = False
 GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
     "https://gh-proxy.org/",
     "https://wget.la/",
     "https://hk.gh-proxy.org/",
 )
 _PREFERRED_GITHUB_MIRROR: str | None = None
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Return 3xx HTTP responses directly so plain-HTTP clock probes never redirect to HTTPS."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def is_cert_time_error(exc: BaseException | None) -> bool:
-    """Return True when an exception chain indicates TLS certificate not-yet-valid or expired."""
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if isinstance(cur, ssl.SSLCertVerificationError):
-            if getattr(cur, "verify_code", None) in (9, 10):
-                return True
-        msg = str(cur).lower()
-        if "certificate is not yet valid" in msg or "certificate has expired" in msg:
-            return True
-        nxt = getattr(cur, "reason", None)
-        if isinstance(nxt, BaseException) and id(nxt) not in seen:
-            cur = nxt
-            continue
-        cur = cur.__cause__ or cur.__context__
-    return False
-
-
-def _query_sntp_epoch(host: str, timeout_s: float = 2.5, min_valid_epoch: float = MIN_VALID_CLOCK_EPOCH) -> float | None:
-    """Query a single UDP/123 SNTP server (RFC 4330) using Python stdlib only."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(timeout_s)
-            sock.sendto(b"\x1b" + b"\x00" * 47, (host, 123))
-            data, _ = sock.recvfrom(1024)
-        if len(data) < 48:
-            return None
-        secs, frac = struct.unpack("!II", data[40:48])
-        if secs < _NTP_EPOCH_DELTA:
-            return None
-        epoch = float(secs - _NTP_EPOCH_DELTA) + (frac / 4_294_967_296.0)
-        return epoch if epoch >= min_valid_epoch else None
-    except OSError:
-        return None
-
-
-def _query_http_date_epoch(url: str, timeout_s: float = 6.0, min_valid_epoch: float = MIN_VALID_CLOCK_EPOCH) -> float | None:
-    """Read real UTC epoch from a plain-HTTP Date header (+ Age if cached) without following redirects."""
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    req = urllib.request.Request(
-        url,
-        method="HEAD",
-        headers={
-            "User-Agent": "elden-installer/1.0",
-            "Cache-Control": "no-cache",
-            "Pragma": "no-cache",
-        },
-    )
-    headers = None
-    try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            headers = resp.headers
-    except urllib.error.HTTPError as err:
-        headers = err.headers
-    except (OSError, http.client.HTTPException, ValueError):
-        return None
-    if not headers:
-        return None
-    date_hdr = headers.get("Date")
-    if not date_hdr:
-        return None
-    try:
-        dt = email.utils.parsedate_to_datetime(date_hdr)
-        age_raw = headers.get("Age", "0")
-        age_s = 0
-        if age_raw:
-            try:
-                age_s = max(0, int(str(age_raw).split(",", 1)[0].strip()))
-            except ValueError:
-                age_s = 0
-        epoch = dt.timestamp() + age_s
-        return epoch if epoch >= min_valid_epoch else None
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-def _apply_system_clock(epoch_s: float) -> bool:
-    """Set CLOCK_REALTIME via clock_settime syscall, falling back to BusyBox `date -u -s`."""
-    try:
-        time.clock_settime(time.CLOCK_REALTIME, float(epoch_s))
-        return True
-    except (AttributeError, OSError):
-        pass
-    try:
-        res = subprocess.run(
-            ["date", "-u", "-s", f"@{int(epoch_s)}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        return res.returncode == 0
-    except OSError:
-        return False
-
-
-def sync_system_clock(
-    *,
-    force: bool = False,
-    min_valid_epoch: float = MIN_VALID_CLOCK_EPOCH,
-    sntp_servers: tuple[str, ...] = CLOCK_SNTP_SERVERS,
-    http_endpoints: tuple[str, ...] = CLOCK_HTTP_ENDPOINTS,
-    set_clock_fn=None,
-) -> dict:
-    """Synchronize Linux RAM installer CLOCK_REALTIME via multi-source SNTP + plain-HTTP Date headers.
-
-    Qualcomm SM8750 PMIC RTC without Android's time_daemon offset boots far behind real time, causing
-    OpenSSL to reject HTTPS certificates with `certificate is not yet valid`. When an HTTP proxy is
-    active, plain-HTTP Date endpoints are probed first (carrying through the proxy); otherwise UDP
-    SNTP is probed first (immune to CDN cache staleness) with multi-endpoint HTTP Date fallback.
-    """
-    global _CLOCK_SYNCED
-    now_before = time.time()
-    if not force and _CLOCK_SYNCED and now_before >= min_valid_epoch:
-        return {
-            "ok": True,
-            "skipped": True,
-            "source": "cached",
-            "before": now_before,
-            "after": now_before,
-            "delta_s": 0.0,
-            "applied": False,
-        }
-
-    has_http_proxy = bool(os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY"))
-    probe_groups: list[tuple[str, tuple[str, ...]]] = (
-        [("http", http_endpoints), ("sntp", sntp_servers)]
-        if has_http_proxy
-        else [("sntp", sntp_servers), ("http", http_endpoints)]
-    )
-
-    apply_fn = set_clock_fn or _apply_system_clock
-    for kind, targets in probe_groups:
-        for target in targets:
-            epoch = (
-                _query_sntp_epoch(target, min_valid_epoch=min_valid_epoch)
-                if kind == "sntp"
-                else _query_http_date_epoch(target, min_valid_epoch=min_valid_epoch)
-            )
-            if epoch is None:
-                continue
-            before = time.time()
-            delta = epoch - before
-            applied = False
-            if abs(delta) > 30.0 or before < min_valid_epoch:
-                applied = bool(apply_fn(epoch))
-            _CLOCK_SYNCED = True
-            src = f"{kind}:{target}"
-            print(
-                f"[elden-clock] synced via {src} (delta={delta:+.1f}s, applied={applied}, "
-                f"utc={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(epoch))})",
-                file=sys.stderr,
-                flush=True,
-            )
-            return {
-                "ok": True,
-                "skipped": False,
-                "source": src,
-                "before": before,
-                "after": epoch,
-                "delta_s": delta,
-                "applied": applied,
-            }
-
-    now_fail = time.time()
-    print(
-        f"[elden-clock] WARNING: all SNTP/HTTP clock probes failed "
-        f"(current utc={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(now_fail))})",
-        file=sys.stderr,
-        flush=True,
-    )
-    return {
-        "ok": False,
-        "skipped": False,
-        "source": "",
-        "before": now_fail,
-        "after": now_fail,
-        "delta_s": 0.0,
-        "applied": False,
-    }
 
 
 def candidate_download_urls(url: str) -> list[str]:
@@ -384,37 +178,49 @@ def parse_prebuilt_sums(sums_path: Path) -> dict[str, str]:
     return result
 
 
+def inspect_lun0_device(lun0_dev: Path, *, board_toml: Path = DEFAULT_BOARD) -> dict:
+    """Read both GPTs from the actual ends of the disk before planning or updating."""
+    gpt = _load_module("elden_gpt_carve", REPO_ROOT / "scripts/elden_gpt_carve.py")
+    with lun0_dev.open("rb") as disk:
+        primary = disk.read(PRIMARY_GPT_BYTES)
+        info = gpt.inspect_lun0_gpt(primary, board_toml)
+        if disk.seek(0, os.SEEK_END) != info["total_sectors"] * SECTOR_BYTES:
+            raise ValueError("LUN0 实际容量与分区表不符，请检查主表和尾表。")
+        disk.seek(-BACKUP_GPT_BYTES, os.SEEK_END)
+        gpt.validate_backup_gpt(primary, disk.read(BACKUP_GPT_BYTES), info)
+    parts = gpt.installed_partitions(info, allow_legacy_shared=True, allow_unknown_tail=True)
+    return {
+        "unknown_partitions": gpt.check_known_tail(info),
+        "legacy_shared_data": "shared_data" in parts
+            and uuid.UUID(parts["shared_data"]["type_guid"]) == gpt.GUID_MS_BASIC_DATA,
+        "disk_sectors": info["total_sectors"],
+        "disk_gib": info["approx_decimal_gb"],
+        "already_carved": "macos" in parts,
+        "existing_partitions": parts,
+        "original_primary_gpt_bytes": primary,
+    }
+
+
 def plan_lun0_carve_from_device(
     lun0_dev: Path,
     *,
     board_toml: Path = DEFAULT_BOARD,
     android_userdata_gib: float = 0.0,
 ) -> dict:
-    """Read primary GPT (LBA 0..5) from LUN0 strictly read-only and compute safe sda17..sda19 carve."""
-    carve_mod = _load_module("elden_gpt_carve", REPO_ROOT / "scripts/elden_gpt_carve.py")
-    with lun0_dev.open("rb") as f:
-        gpt_primary = f.read(PRIMARY_GPT_BYTES)
-    if len(gpt_primary) != PRIMARY_GPT_BYTES:
-        raise ValueError(f"Short LUN0 GPT read ({len(gpt_primary)} B != {PRIMARY_GPT_BYTES} B)")
-    inspected = carve_mod.inspect_lun0_gpt(gpt_primary, board_toml=board_toml)
-    part_names = {p["name"] for p in inspected.get("partitions", [])}
-    already_carved = {"macos_esp", "macos_nvram", "macos"}.issubset(part_names)
-    userdata_gib = max(1, int(round(android_userdata_gib))) if android_userdata_gib > 0 else 1
-    carved = carve_mod.carve_lun0_gpt(
-        gpt_primary,
+    """Only explicit repartitioning needs a new layout."""
+    device = inspect_lun0_device(lun0_dev, board_toml=board_toml)
+    gpt = _load_module("elden_gpt_carve", REPO_ROOT / "scripts/elden_gpt_carve.py")
+    carved = gpt.carve_lun0_gpt(
+        device["original_primary_gpt_bytes"],
         board_toml=board_toml,
-        userdata_gib=userdata_gib,
+        userdata_gib=max(1, round(android_userdata_gib)),
     )
-    layout = carved["layout"]
     return {
-        "disk_sectors": inspected["total_sectors"],
-        "disk_gib": inspected["approx_decimal_gb"],
-        "already_carved": already_carved,
+        **device,
         "primary_gpt_bytes": carved["primary_blob"],
         "backup_gpt_bytes": carved["backup_blob"],
-        "backup_start_lba": int(layout["backup_gpt_start_lba"]),
-        "original_primary_gpt_bytes": gpt_primary,
-        "layout": layout,
+        "backup_start_lba": int(carved["layout"]["backup_gpt_start_lba"]),
+        "layout": carved["layout"],
     }
 
 
@@ -626,10 +432,6 @@ def ensure_reference_boot_a(boot_a_dev: Path, backup_dir: Path, *, allow_non_aos
     backup_dir.mkdir(parents=True, exist_ok=True)
     ref_path = backup_dir / "boot_a_ref.img"
     sign_mod = _load_module("elden_sign_boot", REPO_ROOT / "scripts/elden-sign-boot.py")
-    if ref_path.is_file() and ref_path.stat().st_size == BOOT_PARTITION_BYTES:
-        info = sign_mod.inspect_avb_boot(ref_path, expected_rollback_index=None)
-        if info.get("passed"):
-            return ref_path
     tmp = ref_path.with_suffix(".img.tmp")
     copied = 0
     with boot_a_dev.open("rb") as src, tmp.open("wb") as dst:
@@ -642,7 +444,7 @@ def ensure_reference_boot_a(boot_a_dev: Path, backup_dir: Path, *, allow_non_aos
     if copied != BOOT_PARTITION_BYTES:
         tmp.unlink(missing_ok=True)
         raise IOError(f"Short read backing up boot partition ({copied} B != {BOOT_PARTITION_BYTES} B)")
-    info = sign_mod.inspect_avb_boot(tmp, expected_rollback_index=None)
+    info = sign_mod.inspect_avb_boot(tmp, expected_rollback_index=None, check_shim_payload=False)
     if not info.get("passed"):
         if allow_non_aosp:
             # Keep raw backup of OEM boot_a for restore, but signal unlocked-BL raw GKI v4 path
@@ -657,11 +459,7 @@ def ensure_reference_boot_a(boot_a_dev: Path, backup_dir: Path, *, allow_non_aos
 def pad_raw_boot_to_partition(raw_boot_img: Path, out_img: Path) -> Path:
     """Pad a verified GKI v4 raw boot image to exact 96 MiB (for Route 2 unlocked BL without AOSP ref)."""
     sign_mod = _load_module("elden_sign_boot", REPO_ROOT / "scripts/elden-sign-boot.py")
-    payload = raw_boot_img.read_bytes()
-    payload, _ = sign_mod.repack_v2_to_gki_v4(payload)
-    shim_issues = sign_mod.check_elden_boot_shim_payload(payload)
-    if shim_issues:
-        raise ValueError(shim_issues[0]["message"])
+    payload, _ = sign_mod.repack_v2_to_gki_v4(raw_boot_img.read_bytes())
     if len(payload) > BOOT_PARTITION_BYTES:
         raise ValueError(f"Raw boot payload {len(payload)} B exceeds {BOOT_PARTITION_BYTES} B")
     out_img.write_bytes(payload + b"\x00" * (BOOT_PARTITION_BYTES - len(payload)))
@@ -703,8 +501,10 @@ def apply_carved_gpt(lun0_dev: Path, plan: dict, *, dry_run: bool = False) -> No
         subprocess.run(["blockdev", "--setrw", str(lun0_dev)], check=False)
     fd = os.open(str(lun0_dev), os.O_RDWR)
     try:
-        assert os.pwrite(fd, pri, 0) == PRIMARY_GPT_BYTES
-        assert os.pwrite(fd, bak, bak_lba * SECTOR_BYTES) == BACKUP_GPT_BYTES
+        if os.pwrite(fd, bak, bak_lba * SECTOR_BYTES) != BACKUP_GPT_BYTES:
+            raise IOError("Short write to backup GPT")
+        if os.pwrite(fd, pri, 0) != PRIMARY_GPT_BYTES:
+            raise IOError("Short write to primary GPT")
         os.fsync(fd)
         rb_pri = os.pread(fd, PRIMARY_GPT_BYTES, 0)
         rb_bak = os.pread(fd, BACKUP_GPT_BYTES, bak_lba * SECTOR_BYTES)
@@ -725,7 +525,7 @@ def sign_and_verify_final_boot_a(
 ) -> dict:
     """AVB-sign final macOS `boot-elden-esp-raw.img` inheriting live/backed-up `boot_a` props & rollback_index."""
     sign_mod = _load_module("elden_sign_boot", REPO_ROOT / "scripts/elden-sign-boot.py")
-    ref_info = sign_mod.inspect_avb_boot(reference_boot_a, expected_rollback_index=None)
+    ref_info = sign_mod.inspect_avb_boot(reference_boot_a, expected_rollback_index=None, check_shim_payload=False)
     if not ref_info.get("passed"):
         raise ValueError(f"Reference boot_a failed inspection: {ref_info.get('issues')}")
     sign_mod.sign_boot(
@@ -812,11 +612,12 @@ def run_preflight(
 ) -> dict:
     """Run strictly read-only on-device preflight checks before any partition or flash write."""
     pwr = read_linux_power_status(sysfs_power)
-    carve = plan_lun0_carve_from_device(
-        lun0_dev,
-        board_toml=board_toml,
-        android_userdata_gib=android_userdata_gib,
-    )
+    carve = inspect_lun0_device(lun0_dev, board_toml=board_toml)
+    layout = carve["existing_partitions"]
+    if not carve["already_carved"] or android_userdata_gib > 0:
+        layout = plan_lun0_carve_from_device(
+            lun0_dev, board_toml=board_toml, android_userdata_gib=android_userdata_gib,
+        )["layout"]
     boot_size = boot_a_dev.stat().st_size
     if boot_size == 0 and boot_a_dev.is_block_device():
         boot_size = int(subprocess.check_output(["blockdev", "--getsize64", str(boot_a_dev)], text=True).strip())
@@ -830,7 +631,7 @@ def run_preflight(
         "power_safe": pwr.safe_to_flash,
         "disk_gib": carve["disk_gib"],
         "already_carved": carve["already_carved"],
-        "layout": carve["layout"],
+        "layout": layout,
         "boot_a_bytes": boot_size,
         "prebuilt_entries": len(sums),
     }

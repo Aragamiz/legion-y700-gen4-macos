@@ -566,7 +566,10 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("--esp-fat", flash_src, "flash_esp.sh must pass --esp-fat to verify_release.py")
         restore_src = (REPO_ROOT / "scripts/restore_android_boot.sh").read_text()
         self.assertIn("--restore-gpt", restore_src, "restore_android_boot.sh must support --restore-gpt")
-        self.assertIn("EFI PART", restore_src, "restore_android_boot.sh must validate EFI PART signature")
+        self.assertIn("elden_restore.py", restore_src)
+        restore = (REPO_ROOT / "scripts/elden_restore.py").read_text()
+        self.assertIn("gpt.inspect_lun0_gpt", restore)
+        self.assertIn("gpt.validate_backup_gpt", restore)
 
     def test_thermal_guard_blocks_erhai_118c_and_accepts_elden_85c(self) -> None:
         """Pitfall #13: 8.8-inch elden inheriting 13.2-inch erhai cpuPassive=118C triggers silent HW over-temp reset."""
@@ -973,6 +976,21 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         dpu_cpp = self._file_section("drivers/soc/display/Sm8750Dpu/DpuFlip.cpp")
         self.assertIn("sm8750_dpu_mode", dpu_cpp)
 
+    def test_active_patch_ownership(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        with patch.object(sys, "path", [str(REPO_ROOT / "scripts"), *sys.path]):
+            from split_elden_patch import SUBSYSTEM_RULES, classify_path, load_series_diffs, parse_file_diffs
+
+        folder = REPO_ROOT / "patches/v1.0.0-elden"
+        series, _ = load_series_diffs(folder)
+        self.assertEqual(series, [name for name, _ in SUBSYSTEM_RULES])
+        for name in series:
+            sections = parse_file_diffs((folder / name).read_text(encoding="utf-8"))
+            for path in sections:
+                self.assertEqual(classify_path(path), name, path)
+
     def test_v0150_rebased_patch_invariants_and_zero_binaries(self) -> None:
         """Verify split v0.17.0 subsystem patch series is pure-text, non-overlapping, and preserves all elden invariants."""
         pdir = REPO_ROOT / "patches/v0.17.0-elden"
@@ -1133,7 +1151,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "sessionDidResignActiveNotification",
             "willSleepNotification",
             "didWakeNotification",
-            "guard !isDisplaySleeping, !prelockInFlight, Self.isSessionOnConsole()",
+            "wakeCheckPending: !wakeCheckWorks.isEmpty",
             "showLockingHud()",
         ):
             self.assertIn(marker, es, f"EldenStatus.swift missing Plan A / Pitfall #32 guard: {marker}")
@@ -1147,8 +1165,9 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         """Pitfall #32 hardening: dark-wake separation, CGSSessionScreenIsLocked rescue, root wake fallback & installer linkage."""
         import subprocess
         es = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text(encoding="utf-8")
+        state = (REPO_ROOT / "tools/EldenStatus/LockWakeState.swift").read_text(encoding="utf-8")
+        self.assertIn("struct EldenLockWakeState", state)
         for marker in (
-            "struct EldenLockWakeState",
             "onSystemWakeCompleted(displayAsleep:",
             "shouldRescueAwakeNativeLock(",
             "onSwitchVerifyTimeout(",
@@ -2279,8 +2298,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "scripts/package_toolkit_release.sh",
         )
         mutations = (
-            ("stale_readme_sha", "README.md", f"v1.0.0-elden / {latest_kg}", "v1.0.0-elden / 636d5575", "KNOWN_GOOD"),
-            ("stale_readme_en_sha", "README.en.md", f"v1.0.0-elden / {latest_kg}", "v1.0.0-elden / 636d5575", "KNOWN_GOOD"),
+            ("stale_readme_sha", "README.md", f"-elden / {latest_kg}", "-elden / 636d5575", "KNOWN_GOOD"),
+            ("stale_readme_en_sha", "README.en.md", f"-elden / {latest_kg}", "-elden / 636d5575", "KNOWN_GOOD"),
             ("stale_dev_zh_pitfalls", "docs/DEVELOPERS.zh.md", f"全部 {pitfall_count} 条实机踩坑", "全部 54 条实机踩坑", "pitfall count"),
             ("stale_perf_spec_sha", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", f"Current Promoted `KNOWN_GOOD`**: `{latest_kg}`", "Current Promoted `KNOWN_GOOD`**: `636d5575`", "header sha8"),
             ("stale_perf_spec_sec4_sha", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", f"Empirical Verification Ledger (Live `{latest_kg}`)", "Empirical Verification Ledger (Live `636d5575`)", "Section 4 sha8"),
@@ -3471,7 +3490,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     def test_pitfall112_dp_external_mode_switch_rollback_and_size_guard(self) -> None:
         """Pitfall #112: external DP mode-switch rollback, plug_gated reconciliation, vsync handoff & bounded size-mismatch retries."""
         p02 = (REPO_ROOT / "patches/v1.0.0-elden/02-display-dpu-backlight.patch").read_text(encoding="utf-8")
-        p06 = (REPO_ROOT / "patches/v1.0.0-elden/06-wifi-bt-usb-dp-gpu.patch").read_text(encoding="utf-8")
+        p06 = (REPO_ROOT / "patches/v1.0.0-elden/06-dp.patch").read_text(encoding="utf-8")
         for tok in (
             "enum class PlugSync",
             "gopexternal::plugSync(fPlugged, fExternal, display)",
@@ -3488,7 +3507,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "lastDemandMode_",
             "testModeSwitchRollbackAndFallback",
         ):
-            self.assertIn(tok, p06, f"06-wifi-bt-usb-dp-gpu.patch missing Pitfall #112 guard: {tok}")
+            self.assertIn(tok, p06, f"06-dp.patch missing Pitfall #112 guard: {tok}")
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

@@ -15,7 +15,7 @@ enum ToolboxScanner {
         FileManager.default.isExecutableFile(atPath: path)
     }
 
-    private static func runCapture(_ launchPath: String, _ args: [String], timeoutSec: TimeInterval = 2.0) -> (Int32, String) {
+    static func runCapture(_ launchPath: String, _ args: [String], timeoutSec: TimeInterval = 2.0) -> (Int32, String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: launchPath)
         proc.arguments = args
@@ -27,17 +27,17 @@ enum ToolboxScanner {
         } catch {
             return (-1, "")
         }
-        let deadline = Date().addingTimeInterval(timeoutSec)
-        while proc.isRunning && Date() < deadline {
-            usleep(25_000)
-        }
-        if proc.isRunning {
+        let timeout = DispatchWorkItem {
+            guard proc.isRunning else { return }
             proc.terminate()
             usleep(50_000)
             if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
-            return (-2, "")
         }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSec, execute: timeout)
+        // Drain while the child is alive. launchctl output can exceed the pipe capacity.
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        timeout.cancel()
         let out = String(data: data, encoding: .utf8) ?? ""
         return (proc.terminationStatus, out)
     }
@@ -135,23 +135,19 @@ enum ToolboxScanner {
         return false
     }
 
-    private static func locateCompanionScript(_ relativeCandidates: [String]) -> String? {
-        let home = NSHomeDirectory()
-        let roots = [
-            "/Library/Application Support/org.elden.Toolbox",
-            "/Users/Shared/elden-toolkit",
-            "\(home)/Desktop",
-            "\(home)/Downloads",
-            Bundle.main.bundleURL.deletingLastPathComponent().path,
-            Bundle.main.resourcePath ?? "",
-        ]
-        for root in roots where !root.isEmpty {
-            for rel in relativeCandidates {
-                let candidate = (root as NSString).appendingPathComponent(rel)
-                if fileExists(candidate) { return candidate }
-            }
-        }
-        return nil
+    static func installer(in app: URL) -> String? {
+        let embedded = app.appendingPathComponent(ComponentPackage.resources + "/install_elden_toolkit.sh")
+        if fileExists(embedded.path) { return embedded.path }
+        let parent = app.deletingLastPathComponent()
+        let tools = parent.deletingLastPathComponent()
+        guard parent.lastPathComponent == "EldenToolbox", tools.lastPathComponent == "tools" else { return nil }
+        let script = tools.appendingPathComponent("install_elden_toolkit.sh").path
+        return fileExists(script) ? script : nil
+    }
+
+    static func agentEnabled(_ label: String, in directory: String, overrides: String) -> Bool {
+        fileExists("\(directory)/\(label).plist") &&
+            !overrides.contains("\"\(label)\" => disabled") && !overrides.contains("\"\(label)\" => true")
     }
 
     private static func readRotationState() -> (Int?, Bool?) {
@@ -180,8 +176,7 @@ enum ToolboxScanner {
         let home = NSHomeDirectory()
         let userAgents = "\(home)/Library/LaunchAgents"
 
-        let toolboxInstalled = fileExists("/Applications/EldenToolbox.app") ||
-            Bundle.main.bundleIdentifier == "org.elden.EldenToolbox"
+        let toolboxInstalled = isExecutable("/Applications/EldenToolbox.app/Contents/MacOS/EldenToolbox")
         let statusInstalled = fileExists("/Applications/EldenStatus.app")
         let padPath = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
         let padInstalled = fileExists(padPath)
@@ -189,9 +184,12 @@ enum ToolboxScanner {
         let unlockAppInstalled = fileExists("/Applications/EldenUnlock.app")
         let unlockPluginInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle")
         let adminBundleInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenAdmin.bundle")
-        let faceInstalled = isExecutable("/Library/Application Support/org.elden.EldenUnlock/Face/elden-face")
         let powerkeyInstalled = isExecutable("/usr/local/libexec/elden-powerkey-sleep")
-        let otaInstalled = isExecutable("/usr/local/bin/elden-ota")
+        let otaInstalled = fileExists("/usr/local/bin/elden-ota") || fileExists("/usr/local/bin/elden-self-update")
+        let otaReady = isExecutable("/usr/local/bin/elden-ota") && isExecutable("/usr/local/bin/elden-self-update")
+            && fileExists("/opt/elden/repo/tools/EldenOta/elden-self-update.py")
+            && fileExists("/opt/elden/repo/scripts/elden_wizard/releases.py")
+            && isExecutable("/opt/elden/python/bin/python3")
         let hapticsInstalled = isExecutable("/usr/local/bin/elden-haptic")
 
         let statusRunning = isProcessRunning(exactName: "EldenStatus")
@@ -200,12 +198,15 @@ enum ToolboxScanner {
         let unlockdRunning = isProcessRunning(exactName: "elden-unlockd")
         let powerkeyRunning = isProcessRunning(exactName: "elden-powerkey-sleep")
 
-        let statusAgentOn = fileExists("\(userAgents)/org.elden.EldenStatus.plist")
-        let refreshdDaemonOn = fileExists("/Library/LaunchDaemons/org.elden.refreshd.plist")
-        let keyboardAgentOn = fileExists("\(userAgents)/org.elden.EldenKeyboard.plist")
-        let unlockDaemonOn = fileExists("/Library/LaunchDaemons/org.elden.unlockd.plist")
-        let powerkeyDaemonOn = fileExists("/Library/LaunchDaemons/org.elden.powerkey-sleep.plist")
-        let otaAgentOn = fileExists("/Library/LaunchAgents/org.elden.boot-healthy.plist") ||
+        let userOverrides = runCapture("/bin/launchctl", ["print-disabled", "gui/\(getuid())"]).1
+        let systemOverrides = runCapture("/bin/launchctl", ["print-disabled", "system"]).1
+        let statusAgentOn = agentEnabled("org.elden.EldenStatus", in: userAgents, overrides: userOverrides)
+        let keyboardAgentOn = agentEnabled("org.elden.EldenKeyboard", in: userAgents, overrides: userOverrides)
+        let daemons = "/Library/LaunchDaemons"
+        let refreshdDaemonOn = agentEnabled("org.elden.refreshd", in: daemons, overrides: systemOverrides)
+        let unlockDaemonOn = agentEnabled("org.elden.unlockd", in: daemons, overrides: systemOverrides)
+        let powerkeyDaemonOn = agentEnabled("org.elden.powerkey-sleep", in: daemons, overrides: systemOverrides)
+        let otaAgentOn = agentEnabled("org.elden.boot-healthy", in: "/Library/LaunchAgents", overrides: userOverrides) ||
             fileExists("/Library/LaunchAgents/org.erhai.boot-healthy.plist") ||
             fileExists("/System/Library/LaunchAgents/org.erhai.boot-healthy.plist")
 
@@ -217,6 +218,8 @@ enum ToolboxScanner {
         if powerkeyInstalled && powerkeyDaemonOn && !powerkeyRunning { stalledBtm.append("elden-powerkey-sleep") }
 
         let unlockSnap = unlockdRunning ? queryUnlockDaemonStatus() : nil
+        // The Face directory is readable only by the daemon.
+        let faceInstalled = unlockSnap?.faceAvailable == true
         let kbProbe = keyboardInstalled
             ? probeAppPermissions(
                 appBundlePath: "/Applications/EldenKeyboard.app",
@@ -258,13 +261,13 @@ enum ToolboxScanner {
         )
         let permissions = PermissionEvaluator.evaluate(evalInput)
 
-        let tools: [ToolRecord] = [
+        var tools: [ToolRecord] = [
             ToolRecord(
                 code: .toolbox,
                 installed: toolboxInstalled,
-                running: true,
+                running: Bundle.main.bundlePath == ToolCode.toolbox.appPath,
                 autostartEnabled: false,
-                detail: "当前正在运行",
+                detail: toolboxInstalled ? "已安装到应用程序" : "正在从外部目录运行",
                 primaryPath: "/Applications/EldenToolbox.app",
                 extras: ["独立管理中心"]
             ),
@@ -280,7 +283,8 @@ enum ToolboxScanner {
                 extras: [
                     statusAgentOn ? "登录自启：开" : "登录自启：关",
                     padInstalled ? "含 EldenPad 触控板" : "未含触控板",
-                ]
+                ],
+                needsRepair: !padInstalled || !isExecutable("/usr/local/bin/elden-refreshd") || !isExecutable("/usr/local/bin/elden-npud")
             ),
             ToolRecord(
                 code: .keyboard,
@@ -308,8 +312,10 @@ enum ToolboxScanner {
                 extras: [
                     unlockSnap?.pinEnabled == true ? "PIN：已设" : "PIN：未设",
                     unlockSnap?.patternEnabled == true ? "手势：已设" : "手势：未设",
-                    faceInstalled ? (unlockSnap?.faceEnrolled == true ? "人脸：已录入" : "人脸：未录入") : "无离线人脸组件",
-                ]
+                    faceInstalled ? (unlockSnap?.faceEnrolled == true ? "人脸：已录入" : "人脸：未录入")
+                                  : (unlockSnap?.faceAvailable == false ? "无离线人脸组件" : "人脸：待检测"),
+                ],
+                needsRepair: !unlockAppInstalled || !unlockPluginInstalled || !adminBundleInstalled
             ),
             ToolRecord(
                 code: .powerkey,
@@ -327,9 +333,10 @@ enum ToolboxScanner {
                 installed: otaInstalled,
                 running: false,
                 autostartEnabled: otaAgentOn,
-                detail: otaInstalled ? "CLI 已就绪" + (otaAgentOn ? " · 启动健康打卡已配置" : "") : "未安装",
+                detail: otaReady ? "已安装机内更新工具" : (otaInstalled ? "需补齐更新脚本或运行环境" : "未安装"),
                 primaryPath: "/usr/local/bin/elden-ota",
-                extras: [otaAgentOn ? "自动回滚保护：开" : "自动回滚保护：未配置"]
+                extras: [otaAgentOn ? "自动回滚保护：开" : "自动回滚保护：未配置"],
+                needsRepair: !otaReady
             ),
             ToolRecord(
                 code: .haptics,
@@ -341,6 +348,10 @@ enum ToolboxScanner {
                 extras: ["无后台进程"]
             ),
         ]
+
+        for index in tools.indices {
+            ComponentCatalog.inspect(&tools[index])
+        }
 
         let (_, sipOut) = runCapture("/usr/bin/csrutil", ["status"], timeoutSec: 1.5)
         let sipLine = sipOut.split(separator: "\n").first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "未知"
@@ -359,8 +370,8 @@ enum ToolboxScanner {
             rotationDegrees: rotDeg,
             rotationLocked: rotLocked,
             espLeaseReady: espReady,
-            toolkitScriptPath: locateCompanionScript(["install_elden_toolkit.sh", "tools/install_elden_toolkit.sh"]),
-            blackboxScriptPath: locateCompanionScript(["collect_blackbox_logs.sh", "scripts/collect_blackbox_logs.sh"]),
+            toolkitScriptPath: installer(in: Bundle.main.bundleURL),
+            blackboxScriptPath: Bundle.main.path(forResource: "collect_blackbox_logs", ofType: "sh"),
             restoreAuthDbPath: restorePath
         )
 
@@ -420,41 +431,98 @@ enum ToolboxScanner {
         }
         let execName = (appPath as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
         let execPath = "\(appPath)/Contents/MacOS/\(execName)"
-        let agentsDir = "\(NSHomeDirectory())/Library/LaunchAgents"
-        let plistPath = "\(agentsDir)/\(label).plist"
-        let uid = getuid()
+        if enable && !isExecutable(execPath) {
+            return (false, "未找到已安装的 \(execName)。")
+        }
+        let plist = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+        do {
+            try updateUserAgent(label: label, execPath: execPath, plist: plist, enable: enable) {
+                runCapture("/bin/launchctl", $0, timeoutSec: 3)
+            }
+            return (true, "已为 \(tool.displayName) \(enable ? "开启" : "关闭")登录自启。")
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
 
-        if enable {
-            guard isExecutable(execPath) else { return (false, "未找到已安装的 \(execName)。") }
-            try? FileManager.default.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
-            let plist: [String: Any] = [
-                "Label": label,
-                "ProgramArguments": [execPath],
-                "RunAtLoad": true,
-                "KeepAlive": false,
-                "LimitLoadToSessionType": "Aqua",
-            ]
-            guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) else {
-                return (false, "无法生成自启配置。")
-            }
-            do {
-                try data.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
-            } catch {
-                return (false, "写入 LaunchAgent 失败：\(error.localizedDescription)")
-            }
-            _ = runCapture("/bin/launchctl", ["enable", "gui/\(uid)/\(label)"], timeoutSec: 2.0)
-            let (printRc, _) = runCapture("/bin/launchctl", ["print", "gui/\(uid)/\(label)"], timeoutSec: 2.0)
-            if printRc == 0 {
-                _ = runCapture("/bin/launchctl", ["kickstart", "-k", "gui/\(uid)/\(label)"], timeoutSec: 3.0)
+    static func updateUserAgent(
+        label: String, execPath: String, plist: URL, enable: Bool,
+        launchctl: ([String]) -> (Int32, String)
+    ) throws {
+        let domain = "gui/\(getuid())"
+        let service = "\(domain)/\(label)"
+        let fm = FileManager.default
+        let previous = fm.fileExists(atPath: plist.path) ? try Data(contentsOf: plist) : nil
+
+        @discardableResult
+        func run(_ args: [String]) throws -> String {
+            let (rc, output) = launchctl(args)
+            if rc == 0 { return output }
+            let message = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw NSError(domain: "launchctl", code: Int(rc), userInfo: [
+                NSLocalizedDescriptionKey: "launchctl \(args[0]) 失败（\(rc)） \(message)"
+            ])
+        }
+
+        let loaded: Bool
+        do {
+            try run(["print", service])
+            loaded = true
+        } catch let error as NSError where error.code == 113 {
+            // launchctl print returns 113 when this service is not loaded.
+            loaded = false
+        }
+        let overrides = try run(["print-disabled", domain])
+        let wasDisabled = overrides.contains("\"\(label)\" => disabled") ||
+            overrides.contains("\"\(label)\" => true")
+        var changedOverride = false
+        var changedFile = false
+        do {
+            if enable {
+                let spec: [String: Any] = [
+                    "Label": label, "ProgramArguments": [execPath],
+                    "RunAtLoad": true, "KeepAlive": false, "LimitLoadToSessionType": "Aqua",
+                ]
+                let data = try PropertyListSerialization.data(fromPropertyList: spec, format: .xml, options: 0)
+                try fm.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: plist, options: .atomic)
+                changedFile = true
+                try run(["enable", service])
+                changedOverride = wasDisabled
+                try run(loaded ? ["kickstart", "-k", service] : ["bootstrap", domain, plist.path])
             } else {
-                _ = runCapture("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath], timeoutSec: 3.0)
+                try run(["disable", service])
+                changedOverride = !wasDisabled
+                if previous != nil {
+                    try fm.removeItem(at: plist)
+                    changedFile = true
+                }
+                if loaded { try run(["bootout", service]) }
             }
-            return (true, "已为 \(tool.displayName) 开启登录自启。")
-        } else {
-            _ = runCapture("/bin/launchctl", ["disable", "gui/\(uid)/\(label)"], timeoutSec: 2.0)
-            _ = runCapture("/bin/launchctl", ["bootout", "gui/\(uid)/\(label)"], timeoutSec: 3.0)
-            try? FileManager.default.removeItem(atPath: plistPath)
-            return (true, "已关闭 \(tool.displayName) 登录自启。")
+        } catch let cause {
+            var errors = [cause.localizedDescription]
+            if changedFile {
+                do {
+                    if let previous {
+                        try previous.write(to: plist, options: .atomic)
+                    } else {
+                        try fm.removeItem(at: plist)
+                    }
+                } catch {
+                    errors.append("恢复自启文件失败 \(error.localizedDescription)")
+                }
+            }
+            if changedOverride {
+                do {
+                    try run([wasDisabled ? "disable" : "enable", service])
+                } catch {
+                    errors.append("恢复自启状态失败 \(error.localizedDescription)")
+                }
+            }
+            throw NSError(domain: "EldenToolbox", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: errors.joined(separator: "\n")
+            ])
         }
     }
 

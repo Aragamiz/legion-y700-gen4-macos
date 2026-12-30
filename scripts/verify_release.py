@@ -1394,6 +1394,31 @@ def check_boot_bin(
     return errors, warnings, summary
 
 
+def boot_uefi_region(kernel: bytes) -> bytes:
+    """Return a plain kernel unchanged, or the BootShim + FD declared by Stage 0."""
+    magic = b"STAGE0-META-V1\x00\x00"
+    pos = kernel.find(magic)
+    if pos < 0:
+        return kernel
+
+    # struct stage0_meta in boot/stage0/handoff.h. orig_code1 and have_android are u32.
+    meta_end = pos + 272
+    if meta_end > len(kernel) or kernel[56:60] != b"ARMd" or kernel.find(magic, pos + 1) >= 0:
+        raise ValueError("Invalid Stage 0 ARM64 header or metadata")
+    stage0, _, _, offset, size = struct.unpack_from("<QIIQQ", kernel, pos + len(magic))
+    branch = struct.unpack_from("<I", kernel, 4)[0]
+    if (branch >> 26) != 0b000101 or 4 + ((branch & 0x03FFFFFF) << 2) != stage0:
+        raise ValueError("Stage 0 branch target does not match stage0_offset")
+    if stage0 > pos or offset < meta_end or size < 64 or offset + size > len(kernel):
+        raise ValueError("Invalid Stage 0 UEFI offset or size")
+    uefi = kernel[offset : offset + size]
+    if uefi[56:60] != b"ARMd" or (b"UEFI SHIM armed" not in uefi and b"_FVH" not in uefi):
+        raise ValueError("Stage 0 UEFI region is missing its BootShim")
+    if struct.unpack_from("<Q", uefi, 16)[0] > size:
+        raise ValueError("Stage 0 UEFI region is shorter than the BootShim image")
+    return uefi
+
+
 def check_boot_a_avb(
     path: Path,
     cfg: dict,
@@ -1425,9 +1450,15 @@ def check_boot_a_avb(
         k_sz = struct.unpack_from("<I", data, 8)[0]
         if k_sz > 0 and 4096 + k_sz <= size:
             kernel = data[4096 : 4096 + k_sz]
-            fvh_pos = kernel.find(b"_FVH")
-            if b"UEFI SHIM armed" in kernel or fvh_pos >= 0:
-                shim = kernel[: max(0, fvh_pos - 40)] if fvh_pos >= 40 else kernel[: min(len(kernel), 32768)]
+            try:
+                uefi_blob = boot_uefi_region(kernel)
+            except ValueError as exc:
+                errors.append(str(exc))
+                uefi_blob = b""
+            uefi_sz = len(uefi_blob)
+            fvh_pos = uefi_blob.find(b"_FVH")
+            if b"UEFI SHIM armed" in uefi_blob or fvh_pos >= 0:
+                shim = uefi_blob[: max(0, fvh_pos - 40)] if fvh_pos >= 40 else uefi_blob[: min(uefi_sz, 32768)]
                 if struct.pack("<Q", 0xAFFFA0000) in shim or struct.pack("<Q", 0xAFFF00000) in shim:
                     errors.append(
                         "TB322FC SHIM RAMOOPS REDLINE VIOLATION (Pitfall #71): boot_a esp-shim.bin embeds OnePlus erhai "
@@ -1439,13 +1470,13 @@ def check_boot_a_avb(
                         "TB322FC SHIM RAMOOPS REDLINE VIOLATION (Pitfall #71): boot_a esp-shim.bin missing TB322FC elden "
                         "ramoops 0xC2000000; rebuild esp-shim.bin with ERHAI_BOARD=elden."
                     )
-                if k_sz >= 4096 and len(shim) >= 64 and shim[56:60] == b"ARM\x64":
+                if uefi_sz >= 4096 and len(shim) >= 64 and shim[56:60] == b"ARM\x64":
                     image_bytes = struct.unpack_from("<Q", shim, 16)[0]
-                    if image_bytes < k_sz:
+                    if image_bytes < uefi_sz:
                         compiled_fd_bytes = image_bytes - len(shim)
                         errors.append(
                             f"TB322FC SHIM FD_BYTES REDLINE VIOLATION (Pitfall #77): boot_a esp-shim.bin ARM64 "
-                            f"IMAGE_BYTES={image_bytes:#x} does not cover embedded UEFI FD (kernel_size={k_sz:#x}, "
+                            f"IMAGE_BYTES={image_bytes:#x} does not cover embedded UEFI FD (uefi_size={uefi_sz:#x}, "
                             f"compiled FD_BYTES={compiled_fd_bytes} B -> instant Qualcomm CrashDump); rebuild "
                             f"compile_esp_parts against the real ~2.78 MiB erhai-esp.fd file with ERHAI_BOARD=elden."
                         )
@@ -1453,16 +1484,16 @@ def check_boot_a_avb(
                 lzma_guid = bytes.fromhex("98584eee143959429d6edc7bd79403cf")
                 fb_pos = 0
                 while True:
-                    gidx = kernel.find(lzma_guid, fb_pos)
+                    gidx = uefi_blob.find(lzma_guid, fb_pos)
                     if gidx < 0:
                         break
                     sec_start = gidx - 4
-                    if sec_start >= 0 and gidx + 18 <= len(kernel):
-                        d_off = struct.unpack_from("<H", kernel, gidx + 16)[0]
+                    if sec_start >= 0 and gidx + 18 <= uefi_sz:
+                        d_off = struct.unpack_from("<H", uefi_blob, gidx + 16)[0]
                         st_off = sec_start + d_off
-                        if st_off < len(kernel):
+                        if st_off < uefi_sz:
                             try:
-                                dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(kernel[st_off:])
+                                dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(uefi_blob[st_off:])
                             except lzma.LZMAError:
                                 dec = b""
                             sf_pos = dec.find(b"SimpleFbDxe.dll")
@@ -1631,6 +1662,7 @@ def check_qdl_xml(
     cfg: dict,
     allow_boot_a: bool = False,
     custom_gpt: bool = False,
+    gpt4: Path | None = None,
 ) -> tuple[list[str], list[dict]]:
     errors: list[str] = []
     programs: list[dict] = []
@@ -1646,6 +1678,13 @@ def check_qdl_xml(
     prot_s = part_cfg["lun0_protected_start"]
     prot_e = part_cfg["lun0_protected_end_inclusive"]
     allowed = part_cfg["allowed_targets"]
+    slots = None
+    if gpt4 is not None:
+        from elden_gpt_carve import read_lun4_entries
+        try:
+            slots = read_lun4_entries(gpt4)
+        except (OSError, ValueError) as exc:
+            return [str(exc)], programs
     lun0_ranges: list[tuple[int, int, str, str]] = []
     paired_macos_header_ranges: set[tuple[int, int]] = set()
     gpt_meta_loaded = False
@@ -1716,6 +1755,12 @@ def check_qdl_xml(
             lun0_ranges.append((start, end_incl, label, filename))
             continue
 
+        if slots is not None and label in ("boot_a", "boot_b"):
+            if not allow_boot_a:
+                errors.append(f"XML <program #{idx}> writes '{label}' without --allow-boot-a flag!")
+            if lun != 4 or count != 24576 or slots.get(label, ())[:2] != (start, end_incl):
+                errors.append(f"XML <program #{idx} {label}> does not match device LUN4 GPT")
+            continue
         if label == "boot_b":
             if not allow_boot_a:
                 errors.append(f"XML <program #{idx}> writes 'boot_b' without --allow-boot-a / --allow-boot flag!")
@@ -2571,6 +2616,7 @@ def main() -> int:
     ap.add_argument("--disk-sparse", type=Path, help="Optional Stage 2B disk.sparse to verify UniXNU SHNGDATA persistent store layout")
     ap.add_argument("--disk-header-sparse", type=Path, help="Optional Stage 2B disk-header.sparse paired with --disk-sparse")
     ap.add_argument("--macos-partition-sectors", type=int, default=None, help="Optional target macos partition 4K sector count for --disk-sparse verification")
+    ap.add_argument("--gpt4", type=Path, help="Match boot_a and boot_b XML writes to the supplied device LUN4 GPT")
     ap.add_argument("--xml", type=Path, help="Optional qdl XML to verify partition whitelist & protected LBA redline")
     ap.add_argument("--allow-boot-a", "--allow-boot", dest="allow_boot_a", action="store_true", help="Allow XML to target LUN4 boot_a or boot_b (requires explicit opt-in)")
     ap.add_argument("--custom-gpt", action="store_true", help="Allow custom LUN0 start/count >= 6,000,000 and custom LUN4 boot_{a,b} start (for 256 GB / 1 TB / B-slot / custom GPT while still hard-protecting sda1..sda15)")
@@ -2673,6 +2719,7 @@ def main() -> int:
             cfg,
             allow_boot_a=args.allow_boot_a,
             custom_gpt=args.custom_gpt,
+            gpt4=args.gpt4,
         )
         all_errors.extend(errs)
         report["checks"]["xml"] = {"path": str(args.xml), "programs": progs}

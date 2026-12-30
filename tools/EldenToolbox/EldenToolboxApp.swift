@@ -30,6 +30,111 @@ final class ToolboxViewModel: ObservableObject {
     @Published var bannerIsError = false
     @Published var selectedSection: ToolboxSection? = .overview
     @Published var permissionFilter: PermissionFilter = .ungrantedOnly
+    @Published var package = ComponentPackage.bundled()
+    @Published var componentMessage = ""
+    @Published var checkingComponents = false
+    @Published var checkingSystem = false
+    @Published var changing: ToolCode?
+    @Published var aligning = false
+    @Published var checkedSystem: SystemRelease?
+
+    var plan: AlignmentPlan? {
+        guard let catalog = package?.catalog, let snapshot else { return nil }
+        return AlignmentPlan(snapshot.tools, target: catalog)
+    }
+
+    var busy: Bool {
+        scanning || changing != nil || aligning || checkingComponents || checkingSystem
+    }
+
+    func checkSystem() {
+        guard !busy else { return }
+        checkingSystem = true
+        SystemUpdate.check(expectedUpdater: package?.catalog.revisions[ToolCode.ota.id]) { release in
+            self.checkedSystem = release
+            self.checkingSystem = false
+        }
+    }
+
+    func align() {
+        guard !busy, let source = package, let plan, !plan.changes.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "对齐 \(plan.changes.count) 个组件？"
+        alert.informativeText = plan.summary + "。保留现有自启和锁屏设置。完成后会检查系统版本，安装系统更新需要单独确认。"
+        alert.addButton(withTitle: "继续")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        aligning = true
+        checkedSystem = nil
+        Task {
+            do {
+                try await source.apply(plan.changes, aligning: true)
+                let updated = await Task.detached { ToolboxScanner.scan() }.value
+                snapshot = updated
+                let remaining = AlignmentPlan(updated.tools, target: source.catalog)
+                guard remaining.changes.isEmpty else {
+                    throw UpdateError("仍需处理 " + remaining.summary)
+                }
+                aligning = false
+                showBanner("组件已更新。请重新打开正在运行的应用。")
+                checkSystem()
+            } catch {
+                aligning = false
+                showBanner("对齐未完成，刷新后可继续。\(error.localizedDescription)", isError: true)
+                refresh()
+            }
+        }
+    }
+
+    func checkComponents() {
+        guard !busy else { return }
+        checkedSystem = nil
+        checkingComponents = true
+        Task {
+            defer { checkingComponents = false }
+            let local = ComponentPackage.bundled()
+            do {
+                let remote = try await ComponentPackage.latest()
+                if let local, local.catalog.isNewer(than: remote.catalog) {
+                    package = local
+                    componentMessage = "内置版本较新，使用 \(local.catalog.tag)"
+                } else {
+                    package = remote
+                    componentMessage = "已检查线上版本 · \(remote.catalog.tag)"
+                }
+            } catch {
+                package = local
+                componentMessage = error.localizedDescription + (local.map { " 使用内置版本 \($0.catalog.tag)" } ?? " 请下载完整工具箱。")
+            }
+        }
+    }
+
+    func change(_ tool: ToolRecord, uninstall: Bool = false) {
+        guard !busy else { return }
+        checkedSystem = nil
+        let source = package
+        let script = snapshot?.system.toolkitScriptPath
+        changing = tool.code
+        Task {
+            defer { changing = nil; refresh() }
+            do {
+                if let source {
+                    try await source.apply([tool], uninstall: uninstall)
+                } else if let script {
+                    let cmd = ComponentPackage.command(script: script, codes: [tool.code], installed: tool.installed, uninstall: uninstall)
+                    let (ok, message) = await Task.detached { ToolboxScanner.runAdminScript(shellCommand: cmd) }.value
+                    if !ok { throw UpdateError(message) }
+                } else {
+                    throw UpdateError("找不到组件安装脚本。")
+                }
+                let action = uninstall ? "已卸载" : (tool.installed ? "已更新" : "已安装")
+                let restart = !uninstall && tool.running && tool.code.appPath != nil
+                showBanner("\(action)\(tool.code.displayName)。" + (restart ? "重新打开应用后生效。" : ""))
+            } catch {
+                showBanner(error.localizedDescription, isError: true)
+            }
+        }
+    }
 
     enum PermissionFilter: String, CaseIterable, Identifiable {
         case ungrantedOnly = "未授权与待调整"
@@ -38,7 +143,7 @@ final class ToolboxViewModel: ObservableObject {
     }
 
     func refresh(autoFocusPermissionsIfFirstLoad: Bool = false) {
-        guard !scanning else { return }
+        guard !scanning, !aligning, !checkingSystem, changing == nil else { return }
         scanning = true
         let isFirst = (snapshot == nil)
         Task {
@@ -47,6 +152,7 @@ final class ToolboxViewModel: ObservableObject {
             }.value
             self.snapshot = snap
             self.scanning = false
+            if isFirst { checkComponents() }
             if autoFocusPermissionsIfFirstLoad && isFirst && !snap.actionRequiredPermissions.isEmpty {
                 self.permissionFilter = .ungrantedOnly
             }
@@ -118,6 +224,9 @@ private struct ToolboxRootView: View {
                 HStack(spacing: 8) {
                     Label(sec.title, systemImage: sec.symbol)
                     Spacer()
+                    if sec == .tools, let plan = vm.plan, !plan.changes.isEmpty {
+                        Text("\(plan.changes.count)").font(.caption.bold()).foregroundStyle(.orange)
+                    }
                     if sec == .permissions, let count = vm.snapshot?.actionRequiredPermissions.count, count > 0 {
                         Text("\(count)")
                             .font(.caption.bold())
@@ -212,10 +321,10 @@ private struct OverviewPage: View {
                         .font(.system(size: 38))
                         .foregroundStyle(snap.actionRequiredPermissions.isEmpty ? Color.green : Color.orange)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(snap.actionRequiredPermissions.isEmpty ? "工具箱与关键权限均已就绪" : "发现 \(snap.actionRequiredPermissions.count) 项未授权或未启用项")
+                        Text(snap.actionRequiredPermissions.isEmpty ? "关键权限已就绪" : "发现 \(snap.actionRequiredPermissions.count) 项未授权或未启用项")
                             .font(.title2.bold())
                         Text(snap.actionRequiredPermissions.isEmpty
-                             ? "所有已安装的 Y700 四代配套工具均已正常授权并运行。"
+                             ? "已安装组件所需的权限已开启。"
                              : "部分功能（如悬浮键盘自动弹出、触控板指针控制或触控锁屏）尚未完成授权，点击右侧按钮可逐项快速调整。")
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -238,6 +347,9 @@ private struct OverviewPage: View {
                 )
 
                 // Metric cards
+                if let plan = vm.plan, !plan.changes.isEmpty {
+                    Button("\(plan.changes.count) 个组件待对齐，查看详情") { vm.selectedSection = .tools }
+                }
                 HStack(spacing: 12) {
                     StatCard(title: "已安装组件", value: "\(snap.installedCount) / \(snap.tools.count)", symbol: "shippingbox.fill", tint: .blue)
                     StatCard(title: "运行中服务", value: "\(snap.runningCount)", symbol: "bolt.circle.fill", tint: .teal)
@@ -555,16 +667,48 @@ private struct ToolsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("配套组件与登录自启管理").font(.title3.bold())
-                        Text("应用级登录自启可在此直接开关；系统级安装或卸载会调用原生管理员密码弹窗。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                    Text("组件与自启").font(.title3.bold())
                     Spacer()
+                    Button(vm.checkingSystem ? "正在检查系统…" : "检查系统更新…") {
+                        vm.checkSystem()
+                    }
+                    .disabled(vm.busy || vm.plan?.changes.contains(where: { $0.code == .ota }) == true)
+                    Button(vm.checkingComponents ? "正在检查组件…" : "检查组件更新") {
+                        vm.checkComponents()
+                    }
+                    .disabled(vm.busy)
+                }
+                if !vm.componentMessage.isEmpty {
+                    Text(vm.componentMessage).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let plan = vm.plan {
+                    if !plan.changes.isEmpty {
+                        HStack(spacing: 16) {
+                            Text(plan.summary).font(.callout).fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Button(vm.aligning ? "正在对齐…" : "一键对齐…") { vm.align() }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(vm.busy)
+                        }
+                    } else if !plan.newer.isEmpty {
+                        Text(plan.summary).foregroundStyle(.secondary)
+                    } else if let system = vm.checkedSystem {
+                        if system.pendingRestart {
+                            Text("系统已写入，请重启后再次检查。")
+                        } else if system.updateAvailable {
+                            Text("组件已对齐，系统更新将在安装并重启后生效。")
+                        } else {
+                            Label("当前运行的系统与已安装组件均已对齐", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        }
+                    } else {
+                        Text("组件已对齐，点击「检查系统更新」核对当前运行的系统。").foregroundStyle(.secondary)
+                    }
                 }
 
                 ForEach(snap.tools) { rec in
-                    ToolRowCard(record: rec, toolkitScript: snap.system.toolkitScriptPath, vm: vm)
+                    ToolRowCard(record: rec, vm: vm)
                 }
             }
             .padding(20)
@@ -574,7 +718,6 @@ private struct ToolsPage: View {
 
 private struct ToolRowCard: View {
     let record: ToolRecord
-    let toolkitScript: String?
     @ObservedObject var vm: ToolboxViewModel
 
     var body: some View {
@@ -602,38 +745,48 @@ private struct ToolRowCard: View {
                     Text(record.detail).font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
-
-                HStack(spacing: 8) {
-                    if record.installed, let app = record.code.appPath, record.code != .toolbox {
-                        Button("打开") { ToolboxScanner.launchApp(app) }
-                            .controlSize(.small)
-                    }
-                    if record.installed && record.code.supportsUserAutostart {
-                        Toggle("登录自启", isOn: Binding(
-                            get: { record.autostartEnabled },
-                            set: { vm.toggleAutostart(tool: record.code, enable: $0) }
-                        ))
-                        .toggleStyle(.switch)
+            }
+            HStack(spacing: 8) {
+                let status = vm.package?.catalog.status(for: record)
+                if let status {
+                    Text(status.label(online: vm.package?.zipDigest != nil))
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(status == .update || status == .repair ? Color.orange : Color.secondary)
+                        .help(record.catalog.map { "\($0.tag) · \(($0.revisions[record.id] ?? "").prefix(10))" } ?? "")
+                }
+                Spacer()
+                if record.installed, let app = record.code.appPath, record.code != .toolbox {
+                    Button("打开") { ToolboxScanner.launchApp(app) }
+                        .controlSize(.small)
+                }
+                if record.installed && record.code.supportsUserAutostart {
+                    Toggle("登录自启", isOn: Binding(
+                        get: { record.autostartEnabled },
+                        set: { vm.toggleAutostart(tool: record.code, enable: $0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+                if vm.changing == record.code {
+                    ProgressView().controlSize(.small)
+                    Text("处理中…").font(.caption)
+                } else if vm.package != nil || vm.snapshot?.system.toolkitScriptPath != nil {
+                    if let action = status?.action ?? (status == nil && !record.installed ? "安装…" : nil) {
+                        Button(action) {
+                            vm.change(record)
+                        }
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
-                    if let script = toolkitScript, record.code != .toolbox {
-                        if !record.installed {
-                            Button("安装…") {
-                                vm.runAdminCommand("bash '\(script)' --yes --install \(record.code.rawValue)",
-                                                   successFallback: "已安装 \(record.code.displayName)。")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        } else {
-                            Button("卸载…") {
-                                vm.runAdminCommand("bash '\(script)' --yes --uninstall \(record.code.rawValue)",
-                                                   successFallback: "已卸载 \(record.code.displayName)。")
-                            }
-                            .controlSize(.small)
+                    if record.installed, record.code != .toolbox {
+                        Button("卸载…") {
+                            vm.change(record, uninstall: true)
                         }
+                        .controlSize(.small)
                     }
                 }
             }
+            .disabled(vm.busy)
 
             Text(record.code.summary)
                 .font(.caption)

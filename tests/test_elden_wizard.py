@@ -6,6 +6,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import shutil
+import subprocess
 import re
 import sys
 import tempfile
@@ -13,6 +16,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+from firehose_fixture import make_loader
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -21,9 +25,70 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import elden as wiz  # noqa: E402
+from elden_wizard import firehose, host, network, releases, toolkit, upstream  # noqa: E402
 
 
 class TestEldenWizardCore(unittest.TestCase):
+    def test_firehose_checks_elf_and_protocol_before_staging(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "prog_firehose_ddr.elf"
+            for content, hint in (
+                (b"not an ELF", "ELF"),
+                (make_loader()[:60], "加载段"),
+                (make_loader(elf64=True)[:-1], "加载段"),
+                (make_loader(entry=0x2000), "入口"),
+                (make_loader(b"unrelated ELF"), "协议"),
+                (make_loader("LinuxLoader".encode("utf-16le")), "LinuxLoader"),
+            ):
+                with self.subTest(hint=hint):
+                    path.write_bytes(content)
+                    report = firehose.inspect_firehose(path)
+                    self.assertFalse(report["ok"])
+                    self.assertIn(hint, report["error"])
+                    self.assertIn("xbl_s_devprg_ns.melf", report["error"])
+                    with self.assertRaises(ValueError):
+                        firehose.stage_firehose_for_qdl(path, Path(td), dry_run=True)
+
+    def test_firehose_rechecks_replaced_file_before_qdl(self):
+        import elden_restore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "loader"
+            stage = root / "stage"
+            data = make_loader(elf64=True) + b"second image"
+            path.write_bytes(data)
+            staged = stage / firehose.stage_firehose_for_qdl(path, stage, dry_run=False)
+            path.write_bytes(make_loader(b"LinuxLoader"))
+            with self.assertRaisesRegex(ValueError, "LinuxLoader"):
+                firehose.stage_firehose_for_qdl(path, stage, dry_run=False)
+            self.assertEqual(staged.read_bytes(), data)
+
+            run = mock.Mock()
+            with self.assertRaisesRegex(ValueError, "LinuxLoader"):
+                wiz.read_9008_backup(wiz.WizardState(work_dir=td), path, slot="a", qdl="qdl",
+                                     dry_run=False, run=run, progress=mock.Mock())
+            run.assert_not_called()
+            xml = stage / "restore.xml"
+            xml.write_text("<data/>", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "LinuxLoader"):
+                elden_restore.execute_plan(xml, config=wiz.DEFAULT_CONFIG, qdl="qdl", firehose=path,
+                                           serial="", flash=True, run=run)
+            self.assertFalse(any(call.args[0][0] == "qdl" for call in run.call_args_list))
+
+    def test_firehose_prompt_retries_after_invalid_cached_choice(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad"
+            bad.write_bytes(make_loader(b"LinuxLoader"))
+            good = Path(td) / "devprg"
+            good.write_bytes(make_loader())
+            state = wiz.WizardState(work_dir=td, firehose_path=str(bad))
+            with mock.patch("builtins.input", side_effect=["", str(good)]), redirect_stdout(io.StringIO()) as log:
+                selected = wiz.ask_firehose("Firehose", state, dry_run=False)
+            self.assertIn("LinuxLoader", log.getvalue())
+            self.assertEqual(selected, good.resolve())
+            self.assertEqual(state.firehose_path, str(good.resolve()))
+
     def test_clean_dragged_path(self):
         self.assertIsNone(wiz.clean_dragged_path("   "))
         with tempfile.TemporaryDirectory() as td:
@@ -53,6 +118,35 @@ class TestEldenWizardCore(unittest.TestCase):
             (wd / "wizard_state.json").write_text("{corrupt", encoding="utf-8")
             recovered = wiz.WizardState.load(wd)
             self.assertEqual(recovered.slot, "a")
+
+    def test_sync_status_locates_packaged_or_local_build(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(toolkit, "REPO_ROOT", Path(td)):
+            run = mock.Mock()
+            with self.assertRaises(FileNotFoundError):
+                toolkit.sync_status("tablet.local", run=run, dry_run=False)
+            run.assert_not_called()
+            for rel in ("build/EldenStatus.app", "EldenStatus.app"):
+                app = Path(td) / "tools/EldenStatus" / rel
+                exe = app / "Contents/MacOS/EldenStatus"
+                exe.parent.mkdir(parents=True)
+                exe.touch()
+                toolkit.sync_status("tablet.local", run=run, dry_run=False)
+                self.assertEqual(run.call_args.args[0][-2:], [f"{app}/", "tablet.local:/Applications/EldenStatus.app/"])
+
+    def test_full_toolkit_sync_is_independent_of_status_app(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(wiz, "REPO_ROOT", Path(td)):
+            (Path(td) / "README-TOOLKIT.md").touch()
+            state = wiz.WizardState(work_dir=td)
+            with (mock.patch.object(wiz, "ask_text", return_value="tablet.local"),
+                  mock.patch.object(wiz, "ask_yes_no", return_value=True),
+                  mock.patch.object(wiz, "run_cmd") as run, redirect_stdout(io.StringIO())):
+                self.assertEqual(wiz.flow_toolkit_sync(state, {"os": "Darwin"}), 0)
+            self.assertEqual(run.call_count, 2)
+            transfer, menu = [call.args[0] for call in run.call_args_list]
+            self.assertIn("elden.py", transfer)
+            self.assertIn("tools", transfer)
+            self.assertIn("--delete", transfer)
+            self.assertIn("install_elden_toolkit.sh", menu[-1])
 
     def test_avb_route_classification(self):
         r0 = wiz.classify_boot_avb_route({"pubkey_sha1": wiz.AOSP_TESTKEY_PUB_SHA1, "rollback_index": 0, "passed": True})
@@ -209,6 +303,7 @@ class TestEldenWizardCore(unittest.TestCase):
                 "y",                        # already backed up
                 str(wd / "gpt_main0.bin"),
                 str(wd / "boot_a.img"),
+                str(wd / "gpt_main4.bin"),
                 str(wd / "fw"),
                 "",                         # skip sensors_pack
                 "1",                        # 16 GB RAM
@@ -223,6 +318,7 @@ class TestEldenWizardCore(unittest.TestCase):
             self.assertEqual(rc, 0)
             out = buf.getvalue()
             self.assertIn("elden_multiboot.py", out)
+            self.assertIn("--gpt4", out)
             self.assertIn("elden-assemble-macos.py", out)
             self.assertIn("prepare_stage2b.py", out)
             self.assertIn("qdl -n -s ufs", out)
@@ -397,9 +493,186 @@ class TestEldenWizardCore(unittest.TestCase):
                 self.assertEqual(json.loads((out / "root-inventory.json").read_text()), {"id": idx})
                 self.assertEqual(calibrate(out, Path(td) / "unused", live), out)
 
+    def test_single_os_bundle_uses_carved_disk_geometry_and_actual_payloads(self):
+        from test_multiboot_toolkit import make_synthetic_stock_lun0_gpt
+        from multiboot.gpt_planner import carve_multiboot_gpt
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            primary = make_synthetic_stock_lun0_gpt()
+            (root / "gpt.bin").write_bytes(primary)
+            plan = root / "plan"
+            bundle = root / "bundle"
+            bundle.mkdir()
+            subprocess.run([sys.executable, str(wiz.SCRIPTS_DIR / "elden_gpt_carve.py"),
+                            "--gpt-main", str(root / "gpt.bin"), "--out-dir", str(plan)],
+                           capture_output=True, check=True)
+            spec = json.loads((plan / "layout_summary.json").read_text())["macos"]
+            self.assertEqual(wiz.macos_disk_geometry(plan, 256, dry_run=False),
+                             (spec["disk_size_mib"], spec["num_sectors"]))
+            for name in ("esp.fat", "macos_nvram.img", "disk.sparse", "disk-header.sparse", "boot-elden-esp-signed.img"):
+                (bundle / name).write_bytes(b"fixture")
+            xmls = wiz.stage_single_os_bundle(plan, bundle, dry_run=False, run=wiz.run_cmd)
+            self.assertEqual(xmls, ["flash_gpt0_macos.xml", "flash_stage2b_full.xml"])
+            self.assertTrue((bundle / "layout_summary.json").is_file())
+            (plan / "gpt0_macos_backup.bin").unlink()
+            with self.assertRaises(FileNotFoundError):
+                wiz.stage_single_os_bundle(plan, bundle, dry_run=False, run=wiz.run_cmd)
+            multi = carve_multiboot_gpt(primary, ("macos", "android"))["layout"]
+            (plan / "layout_summary.json").write_text(json.dumps(multi))
+            part = multi["by_name"]["macos"]
+            self.assertEqual(wiz.macos_disk_geometry(plan, 512, dry_run=False),
+                             (part["macos_disk_size_mib"], part["num_sectors"]))
+
+    def test_relocated_boot_a_matches_verified_xml_and_corrupt_lun4_fails(self):
+        from test_on_device_installer import make_gpt4, PREP, CFG
+        import elden_gpt_carve as gpt
+
+        with tempfile.TemporaryDirectory() as td:
+            table = Path(td) / "gpt_main4.bin"
+            xml = Path(td) / "install.xml"
+            make_gpt4(table, "a", boot_a_start=130000)
+            PREP.write_boot_a_only_xml(xml, "installer.img", CFG, slot="a", gpt4=table)
+            cmd = wiz.verify_installer_xml_cmd(xml, table)
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('start_sector="130000"', xml.read_text())
+            make_gpt4(table, "a")
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            for off in (4096 + 56, 8192 + 32):
+                data = bytearray(table.read_bytes())
+                data[off] ^= 1
+                table.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "CRC32"):
+                    gpt.read_lun4_entries(table)
+                make_gpt4(table, "a")
+
+    def test_bootloop_backup_keeps_diagnostics_without_picking_standby(self):
+        import elden_gpt_carve as gpt
+        from test_multiboot_toolkit import make_synthetic_stock_lun0_gpt
+        from test_on_device_installer import make_gpt4
+
+        with tempfile.TemporaryDirectory() as td:
+            state = wiz.WizardState(work_dir=td)
+            fh = Path(td) / "loader"
+            fh.write_bytes(make_loader())
+            pair = gpt.carve_lun0_gpt(make_synthetic_stock_lun0_gpt(), userdata_gib=64)
+
+            def read(cmd, *, cwd, dry_run=False):
+                self.assertNotIn("write", cmd)
+                if "0/0+6" in cmd:
+                    (cwd / "gpt_main0.bin").write_bytes(pair["primary_blob"])
+                    make_gpt4(cwd / "gpt_main4.bin", "a", unbootable=True)
+                else:
+                    self.assertEqual(cmd.count("read"), 1)
+                    (cwd / "gpt_backup0.bin").write_bytes(pair["backup_blob"])
+
+            with self.assertRaisesRegex(ValueError, "unbootable"):
+                wiz.read_9008_backup(state, fh, slot="b", qdl="qdl", dry_run=False,
+                                     run=read, progress=lambda *_: None)
+            report = next(Path(td).glob("backups/*/diagnosis.json"))
+            self.assertTrue(json.loads(report.read_bytes())["slots"]["boot_a"]["unbootable"])
+            self.assertTrue((report.parent / "gpt_backup0.bin").is_file())
+            self.assertFalse(state.stock_boot)
+
+    def test_slot_b_backup_and_restore_share_verified_geometry(self):
+        import elden_gpt_carve as gpt
+        import elden_restore
+        from test_multiboot_toolkit import make_synthetic_android_v4_boot, make_synthetic_stock_lun0_gpt
+        from test_on_device_installer import make_gpt4
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = wiz.WizardState(work_dir=td)
+            fh = root / "loader"
+            fh.write_bytes(make_loader())
+            carved = gpt.carve_lun0_gpt(make_synthetic_stock_lun0_gpt())
+            backup_start = carved["layout"]["backup_gpt_start_lba"]
+
+            def read(cmd, *, cwd, **kwargs):
+                self.assertIn("-R", cmd)
+                self.assertNotIn("write", cmd)
+                if "0/0+6" in cmd:
+                    (cwd / "gpt_main0.bin").write_bytes(carved["primary_blob"])
+                    make_gpt4(cwd / "gpt_main4.bin", "b")
+                else:
+                    self.assertIn("4/213318+24576", cmd)
+                    self.assertIn("4/113318+1", cmd)
+                    self.assertIn(f"0/{backup_start}+5", cmd)
+                    (cwd / "gpt_backup0.bin").write_bytes(carved["backup_blob"])
+                    (cwd / "boot_a_head.bin").write_bytes(bytes(4096))
+                    with (cwd / "boot_b.img").open("wb") as stream:
+                        stream.write(make_synthetic_android_v4_boot()[0])
+                        stream.truncate(96 << 20)
+
+            folder = wiz.read_9008_backup(state, fh, slot="a", qdl="qdl", dry_run=False,
+                                          run=read, progress=lambda *_: None)
+            self.assertEqual(wiz.WizardState.load(root).slot, "b")
+            stock, lun4 = Path(state.stock_boot), Path(state.gpt_main4)
+            self.assertTrue(wiz.inactive_slot_is_blank(stock, lun4, "b"))
+            self.assertFalse(wiz.inactive_slot_is_blank(stock, lun4, "a"))
+            (folder / "boot_a_head.bin").write_bytes(b"unrecognized" + bytes(4084))
+            self.assertFalse(wiz.inactive_slot_is_blank(stock, lun4, "b"))
+            stage = root / "stage"
+            stage.mkdir()
+            primary, tail = Path(state.gpt_main0), Path(state.gpt_backup0)
+            xml = elden_restore.stage_plan(stage, "b", stock, lun4, primary, tail)
+            commands = []
+
+            def run(cmd, **kwargs):
+                if cmd[0] == sys.executable:
+                    self.assertIn("--custom-gpt", cmd)
+                    subprocess.run(cmd, check=True, capture_output=True)
+                    return
+                commands.append(cmd)
+                if "-n" in cmd:
+                    for name in ("boot_b.img", "gpt_main0.bin", "gpt_backup0.bin"):
+                        (stage / f"readback_{name}").write_bytes(b"stale")
+                    return
+                self.assertEqual(commands[-2], [cmd[0], "-n", *cmd[1:]])
+                self.assertIn("4/213318+24576", cmd)
+                self.assertIn(f"0/{backup_start}+5", cmd)
+                self.assertIn("0/0+6", cmd)
+                for name in ("boot_b.img", "gpt_main0.bin", "gpt_backup0.bin"):
+                    dst = stage / f"readback_{name}"
+                    self.assertFalse(dst.exists())
+                    shutil.copyfile(stage / name, dst)
+                if len(commands) == 4:
+                    (stage / "readback_gpt_backup0.bin").write_bytes(b"wrong")
+
+            args = dict(config=wiz.DEFAULT_CONFIG, qdl="qdl", firehose=fh, serial="", flash=True, run=run)
+            elden_restore.execute_plan(xml, **args)
+            with self.assertRaisesRegex(RuntimeError, "readback_gpt_backup0"):
+                elden_restore.execute_plan(xml, **args)
+            for offset in (0, -4096, -4096 + 16, -4096 + 56):
+                bad = bytearray(carved["backup_blob"])
+                bad[offset] ^= 1
+                tail.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, "Backup GPT"):
+                    elden_restore.stage_plan(stage, "b", stock, lun4, primary, tail)
+            tail.unlink()
+            with self.assertRaises(FileNotFoundError):
+                elden_restore.stage_plan(stage, "b", stock, lun4, primary, tail)
+
+    def test_assembly_cache_repairs_old_wizard_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "assembly"
+            state = wiz.WizardState(work_dir=td)
+            state.record_assembly(work)
+            self.assertEqual(Path(state.root_inventory), work / "volumes/root-inventory.json")
+            for name in (state.disk_img, state.root_inventory, state.apple_trustcache, state.desktop_collection):
+                Path(name).parent.mkdir(parents=True, exist_ok=True)
+                Path(name).touch()
+            state.root_inventory = str(work / "work/root-inventory.json")
+            state.desktop_collection = str(work / "out/desktop_collection.bin")
+            state.save()
+            restored = wiz.WizardState.load(Path(td))
+            self.assertTrue(Path(restored.root_inventory).is_file())
+            self.assertTrue(Path(restored.desktop_collection).is_file())
+
     def test_linux_wizard_detects_missing_cpio(self):
-        with mock.patch.object(wiz.platform, "system", return_value="Linux"), mock.patch.object(
-            wiz.shutil, "which", side_effect=lambda tool: None if tool == "cpio" else "/usr/bin/" + tool
+        with mock.patch.object(host.platform, "system", return_value="Linux"), mock.patch.object(
+            host.shutil, "which", side_effect=lambda tool: None if tool == "cpio" else "/usr/bin/" + tool
         ):
             env = wiz.detect_host_environment()
         self.assertEqual(env["missing_assemble"], ["cpio"])
@@ -468,6 +741,18 @@ class TestEldenWizardCore(unittest.TestCase):
             chosen = asm.compile_native_macho_inventory(Path(td), Path(td), prebuilt_hint=fake_pre)
             self.assertEqual(chosen, fake_pre.resolve())
 
+            data = Path(td) / "data"
+            with mock.patch.object(asm, "load_module"), mock.patch.object(asm.subprocess, "run"):
+                asm.stage_builtin_runtime_into_data(data, work=Path(td))
+            repo = data / "opt/elden/repo"
+            help_run = subprocess.run(
+                [sys.executable, "-I", "-B", str(repo / "tools/EldenOta/elden-self-update.py"), "--help"],
+                cwd=data, text=True, capture_output=True,
+                env=dict(os.environ, ELDEN_REPO_ROOT=str(repo), ELDEN_SKIP_RUNTIME_BOOTSTRAP="1"),
+            )
+            self.assertEqual(help_run.returncode, 0, help_run.stderr)
+            self.assertIn("--runtime-archive", help_run.stdout)
+
             # 4. build_assemble_cmd includes --bundle-runtime on fresh macOS installs only
             fresh_cmd = wiz.build_assemble_cmd(
                 host_os="Darwin",
@@ -484,7 +769,7 @@ class TestEldenWizardCore(unittest.TestCase):
             # 5. Zero-git fallback dry-run uses tarball URL
             st = wiz.WizardState(work_dir=str(Path(td) / "wiz"), mirror_mode="ghproxy_org")
             buf = io.StringIO()
-            with mock.patch.object(wiz, "_has_working_git", return_value=False), redirect_stdout(buf):
+            with mock.patch.object(upstream, "_has_working_git", return_value=False), redirect_stdout(buf):
                 wiz.ensure_patched_upstream(st, dry_run=True)
             self.assertIn("免 git tarball+patch", buf.getvalue())
             self.assertIn(".tar.gz", buf.getvalue())
@@ -522,6 +807,37 @@ class TestEldenWizardCore(unittest.TestCase):
             )
             self.assertEqual(res_sb.returncode, 0, res_sb.stderr)
 
+    def test_local_upstream_is_read_only_and_failed_patch_keeps_last_build(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "developer"
+            subprocess.run(["git", "init", "-q", str(source)], check=True)
+            git = ["git", "-C", str(source)]
+            (source / "original").write_text("original\n")
+            subprocess.run([*git, "add", "original"], check=True)
+            subprocess.run([*git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "pin"], check=True)
+            pin = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            (source / "original").write_text("local work\n")
+            (source / "untracked").touch()
+            patches = root / "series-dir"
+            patches.mkdir()
+            (patches / "series").write_text("first.patch\n")
+            change = patches / "first.patch"
+            change.write_text("--- a/original\n+++ b/original\n@@ -1 +1 @@\n-original\n+patched\n")
+            state = wiz.WizardState(work_dir=td, upstream_dir=str(source), mirror_mode="offline")
+            with (mock.patch.object(upstream, "PATCH_SERIES_DIR", patches),
+                  mock.patch.object(upstream, "UPSTREAM_PINNED_COMMIT", pin)):
+                target = wiz.ensure_patched_upstream(state)
+                self.assertEqual((source / "original").read_text(), "local work\n")
+                self.assertTrue((source / "untracked").exists())
+                self.assertEqual(wiz.ensure_patched_upstream(state), target)
+                change.write_text("invalid patch")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    wiz.ensure_patched_upstream(state)
+                self.assertEqual((target / "original").read_text(), "patched\n")
+                self.assertEqual(wiz.WizardState.load(root).upstream_dir, str(target))
+
     def test_installer_image_cache_auto_refreshes_on_remote_sha256_change(self) -> None:
         """Online ensure_on_device_installer_image() must re-download a stale cached image when
         the remote .sha256 changes, reuse an up-to-date cache without re-downloading, and
@@ -543,17 +859,19 @@ class TestEldenWizardCore(unittest.TestCase):
             img_dst.write_bytes(old_bytes)
             # Simulate a previous wizard run that saved the cached image path
             st.installer_img_path = str(img_dst.resolve())
+            st.prebuilt_tag = "older-pc-release"
 
             downloaded: list[str] = []
 
             def fake_dl(url: str, dst: Path, *, state=None):
+                self.assertIn("/releases/latest/download/", url)
                 downloaded.append(dst.name)
                 if dst.name == wiz.INSTALLER_SHA_NAME:
                     dst.write_text(f"{new_sha}  {wiz.INSTALLER_IMG_NAME}\n", encoding="utf-8")
                 else:
                     dst.write_bytes(new_bytes)
 
-            with mock.patch.object(wiz, "_download_with_progress", side_effect=fake_dl):
+            with mock.patch.object(network, "_download_with_progress", side_effect=fake_dl):
                 # 1. Stale cached image must be refreshed automatically
                 out1 = wiz.ensure_on_device_installer_image(st, dry_run=False)
                 self.assertEqual(out1, img_dst.resolve())
@@ -565,6 +883,16 @@ class TestEldenWizardCore(unittest.TestCase):
                 out2 = wiz.ensure_on_device_installer_image(st, dry_run=False)
                 self.assertEqual(out2, img_dst.resolve())
                 self.assertEqual(downloaded, [wiz.INSTALLER_SHA_NAME])
+
+                # A bad replacement from a mirror must not destroy a verified cached image.
+                st.mirror_mode = "custom"
+                cached_sha = (cache_dir / wiz.INSTALLER_SHA_NAME).read_bytes()
+                new_bytes = b"incomplete"
+                new_sha = hashlib.sha256(b"another version").hexdigest()
+                with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                    wiz.ensure_on_device_installer_image(st)
+                self.assertEqual(img_dst.read_bytes(), b"NEW_INSTALLER_V2_FIXED")
+                self.assertEqual((cache_dir / wiz.INSTALLER_SHA_NAME).read_bytes(), cached_sha)
 
                 # 3. Offline mode returns cached image without touching network
                 downloaded.clear()
@@ -631,8 +959,8 @@ class TestEldenWizardCore(unittest.TestCase):
                 return dst
 
             with (
-                mock.patch.object(wiz, "_download_with_progress", side_effect=fake_dl),
-                mock.patch.object(wiz, "run_cmd"),
+                mock.patch.object(network, "_download_with_progress", side_effect=fake_dl),
+                mock.patch.object(releases, "run_cmd"),
             ):
                 out_dir = wiz.ensure_prebuilt_archives(st_direct, tag="v1.0.2-elden", dry_run=False)
                 self.assertTrue((out_dir / "elden-prebuilt-boot.tar.zst").is_file())

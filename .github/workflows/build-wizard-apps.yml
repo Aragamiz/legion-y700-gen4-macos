@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v1.0.2-elden) to upload built apps to"
+        description: "Optional existing GitHub Release tag (e.g. v1.0.3-elden) to upload built apps to"
         required: false
         default: ""
   push:
@@ -41,6 +41,13 @@ jobs:
           # 1. Stage standalone wizard scripts + bundled public AOSP testkey
           cp elden.py elden_gui.py "$REPO_DST/"
           cp -R keys config boards scripts templates "$REPO_DST/"
+          mkdir -p "$REPO_DST/patches" "$REPO_DST/tools/EldenOta"
+          cp -R patches/v1.0.0-elden "$REPO_DST/patches/"
+          cp tools/EldenOta/elden-self-update.py "$REPO_DST/tools/EldenOta/"
+          bash tools/EldenOta/build_elden_ota.sh --out "$REPO_DST/tools/EldenOta"
+          bash tools/EldenStatus/build_elden_status.sh --out "$RUNNER_TEMP/status"
+          mkdir -p "$REPO_DST/tools/EldenStatus"
+          cp -R "$RUNNER_TEMP/status/EldenStatus.app" "$REPO_DST/tools/EldenStatus/"
           find "$REPO_DST" -name "__pycache__" -type d -exec rm -rf {} +
 
           # 2. Bundle SHA-256-verified standalone arm64 Python 3.14 (stdlib tomllib + compression.zstd)
@@ -75,8 +82,14 @@ jobs:
           import compression.zstd, cryptography, sys, tomllib
           sys.path.insert(0, '$REPO_DST')
           import elden_gui as g
+          assert g.toolkit.status_app() is not None
           st = g.get_bundled_aosp_key_status()
           assert st['sha1_ok'], st
+          import tempfile, subprocess, os
+          with tempfile.TemporaryDirectory() as work:
+              g.upstream.ensure_patched_upstream(g.WizardState(work_dir=work), dry_run=True)
+              subprocess.run([sys.executable, '-I', '-B', str(g.REPO_ROOT / 'tools/EldenOta/elden-self-update.py'), '--help'],
+                             env=dict(os.environ, ELDEN_REPO_ROOT=str(g.REPO_ROOT)), cwd=work, check=True)
           print('MAC_BUNDLE_SMOKE_OK', sys.version.split()[0], cryptography.__version__, st)
           "
           codesign --verify --deep --strict "$APP"
@@ -171,8 +184,28 @@ jobs:
           }
           Get-ChildItem -Path $appDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 
-          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + Win32 SetupAPI 9008 probe + bundled driver + qdl)
-          & "$pyDir\python.exe" -c "import cryptography, sys, time; sys.path.insert(0, r'$appDir'); import elden_gui as g; st=g.get_bundled_aosp_key_status(); assert st['sha1_ok'], st; t0=time.monotonic(); edl=g._detect_9008_windows_setupapi(); dt_ms=(time.monotonic()-t0)*1000; assert isinstance(edl, dict) and 'connected' in edl, edl; drv=g.detect_windows_qcom_driver(); assert drv['applicable'] and drv['bundled_installer'], drv; print(f'WIN_BUNDLE_SMOKE_OK setupapi={dt_ms:.1f}ms', st, edl, drv)"
+          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + Win32 SetupAPI 9008 probe + bundled WHQL driver direct extract + qdl)
+          $smoke = @'
+          import cryptography, pathlib, sys, tempfile, time
+          sys.path.insert(0, sys.argv[1])
+          import elden_gui as g
+          from elden_wizard import edl
+
+          key = g.get_bundled_aosp_key_status()
+          assert key['sha1_ok'], key
+          start = time.monotonic()
+          device = edl._detect_9008_windows_setupapi()
+          elapsed_ms = (time.monotonic() - start) * 1000
+          assert isinstance(device, dict) and 'connected' in device, device
+          driver = g.detect_windows_qcom_driver()
+          assert driver['applicable'] and driver['bundled_installer'], driver
+          with tempfile.TemporaryDirectory(prefix='elden-drv-smoke-') as work:
+              out = pathlib.Path(work)
+              inf = edl._extract_qcserlib_from_qcom_exe(pathlib.Path(driver['bundled_installer']), out)
+              assert inf and inf.is_file() and (out / 'qcserlib.cat').is_file(), (inf, out)
+              print(f'WIN_BUNDLE_SMOKE_OK setupapi={elapsed_ms:.1f}ms inf={inf.name}', key, device, driver)
+          '@
+          & "$pyDir\python.exe" -B -c $smoke $appDir
           if ($LASTEXITCODE -ne 0) { throw "Embedded Python smoke check failed" }
           & "$binDir\qdl.exe" --version
 

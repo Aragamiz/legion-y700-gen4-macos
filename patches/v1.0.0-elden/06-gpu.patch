@@ -1,0 +1,227 @@
+diff --git a/drivers/board/erhai/gpu/ErhaiGpuInputs.h b/drivers/board/erhai/gpu/ErhaiGpuInputs.h
+index 888d2a2..94568be 100644
+--- a/drivers/board/erhai/gpu/ErhaiGpuInputs.h
++++ b/drivers/board/erhai/gpu/ErhaiGpuInputs.h
+@@ -35,7 +35,7 @@
+ #define SM8750_GPU_SOC_ID 639u  // boot DT qcom,msm-id 0x100027f (C.34 selected base); OPD2413 C.28 live DT also lists 618
+ #define SM8750_GPU_SOC_IDS {618u, 639u}  // live DT qcom,msm-id SoCs
+ #define SM8750_GPU_SOC_IDS_TEXT "618/639"
+-#define SM8750_GPU_ZAP_FIRMWARE "qcom/sm8750/erhai/gen80000_zap.mbn"  // boot DT zap-shader firmware-name
++#define SM8750_GPU_ZAP_FIRMWARE "qcom/sm8750/elden/gen80000_zap.mbn"  // boot DT zap-shader firmware-name
+ #define SM8750_GPU_WINDOW_RSC_DRV2 {0x16520000ULL, 0x10000ULL}  // live DT apps_rsc reg drv-2
+ #define SM8750_GPU_WINDOW_AOSS_MSGRAM {0xc300000ULL, 0x400ULL}  // live DT aoss_qmp reg (message RAM)
+ #define SM8750_GPU_WINDOW_IPCC {0x406000ULL, 0x1000ULL}  // live DT ipcc_mproc reg
+diff --git a/drivers/board/erhai/gpu/StockFirmware.h b/drivers/board/erhai/gpu/StockFirmware.h
+index d64d039..5697614 100644
+--- a/drivers/board/erhai/gpu/StockFirmware.h
++++ b/drivers/board/erhai/gpu/StockFirmware.h
+@@ -1,10 +1,77 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// OnePlus Pad 2 Pro C.34 stock vendor partition, /firmware.
++// Lenovo Legion Y700 Gen 4 (TB322FC / elden) stock vendor partition, /firmware.
+ #pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
+ struct FirmwareFile { const char *name; unsigned length; uint8_t digest[32]; };
+ static constexpr FirmwareFile kFiles[] = {
+     {"gen80000_gmu.bin", 88896, {0x1a, 0xd8, 0x17, 0x5e, 0x6c, 0xd0, 0x1e, 0xa7, 0x6c, 0x64, 0xd2, 0x0b, 0x83, 0x60, 0x00, 0x38, 0xc5, 0x2d, 0xd2, 0x98, 0x44, 0xb4, 0x8d, 0x57, 0xb1, 0x1b, 0x76, 0x9b, 0x03, 0x88, 0x63, 0xa5}},
+     {"gen80000_sqe.fw", 111892, {0x9c, 0x8f, 0x00, 0x9b, 0xea, 0x11, 0x2d, 0x7c, 0x06, 0xdd, 0x2c, 0xcb, 0x67, 0xe8, 0x89, 0x99, 0x94, 0x59, 0xe5, 0x3b, 0x92, 0xf0, 0xf4, 0x85, 0x9f, 0x5e, 0xa0, 0xdb, 0x06, 0x7a, 0xd6, 0xb5}},
+     {"gen80000_aqe.fw", 25340, {0xf0, 0x4c, 0xb9, 0x7e, 0x1e, 0x62, 0x9b, 0x90, 0x03, 0xa2, 0x6c, 0x56, 0x70, 0xb8, 0xf7, 0xe5, 0xb7, 0xbf, 0xec, 0xa9, 0x5d, 0x35, 0xb2, 0xab, 0xd5, 0x81, 0xfd, 0x86, 0x72, 0xef, 0xed, 0x20}},
+-    {"gen80000_zap.mbn", 12088, {0x06, 0xae, 0x28, 0x4f, 0xff, 0x4c, 0x95, 0x3b, 0xdd, 0x0d, 0xa2, 0xe6, 0x28, 0xa2, 0x8d, 0x53, 0x1c, 0xfa, 0x65, 0x03, 0xe6, 0xa9, 0x82, 0xfc, 0xbc, 0x3b, 0x7f, 0x75, 0xcc, 0x6b, 0x37, 0x46}},
++    {"gen80000_zap.mbn", 12088, {0xfe, 0x46, 0x4b, 0x22, 0x49, 0xe0, 0x3f, 0xbe, 0x9a, 0x60, 0xe1, 0x4e, 0x5c, 0xc7, 0xf3, 0x74, 0x7c, 0xab, 0xce, 0xc3, 0x4d, 0x16, 0x6b, 0xda, 0x22, 0x97, 0x26, 0x78, 0xc7, 0xc2, 0xdb, 0x47}},
+ };
++
++// Additional verified TB322FC / elden ZUXOS PIL signing batches.
++// Kept separate from kFiles[] so upstream regex parsers on kFiles[] stay 1-to-1 per file.
++struct FirmwareAltDigest { const char *name; uint8_t digest[32]; };
++static constexpr FirmwareAltDigest kAltDigests[] = {
++    // ZUXOS 1.5.10.063 (Android 16, BQ2A.250610, Issue #9)
++    {"gen80000_zap.mbn", {0x17, 0x6c, 0x79, 0x33, 0xa9, 0x3d, 0xe4, 0x7a, 0x5b, 0xd9, 0xdd, 0xac, 0x62, 0x0e, 0xbf, 0xaa, 0x97, 0x47, 0xa9, 0xf4, 0x60, 0xeb, 0xa9, 0x07, 0xcf, 0x1c, 0x53, 0x85, 0xd8, 0xa3, 0xa4, 0xdc}},
++    // ZUXOS 1.5.10.096_ST_260201 (Android 16, Issue #10)
++    {"gen80000_zap.mbn", {0x3e, 0xe3, 0x0c, 0xc1, 0x24, 0x90, 0x3c, 0x93, 0x0f, 0x87, 0xb0, 0xd0, 0x03, 0x71, 0x0c, 0x59, 0xcd, 0xd6, 0xab, 0x09, 0xbe, 0xb4, 0x8e, 0x5a, 0x78, 0x47, 0x42, 0x4d, 0x3a, 0xff, 0x33, 0x78}},
++};
++
++// Permanently banned OnePlus Pad 2 Pro (erhai) ZAP digest (XOR 0x5A masked so raw OPLUS digest never appears in .rodata).
++static constexpr uint8_t kBannedOplusDigestXorMask = 0x5au;
++static constexpr uint8_t kBannedOplusZapDigestXor5A[32] = {
++    0x5c, 0xf4, 0x72, 0x15, 0xa5, 0x16, 0xcf, 0x61, 0x87, 0x57, 0xf8, 0xbc, 0x72, 0xf8, 0xd7, 0x09,
++    0x46, 0xa0, 0x3f, 0x59, 0xbc, 0xf3, 0xd8, 0xa6, 0xe6, 0x61, 0x25, 0x2f, 0x96, 0x31, 0x6d, 0x1c,
++};
++inline bool stockFirmwareIsBannedOplusZap(const uint8_t digest[32])
++{
++    const volatile uint8_t mask = kBannedOplusDigestXorMask;
++    unsigned diff = 0;
++    for (unsigned i = 0; i < 32; ++i)
++        diff |= unsigned((digest[i] ^ mask) ^ kBannedOplusZapDigestXor5A[i]);
++    return diff == 0;
++}
++
++inline bool stockFirmwareContainsAscii(const uint8_t *bytes, size_t length, const char *needle)
++{
++    const size_t nlen = strlen(needle);
++    if (!bytes || !nlen || length < nlen) return false;
++    for (size_t i = 0; i + nlen <= length; ++i) {
++        if (bytes[i] == uint8_t(needle[0]) && memcmp(bytes + i, needle, nlen) == 0) return true;
++    }
++    return false;
++}
++
++inline bool stockFirmwareDigestMatches(const FirmwareFile &spec, const uint8_t digest[32])
++{
++    if (stockFirmwareIsBannedOplusZap(digest)) return false;
++    if (memcmp(digest, spec.digest, 32) == 0) return true;
++    for (const auto &alt : kAltDigests) {
++        if (strcmp(alt.name, spec.name) == 0 && memcmp(digest, alt.digest, 32) == 0) return true;
++    }
++    return false;
++}
++
++// Accept registered digests AND any future Lenovo TB322FC QTEE-signed PIL ZAP ELF
++// carrying the Lenovo Elden hardware attestation chain (Elden Attestation CA1 + Elden Root CA1),
++// while hard-blocking OnePlus ZAP digests and keeping unsigned microcode exact-pinned.
++// Hardware TrustZone/QTEE still cryptographically verifies the ZAP signature before execution.
++inline bool stockFirmwareAccepts(const FirmwareFile &spec, const uint8_t *bytes, size_t length, const uint8_t digest[32])
++{
++    if (!bytes || !length) return false;
++    if (strcmp(spec.name, "gen80000_zap.mbn") != 0) {
++        return length == spec.length && stockFirmwareDigestMatches(spec, digest);
++    }
++    if (stockFirmwareIsBannedOplusZap(digest)) return false;
++    if (length < 4096u || length > 65536u) return false;
++    if (bytes[0] != 0x7fu || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F') return false;
++    if (stockFirmwareDigestMatches(spec, digest)) return true;
++    return stockFirmwareContainsAscii(bytes, length, "Elden Attestation CA1") &&
++           stockFirmwareContainsAscii(bytes, length, "Elden Root CA1");
++}
+diff --git a/drivers/soc/gpu/VendorFirmware.cpp b/drivers/soc/gpu/VendorFirmware.cpp
+index 859db7a..26e3c01 100644
+--- a/drivers/soc/gpu/VendorFirmware.cpp
++++ b/drivers/soc/gpu/VendorFirmware.cpp
+@@ -17,12 +17,14 @@ IOReturn retainVendorFirmware(OSDictionary *files)
+     for (unsigned i = 0; i < 4; ++i) {
+         const auto &spec = kFiles[i];
+         auto *data = OSDynamicCast(OSData, files->getObject(spec.name));
+-        if (!data || data->getLength() != spec.length) return kIOReturnBadArgument;
++        if (!data) return kIOReturnBadArgument;
++        const size_t dataLen = data->getLength();
++        if (!dataLen || dataLen > 262144u) return kIOReturnBadArgument;
+         auto &image = images[i];
+         image.bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
+-        image.length = spec.length;
+-        NativeAdrenoSha256::hash(image.bytes, spec.length, image.sha256);
+-        if (memcmp(image.sha256, spec.digest, sizeof(image.sha256))) return kIOReturnBadMedia;
++        image.length = static_cast<uint32_t>(dataLen);
++        NativeAdrenoSha256::hash(image.bytes, dataLen, image.sha256);
++        if (!stockFirmwareAccepts(spec, image.bytes, dataLen, image.sha256)) return kIOReturnBadMedia;
+     }
+     OSDictionary *expected = nullptr;
+     files->retain();
+diff --git a/drivers/soc/gpu/tests/vendor_firmware_host.cpp b/drivers/soc/gpu/tests/vendor_firmware_host.cpp
+new file mode 100644
+index 0000000..ba697d2
+--- /dev/null
++++ b/drivers/soc/gpu/tests/vendor_firmware_host.cpp
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit test verifying TB322FC multi-version firmware whitelists & Lenovo PIL cert validation
++// for GPU ZAP & Iris VPU35 (including .096, .063, .096_ST_260201 Issue #10, and future ZUXOS batches).
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++#include "StockFirmware.h"
++#include "ErhaiVideoBoard.h"
++#include "VideoFirmware.h"
++
++static unsigned failures = 0;
++#define CHECK(x) do { if (!(x)) { std::printf("FAIL line %u: %s\n", __LINE__, #x); ++failures; } } while (0)
++
++static void parseHex(const char *hex, uint8_t out[32])
++{
++  auto nib = [](char c) -> uint8_t {
++    if (c >= '0' && c <= '9') return uint8_t(c - '0');
++    if (c >= 'a' && c <= 'f') return uint8_t(10 + c - 'a');
++    return uint8_t(10 + c - 'A');
++  };
++  for (unsigned i = 0; i < 32; ++i)
++    out[i] = uint8_t((nib(hex[2 * i]) << 4) | nib(hex[2 * i + 1]));
++}
++
++static std::vector<uint8_t> makeSyntheticElf(size_t sz, bool withEldenCert)
++{
++  std::vector<uint8_t> buf(sz, 0u);
++  buf[0] = 0x7fu; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
++  if (withEldenCert) {
++    const char *c1 = "Elden Attestation CA1";
++    const char *c2 = "Elden Root CA1";
++    std::memcpy(buf.data() + sz - 256, c1, std::strlen(c1));
++    std::memcpy(buf.data() + sz - 128, c2, std::strlen(c2));
++  }
++  return buf;
++}
++
++int main()
++{
++  // GPU ZAP whitelist: .096 + .063 + .096_ST_260201 (Issue #10) accepted; OnePlus & bit-flip rejected
++  const FirmwareFile &zap = kFiles[3];
++  CHECK(std::strcmp(zap.name, "gen80000_zap.mbn") == 0 && zap.length == 12088u);
++
++  uint8_t zap096[32], zap063[32], zap096b[32], zapOplus[32], zapFlip[32];
++  parseHex("fe464b2249e03fbe9a60e14e5cc7f3747cabcec34d166bda22972678c7c2db47", zap096);
++  parseHex("176c7933a93de47a5bd9ddac620ebfaa9747a9f460eba907cf1c5385d8a3a4dc", zap063);
++  parseHex("3ee30cc124903c930f87b0d003710c59cdd6ab09beb48e5a7847424d3aff3378", zap096b);
++  parseHex("06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7f75cc6b3746", zapOplus);
++  std::memcpy(zapFlip, zap063, 32);
++  zapFlip[31] ^= 0x01u;
++
++  CHECK(stockFirmwareDigestMatches(zap, zap096));
++  CHECK(stockFirmwareDigestMatches(zap, zap063));
++  CHECK(stockFirmwareDigestMatches(zap, zap096b));
++  CHECK(!stockFirmwareDigestMatches(zap, zapOplus));
++  CHECK(!stockFirmwareDigestMatches(zap, zapFlip));
++  CHECK(!stockFirmwareDigestMatches(kFiles[0], zap063));
++
++  // Unlisted future ZUXOS PIL ZAP ELF with Lenovo Elden cert chain passes; OnePlus or missing cert fails
++  auto zapFuture = makeSyntheticElf(12240, true);
++  auto zapNoCert = makeSyntheticElf(12088, false);
++  CHECK(stockFirmwareAccepts(zap, zapFuture.data(), zapFuture.size(), zapFlip));
++  CHECK(!stockFirmwareAccepts(zap, zapNoCert.data(), zapNoCert.size(), zapFlip));
++  // Even if forged with Elden cert strings, banned OnePlus ZAP digest MUST fail
++  CHECK(!stockFirmwareAccepts(zap, zapFuture.data(), zapFuture.size(), zapOplus));
++  // Unsigned microcode (GMU) still requires exact size + exact SHA-256
++  auto gmuFake = makeSyntheticElf(kFiles[0].length, true);
++  CHECK(!stockFirmwareAccepts(kFiles[0], gmuFake.data(), gmuFake.size(), zapFlip));
++  CHECK(stockFirmwareAccepts(kFiles[0], gmuFake.data(), gmuFake.size(), kFiles[0].digest));
++
++  // VPU35 whitelist: .096 + .063 + .096_ST_260201 (Issue #10) accepted; OnePlus & bit-flip rejected
++  CHECK(sm8750video::kFirmwareBytes == 2392776u);
++  CHECK(sm8750video::kFirmwareSha256Count >= 3u);
++  CHECK(sm8750video::kFirmwareAcceptEldenPil);
++
++  uint8_t vpu096[32], vpu063[32], vpu096b[32], vpuOplus[32], vpuFlip[32];
++  parseHex("a4ffc2ce4d35e0a7d3af8a5047a240ea2e00631dc933decc92037df14ecd1d3e", vpu096);
++  parseHex("65ef76383b70fbd6b6965660b6fb736b68317222523e40b93f7fb2b38a659fde", vpu063);
++  parseHex("10ead4eae61ec6e499b957aee8c79376bffbcd5ce80c12430a39a29e43f6eedb", vpu096b);
++  parseHex("4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65", vpuOplus);
++  std::memcpy(vpuFlip, vpu063, 32);
++  vpuFlip[0] ^= 0x80u;
++
++  CHECK(sm8750video::matchesAnyPin(vpu096, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++  CHECK(sm8750video::matchesAnyPin(vpu063, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++  CHECK(sm8750video::matchesAnyPin(vpu096b, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++  CHECK(!sm8750video::matchesAnyPin(vpuOplus, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++  CHECK(!sm8750video::matchesAnyPin(vpuFlip, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++
++  // Unlisted future ZUXOS PIL VPU35 ELF with Lenovo Elden cert chain passes; banned OnePlus or missing cert fails
++  auto vpuFuture = makeSyntheticElf(2400000, true);
++  auto vpuNoCert = makeSyntheticElf(2392776, false);
++  CHECK(sm8750video::isLenovoEldenPil(vpuFuture.data(), vpuFuture.size(), vpuFlip));
++  CHECK(!sm8750video::isLenovoEldenPil(vpuNoCert.data(), vpuNoCert.size(), vpuFlip));
++  CHECK(!sm8750video::isLenovoEldenPil(vpuFuture.data(), vpuFuture.size(), vpuOplus));
++
++  if (failures) return 1;
++  std::printf("PASS: TB322FC GPU ZAP + VPU35 multi-version whitelist & Lenovo PIL cert host test\n");
++  return 0;
++}

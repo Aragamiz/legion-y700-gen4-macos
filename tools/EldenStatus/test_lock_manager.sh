@@ -1,17 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Host unit tests for EldenLockWakeState in EldenStatus.swift (no GUI/WindowServer needed).
+# Host unit tests for EldenLockWakeState in LockWakeState.swift (no GUI/WindowServer needed).
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp="$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)/elden-switch.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
-grep -q '^// MARK: - EldenLockWakeState$' EldenStatus.swift
-grep -q '^// MARK: - EldenLockManager$' EldenStatus.swift
-sed -n '/^\/\/ MARK: - EldenLockWakeState$/,/^\/\/ MARK: - EldenLockManager$/p' EldenStatus.swift \
-  | sed '$d' > "$tmp/main.swift"
-
-cat >> "$tmp/main.swift" <<'TESTS'
+cat > "$tmp/main.swift" <<'TESTS'
 import Foundation
 
 // 1. Idle display sleep -> normal wake triggers lockscreen takeover.
@@ -19,12 +14,12 @@ do {
     var st = EldenLockWakeState()
     st.onDisplaySleepBegan(onConsole: true)
     assert(st.isDisplaySleeping && st.isSleeping && st.pendingLockAfterSleep)
-    assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true))
+    assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true, wakeCheckPending: false))
     assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: false))
     // A second wake notification and preheated shield teardown must not lose the sleep request.
     assert(st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: true))
-    assert(st.consumeWakeLockRequest(screenLocked: false))
-    assert(!st.consumeWakeLockRequest(screenLocked: false))
+    assert(st.consumeWakeLockRequest(screenLocked: false, at: .primary))
+    assert(!st.consumeWakeLockRequest(screenLocked: false, at: .primary))
     assert(!st.isSleeping && !st.pendingLockAfterSleep)
     assert(st.beginSwitchAttempt(onConsole: true))
     assert(st.switchedForCurrentLock)
@@ -36,6 +31,28 @@ do {
     assert(!st.switchedForCurrentLock && !st.isSleeping && !st.pendingLockAfterSleep)
 }
 
+// #53: native lock is still drawing at the early wake check. A notification
+// and an asynchronous AuthDB response cannot race the scheduled handoff.
+func testNativeLockDuringWake() {
+    for stillLocked in [false, true] {
+        var st = EldenLockWakeState()
+        st.onDisplaySleepBegan(onConsole: true)
+        assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+        assert(!st.consumeWakeLockRequest(screenLocked: true, at: .primary))
+        assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true, wakeCheckPending: true))
+        st.onNativeUnlock()
+        assert(st.pendingLockAfterSleep)
+        assert(st.consumeWakeLockRequest(screenLocked: stillLocked, at: .rescue))
+        assert(st.beginSwitchAttempt(onConsole: true))
+        assert(!st.consumeWakeLockRequest(screenLocked: true, at: .rescue))
+    }
+    var st = EldenLockWakeState()
+    assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
+    assert(!st.consumeWakeLockRequest(screenLocked: true, at: .primary))
+    assert(!st.consumeWakeLockRequest(screenLocked: false, at: .rescue))
+}
+testNativeLockDuringWake()
+
 // 2. Dark wake (didWake while display is still asleep) MUST NOT consume pendingLockAfterSleep.
 do {
     var st = EldenLockWakeState()
@@ -43,11 +60,11 @@ do {
     st.onSystemSleepBegan(onConsole: true)
     assert(st.pendingLockAfterSleep)
     assert(!st.onSystemWakeCompleted(displayAsleep: true, onConsole: true, screenLocked: true))
-    assert(!st.consumeWakeLockRequest(screenLocked: true))
+    assert(!st.consumeWakeLockRequest(screenLocked: true, at: .rescue))
     assert(st.isDisplaySleeping && !st.isSystemSleeping && st.pendingLockAfterSleep)
     // Subsequent real display wake still triggers takeover.
     assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
-    assert(st.consumeWakeLockRequest(screenLocked: true))
+    assert(st.consumeWakeLockRequest(screenLocked: true, at: .rescue))
     assert(!st.isSleeping && !st.pendingLockAfterSleep)
 }
 
@@ -56,7 +73,7 @@ do {
     var st = EldenLockWakeState()
     st.onSystemSleepBegan(onConsole: true)
     assert(st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: false))
-    assert(st.consumeWakeLockRequest(screenLocked: false))
+    assert(st.consumeWakeLockRequest(screenLocked: false, at: .primary))
     assert(!st.isSleeping && !st.pendingLockAfterSleep)
 }
 
@@ -64,15 +81,15 @@ do {
 do {
     var st = EldenLockWakeState()
     assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
-    assert(st.consumeWakeLockRequest(screenLocked: true))
+    assert(st.consumeWakeLockRequest(screenLocked: true, at: .rescue))
     // Native unlock completed during the primary wake delay.
     assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
-    assert(!st.consumeWakeLockRequest(screenLocked: false))
+    assert(!st.consumeWakeLockRequest(screenLocked: false, at: .primary))
     assert(!st.onDisplayWakeCompleted(onConsole: false, screenLocked: true))
     assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: false))
-    assert(st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true))
-    assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: false))
-    assert(!st.shouldRescueAwakeNativeLock(onConsole: false, screenLocked: true))
+    assert(st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true, wakeCheckPending: false))
+    assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: false, wakeCheckPending: false))
+    assert(!st.shouldRescueAwakeNativeLock(onConsole: false, screenLocked: true, wakeCheckPending: false))
 }
 
 // 5. Cancelling power-key sleep cannot retract an already issued login request.
@@ -80,7 +97,7 @@ do {
     var st = EldenLockWakeState()
     st.onPowerKeyPrelockStarted()
     assert(st.prelockInFlight)
-    assert(!st.consumeWakeLockRequest(screenLocked: true))
+    assert(!st.consumeWakeLockRequest(screenLocked: true, at: .rescue))
     assert(st.beginSwitchAttempt(onConsole: true))
     st.onPowerKeyCancelOrTimeout()
     assert(!st.prelockInFlight && st.switchInFlight)
@@ -105,7 +122,7 @@ do {
     assert(!st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
     assert(st.nativeRescueRetries == EldenLockWakeState.maxNativeRescueRetries)
     assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
-    assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true))
+    assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true, wakeCheckPending: false))
     st.onDisplaySleepBegan(onConsole: true)
     assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
     assert(st.nativeRescueRetries == 0)
@@ -120,14 +137,14 @@ func testSlowLoginHandoff() {
         st.onDisplaySleepBegan(onConsole: true)
         st.onSystemSleepBegan(onConsole: true)
         assert(st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
-        assert(st.consumeWakeLockRequest(screenLocked: true))
+        assert(st.consumeWakeLockRequest(screenLocked: true, at: .rescue))
         assert(st.beginSwitchAttempt(onConsole: true))
         if lateSystemWake {
             assert(!st.onSystemWakeCompleted(displayAsleep: false, onConsole: true, screenLocked: true))
         }
         st.onNativeUnlock() // old lock shield teardown cannot retract the switch
-        assert(!st.consumeWakeLockRequest(screenLocked: true))
-        assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true))
+        assert(!st.consumeWakeLockRequest(screenLocked: true, at: .rescue))
+        assert(!st.shouldRescueAwakeNativeLock(onConsole: true, screenLocked: true, wakeCheckPending: false))
         assert(st.switchInFlight && st.nativeRescueRetries == 0)
         assert(!st.beginSwitchAttempt(onConsole: true))
         st.onSessionResignedConsole()
@@ -165,7 +182,7 @@ do {
     assert(!st.onSystemWakeCompleted(displayAsleep: true, onConsole: true, screenLocked: true))
     assert(!st.consumeDeferredSwitchVerify())
     assert(!st.onDisplayWakeCompleted(onConsole: true, screenLocked: true))
-    assert(!st.consumeWakeLockRequest(screenLocked: true))
+    assert(!st.consumeWakeLockRequest(screenLocked: true, at: .rescue))
     assert(st.consumeDeferredSwitchVerify())
     assert(st.onSwitchVerifyTimeout(onConsole: true, screenLocked: true, soleDesktop: true))
     assert(st.switchInFlight && st.nativeRescueRetries == 1)
@@ -251,5 +268,5 @@ int main(int argc, char **) {
     return 0; // Process exit must release the lock.
 }
 CPP
-swiftc -import-objc-header "$tmp/EldenLockSwitch.h" "$tmp/main.swift" -o "$tmp/test_lock_manager"
+swiftc -import-objc-header "$tmp/EldenLockSwitch.h" LockWakeState.swift "$tmp/main.swift" -o "$tmp/test_lock_manager"
 "$tmp/test_lock_manager" "$tmp/probe"

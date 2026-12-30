@@ -31,6 +31,11 @@ for p in (str(THIS_DIR), str(SCRIPTS_DIR)):
 
 import elden_on_device_engine as engine  # noqa: E402
 import elden_tablet_install as ti  # noqa: E402
+from elden_boot_source import detect_active_slot, detect_bootloader_unlocked
+from elden_install_layout import (
+    clamp_custom_layout_sizes, installed_layout, install_steps, systems_for_layout, tb322fc_layout_options,
+    usable_gib_for_sku,
+)
 
 RELEASE_PATH = Path("/opt/erhai/release.json")
 FW_REPORT_PATH = Path("/run/erhai/fw-extract.json")
@@ -65,6 +70,7 @@ def probe_tb322fc_device(
     cmdline_path: Path = ABL_CMDLINE_PATH,
     power_sysfs: Path = Path("/sys/class/power_supply"),
     fw_report_path: Path = FW_REPORT_PATH,
+    lun0_dev: Path = Path("/dev/sda"),
 ) -> dict:
     """Read live TB322FC hardware, partition, firmware extraction, battery, and bootloader state."""
     ram_gb = 16
@@ -93,9 +99,11 @@ def probe_tb322fc_device(
     if not systems:
         systems = ["android"]
 
-    active_slot = engine.detect_active_slot(cmdline_path, partlabel_dir=partlabel_dir)
+    active_slot = os.environ.get("ELDEN_INSTALLER_SLOT") or detect_active_slot(
+        cmdline_path, partlabel_dir=partlabel_dir
+    )
     active_boot_dev = partlabel_dir / f"boot_{active_slot}"
-    unlocked = engine.detect_bootloader_unlocked(cmdline_path, boot_dev=active_boot_dev)
+    unlocked = detect_bootloader_unlocked(cmdline_path, boot_dev=active_boot_dev)
 
     pwr = ti.read_linux_power_status(power_sysfs)
     battery = pwr.battery_pct if pwr.battery_pct is not None else -1
@@ -111,12 +119,23 @@ def probe_tb322fc_device(
         except Exception:
             pass
 
-    installed = {"version": "existing", "layout": "android-macos"} if "macos" in systems else None
+    installed = None
+    if "macos" in systems:
+        plan = ti.inspect_lun0_device(lun0_dev)
+        parts = plan["existing_partitions"]
+        layout, _ = installed_layout(parts)
+        systems = list(systems_for_layout(layout))
+        sizes = []
+        for system in systems:
+            name = {"linux": "linux_rootfs", "android": "userdata"}.get(system, system)
+            sizes.append([system, round(parts[name]["num_sectors"] * ti.SECTOR_BYTES / (1 << 30))])
+        installed = {"version": "existing", "layout": layout, "sizes": sizes}
     return {
         "model": "TB322FC",
         "ram_gb": ram_gb,
         "disk_gb": disk_gb,
         "systems": systems,
+        "slot": active_slot,
         "battery": battery,
         "charging": charging,
         "unlocked": unlocked,
@@ -124,65 +143,6 @@ def probe_tb322fc_device(
         "fw_count": fw_count,
         "installed": installed,
     }
-
-
-def usable_gib_for_sku(disk_gb: int) -> int:
-    """Return practical user-allocatable GiB after protected sda1..sda15 (~23 GiB) + ESP/NVRAM."""
-    if disk_gb <= 256:
-        return 210
-    if disk_gb >= 900:
-        return 926
-    return 448
-
-
-def tb322fc_layout_options(disk_gb: int) -> list[dict]:
-    """Protected-sda1..sda15 layout choices for 256 GB / 512 GB / 1 TB TB322FC."""
-    usable = usable_gib_for_sku(disk_gb)
-    if disk_gb <= 256:
-        dual_and, tri_and, tri_lin = 64, 64, 56
-    elif disk_gb >= 900:
-        dual_and, tri_and, tri_lin = 256, 256, 128
-    else:
-        dual_and, tri_and, tri_lin = 128, 128, 96
-    return [
-        {"id": "android-macos", "parts": [["android", dual_and], ["macos", max(64, usable - dual_and)]]},
-        {
-            "id": "android-linux-macos",
-            "parts": [
-                ["android", tri_and],
-                ["linux", tri_lin],
-                ["macos", max(64, usable - tri_and - tri_lin)],
-            ],
-        },
-        {"id": "macos", "parts": [["android", 1], ["macos", max(64, usable - 1)]]},
-    ]
-
-
-def clamp_custom_layout_sizes(
-    layout_id: str,
-    disk_gb: int,
-    android_gib: int | None = None,
-    linux_gib: int | None = None,
-) -> tuple[int | None, int | None, list[list]]:
-    """Clamp user-selected custom Android / Linux GiB safely within SKU capacity bounds."""
-    usable = usable_gib_for_sku(disk_gb)
-    if layout_id == "macos":
-        return 1, None, [["android", 1], ["macos", max(64, usable - 1)]]
-
-    defaults = {o["id"]: o["parts"] for o in tb322fc_layout_options(disk_gb)}
-    def_parts = dict(defaults.get(layout_id, defaults["android-macos"]))
-    if layout_id == "android-linux-macos":
-        a_val = int(android_gib) if android_gib is not None else int(def_parts.get("android", 128))
-        l_val = int(linux_gib) if linux_gib is not None else int(def_parts.get("linux", 96))
-        a_val = max(16, min(a_val, usable - 64 - 32))
-        l_val = max(32, min(l_val, usable - 64 - a_val))
-        m_val = max(64, usable - a_val - l_val)
-        return a_val, l_val, [["android", a_val], ["linux", l_val], ["macos", m_val]]
-
-    a_val = int(android_gib) if android_gib is not None else int(def_parts.get("android", 128))
-    a_val = max(16, min(a_val, usable - 64))
-    m_val = max(64, usable - a_val)
-    return a_val, None, [["android", a_val], ["macos", m_val]]
 
 
 class EldenSetupServer:
@@ -335,6 +295,7 @@ class EldenSetupServer:
     def _erhai_net(self, *args: str, timeout: float = 45.0) -> str:
         res = subprocess.run(
             [self.net_bin, *args],
+            env=dict(os.environ, ELDEN_SETUP_MANAGES_CLOCK="1"),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -459,21 +420,25 @@ class EldenSetupServer:
         disk_gb = int(self.device.get("disk_gb", 512))
         layout_id = self.layout or "android-macos"
         _a, _l, parts = clamp_custom_layout_sizes(layout_id, disk_gb, self.android_gib, self.linux_gib)
-        if self.mode == "update":
+        if self.mode in ("update", "reinstall-macos"):
+            parts = (self.device.get("installed") or {}).get("sizes", [])
+            keep = [] if layout_id == "macos" else ["android_system", "android_data"]
+            if layout_id == "android-linux-macos":
+                keep.append("linux_data")
             erase = ["macos_boot"]
-            keep = ["android_system", "android_data", "macos_data"]
-            mins = 2
+            if self.mode == "update":
+                keep.append("macos_data")
+                mins = 2
+            else:
+                erase.insert(0, "macos_data")
+                mins = 12
         else:
-            erase = ["macos_data", "macos_boot"]
+            erase = ["android_data" if layout_id == "macos" else "android_resize", "macos_data", "macos_boot"]
             keep = ["android_system"]
             mins = 12
             if layout_id == "android-linux-macos":
                 erase.insert(1, "linux_data")
                 mins = 16
-            if self.mode == "reinstall-macos":
-                keep.append("android_data")
-            else:
-                erase.insert(0, "android_data" if layout_id == "macos" else "android_resize")
         return {
             "screen": "confirm",
             "mode": self.mode or "install",
@@ -484,12 +449,7 @@ class EldenSetupServer:
         }
 
     def _run_install(self) -> None:
-        if self.mode == "update":
-            steps = ["check", "download", "boot"]
-        elif self.mode == "install" and self.layout == "android-linux-macos":
-            steps = ["check", "partition", "download", "linux", "assemble", "boot"]
-        else:
-            steps = ["check", "partition", "download", "assemble", "boot"]
+        steps = install_steps(self.mode or "install", self.layout or "android-macos")
         last_step = ["check"]
 
         def report_progress(active_idx: int, pct: int, eta_s: int = 180, stage_pct: int = -1, detail: str = "") -> None:
@@ -535,6 +495,7 @@ class EldenSetupServer:
                 release_source=str(self.release.get("assets", "")),
                 linux_release_source=str(self.release.get("linux_assets", "") or self.release.get("assets", "")),
                 dry_run=dry_run,
+                slot=self.device.get("slot"),
                 unlocked=bool(self.device.get("unlocked", False)),
             )
             res = engine.run_on_device_install(cfg, progress_cb=report_progress)
@@ -575,9 +536,11 @@ class EldenSetupServer:
             self._open_wifi_screen(standalone=True)
         elif kind == "mode":
             self.mode = action.get("value", "install")
-            self.layout = "android-macos"
-            if self.mode in ("install", "reinstall-macos"):
+            self.layout = (self.device.get("installed") or {}).get("layout", "android-macos")
+            if self.mode == "install":
                 self.send(self._layouts_msg())
+            elif self.mode == "reinstall-macos":
+                self.send({"screen": "account", "error": None})
             elif self.mode == "update":
                 if self._online():
                     self.send(self._confirm_msg())
@@ -687,7 +650,10 @@ def main(argv: list[str] | None = None) -> int:
         ui.stdin.flush()
 
     server = EldenSetupServer(send, release=release)
-    server.start()
+    try:
+        server.start()
+    except (OSError, ValueError, RuntimeError) as exc:
+        server.send({"screen": "error", "step": "check", "detail": str(exc)[:300]})
     for line in ui.stdout:
         try:
             action = json.loads(line)

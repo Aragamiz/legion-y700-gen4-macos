@@ -38,7 +38,7 @@ enum BootSwitchTarget: String, CaseIterable, Equatable {
 
     var descriptionText: String {
         switch self {
-        case .android: return "原厂 Android (ZUXOS)"
+        case .android: return "当前安装的 Android"
         case .linux: return "Linux (elden-linux)"
         case .macos: return "macOS"
         case .menu: return "UniXNU 多系统启动菜单"

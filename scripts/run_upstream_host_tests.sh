@@ -270,6 +270,8 @@ python3 drivers/soc/display/dpu/board-header.py boards/elden/board.toml "$OUT/ge
 python3 drivers/soc/sensors/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiSensorsBoard.h"
 python3 drivers/soc/thermal/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiThermalConnectors.h"
 python3 drivers/soc/usb/host/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiUsbHostBoard.h"
+python3 drivers/soc/wifi/board-header.py boards/elden/board.toml "$OUT/gen-elden/ErhaiWifiBoard.h"
+python3 drivers/soc/wifi/tooling/awdl-abi.py self-test
 python3 drivers/soc/video/video-pin.py boards/elden/board.toml boards/elden/pins/vendor-firmware.lock.toml "$OUT/gen-elden/ErhaiVideoBoard.h"
 python3 - "$OUT/gen-elden/ErhaiPowerBoard.h" "$OUT/gen-erhai/ErhaiPowerBoard.h" "$OUT/gen-elden/TouchFirmware.h" <<'PY'
 import ast, sys, tomllib
@@ -549,6 +551,7 @@ run_cxx thermal_tuning -Idrivers/soc/thermal -Idrivers/common/include drivers/so
 run_cxx ufs_deliver_pool -pthread -Idrivers/soc/ufs drivers/soc/ufs/tests/deliver_pool.cpp
 run_cxx ufs_write_booster -Idrivers/soc/ufs drivers/soc/ufs/tests/write_booster.cpp "$OUT/obj/ufs_esp_stub.o"
 run_cxx wifi_poll_adapt_host -Idrivers/soc/wifi/Sm8750Wifi drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
+run_cxx wifi_tx_recovery_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp
 run_cxx wifi_ps_dtim_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
 run_cxx wifi_perf_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
 

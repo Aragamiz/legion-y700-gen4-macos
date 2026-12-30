@@ -215,7 +215,7 @@ python3 <legion-y700-gen4-macos>/scripts/elden-assemble-linux.py \
 > 构建环境要求与上游 **[yzddmr6/onepluspad-2pro-macos `v1.0.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/4c19514fc7847b5dd0d81e6828c0347e28923fb3)** 完全一致（Ubuntu/Debian `x86_64` + Docker + KVM + 本地 `$INPUTS` 目录准备好上游 `pins/apple.lock.toml` / `pins/kernel-build.lock.toml` 所需的 macOS 27.3 IPSW、KDK 与 Xcode SDK）。
 
 ```bash
-# 1. 克隆上游 v1.0.0 并打入全部 8 个 elden 子系统补丁 + 板级描述（含 elden.dts、gop.toml 与 uefi.patch，确保 UEFI 帧缓冲为 1904×3040）
+# 1. 克隆上游 v1.0.0 并打入series 所列的 elden 子系统补丁 + 板级描述（含 elden.dts、gop.toml 与 uefi.patch，确保 UEFI 帧缓冲为 1904×3040）
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
 cd onepluspad-2pro-macos
 git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3
@@ -311,7 +311,7 @@ Windows 上部分 QFIL / `fh_loader` 版本会把旧镜像的尾部数据写错�
    ```
    > 如刷机中途不幸断连并出现快速无限重启 / 长按无法关机，请立刻查看 [`docs/TROUBLESHOOTING.md#recovery`](TROUBLESHOOTING.md#recovery) 的 **9008 强行截断脱困步骤**。
 4. **首次进入 macOS 桌面后按需安装配套工具（统一交互脚本，可选装、可开关自启）**：
-   这 6 套 `Elden*` 工具**不预装在系统镜像中**，请下载本仓库 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) 最新 `toolkit` 压缩包，解压后在平板终端运行统一管理脚本按需选装或卸载：
+   打开内置的 **Elden 工具箱 → 组件与自启**，按需选装或更新组件。已有旧版系统的用户可以从 [最新发布页](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest) 下载独立工具箱，点击「一键对齐」。使用终端时，解压同一版完整工具包后运行以下命令。
    ```bash
    # 交互式中文菜单（查看层级/自启状态、勾选安装常用 4 件套或全部 6 套、卸载或单独开关自启）：
    bash tools/install_elden_toolkit.sh

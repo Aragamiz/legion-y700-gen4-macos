@@ -6,7 +6,7 @@
 # Usage:
 #   bash tools/install_elden_toolkit.sh                       # Interactive menu
 #   bash tools/install_elden_toolkit.sh --status              # Inspect installed status & auto-start
-#   bash tools/install_elden_toolkit.sh --install all         # Install all 6 tools (BTM-safe)
+#   bash tools/install_elden_toolkit.sh --install all         # Install all 7 tools (BTM-safe)
 #   bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey [--no-autostart]
 #   bash tools/install_elden_toolkit.sh --uninstall unlock,status
 #   bash tools/install_elden_toolkit.sh --autostart-on status,keyboard
@@ -36,8 +36,9 @@ usage() {
 
 用法:
   bash tools/install_elden_toolkit.sh                         # 进入中文交互式菜单
-  bash tools/install_elden_toolkit.sh --status                # 查看 6 套工具当前安装层级与自启状态
+  bash tools/install_elden_toolkit.sh --status                # 查看 7 套工具当前安装层级与自启状态
   bash tools/install_elden_toolkit.sh --install <清单|all>    # 安装指定工具（逗号分隔，如 status,keyboard,powerkey）
+  bash tools/install_elden_toolkit.sh --update <清单>         # 更新指定组件，保留用户和系统自启设置
   bash tools/install_elden_toolkit.sh --uninstall <清单|all>  # 卸载指定工具（安全清理 LaunchAgent/Daemon）
   bash tools/install_elden_toolkit.sh --autostart-on <清单>   # 为指定工具开启开机/登录自启
   bash tools/install_elden_toolkit.sh --autostart-off <清单>  # 为指定工具关闭开机/登录自启
@@ -75,6 +76,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --status) ACTION="status"; shift ;;
     --install) ACTION="install"; ITEMS_ARG="${2:-}"; shift 2 ;;
+    --update) ACTION="update"; ITEMS_ARG="${2:-}"; shift 2 ;;
     --uninstall) ACTION="uninstall"; ITEMS_ARG="${2:-}"; shift 2 ;;
     --autostart-on) ACTION="autostart-on"; ITEMS_ARG="${2:-}"; shift 2 ;;
     --autostart-off) ACTION="autostart-off"; ITEMS_ARG="${2:-}"; shift 2 ;;
@@ -91,8 +93,18 @@ done
 
 # Resolve real non-root user when invoked via sudo
 TARGET_USER="${SUDO_USER:-$(id -un)}"
+if [ "$TARGET_USER" = root ] && [ "$(uname -s)" = Darwin ]; then
+  console_user="$(stat -f %Su /dev/console)"
+  if [ "$console_user" != loginwindow ] && [ "$console_user" != _mbsetupuser ]; then
+    TARGET_USER="$console_user"
+  fi
+fi
 TARGET_UID="$(id -u "$TARGET_USER")"
-TARGET_HOME="$(eval echo "~$TARGET_USER")"
+TARGET_HOME="$HOME"
+if [ "$TARGET_USER" != "$(id -un)" ]; then
+  TARGET_HOME="$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory | cut -d ' ' -f 2-)"
+fi
+RECEIPTS="/Library/Application Support/org.elden.Toolbox/Receipts"
 USER_AGENTS_DIR="$TARGET_HOME/Library/LaunchAgents"
 
 run_cmd() {
@@ -202,6 +214,12 @@ install_system_daemon_btm_safe() {
   local label="$1"
   local plist_src="$2"
   local plist_dst="/Library/LaunchDaemons/${label}.plist"
+  if [ "$ACTION" = update ]; then
+    if launchctl print "system/$label" >/dev/null 2>&1; then
+      run_root launchctl kickstart -k "system/$label"
+    fi
+    return 0
+  fi
   if [ "$AUTOSTART_MODE" = "off" ]; then
     echo "    [自启已跳过] 未注册系统守护进程 ${label}（如需后续启用请运行 --autostart-on）"
     return 0
@@ -230,12 +248,17 @@ install_tool() {
     toolbox)
       echo "==> [toolbox] 安装 EldenToolbox.app（独立管理中心与权限设置页，应用级无后台常驻）..."
       local tb_src
-      tb_src="$(find_artifact "EldenToolbox/EldenToolbox.app" "EldenToolbox/build/EldenToolbox.app")" || {
-        echo "ERROR: 找不到预编译的 EldenToolbox.app，请先下载 Releases toolkit 包或运行 tools/EldenToolbox/build_elden_toolbox.sh" >&2
-        return 1
-      }
-      run_cmd mkdir -p /Applications/EldenToolbox.app
-      run_cmd rsync -a --delete "$tb_src/" /Applications/EldenToolbox.app/
+      if [[ "$REPO_ROOT" == */Contents/Resources/Toolkit ]]; then
+        tb_src="$(cd "$REPO_ROOT/../../.." && pwd)"
+      else
+        tb_src="$(find_artifact "EldenToolbox/EldenToolbox.app" "EldenToolbox/build/EldenToolbox.app")" || {
+          echo "ERROR: 找不到预编译的 EldenToolbox.app" >&2
+          return 1
+        }
+      fi
+      if [ "$tb_src" = /Applications/EldenToolbox.app ]; then return 0; fi
+      run_root mkdir -p /Applications/EldenToolbox.app
+      run_root rsync -ac --delete "$tb_src/" /Applications/EldenToolbox.app/
       echo "    [提示] EldenToolbox.app 已装到 /Applications/EldenToolbox.app（可随时从启动台打开检查权限与组件）"
       ;;
 
@@ -256,8 +279,8 @@ install_tool() {
       }
       plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
 
-      run_cmd mkdir -p /Applications/EldenStatus.app
-      run_cmd rsync -a --delete "$app_src/" /Applications/EldenStatus.app/
+      run_root mkdir -p /Applications/EldenStatus.app
+      run_root rsync -ac --delete "$app_src/" /Applications/EldenStatus.app/
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
       local warmup_src
@@ -278,8 +301,8 @@ install_tool() {
         echo "ERROR: 找不到预编译的 EldenKeyboard.app，请先下载 Releases toolkit 包或运行 tools/EldenKeyboard/build_elden_keyboard.sh" >&2
         return 1
       }
-      run_cmd mkdir -p /Applications/EldenKeyboard.app
-      run_cmd rsync -a --delete "$kbd_src/" /Applications/EldenKeyboard.app/
+      run_root mkdir -p /Applications/EldenKeyboard.app
+      run_root rsync -ac --delete "$kbd_src/" /Applications/EldenKeyboard.app/
       if [ "$AUTOSTART_MODE" = "on" ]; then
         write_user_app_agent "org.elden.EldenKeyboard" "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
       else
@@ -308,6 +331,9 @@ install_tool() {
         return 1
       }
       plist_src="$SCRIPT_DIR/EldenOta/org.elden.boot-healthy.plist"
+      if [ -f "$SCRIPT_DIR/components.json" ]; then
+        run_root /bin/bash "$REPO_ROOT/scripts/elden-install-runtime.sh" "$SCRIPT_DIR/EldenOta" /opt/elden
+      fi
       run_root install -d -m 755 /usr/local/bin /usr/local/libexec
       run_root install -o root -g wheel -m 755 "$ota_src" /usr/local/bin/elden-ota
       local mi_src
@@ -315,27 +341,11 @@ install_tool() {
       if [ -n "${mi_src:-}" ] && [ -e "$mi_src" ]; then
         run_root install -o root -g wheel -m 755 "$mi_src" /usr/local/libexec/elden-macho-inventory
       fi
-      if [[ -f "$SCRIPT_DIR/EldenOta/elden-self-update.py" ]]; then
-        local _su_tmp
-        _su_tmp="$(mktemp)"
-        cat > "$_su_tmp" <<EOF
-#!/usr/bin/env bash
-export PATH="/opt/elden/bin:/opt/elden/python/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
-export ELDEN_REPO_ROOT="$REPO_ROOT"
-for _py in \
-  /opt/elden/python/bin/python3 \
-  "\$HOME/Library/Application Support/Elden/runtime/python/bin/python3" \
-  /opt/homebrew/bin/python3.14 \
-  /usr/bin/python3; do
-  if [ -x "\$_py" ]; then
-    exec "\$_py" "$SCRIPT_DIR/EldenOta/elden-self-update.py" "\$@"
-  fi
-done
-exec python3 "$SCRIPT_DIR/EldenOta/elden-self-update.py" "\$@"
-EOF
-        run_root install -o root -g wheel -m 755 "$_su_tmp" /usr/local/bin/elden-self-update
-        rm -f "$_su_tmp"
-      fi
+      local files="$REPO_ROOT/scripts/elden-ota-files.txt"
+      run_root install -d -m 755 /opt/elden/repo
+      run_root rsync -rltc --exclude=__pycache__ --exclude='*.pyc' --files-from="$files" "$REPO_ROOT/" /opt/elden/repo/
+      run_root install -o root -g wheel -m 755 "$REPO_ROOT/scripts/elden-self-update.sh" /usr/local/bin/elden-self-update
+      if [ "$ACTION" = update ]; then return 0; fi
       if [ "$AUTOSTART_MODE" = "off" ]; then
         echo "    [自启已跳过] 仅安装 /usr/local/bin/elden-ota，未安装 boot-healthy LaunchAgent"
       elif [ -f /System/Library/LaunchAgents/org.erhai.boot-healthy.plist ] || [ -f /Library/LaunchAgents/org.erhai.boot-healthy.plist ]; then
@@ -344,6 +354,7 @@ EOF
         if [ ! -f /Library/LaunchAgents/org.elden.boot-healthy.plist ]; then
           run_root install -o root -g wheel -m 644 "$plist_src" /Library/LaunchAgents/org.elden.boot-healthy.plist
         fi
+        run_as_user launchctl enable "gui/${TARGET_UID}/org.elden.boot-healthy"
         echo "    [已安装] /Library/LaunchAgents/org.elden.boot-healthy.plist（登录时一次性打卡后即退出，非常驻）"
       fi
       ;;
@@ -384,13 +395,13 @@ EOF
       run_root chown root:wheel "/Library/Application Support/org.elden.EldenUnlock"
       run_root install -d -m 0755 -o root -g wheel /Library/Security/EldenUnlock
       run_root install -o root -g wheel -m 0755 "$pam_src" /Library/Security/EldenUnlock/pam_elden.so
-      run_root rsync -a --delete "$admin_src/" /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle/
+      run_root rsync -ac --delete "$admin_src/" /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
       run_root chmod -R u+rwX,go+rX,go-w /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
-      run_root rsync -a --delete "$settings_src/" /Applications/EldenUnlock.app/
+      run_root rsync -ac --delete "$settings_src/" /Applications/EldenUnlock.app/
       run_root chown -R root:wheel /Applications/EldenUnlock.app
       run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
-      run_root rsync -a --delete "$bundle_src/" /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle/
+      run_root rsync -ac --delete "$bundle_src/" /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root chmod -R 755 /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root install -o root -g wheel -m 0755 "$ctl_src" /usr/local/bin/elden-unlock-ctl
@@ -402,7 +413,7 @@ EOF
       if [ -n "${face_bin:-}" ] && [ -e "$face_bin" ]; then
         face_src="$(dirname "$face_bin")"
         run_root install -d -m 0700 -o root -g wheel "/Library/Application Support/org.elden.EldenUnlock/Face"
-        run_root rsync -a --delete "$face_src/" "/Library/Application Support/org.elden.EldenUnlock/Face/"
+        run_root rsync -ac --delete "$face_src/" "/Library/Application Support/org.elden.EldenUnlock/Face/"
         run_root chown -R root:wheel "/Library/Application Support/org.elden.EldenUnlock/Face"
         run_root chmod -R u+rwX,go+rX,go-w "/Library/Application Support/org.elden.EldenUnlock/Face"
         run_root chmod 0700 "/Library/Application Support/org.elden.EldenUnlock/Face"
@@ -425,7 +436,11 @@ EOF
         echo "ERROR: 找不到 $REPO_ROOT/scripts/elden_runtime.py" >&2
         return 1
       fi
-      run_root /usr/bin/python3 "$REPO_ROOT/scripts/elden_runtime.py" ensure --system
+      if [ -f "$SCRIPT_DIR/EldenOta/runtime.tar.gz" ]; then
+        run_root /bin/bash "$REPO_ROOT/scripts/elden-install-runtime.sh" "$SCRIPT_DIR/EldenOta" /opt/elden
+      else
+        run_root /usr/bin/python3 "$REPO_ROOT/scripts/elden_runtime.py" ensure --system
+      fi
       run_root install -d -m 755 /opt/elden/bin /usr/local/bin
       run_root ln -sfn /opt/elden/python/bin/python3 /opt/elden/bin/python3
       run_root ln -sfn /opt/elden/python/bin/python3 /usr/local/bin/elden-python3
@@ -443,7 +458,7 @@ uninstall_tool() {
   case "$item" in
     toolbox)
       echo "==> [toolbox] 卸载 EldenToolbox.app..."
-      run_cmd rm -rf /Applications/EldenToolbox.app
+      run_root rm -rf /Applications/EldenToolbox.app
       ;;
     status)
       echo "==> [status] 卸载 EldenStatus.app 与 elden-refreshd（BTM 安全禁用自启）..."
@@ -453,13 +468,13 @@ uninstall_tool() {
       run_root rm -f /usr/local/bin/elden-npud
       # Restore default CPU frequency ceilings in case daemon termination bypassed its exit handler.
       run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
-      run_cmd rm -rf /Applications/EldenStatus.app
+      run_root rm -rf /Applications/EldenStatus.app
       run_root rm -f /usr/local/bin/elden-refreshd /usr/local/bin/elden-shader-warmup
       ;;
     keyboard)
       echo "==> [keyboard] 卸载 EldenKeyboard.app..."
       disable_user_app_agent "org.elden.EldenKeyboard"
-      run_cmd rm -rf /Applications/EldenKeyboard.app
+      run_root rm -rf /Applications/EldenKeyboard.app
       ;;
     powerkey)
       echo "==> [powerkey] 卸载 elden-powerkey-sleep..."
@@ -469,7 +484,8 @@ uninstall_tool() {
     ota)
       echo "==> [ota] 卸载 elden-ota 并禁用 org.elden.boot-healthy..."
       disable_user_app_agent "org.elden.boot-healthy"
-      run_root rm -f /usr/local/bin/elden-ota
+      run_root rm -f /usr/local/bin/elden-ota /usr/local/bin/elden-self-update /usr/local/libexec/elden-macho-inventory
+      run_root rm -rf /opt/elden/repo
       ;;
     haptics)
       echo "==> [haptics] 卸载 elden-haptic..."
@@ -590,6 +606,10 @@ set_autostart() {
       fi
       ;;
     ota)
+      if [ -f /System/Library/LaunchAgents/org.erhai.boot-healthy.plist ] || [ -f /Library/LaunchAgents/org.erhai.boot-healthy.plist ]; then
+        echo "    系统已内置启动健康打卡。"
+        return 0
+      fi
       if [ "$mode" = "on" ]; then
         if [ ! -f /Library/LaunchAgents/org.elden.boot-healthy.plist ]; then
           run_root install -o root -g wheel -m 644 "$SCRIPT_DIR/EldenOta/org.elden.boot-healthy.plist" /Library/LaunchAgents/org.elden.boot-healthy.plist
@@ -724,9 +744,10 @@ interactive_menu() {
   4) 卸载指定工具或全部卸载
   5) 单独开启/关闭某工具的开机自启
   6) 初始化屏幕方向（横屏 90° / 270° 或竖屏 0°，默认不锁定自动旋转）
+  7) 更新指定组件，保留当前自启设置
   0) 退出
 MENU
-  read -r -p "输入序号 [0-6]: " choice
+  read -r -p "输入序号 [0-7]: " choice
   case "$choice" in
     1) ACTION="install"; ITEMS_ARG="toolbox,status,keyboard,powerkey,ota" ;;
     2) ACTION="install"; ITEMS_ARG="all" ;;
@@ -734,7 +755,7 @@ MENU
       ACTION="install"
       read -r -p "输入要安装的工具代号（toolbox,status,keyboard,powerkey,ota,haptics,unlock 或 all）: " ITEMS_ARG
       read -r -p "是否为应用级工具开启登录自启？[y/N]: " ans
-      [[ "$ans" =~ ^[Yy]$ ]] && AUTOSTART_MODE="on"
+      if [[ "$ans" =~ ^[Yy]$ ]]; then AUTOSTART_MODE="on"; fi
       ;;
     4)
       ACTION="uninstall"
@@ -748,7 +769,11 @@ MENU
     6)
       ACTION="init-rotation"
       read -r -p "输入初始屏幕方向角度（90=横屏默认, 270=反向横屏, 0=竖屏）[90]: " ROTATION_ARG
-      [ -z "$ROTATION_ARG" ] && ROTATION_ARG="90"
+      if [ -z "$ROTATION_ARG" ]; then ROTATION_ARG="90"; fi
+      ;;
+    7)
+      ACTION="update"
+      read -r -p "输入要更新的组件代号（逗号分隔）: " ITEMS_ARG
       ;;
     0|"") exit 0 ;;
     *) echo "无效序号" >&2; exit 2 ;;
@@ -795,15 +820,24 @@ fi
 
 for item in "${ITEMS[@]}"; do
   case "$ACTION" in
-    install) install_tool "$item" ;;
-    uninstall) uninstall_tool "$item" ;;
+    install|update)
+      install_tool "$item"
+      if [ "$item" != toolbox ] && [ "$item" != runtime ] && [ -f "$SCRIPT_DIR/components.json" ]; then
+        run_root install -d -m 755 "$RECEIPTS"
+        run_root install -o root -g wheel -m 644 "$SCRIPT_DIR/components.json" "$RECEIPTS/$item.json"
+      fi
+      ;;
+    uninstall)
+      uninstall_tool "$item"
+      run_root rm -f "$RECEIPTS/$item.json"
+      ;;
     autostart-on) set_autostart "on" "$item" ;;
     autostart-off) set_autostart "off" "$item" ;;
   esac
 done
 
 # Resolve the shared login agent once, after both tools are in place, including dry runs.
-if [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; then
+if [ "$ACTION" = install ] && { [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; }; then
   if [ "$AUTOSTART_MODE" = "off" ]; then
     echo "    [提示] 已跳过 EldenStatus 登录自启设置。"
   elif [ "$STATUS_INSTALLED_IN_RUN" -eq 0 ] && [ ! -d /Applications/EldenStatus.app ]; then

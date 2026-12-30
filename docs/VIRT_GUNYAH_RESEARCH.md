@@ -79,10 +79,10 @@
 
 ### 4.1 本仓现状
 
-- `boards/elden/modules.toml` 没有 `Sm8750Gunyah`；`patches/v1.0.0-elden/series` 只有 8 份板级补丁，不含
+- `boards/elden/modules.toml` 没有 `Sm8750Gunyah`；`patches/v1.0.0-elden/series` 不含
   `drivers/soc/virt` 或 `userland/virt`。
 - 本仓基线是上游 `4c19514f`（v1.0.0）；PR #858 基于新的 `dev`（核对时 `c19de4b5`）。合并前需要把上游往前
-  rebase，或在合入后把 8 份 elden 补丁重放到新上游。
+  rebase，或在合入后按 series 顺序把 elden 补丁重放到新上游。
 - 现有 `refs` 里的 `onepluspad-2pro-macos` 克隆停在旧提交，只能读旧版本；不要作为最新依据。
 
 ### 4.2 必须核对的两个 elden 特有门槛

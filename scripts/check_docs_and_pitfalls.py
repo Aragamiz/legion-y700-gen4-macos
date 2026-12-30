@@ -203,6 +203,10 @@ def collect_script_cli_flags(repo_root: Path) -> dict[str, set[str]]:
             continue
         rel = str(p.relative_to(repo_root))
         txt = p.read_text(errors="replace")
+        if p.suffix == ".sh":
+            delegate = re.search(r'^exec python3 "\$SCRIPT_DIR/([\w.-]+\.py)" "\$@"$', txt, re.M)
+            if delegate:
+                txt = p.with_name(delegate[1]).read_text(errors="replace")
         py_flags = set(re.findall(r'add_argument\([^)]*?["\'](--[a-zA-Z0-9_-]+)["\']', txt))
         sh_flags = set(re.findall(r'(?:^|\||\s)(--[a-zA-Z0-9_-]+)\)', txt, re.M))
         flags_map[rel] = py_flags | sh_flags | {"--help"}
@@ -293,7 +297,7 @@ def check_cross_doc_consistency(
         if latest_kg:
             if latest_kg not in rz:
                 errors.append(f"CROSS-DOC DRIFT in README.md: missing latest KNOWN_GOOD '{latest_kg}'")
-            m_rz_ai = re.search(r"(?:v1\.0\.0-elden|v0\.1[57]\.0)\s*/\s*([0-9a-f]{8})", rz)
+            m_rz_ai = re.search(r"v\d+\.\d+\.\d+(?:-elden)?\s*/\s*([0-9a-f]{8})", rz)
             if m_rz_ai and m_rz_ai.group(1) != latest_kg:
                 errors.append(
                     f"CROSS-DOC DRIFT in README.md: AI-agent prompt KNOWN_GOOD '{m_rz_ai.group(1)}' != '{latest_kg}'"
@@ -307,7 +311,7 @@ def check_cross_doc_consistency(
         if latest_kg:
             if latest_kg not in re_txt:
                 errors.append(f"CROSS-DOC DRIFT in README.en.md: missing latest KNOWN_GOOD '{latest_kg}'")
-            m_re_ai = re.search(r"(?:v1\.0\.0-elden|v0\.1[57]\.0)\s*/\s*([0-9a-f]{8})", re_txt)
+            m_re_ai = re.search(r"v\d+\.\d+\.\d+(?:-elden)?\s*/\s*([0-9a-f]{8})", re_txt)
             if m_re_ai and m_re_ai.group(1) != latest_kg:
                 errors.append(
                     f"CROSS-DOC DRIFT in README.en.md: AI-agent prompt KNOWN_GOOD '{m_re_ai.group(1)}' != '{latest_kg}'"
@@ -830,6 +834,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             ("elden-9008/watch_qdl.py", "scripts/watch_qdl.py"),
             ("elden-9008/tools/EldenKeyboard/EldenFullKeyboard.swift", "tools/EldenKeyboard/EldenFullKeyboard.swift"),
             ("elden-9008/tools/EldenKeyboard/build_elden_keyboard.sh", "tools/EldenKeyboard/build_elden_keyboard.sh"),
+            ("elden-9008/tools/EldenStatus/LockWakeState.swift", "tools/EldenStatus/LockWakeState.swift"),
             ("elden-9008/tools/EldenStatus/EldenStatus.swift", "tools/EldenStatus/EldenStatus.swift"),
             ("elden-9008/tools/EldenStatus/elden-refreshd.swift", "tools/EldenStatus/elden-refreshd.swift"),
             ("elden-9008/tools/EldenStatus/build_elden_status.sh", "tools/EldenStatus/build_elden_status.sh"),

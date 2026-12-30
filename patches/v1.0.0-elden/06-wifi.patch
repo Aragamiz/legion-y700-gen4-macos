@@ -1,0 +1,3335 @@
+diff --git a/drivers/soc/wifi/Sm8750AirLink.json b/drivers/soc/wifi/Sm8750AirLink.json
+index f876b41..117fb5a 100644
+--- a/drivers/soc/wifi/Sm8750AirLink.json
++++ b/drivers/soc/wifi/Sm8750AirLink.json
+@@ -28,13 +28,21 @@
+       "IOProviderClass": "Sm8750Wifi"
+     }
+   },
+-  "vtable": {
+-    "class": "Sm8750AirLinkController",
+-    "base": "IO80211Controller",
+-    "base_kext": "com.apple.iokit.IO80211Family",
+-    "slots": 471,
+-    "ignore_slots": [
+-      16
+-    ]
+-  }
++  "vtable": [
++    {
++      "class": "Sm8750AirLinkController",
++      "base": "IO80211Controller",
++      "base_kext": "com.apple.iokit.IO80211Family",
++      "slots": 471,
++      "ignore_slots": [
++        16
++      ]
++    },
++    {
++      "class": "Sm8750SkywalkPacketPool",
++      "base": "IOSkywalkPacketBufferPool",
++      "base_kext": "com.apple.iokit.IOSkywalkFamily",
++      "slots": 55
++    }
++  ]
+ }
+diff --git a/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp b/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp
+index 9275bb5..f3fad27 100644
+--- a/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp
++++ b/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp
+@@ -203,6 +203,7 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
+   }
+ 
+   setProperty("IOBuiltin", true);
++  setProperty("HiddenInterface", true);  // configd makes no network service of it
+ 
+   loop_ = loop;
+   loop_->retain();
+diff --git a/drivers/soc/wifi/Sm8750AirLink/Sm8750SkywalkQueues.cpp b/drivers/soc/wifi/Sm8750AirLink/Sm8750SkywalkQueues.cpp
+index 79f6e3e..1d19c56 100644
+--- a/drivers/soc/wifi/Sm8750AirLink/Sm8750SkywalkQueues.cpp
++++ b/drivers/soc/wifi/Sm8750AirLink/Sm8750SkywalkQueues.cpp
+@@ -2,6 +2,9 @@
+ // Four-queue / two-pool Skywalk datapath for Sm8750AirLink (macOS 27.3.1 / 26C91).
+ #include "Sm8750SkywalkQueues.h"
+ 
++#include "ApplePacketPool26C91.h"
++#include "Sm8750AirLinkState.h"
++
+ #include <IOKit/IOEventSource.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOWorkLoop.h>
+@@ -10,10 +13,8 @@
+ class IOSkywalkRxCompletionQueue;
+ class IOSkywalkTxCompletionQueue;
+ 
+-namespace {
+-
+ // 32-byte IOSkywalkPacketBufferPool::PoolOptions layout (26C91).
+-struct PoolOptions {
++struct IOSkywalkPacketBufferPool::PoolOptions {
+   uint32_t packets;
+   uint32_t buffers;
+   uint32_t capacity;
+@@ -22,7 +23,11 @@ struct PoolOptions {
+   uint32_t flags;
+   uint64_t reserved;
+ };
+-static_assert(sizeof(PoolOptions) == 32u, "26C91 PoolOptions size");
++static_assert(sizeof(IOSkywalkPacketBufferPool::PoolOptions) == 32u, "26C91 PoolOptions size");
++
++namespace {
++
++using PoolOptions = IOSkywalkPacketBufferPool::PoolOptions;
+ 
+ using SubmitAction = uint32_t (*)(OSObject *, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *, uint32_t, void *);
+ using SupplyAction = uint32_t (*)(OSObject *, IOSkywalkRxSubmissionQueue *, IOSkywalkPacket *const *, uint32_t, void *);
+@@ -81,6 +86,40 @@ constexpr uint32_t kEthHdrLen = 14u;
+ 
+ }  // namespace
+ 
++// IO80211VirtualInterface::allocBpfResources() reads the packet it gets here without preparing it, which leaves it no buffer.
++// Apple's drivers have a pool that does (AppleBCMWLANPCIeSkywalkPacketPool).
++class Sm8750SkywalkPacketPool : public IOSkywalkPacketBufferPool {
++  OSDeclareDefaultStructors(Sm8750SkywalkPacketPool)
++
++public:
++  static Sm8750SkywalkPacketPool *withName(const char *name, OSObject *owner, uint32_t packetType,
++                                           const PoolOptions *options)
++  {
++    auto *pool = new Sm8750SkywalkPacketPool;
++    if (!pool) return nullptr;
++    if (!pool->initWithName(name, owner, packetType, options)) {
++      pool->release();
++      return nullptr;
++    }
++    return pool;
++  }
++
++  using IOSkywalkPacketBufferPool::allocatePacket;
++
++  IOReturn allocatePacket(IOSkywalkPacket **packet, uint32_t options) override
++  {
++    IOReturn rc = IOSkywalkPacketBufferPool::allocatePacket(packet, options);
++    if (rc != kIOReturnSuccess) return rc;
++    rc = skywalkPreparePacket(*packet, nullptr, 1u, 0u);
++    if (rc != kIOReturnSuccess) {
++      deallocatePacket(*packet);
++      *packet = nullptr;
++    }
++    return rc;
++  }
++};
++OSDefineMetaClassAndStructors(Sm8750SkywalkPacketPool, IOSkywalkPacketBufferPool)
++
+ class Sm8750SkywalkEvents : public IOEventSource {
+   OSDeclareDefaultStructors(Sm8750SkywalkEvents)
+   Sm8750SkywalkQueues *port_ = nullptr;
+@@ -121,9 +160,11 @@ IOReturn Sm8750SkywalkQueues::open(IOService *owner, IOWorkLoop *loop, SendFn se
+   rx_ = static_cast<Frame *>(IOMallocZeroData(sizeof(Frame) * (kRxDepth + 1u)));
+   events_ = new Sm8750SkywalkEvents;
+ 
++  static_assert(kCapacity >= sm8750_airlink::kMaxActionBodyBytes,
++                "TX pool buffer must hold maximum accepted AWDL action frame body at offset 0");
+   const PoolOptions txOpts{kTxPoolCount, kTxPoolCount, kCapacity, 1u, kSegmentSize, 0u, 0u};
+   const PoolOptions rxOpts{kRxPoolCount, kRxPoolCount, kCapacity, 1u, kSegmentSize, 0u, 0u};
+-  txPool_ = skywalkMakePool("sm8750-awdl-tx", owner, 1u, &txOpts);
++  txPool_ = Sm8750SkywalkPacketPool::withName("sm8750-awdl-tx", owner, 1u, &txOpts);
+   rxPool_ = skywalkMakePool("sm8750-awdl-rx", owner, 1u, &rxOpts);
+ 
+   if (!rxLock_ || !rx_ || !events_ || !events_->init(owner, this) || !txPool_ || !rxPool_) {
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
+index 6fc7f5b..dac055d 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
+@@ -99,6 +99,7 @@ using sm8750smmu::planSmmuStream;
+ #include "WifiBringup.h"
+ #include "WifiChannels.h"
+ #include "WifiDp.h"
++#include "WifiPollAdapt.h"
+ #include "WifiFirmware.h"
+ #include <IOKit/IOUserClient.h>
+ #include <libkern/c++/OSDictionary.h>
+@@ -114,6 +115,7 @@ void erhai_wifi_release_firmware();
+ #include "WifiSmmuWindow.h"
+ #include <Sm8750SmmuLock.h>
+ #include "WifiSta.h"
++#include "WifiTxRecovery.h"
+ #include "WifiNameScan.h"
+ #include "WifiAssocSnapshot.h"
+ #include "WifiUserControl.h"
+@@ -153,7 +155,7 @@ struct Args {
+   uint32_t l8, l8status, l8blocks, l8tracems;
+   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
+   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, bgScanS, phy, apple80211;
+-  uint32_t rxba, reoPool, kickoutEnds;
++  uint32_t rxba, reoPool, kickoutEnds, pollAdapt, txOpt;
+   char country[3];   // sm8750-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
+ };
+ Args gArgs;
+@@ -350,6 +352,8 @@ void readArgs()
+   gArgs.reoPool = bootArg("sm8750-wifi-reopool", 1) ? 1 : 0;
+   // sm8750-wifi-kickout-ends=1 (2026-11-20, WIFI-DEAF-REJOIN.md): the firmware's kickout ends the association, as before
+   gArgs.kickoutEnds = bootArg("sm8750-wifi-kickout-ends", 0) ? 1 : 0;
++  gArgs.pollAdapt = bootArg("sm8750-wifi-poll-adapt", 1) ? 1 : 0;
++  gArgs.txOpt = bootArg("sm8750-wifi-tx-opt", 1) ? 1 : 0;
+   // sm8750-wifi-bgscan=S (review of ee9980a, #3): a background scan every S s while associated, its list published for the
+   // menu's snapshot; by default 120 with the menu binding on (sm8750-wifi-apple80211=1), 0 (only a fast pass's one) without.
+   gArgs.apple80211 = bootArg("sm8750-wifi-apple80211", 0);
+@@ -2916,6 +2920,7 @@ struct PassEnd {
+   uint32_t pass = 0;
+   int level = 0;              // the level the pass reached
+   bool failed = false;        // that level failed
++  bool txRestart = false;     // the same peer still has no ACK after a rejoin
+   bool opened = false;        // the port opened on this pass (Wi-Fi was back)
+   bool fast = false;          // a restart's fast join: no scan, the last network directly (sm8750-wifi-fastrestart)
+   bool fastJoinFailed = false;   // the fast join ended without the port opening (not a stopped link, not a dead chip)
+@@ -2924,6 +2929,7 @@ struct PassEnd {
+                               // back after 103 s" was the wait for a profile placed after the boot)
+ };
+ PassEnd gPass;
++WifiTxRecovery gTxRecovery;
+ bool gFastNext;               // the next pass is a fast one (restartWait decides)
+ ScanEntry gLastNet;           // the network of the last open port (a copy of the join's choice; its name is never logged)
+ bool gLastNetValid;
+@@ -2931,6 +2937,7 @@ Ce gCe;
+ HttRx gHtt;                         // the receive rings and their buffers (P23), out of the same window
+ bool gHttPlanned;
+ Dp gDp;                             // level 8: the data path's rings (WifiDp.h), out of the same window
++void spliceReapedTx(const DpTxReapBatch &batch);
+ bool gDpPlanned;
+ Link gLink;
+ volatile bool gLinkRunning;         // the ladder's thread is inside level 6 or 7: the power hook asks it to stop instead of racing
+@@ -3247,7 +3254,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
+     step = linkRun(gLink, nowMs());
+     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
+     // and dropped (nothing is associated yet).
+-    if (gDpPlanned && gDp.programmed) dpPoll(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {});
++    if (gDpPlanned && gDp.programmed)
++      dpPollWithReap(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {}, spliceReapedTx);
+     if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {   // MHI still carries the firmware's health while the copy engine runs
+       note("level 6: the chip reported a system error or its crash dump environment during %s", linkStepName(step));
+       gChipDead = true;
+@@ -3731,6 +3739,45 @@ int sysctlNativeBoot(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ }
+ struct sysctl_oid gOidNativeBoot;
+ 
++uint32_t gPollAdaptWanted = 1;
++uint64_t gLastTrafficUs = 0;
++
++int sysctlPollAdapt(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  int value = int(__atomic_load_n(&gPollAdaptWanted, __ATOMIC_ACQUIRE));
++  int err = SYSCTL_OUT(req, &value, sizeof value);
++  if (err || !req->newptr) return err;
++  int incoming = 0;
++  if (req->newlen != sizeof incoming) return EINVAL;
++  err = SYSCTL_IN(req, &incoming, sizeof incoming);
++  if (err) return err;
++  if (incoming != 0 && incoming != 1) return EINVAL;
++  __atomic_store_n(&gPollAdaptWanted, uint32_t(incoming), __ATOMIC_RELEASE);
++  IOLog("Sm8750Wifi: machdep.sm8750_wifi_poll_adapt=%d (%s)\n", incoming,
++        incoming ? "adaptive 250us..6000us" : "legacy fixed 2000us");
++  return 0;
++}
++struct sysctl_oid gOidPollAdapt;
++
++uint32_t gTxOptWanted = 1;
++
++int sysctlTxOpt(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  int value = int(__atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE));
++  int err = SYSCTL_OUT(req, &value, sizeof value);
++  if (err || !req->newptr) return err;
++  int incoming = 0;
++  if (req->newlen != sizeof incoming) return EINVAL;
++  err = SYSCTL_IN(req, &incoming, sizeof incoming);
++  if (err) return err;
++  if (incoming != 0 && incoming != 1) return EINVAL;
++  __atomic_store_n(&gTxOptWanted, uint32_t(incoming), __ATOMIC_RELEASE);
++  IOLog("Sm8750Wifi: machdep.sm8750_wifi_tx_opt=%d (%s)\n", incoming,
++        incoming ? "1-copy direct-DMA + proactive WBM reap + cached TCL tail" : "legacy 2-copy TX path");
++  return 0;
++}
++struct sysctl_oid gOidTxOpt;
++
+ }  // namespace
+ 
+ // The Apple80211 front end lives in Sm8750WifiEthernet.cpp.  SET 20 is parsed there
+@@ -3892,6 +3939,32 @@ void registerPsSysctl()
+   gOidPs.oid_version = SYSCTL_OID_VERSION;
+   gOidPs.oid_refcnt = 0;
+   sysctl_register_oid(&gOidPs);
++  __atomic_store_n(&gPollAdaptWanted, gArgs.pollAdapt ? 1u : 0u, __ATOMIC_RELEASE);
++  gOidPollAdapt.oid_parent = &sysctl__machdep_children;
++  gOidPollAdapt.oid_number = OID_AUTO;
++  gOidPollAdapt.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gOidPollAdapt.oid_arg1 = nullptr;
++  gOidPollAdapt.oid_arg2 = 0;
++  gOidPollAdapt.oid_name = "sm8750_wifi_poll_adapt";
++  gOidPollAdapt.oid_handler = sysctlPollAdapt;
++  gOidPollAdapt.oid_fmt = "I";
++  gOidPollAdapt.oid_descr = "Sm8750Wifi adaptive WBM/RX poll cadence: 0 fixed 2ms, 1 adaptive 250us..6000us";
++  gOidPollAdapt.oid_version = SYSCTL_OID_VERSION;
++  gOidPollAdapt.oid_refcnt = 0;
++  sysctl_register_oid(&gOidPollAdapt);
++  __atomic_store_n(&gTxOptWanted, gArgs.txOpt ? 1u : 0u, __ATOMIC_RELEASE);
++  gOidTxOpt.oid_parent = &sysctl__machdep_children;
++  gOidTxOpt.oid_number = OID_AUTO;
++  gOidTxOpt.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gOidTxOpt.oid_arg1 = nullptr;
++  gOidTxOpt.oid_arg2 = 0;
++  gOidTxOpt.oid_name = "sm8750_wifi_tx_opt";
++  gOidTxOpt.oid_handler = sysctlTxOpt;
++  gOidTxOpt.oid_fmt = "I";
++  gOidTxOpt.oid_descr = "Sm8750Wifi TX fast path: 0 legacy 2-copy, 1 direct-DMA 1-copy + proactive WBM reap";
++  gOidTxOpt.oid_version = SYSCTL_OID_VERSION;
++  gOidTxOpt.oid_refcnt = 0;
++  sysctl_register_oid(&gOidTxOpt);
+ }
+ 
+ void registerJoinSysctl()
+@@ -4318,8 +4391,8 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
+            : "level 7: the peer's association not confirmed within %u ms (the join goes on)", b);
+     return;
+   case kStaRepKickoutKept:
+-    note("level 7: Sm8750WifiKickoutKeptV1 the firmware's kickout (reason %u, %u in this association): reported, the association "
+-         "kept (ath12k reports it as low ack; a dead link ends by the beacon miss)", a, b);
++    note("level 7: Sm8750WifiKickoutKeptV1 reason %u, %u in this association, TQM acked %u, not acked %u",
++         a, b, gDp.st.txAcked, gDp.st.txNotAcked);
+     return;
+   case kStaRepDisconnect:
+     note("level 7: the association ended: %s, reason %u (%s), %u ms after the station came up", staDisconnectName(a), b,
+@@ -4408,11 +4481,56 @@ IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, th
+ sm8750_wifi_net_client gNetClient;
+ sm8750_wifi_queue_handler gQueueHandler;
+ uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
++uint32_t gTxDirect, gTxFallback, gTxReapMid;
+ bool gNetAttached, gNetToldAny;
+ int gNetToldState = SM8750_WIFI_LINK_DOWN;
+ NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
++NetTxGate gTxGate;       // mirrored TX-side link/attach state under gTxLock
+ uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // sm8750_wifi_net_send's answers (atomics)
+ 
++void spliceReapedTx(const DpTxReapBatch &batch)
++{
++  if (!batch.count) return;
++  if (gTxLock) {
++    IOLockLock(gTxLock);
++    dpFreeTxSplice(gDp, batch);
++    IOLockUnlock(gTxLock);
++  } else {
++    dpFreeTxSplice(gDp, batch);
++  }
++}
++
++// Called with gTxLock held: returns any queued direct-DMA buffers to gDp.freeTx before clearing the ring.
++void txQueueClearLocked()
++{
++  netQueueClearRelease(gTxQueue, [](uint16_t dmaBuf) { dpReleaseTxBuf(gDp, dmaBuf); });
++}
++
++void setTxDmaReady(bool ready)
++{
++  if (!gTxLock) return;
++  IOLockLock(gTxLock);
++  gTxGate.dmaReady = ready;
++  IOLockUnlock(gTxLock);
++}
++
++// Atomically close direct-DMA TX & release all queued direct buffers before dpTxStop() (or ladderReset()).
++bool txStopAndClear()
++{
++  bool resume = false;
++  if (gTxLock) {
++    IOLockLock(gTxLock);
++    gTxGate.dmaReady = false;
++    gTxGate.txData = false;
++    gTxGate.txEapol = false;
++    resume = gTxQueue.stalled;
++    txQueueClearLocked();
++    IOLockUnlock(gTxLock);
++  }
++  dpTxStop(gDp);
++  return resume;
++}
++
+ uint32_t netQueueAction(sm8750_wifi_queue_action action)
+ {
+   if (!gNetCallLock) return 0;
+@@ -4429,13 +4547,16 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+   IOLockLock(gTxLock);
+   const uint32_t depth = netQueueCount(gTxQueue), high = gTxQueue.highWater, stalls = gTxStalls, resumes = gTxResumes;
+   const uint32_t budget = gTxBudget, buffers = gNoBuffer, ring = gRingFull;
++  const uint32_t direct = gTxDirect, fallback = gTxFallback, reapMid = gTxReapMid;
+   IOLockUnlock(gTxLock);
+-  char line[400];
++  char line[512];
+   snprintf(line, sizeof line, "depth=%u high_water=%u budget=%u no_buffer=%u ring_full=%u enobufs=%u "
+-           "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u", depth, high, budget,
++           "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u "
++           "tx_opt=%u tx_direct=%u tx_fallback=%u tx_reap_mid=%u", depth, high, budget,
+            buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
+            (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
+-           (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost);
++           (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost,
++           __atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE), direct, fallback, reapMid);
+   return SYSCTL_OUT(req, line, strlen(line) + 1);
+ }
+ 
+@@ -4916,6 +5037,26 @@ void portRegister()
+   if (!gCtlRegistered) note("level 8: ctl_register refused it (%d): the WPA2 handshake has no way in", rc);
+ }
+ 
++// Mirror TX-relevant link & attachment fields into gTxGate under gTxLock -> gNetLock (strict lock hierarchy:
++// {gPortLock, gNetCallLock} -> gTxLock -> gNetLock). Preserves gTxGate.dmaReady, managed by setTxDmaReady/txStopAndClear.
++void syncTxGate()
++{
++  if (!gTxLock || !gNetLock) return;
++  IOLockLock(gTxLock);
++  IOLockLock(gNetLock);
++  gTxGate.attached = gNetAttached;
++  gTxGate.clientCtx = gNetClient.ctx;
++  gTxGate.enterprise = gNetLink.enterprise;
++  gTxGate.txData = gNetLink.txData;
++  gTxGate.txEapol = gNetLink.txEapol;
++  for (unsigned i = 0; i < 6; ++i) {
++    gTxGate.own[i] = gNetLink.own[i];
++    gTxGate.bssid[i] = gNetLink.bssid[i];
++  }
++  IOLockUnlock(gNetLock);
++  IOLockUnlock(gTxLock);
++}
++
+ // ---- en0's side (Sm8750WifiEthernet's threads) ----
+ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbps = 0)
+ {
+@@ -4925,6 +5066,7 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbp
+   gNetLink.txData = txData;
+   gNetLink.rateMbps = rateMbps;
+   IOLockUnlock(gNetLock);
++  syncTxGate();
+ }
+ 
+ // en0's link, told on the ladder's thread (and once by the attach itself).
+@@ -4973,6 +5115,7 @@ extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client
+   uint8_t mac[6];
+   for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
+   IOLockUnlock(gNetLock);
++  syncTxGate();
+   client->link(client->ctx, state, mac, rateMbps);
+   __atomic_store_n(&gNetToldState, state, __ATOMIC_RELEASE);
+   IOLockUnlock(gNetCallLock);
+@@ -4990,26 +5133,41 @@ extern "C" void sm8750_wifi_net_detach(void *ctx)
+     gNetClient = sm8750_wifi_net_client{};
+   }
+   IOLockUnlock(gNetLock);
++  syncTxGate();
+   IOLockUnlock(gNetCallLock);
+ }
+ 
+-template <class Copy>
++template <class CopyTo>
+ static int offerFrame(void *ctx, const uint8_t *header, uint32_t headerBytes, uint32_t length, bool retry,
+-                      uint32_t csumFlags, Copy copy)
++                      uint32_t csumFlags, CopyTo copyTo)
+ {
+   if (length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) {
+     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+     return EMSGSIZE;
+   }
+   if (!gNetLock || !gTxLock) return ENETDOWN;
++  const bool userAllowed = gUserControl.allowed(gUserControl.read());
++  const bool txOpt = __atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE) != 0;
+   IOLockLock(gTxLock);
+-  IOLockLock(gNetLock);
+-  const bool allowed = gUserControl.allowed(gUserControl.read()) && (!ctx || (gNetAttached && gNetClient.ctx == ctx));
+-  const NetInterfaceTx tx = allowed ? netInterfaceTx(gNetLink.enterprise, gNetLink.txData, gNetLink.txEapol, header,
+-                                                     headerBytes, length, gNetLink.own, gNetLink.bssid)
+-                                    : NetInterfaceTx{};
+-  IOLockUnlock(gNetLock);
+-  const NetOffer result = netOffer(gTxQueue, tx.open, tx.traffic, retry, length, copy, csumFlags);
++  const NetInterfaceTx tx = netTxGateCheck(gTxGate, userAllowed, ctx, header, headerBytes, length);
++  const NetOffer result = netOffer(
++      gTxQueue, tx.open, tx.traffic, retry, length,
++      [&](NetFrame &f) {
++        if (txOpt && gTxGate.dmaReady) {
++          uint32_t bufIdx = 0;
++          if (dpAllocTxBuf(gDp, bufIdx)) {
++            if (copyTo(gDp.tx[bufIdx].va)) {
++              f.dmaBuf = uint16_t(bufIdx);
++              return true;
++            }
++            dpReleaseTxBuf(gDp, bufIdx);
++            return false;
++          }
++          ++gTxFallback;
++        }
++        return copyTo(f.bytes);
++      },
++      csumFlags);
+   if (result == NetOffer::queued) wakeTx();
+   if (result == NetOffer::retry) ++gTxStalls;
+   IOLockUnlock(gTxLock);
+@@ -5026,8 +5184,8 @@ static int offerFrame(void *ctx, const uint8_t *header, uint32_t headerBytes, ui
+ extern "C" int sm8750_wifi_net_send(const uint8_t *frame, uint32_t length)
+ {
+   if (!frame) return EMSGSIZE;
+-  return offerFrame(nullptr, frame, length, length, false, 0, [&](NetFrame &f) {
+-    netdetail::copy(f.bytes, frame, length);
++  return offerFrame(nullptr, frame, length, length, false, 0, [&](uint8_t *dst) {
++    netdetail::copy(dst, frame, length);
+     return true;
+   });
+ }
+@@ -5039,14 +5197,27 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
+     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+     return EMSGSIZE;
+   }
+-  uint8_t header[kNativeEapolHeaderBytes] = {};
+-  const uint32_t headerBytes = length < sizeof header ? length : uint32_t(sizeof header);
+-  if (mbuf_copydata(packet, 0, headerBytes, header) != 0) {
+-    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+-    return EMSGSIZE;
++  uint8_t headerBuf[kNativeEapolHeaderBytes] = {};
++  const uint32_t headerBytes = length < sizeof headerBuf ? length : uint32_t(sizeof headerBuf);
++  const size_t firstLen = mbuf_len(packet);
++  const void *firstData = mbuf_data(packet);
++  const uint8_t *header = nullptr;
++  if (firstData && firstLen >= headerBytes) {
++    header = static_cast<const uint8_t *>(firstData);
++  } else {
++    if (mbuf_copydata(packet, 0, headerBytes, headerBuf) != 0) {
++      __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
++      return EMSGSIZE;
++    }
++    header = headerBuf;
+   }
+-  return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
+-    return mbuf_copydata(packet, 0, length, f.bytes) == 0;
++  const bool singleSeg = firstData && !mbuf_next(packet) && firstLen >= length;
++  return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](uint8_t *dst) {
++    if (singleSeg) {
++      memcpy(dst, firstData, length);
++      return true;
++    }
++    return mbuf_copydata(packet, 0, length, dst) == 0;
+   });
+ }
+ 
+@@ -5365,7 +5536,7 @@ __attribute__((noinline)) void awdlShutdownBounded(IOService *owner, uint32_t ma
+       linkRun(gLink, now);
+       if (gDpPlanned && gDp.programmed) {
+         dpAwdlRx(gDp, true);
+-        dpPollEx(gDp, gChipIo, [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {}, false);
++        dpPollExWithReap(gDp, gChipIo, [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {}, false, spliceReapedTx);
+       }
+       awdlTurn(owner, now);
+       if (gAwdlBridge->state == AwdlState::Off) break;
+@@ -6203,6 +6374,7 @@ void level8Follow(uint64_t now)
+     gL8.txUp = true;
+     const HttPeerMap *peer = httPeerMapOf(gHtt, gLink.options.vdevId, gSta.bssid);
+     if (gArgs.l8 & kL8Tx) dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
++    setTxDmaReady(gDp.txReady);
+     if (staEnterpriseActive(gSta) && !gSta.authorized) {
+       if (gProfileLock) {
+         IOLockLock(gProfileLock);
+@@ -6223,6 +6395,7 @@ void level8Follow(uint64_t now)
+     gL8.earlyEap.clear();
+     gL8.linkUpTold = true;
+     gL8.authorizedAt = now;
++    gTxRecovery.opened(gSta, gDp.st.txAcked, gDp.st.txNotAcked);
+     gL8.disconnectGraceUntil = 0;
+     gL8.disconnectGraceLogged = false;
+     netLinkSnapshot(SM8750_WIFI_8021X_STATE_AUTHORIZED, true, gDp.txReady, phyMetrics(gSta.phy, gSta.choice.net).rateMbps);
+@@ -6247,12 +6420,8 @@ void level8Follow(uint64_t now)
+              SM8750_WIFI_POST_JOIN_DISCONNECT_GRACE_MS,
+              (unsigned long long)(now - gL8.authorizedAt));
+       }
+-      dpTxStop(gDp);
+       gL8.txUp = false;
+-      IOLockLock(gTxLock);
+-      const bool resume = gTxQueue.stalled;
+-      netQueueClear(gTxQueue);
+-      IOLockUnlock(gTxLock);
++      const bool resume = txStopAndClear();
+       if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
+       return;
+     }
+@@ -6263,7 +6432,7 @@ void level8Follow(uint64_t now)
+     gL8.txUp = false;
+     gL8.linkUpTold = false;
+     gL8.lastReason = uint16_t(gSta.disconnectReason);
+-    dpTxStop(gDp);
++    txStopAndClear();
+     IOLockLock(gNetLock);
+     gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
+     gNetLink.txEapol = false;
+@@ -6276,9 +6445,10 @@ void level8Follow(uint64_t now)
+     gNetLink.joinGeneration = 0;
+     gNetLink.rateMbps = 0;
+     IOLockUnlock(gNetLock);
++    syncTxGate();
+     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
+     IOLockLock(gTxLock);
+-    netQueueClear(gTxQueue);
++    txQueueClearLocked();
+     IOLockUnlock(gTxLock);
+     IOLockLock(gPortLock);
+     netKeysReset(gKeys);
+@@ -6583,36 +6753,96 @@ void level8Requests(uint64_t now)
+ // stay queued: the completions that make room come with an interrupt.
+ void level8Transmit()
+ {
++  const bool txOpt = __atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE) != 0;
+   // Reap completed TX cookies before taking gTxLock so PCIe MMIO never runs under gTxLock.
+-  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
+-  // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
+-  // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
++  // When txOpt is active, proactively drain any pending WBM2SW0 completions even when freeTx is non-empty,
++  // splicing the reaped batch inside the same gTxLock hold used for staging (zero head-of-line steal).
++  DpTxReapBatch pendingReap;
++  if (txOpt) {
++    if (dpPendingTxComp(gDp)) pendingReap = dpReapTxCollect(gDp, gChipIo);
++  } else {
++    IOLockLock(gTxLock);
++    const bool freeEmpty = gDp.freeTx == kDpTxBuffers;
++    IOLockUnlock(gTxLock);
++    if (freeEmpty) pendingReap = dpReapTxCollect(gDp, gChipIo);
++  }
++  // Stage frames into the TCL ring in memory under gTxLock, then ring the doorbell once outside gTxLock.
++  // Bounded to at most two passes (one mid-slice WBM2SW0 reap recovery) within one kDpTxBuffers budget so RX and WMI stay fair.
+   bool staged = false;
+-  IOLockLock(gTxLock);
+-  const TxSlice slice = netDrain(kDpTxBuffers, [&] {
+-    const NetFrame *f = netQueuePeek(gTxQueue);
+-    if (!f) return TxStep::empty;
+-    if (f->traffic == NetTraffic::handshake && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) return TxStep::blocked;
+-    const bool allowNativeEap = f->traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
+-    const bool allowFrame = f->traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
+-    if (!gDp.txReady || !allowFrame) {
+-      netQueuePop(gTxQueue, false);
+-      return TxStep::advanced;
+-    }
+-    const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
+-    if (dpStageTx(gDp, f->bytes, f->length, f->csumFlags)) {
+-      staged = true;
+-      netQueuePop(gTxQueue, true);
+-      return TxStep::advanced;
+-    }
+-    gNoBuffer += gDp.st.txNoBuffer - noBuffer;
+-    gRingFull += gDp.st.txRingFull - ringFull;
+-    return TxStep::blocked;
+-  });
+-  if (slice == TxSlice::budget && netQueueCount(gTxQueue)) ++gTxBudget;
+-  const bool resume = netQueueResume(gTxQueue);
+-  if (resume) ++gTxResumes;
+-  IOLockUnlock(gTxLock);
++  bool resume = false;
++  uint32_t remaining = kDpTxBuffers;
++  uint32_t cachedTheirs = gDp.tcl.entries;
++  for (unsigned pass = 0; pass < 2 && remaining > 0; ++pass) {
++    bool needMidReap = false;
++    uint32_t steps = 0;
++    IOLockLock(gTxLock);
++    if (pendingReap.count) {
++      dpFreeTxSplice(gDp, pendingReap);
++      pendingReap = DpTxReapBatch{};
++      if (pass > 0) ++gTxReapMid;
++    }
++    const TxSlice slice = netDrain(remaining, [&] {
++      const NetFrame *f = netQueuePeek(gTxQueue);
++      if (!f) return TxStep::empty;
++      if (f->traffic == NetTraffic::handshake && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) return TxStep::blocked;
++      const bool allowNativeEap = f->traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
++      const bool allowFrame = f->traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
++      if (!gDp.txReady || !allowFrame) {
++        if (f->dmaBuf != kNetDmaBufNone) dpReleaseTxBuf(gDp, f->dmaBuf);
++        netQueuePop(gTxQueue, false);
++        ++steps;
++        return TxStep::advanced;
++      }
++      const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
++      if (f->dmaBuf != kNetDmaBufNone) {
++        if (dpStagePrebuiltTx(gDp, f->dmaBuf, f->length, f->csumFlags, cachedTheirs)) {
++          staged = true;
++          ++gTxDirect;
++          netQueuePop(gTxQueue, true);
++          ++steps;
++          return TxStep::advanced;
++        }
++        gRingFull += gDp.st.txRingFull - ringFull;
++        return TxStep::blocked;
++      }
++      if (txOpt && pass == 0 && gDp.freeTx == kDpTxBuffers) {
++        needMidReap = true;
++        return TxStep::blocked;
++      }
++      const bool ok = txOpt ? dpStageTxCached(gDp, f->bytes, f->length, f->csumFlags, cachedTheirs)
++                            : dpStageTx(gDp, f->bytes, f->length, f->csumFlags);
++      if (ok) {
++        staged = true;
++        netQueuePop(gTxQueue, true);
++        ++steps;
++        return TxStep::advanced;
++      }
++      gNoBuffer += gDp.st.txNoBuffer - noBuffer;
++      gRingFull += gDp.st.txRingFull - ringFull;
++      return TxStep::blocked;
++    });
++    remaining = steps < remaining ? remaining - steps : 0;
++    if (slice == TxSlice::budget && !needMidReap && netQueueCount(gTxQueue)) ++gTxBudget;
++    if (netQueueResume(gTxQueue)) {
++      ++gTxResumes;
++      resume = true;
++    }
++    IOLockUnlock(gTxLock);
++    if (needMidReap) {
++      if (staged) {
++        dpFlushTx(gDp, gChipIo);
++        staged = false;
++      }
++      pendingReap = dpReapTxCollect(gDp, gChipIo);
++      if (pendingReap.count > 0) continue;
++      ++gDp.st.txNoBuffer;
++      IOLockLock(gTxLock);
++      ++gNoBuffer;
++      IOLockUnlock(gTxLock);
++    }
++    break;
++  }
++  if (pendingReap.count) spliceReapedTx(pendingReap);
+   if (staged) dpFlushTx(gDp, gChipIo);
+   if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
+ }
+@@ -6691,26 +6921,33 @@ void level8Turn(uint64_t now)
+           IOLockUnlock(gNetCallLock);
+         });
+     level8EarlyInput(batch);
++    batch.flush();   // release gNetCallLock before dpPoll reaps TX completions under gTxLock
+     // AWDL's receive (the MD/MO selection on or being taken back) puts en0 behind dpAllowEn0Frame; otherwise the station's
+     // data path alone.
++    const uint32_t rxBefore = gDp.st.rxEntries;
++    const uint32_t txCompBefore = gDp.st.txCompletions;
+     const bool awdlRx = gAwdlBridge && gAwdlBridge->rxActive();
+     const bool strictEn0 = awdlRx || (gAwdlBridge && gAwdlBridge->rxFilterDirty());
+     dpAwdlRx(gDp, strictEn0);
+     if (strictEn0) {
+       const AwdlBridgeIo aio = awdlBridgeIo();
+-      dpPollEx(
++      dpPollExWithReap(
+           gDp, gChipIo,
+           [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t length) {
+             if (gAwdlBridge->onRxData(aio, meta, frame, length)) return;
+             if (dpAllowEn0Frame(kind, meta, gL8.live, gSta.rsn, gSta.bssid, gLink.vdevMac, true))
+               level8Deliver(kind, frame, length, meta.csumValid, now, batch);
+           },
+-          awdlRx);
++          awdlRx, spliceReapedTx);
+     } else {
+-      dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+-        level8Deliver(kind, frame, length, csumValid, now, batch);
+-      });
++      dpPollWithReap(
++          gDp, gChipIo,
++          [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
++            level8Deliver(kind, frame, length, csumValid, now, batch);
++          },
++          spliceReapedTx);
+     }
++    if (gDp.st.rxEntries != rxBefore || gDp.st.txCompletions != txCompBefore) gLastTrafficUs = nowUs();
+   }
+   staGroupFrames(gSta, gDp.st.groupRead - groupRead, gDp.st.groupMissed - groupMissed, gDp.st.groupMissedKey, now);
+   level8Follow(now);
+@@ -6744,7 +6981,7 @@ void level8End(IOService *owner, uint64_t now)
+     gL8.txUp = false;
+     gL8.saeArmedGeneration = 0;
+     gSaeRelayDrained = 0;
+-    dpTxStop(gDp);
++    txStopAndClear();
+     IOLockLock(gNetLock);
+     gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
+     gNetLink.txEapol = false;
+@@ -6757,13 +6994,12 @@ void level8End(IOService *owner, uint64_t now)
+     gNetLink.joinGeneration = 0;
+     gNetLink.rateMbps = 0;
+     IOLockUnlock(gNetLock);
++    syncTxGate();
+     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
+     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
+     portSendLink(SM8750_WIFI_8021X_STATE_IDLE);
+   }
+-  IOLockLock(gTxLock);
+-  netQueueClear(gTxQueue);
+-  IOLockUnlock(gTxLock);
++  txStopAndClear();
+   IOLockLock(gPortLock);
+   netKeysReset(gKeys);
+   netSaeAuthReset(gSaePortAuth);
+@@ -7277,6 +7513,7 @@ __attribute__((noinline)) void ladderReset()
+   renew(gCe);
+   renew(gHtt);
+   gHttPlanned = false;
++  txStopAndClear();
+   renew(gDp);
+   gDpPlanned = false;
+   linkReset(gLink);
+@@ -7732,6 +7969,14 @@ int level7(IOService *owner)
+     if (generation == request.generation && !stopping)
+       recordAppleJoin(generation, staAppleAssociateResult(gSta), nowMs());
+     if (gArgs.level >= 8) level8Turn(now);
++    if (!stopping && gArgs.rejoin && gL8.linkUpTold && gSta.kickouts != gTxRecovery.seen) {
++      const auto action = gTxRecovery.observe(gSta, gDp.st.txAcked, gDp.st.txNotAcked, gArgs.restart != 0, now);
++      if (action != WifiTxRecovery::Keep) {
++        gPass.txRestart = action == WifiTxRecovery::Restart;
++        note("level 8: Sm8750WifiTxRecoveryV1 %s after %u unacknowledged completions with no ACK",
++             gPass.txRestart ? "radio restart" : "rejoin", gDp.st.txNotAcked - gTxRecovery.missMark);
++      }
++    }
+     // The root-only profile file, read by the kext itself while the join waits (a RAM probe's Data may have no helper): when
+     // there is one, it is the profile's source (§13.2); the sysctl is the way in without one.
+     if (!gSta.profileSet && gArgs.l7file && gSta.step == kStaProfileWait && now >= nextFileTry && gProfileLock) {
+@@ -7806,6 +8051,8 @@ int level7(IOService *owner)
+     IOLockUnlock(gPortLock);
+   }
+   if (userStopped) {
++    gTxRecovery = WifiTxRecovery{};
++    gPass.txRestart = false;
+     if (gUserControl.radioStop()) stoppedOnRequest = true;
+     // A power cycle is acknowledged only after physical power down. A
+     // station leave completes here, before any new profile is allowed to run.
+@@ -7825,6 +8072,10 @@ int level7(IOService *owner)
+   }
+   // Keep AWDL WMI event delivery active across rejoinWait() and awdlShutdownBounded() without touching finished gSta.
+   gLink.hook = gArgs.level >= 8 ? awdlOnlyHook : nullptr;
++  if (gPass.txRestart && !why && !stoppedOnRequest) {
++    why = "the rejoined peer still has no TX acknowledgements";
++    break;  // normal STA and AWDL teardown precedes restartWait's chipDown and ladderReset
++  }
+   if (!why && !stoppedOnRequest && joinRequest().nativeOwner) {
+     bool rearmed = false;
+     if (notOurs && gArgs.level >= 8 && gArgs.rejoin && rejoinStep < 3 && gProfileLock) {
+@@ -8386,7 +8637,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
+   PassEnd &e = gPass;
+   e.pass = pass;
+   e.level = 0;
+-  e.failed = e.opened = false;
++  e.failed = e.opened = e.txRestart = false;
+   e.fast = pass > 1 && gFastNext;
+   e.fastJoinFailed = false;
+   e.level7At = 0;
+@@ -8656,6 +8907,9 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
+   } else if (e.failed && e.fastJoinFailed) {
+     next = kNextFailure;
+     why = "the fast join did not open the port";
++  } else if (e.txRestart) {
++    next = kNextFailure;
++    why = "no TX acknowledgements after rejoin";
+   } else if (e.failed) {
+     next = kNextFailure;
+     why = e.level == 7 ? "level 7 failed (the link to the firmware stopped)" : "a level failed";
+@@ -8779,17 +9033,10 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
+   // The restart.
+   __atomic_add_fetch(&gRestarts, 1u, __ATOMIC_RELEASE);
+   if (woke || userRestart) {
++    gTxRecovery = WifiTxRecovery{};
+     ++gRestartsWake;
+     gRestartRun = 0;   // a wake is a fresh start: the cap counts again from here
+     gRestartWhy = userRestart ? "Wi-Fi user power on" : "the wake from a system sleep";
+-    if (woke && gProfileLock) {
+-      IOLockLock(gProfileLock);
+-      const uint64_t at = nowMs();
+-      if (gProfileSet && gProfileFromMenu && !sm8750_wifi_security_is_enterprise(gProfile.security) &&
+-          gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at))
+-        gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
+-      IOLockUnlock(gProfileLock);
+-    }
+     if (userRestart) {
+       setProperty("sm8750-wifi-user-radio", "on: firmware restarting");
+       note("Sm8750WifiPowerLifecycleV1 radio on: clean firmware restart");
+@@ -8800,6 +9047,14 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
+     else ++gRestartsFail;
+     gRestartWhy = why;
+   }
++  if ((woke || (e.txRestart && !userRestart)) && gProfileLock) {
++    IOLockLock(gProfileLock);
++    const uint64_t at = nowMs();
++    if (gProfileSet && gProfileFromMenu && !sm8750_wifi_security_is_enterprise(gProfile.security) &&
++        gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at))
++      gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
++    IOLockUnlock(gProfileLock);
++  }
+   // A fast pass after a wake or the firmware's death, when a port has opened before and the pass that just ended was not a fast
+   // one that failed to open it; a failed level, or that, restarts with the scans.
+   gFastNext = !joinRequest().nativeOwner && gArgs.fastRestart && gLastNetValid &&
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
+index aa272dd..89f77a8 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
+@@ -105,6 +105,9 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+   uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
+   sm8750wifi::a80211::ScanEnds fScanEnds;   // the scans' ends owed and the lists published (guarded by fLock): the
+                                            // association tick posts them
++  sm8750wifi::a80211::AssocTickState fAssocTick;   // adaptive idle tick cadence (guarded by fLock)
++  uint32_t fTickBump = 0;                          // incremented on scan/link/ioctl activity (guarded by fLock)
++  bool fIdleTickEnabled = true;                    // sm8750-wifi-idle-tick / machdep.sm8750_wifi_idle_tick (guarded by fLock)
+   uint64_t fRadioAskAt = 0;                 // mach_continuous_time of the last ask of the radio (the log)
+   unsigned long fOtherSeen[16] = {};
+   unsigned fOtherCount = 0;
+@@ -132,10 +135,11 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+   void syncDriverAvailable(bool force, const char *why);
+   void waitAssociationOutcome(bool enterprise);
+   void scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t serial);
+-  void radioScanEnds();
++  void radioScanEnds(bool *didActivity = nullptr);
+   void noteOtherIoctl(unsigned long cmd);
+   void report(const char *why);
+-  void syncAssociation(bool emit = true, bool powerSetAccepted = false);
++  void syncAssociation(bool emit = true, bool powerSetAccepted = false, bool *didChange = nullptr);
++  void nudgeAssociationTick();
+   void noteIdentity(const char *why);
+   void setOverride(bool on, bool onInterface);
+   void applyInterfaceBinding(bool on);
+@@ -145,19 +149,31 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+   void applyGrant(bool on);
+ 
+   // Armed only while the driver runs, and counted: stop() waits for every call to be out of its callback (review F4).
+-  void arm(thread_call_t call, unsigned ms)
++  // Caller must hold fLock. Serializing fStopping and thread_call_enter_delayed() under fLock closes two races:
++  // (1) stop() cannot finish quiesceCalls() while an external caller (linkChanged / apple80211 / sysctl) is mid-arm;
++  // (2) associationTick() cannot overwrite a concurrent 250 ms nudge back to 2000 ms after releasing fLock.
++  // thread_call_enter_delayed() returns TRUE if the call was already pending (re-scheduled in place); roll back the extra count.
++  void armLocked(thread_call_t call, unsigned ms)
+   {
+-    if (fStopping) return;
++    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || !call) return;
+     uint64_t deadline = 0;
+     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+     __atomic_fetch_add(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
+-    thread_call_enter_delayed(call, deadline);
++    if (thread_call_enter_delayed(call, deadline))
++      __atomic_fetch_sub(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
++  }
++  void arm(thread_call_t call, unsigned ms)
++  {
++    if (!fLock) return;
++    IOLockLock(fLock);
++    armLocked(call, ms);
++    IOLockUnlock(fLock);
+   }
+   // A callback's own frame: it holds the count while it runs, so stop() cannot free under it.
+   struct Tick {
+     Sm8750Wifi80211 *self;
+     bool run;
+-    explicit Tick(Sm8750Wifi80211 *s) : self(s), run(!s->fStopping)
++    explicit Tick(Sm8750Wifi80211 *s) : self(s), run(!__atomic_load_n(&s->fStopping, __ATOMIC_ACQUIRE))
+     {
+       __atomic_fetch_add(&self->fCallsInside, 1u, __ATOMIC_ACQ_REL);
+       __atomic_fetch_sub(&self->fCallsArmed, 1u, __ATOMIC_ACQ_REL);
+@@ -192,11 +208,14 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+                      uint32_t type, int32_t value, IOReturn result);
+   static int sysctlUc(struct sysctl_oid *, void *, int, struct sysctl_req *req);
+   static int sysctlGaps(struct sysctl_oid *, void *, int, struct sysctl_req *req);
++  static int sysctlIdleTick(struct sysctl_oid *, void *, int, struct sysctl_req *req);
+   void setUcMode(uint32_t mode, const char *why);
+   uint32_t gapMode();
+   void setGapMode(uint32_t mode, const char *why);
++  bool idleTickMode();
++  void setIdleTickMode(bool on, const char *why);
+   void refreshRegulatoryCountry();
+-  void countryChanged(bool force);
++  void countryChanged(bool force, bool *didChange = nullptr);
+   // The country generation (sm8750_wifi_country) COUNTRY_CODE_CHANGED was last posted for; guarded by fLock
+   uint32_t fCountryPosted = 0;
+   bool fCountryPostedValid = false;
+@@ -255,7 +274,7 @@ void note80211(const char *fmt, ...)
+ IOSimpleLock *gA80211Gate;             // guards the two words below
+ Sm8750Wifi80211 *gA80211;               // retained while set
+ unsigned gA80211Busy;                  // handlers inside the gate
+-struct sysctl_oid gA80211Oid, gA80211UcOid, gA80211ShengOid, gA80211GapsOid;
++struct sysctl_oid gA80211Oid, gA80211UcOid, gA80211ShengOid, gA80211GapsOid, gA80211IdleTickOid;
+ 
+ // The driver for a sysctl handler, retained for the call (nullptr once the unregister has closed the gate).
+ Sm8750Wifi80211 *a80211Enter()
+@@ -346,6 +365,16 @@ bool registerAcceptSysctl(Sm8750Wifi80211 *self)
+   gA80211GapsOid.oid_descr = "Sm8750Wifi80211's 207/51 gap fixes (bit 0 CHANNELS_INFO, bit 1 COUNTRY_CODE)";
+   gA80211GapsOid.oid_version = SYSCTL_OID_VERSION;
+   sysctl_register_oid(&gA80211GapsOid);
++  bzero(&gA80211IdleTickOid, sizeof gA80211IdleTickOid);
++  gA80211IdleTickOid.oid_parent = &sysctl__machdep_children;
++  gA80211IdleTickOid.oid_number = OID_AUTO;
++  gA80211IdleTickOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gA80211IdleTickOid.oid_name = "sm8750_wifi_idle_tick";
++  gA80211IdleTickOid.oid_handler = Sm8750Wifi80211::sysctlIdleTick;
++  gA80211IdleTickOid.oid_fmt = "I";
++  gA80211IdleTickOid.oid_descr = "Sm8750Wifi80211 adaptive idle associationTick: 0 fixed 250ms, 1 steady 2000ms";
++  gA80211IdleTickOid.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid(&gA80211IdleTickOid);
+   return true;
+ }
+ // The gate closed, every handler inside it waited for, then the retain given back: after this the driver may be freed.
+@@ -355,6 +384,7 @@ void unregisterAcceptSysctl()
+   sysctl_unregister_oid(&gA80211UcOid);
+   sysctl_unregister_oid(&gA80211ShengOid);
+   sysctl_unregister_oid(&gA80211GapsOid);
++  sysctl_unregister_oid(&gA80211IdleTickOid);
+   if (!gA80211Gate) return;
+   const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gA80211Gate);
+   Sm8750Wifi80211 *self = gA80211;
+@@ -434,6 +464,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
+   if (PE_parse_boot_argn("sm8750-wifi-apple80211-accept", &accept, sizeof accept)) fState->accept = accept;
+   uint32_t gaps = kGapDefault;
+   if (PE_parse_boot_argn("sm8750-wifi-apple80211-gaps", &gaps, sizeof gaps)) fState->gaps = gaps & kGapAll;
++  uint32_t idleTick = 1;
++  if (PE_parse_boot_argn("sm8750-wifi-idle-tick", &idleTick, sizeof idleTick)) fIdleTickEnabled = idleTick != 0;
+   // The UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): what their hardware-verified macOS-27.3 en0 binding
+   // does that ours does not, each its own A/B on this one front end. The medium bit was already applied where the dictionary
+   // is published (Sm8750WifiEthernet::start read the same argument); the grant is installed during interface configuration.
+@@ -475,6 +507,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
+   note80211("sheng mode %#x (machdep.sm8750_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, "
+             "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B)",
+             unsigned(fState->sheng));
++  note80211("idle associationTick %s (machdep.sm8750_wifi_idle_tick changes it at run time: 0 fixed 250ms, 1 steady 2000ms)",
++            fIdleTickEnabled ? "enabled" : "disabled");
+   // The interface registers at the boot, long before configd names it; the network stack registers it again once it has
+   // attached it under its BSD name (IONetworkStack::attachNetworkInterfaceToBSD). Each publication runs the attach step,
+   // which goes on once the ifnet is there.
+@@ -789,6 +823,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+         note80211("Sm8750WifiSET20SourceV1 accepted caller=%s", !strcmp(caller, "airportd") ? "airportd" : "other");
+         waitAssociationOutcome(enterprise);
+         syncAssociation(true);
++        nudgeAssociationTick();
+       }
+     } else if (a.error) {
+       if (a.associationHeaderValid) {
+@@ -811,7 +846,10 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+     memcpy(was, fState->country, sizeof was);
+     IOLockUnlock(fLock);
+     a.error = sm8750_wifi_set_country(a.country);
+-    if (!a.error) countryChanged(true);
++    if (!a.error) {
++      countryChanged(true);
++      nudgeAssociationTick();
++    }
+     note80211("%s: Sm8750WifiCountryV1 SET51 %s (was %s) -> %d (%s)", fIfName, a.country, was, a.error,
+               !a.error ? "the firmware's regulatory event confirmed it" : a.error == EINVAL ? "the firmware refused it"
+               : a.error == ETIMEDOUT ? "no answer in time: the radio keeps its domain" : a.error == ENXIO ? "the radio is not up"
+@@ -824,6 +862,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+     if (powerSetAccepted)
+       note80211("Sm8750WifiPowerAckV2 SET19 %s accepted: coherent power notification", a.powerOn ? "on" : "off");
+     syncAssociation(true, powerSetAccepted);
++    nudgeAssociationTick();
+   }
+   if (a.effects & kDoVirtualIfCreate) {
+     a.error = sm8750_wifi_airlink_request_create(fIfName, a.virtualIfMac, a.virtualIfRole);
+@@ -1083,13 +1122,14 @@ void Sm8750Wifi80211::scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t
+   IOLockLock(fLock);
+   scanEndOwed(fScanEnds, kind, serial);
+   IOLockUnlock(fLock);
++  if (kind == sm8750wifi::a80211::kScanEndRadio) nudgeAssociationTick();
+   if (kind == sm8750wifi::a80211::kScanEndNow) postEvent(sm8750wifi::a80211::kEvScanDone);
+ }
+ 
+ // Each association tick: a list published since the last look is SCAN_CACHE_UPDATED (airportd re-derives its country from
+ // its scan cache); then the radio's asks that ended since: the list read again (what their scans heard is in it) and each
+ // one's SCAN_DONE, after which airportd reads it.
+-void Sm8750Wifi80211::radioScanEnds()
++void Sm8750Wifi80211::radioScanEnds(bool *didActivity)
+ {
+   int result = 0;
+   uint32_t published = 0;
+@@ -1105,6 +1145,7 @@ void Sm8750Wifi80211::radioScanEnds()
+   const bool power = fState->power;
+   const uint32_t networks = fState->scan.count;
+   IOLockUnlock(fLock);
++  if (didActivity) *didActivity = changed || due != 0;
+   if (changed && power) postEvent(sm8750wifi::a80211::kEvScanCacheUpdated);
+   if (!due) return;
+   uint64_t ns = 0;
+@@ -1239,6 +1280,17 @@ void Sm8750Wifi80211::linkChanged(bool up)
+   // and completion events are kept coherent.
+   (void)up;
+   syncAssociation(true);
++  nudgeAssociationTick();
++}
++
++void Sm8750Wifi80211::nudgeAssociationTick()
++{
++  if (!fLock) return;
++  IOLockLock(fLock);
++  ++fTickBump;
++  fAssocTick.quietTicks = 0;
++  armLocked(fAssociationCall, kAssociationTickMs);
++  IOLockUnlock(fLock);
+ }
+ 
+ // Pull the supplicant's stable snapshot and turn changes into the kev stream
+@@ -1246,7 +1298,7 @@ void Sm8750Wifi80211::linkChanged(bool up)
+ // Ethernet personality live in a separate kext and have no callback ABI to
+ // the apple80211 front end.  Polling also covers roam/rejoin and a firmware
+ // initiated leave uniformly.
+-void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
++void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted, bool *didChange)
+ {
+   using namespace sm8750wifi::a80211;
+   if (!fState || !fSyncLock) return;
+@@ -1304,6 +1356,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
+             old.channel != next.channel ||
+             old.phyKind != next.phyKind || old.bandwidthMhz != next.bandwidthMhz || old.rate != next.rate;
+   IOLockUnlock(fLock);
++  if (didChange) *didChange = changed || powerChanged;
+   if (!emit) { IOLockUnlock(fSyncLock); return; }
+   const int32_t quality = linkQuality(next.authorized, next.rssi);
+   if (quality != fLinkQuality) {
+@@ -1333,10 +1386,27 @@ void Sm8750Wifi80211::associationTick(thread_call_param_t p, thread_call_param_t
+   auto *self = static_cast<Sm8750Wifi80211 *>(p);
+   Tick tick(self);
+   if (!tick.run) return;
+-  self->syncAssociation(true);
+-  self->countryChanged(false);
+-  self->radioScanEnds();
+-  self->arm(self->fAssociationCall, kAssociationTickMs);
++  IOLockLock(self->fLock);
++  const uint32_t bumpBefore = self->fTickBump;
++  IOLockUnlock(self->fLock);
++  bool assocChanged = false, countryDidChange = false, scanActivity = false;
++  self->syncAssociation(true, false, &assocChanged);
++  self->countryChanged(false, &countryDidChange);
++  self->radioScanEnds(&scanActivity);
++  IOLockLock(self->fLock);
++  sm8750wifi::a80211::AssocTickSample sample;
++  sample.enabled = self->fIdleTickEnabled;
++  sample.power = self->fState && self->fState->power;
++  sample.associated = self->fState && self->fState->association.associated;
++  sample.authorized = self->fState && self->fState->association.authorized;
++  sample.scanOwed = self->fScanEnds.radioAsked != self->fScanEnds.radioDone;
++  sample.listKnown = self->fScanEnds.listKnown;
++  sample.driverAvailable = self->fDriverAvailablePosted == 1;
++  sample.countryPosted = self->fCountryPostedValid;
++  sample.activity = assocChanged || countryDidChange || scanActivity || (self->fTickBump != bumpBefore);
++  const unsigned nextMs = sm8750wifi::a80211::nextAssocTickMs(self->fAssocTick, sample);
++  self->armLocked(self->fAssociationCall, nextMs);
++  IOLockUnlock(self->fLock);
+ }
+ 
+ // sheng bit 0x20's answer, their if_ioctl form word for word (WifiNet.cpp:712-719): "the framework lists wireless interfaces
+@@ -1447,7 +1517,7 @@ void Sm8750Wifi80211::refreshRegulatoryCountry()
+ // restart whose firmware kept another domain, an answer after its request's wait): GET 51 answers the new one, and airportd is
+ // told once per change with COUNTRY_CODE_CHANGED (it clears its scan cache and reads the country again). The tick's first look
+ // only takes the generation: the country airportd read at its start is no change.
+-void Sm8750Wifi80211::countryChanged(bool force)
++void Sm8750Wifi80211::countryChanged(bool force, bool *didChange)
+ {
+   char text[3] = {};
+   uint32_t generation = 0;
+@@ -1458,6 +1528,7 @@ void Sm8750Wifi80211::countryChanged(bool force)
+   fCountryPosted = generation;
+   fCountryPostedValid = true;
+   IOLockUnlock(fLock);
++  if (didChange) *didChange = changed || post;
+   if (changed) refreshRegulatoryCountry();
+   if (!post) return;
+   postEvent(sm8750wifi::a80211::kEvCountryCodeChanged);
+@@ -1891,6 +1962,51 @@ int Sm8750Wifi80211::sysctlSheng(struct sysctl_oid *, void *, int, struct sysctl
+   return 0;
+ }
+ 
++bool Sm8750Wifi80211::idleTickMode()
++{
++  IOLockLock(fLock);
++  const bool on = fIdleTickEnabled;
++  IOLockUnlock(fLock);
++  return on;
++}
++
++void Sm8750Wifi80211::setIdleTickMode(bool on, const char *why)
++{
++  IOLockLock(fLock);
++  const bool was = fIdleTickEnabled;
++  fIdleTickEnabled = on;
++  ++fTickBump;
++  fAssocTick.quietTicks = 0;
++  armLocked(fAssociationCall, kAssociationTickMs);
++  IOLockUnlock(fLock);
++  note80211("%s: idle associationTick backoff %s (was %s, %s; %ums active / %ums steady idle)", fIfName,
++            on ? "enabled" : "disabled", was ? "enabled" : "disabled", why,
++            sm8750wifi::a80211::kAssocTickActiveMs, sm8750wifi::a80211::kAssocTickIdleMs);
++}
++
++int Sm8750Wifi80211::sysctlIdleTick(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  Sm8750Wifi80211 *self = a80211Enter();
++  struct Leave {
++    Sm8750Wifi80211 *held;
++    ~Leave()
++    {
++      if (held) a80211Leave();
++    }
++  } leave{self};
++  int value = self ? (self->idleTickMode() ? 1 : 0) : -1;
++  int err = SYSCTL_OUT(req, &value, sizeof value);
++  if (err || !req->newptr) return err;
++  int incoming = 0;
++  if (req->newlen != sizeof incoming) return EINVAL;
++  err = SYSCTL_IN(req, &incoming, sizeof incoming);
++  if (err) return err;
++  if (incoming != 0 && incoming != 1) return EINVAL;
++  if (!self) return ENODEV;
++  self->setIdleTickMode(incoming != 0, "machdep.sm8750_wifi_idle_tick");
++  return 0;
++}
++
+ void Sm8750Wifi80211::report(const char *why)
+ {
+   IOLockLock(fLock);
+@@ -1936,17 +2052,21 @@ void Sm8750Wifi80211::reportTick(thread_call_param_t p, thread_call_param_t)
+   self->arm(self->fReportCall, kReportMs);
+ }
+ 
+-// Every thread call out of its callback and none armed: fStopping is already set, so no callback arms another (review F4).
++// Every thread call out of its callback and none armed: fStopping is already set under fLock, so no caller arms another (review F4).
+ void Sm8750Wifi80211::quiesceCalls()
+ {
+-  if (fAttachCall) thread_call_cancel_wait(fAttachCall);
+-  if (fReportCall) thread_call_cancel_wait(fReportCall);
+-  if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
++  auto cancelOne = [&](thread_call_t call) {
++    if (call && thread_call_cancel_wait(call))
++      __atomic_fetch_sub(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
++  };
++  cancelOne(fAttachCall);
++  cancelOne(fReportCall);
++  cancelOne(fAssociationCall);
+   for (unsigned waited = 0; waited < 500; ++waited) {
+     if (!__atomic_load_n(&fCallsArmed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fCallsInside, __ATOMIC_ACQUIRE)) return;
+-    if (fAttachCall) thread_call_cancel_wait(fAttachCall);
+-    if (fReportCall) thread_call_cancel_wait(fReportCall);
+-    if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
++    cancelOne(fAttachCall);
++    cancelOne(fReportCall);
++    cancelOne(fAssociationCall);
+     IOSleep(10);
+   }
+   note80211("a thread call was still armed or running after 5 s at the stop");
+@@ -1956,7 +2076,13 @@ void Sm8750Wifi80211::stop(IOService *provider)
+ {
+   if (fPublished) fPublished->remove();   // no publication arms the attach step from here on
+   fPublished = nullptr;
+-  fStopping = true;
++  if (fLock) {
++    IOLockLock(fLock);
++    __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
++    IOLockUnlock(fLock);
++  } else {
++    __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
++  }
+   if (fSysctl) unregisterAcceptSysctl();
+   fSysctl = false;
+   quiesceCalls();
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
+index 2e64a1f..3f6c653 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
+@@ -195,7 +195,11 @@ void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t leng
+     ++self->fRxDrops;
+     return;
+   }
+-  if (mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
++  // allocatePacket(length) returns a single contiguous mbuf with length already set for length <= MCLBYTES (2048);
++  // copy directly into mbuf_data() on the common single-cluster path and fall back to mbuf_copyback() otherwise.
++  if (!mbuf_next(m) && mbuf_len(m) >= length && mbuf_data(m)) {
++    memcpy(mbuf_data(m), frame, length);
++  } else if (mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
+     self->freePacket(m);
+     ++self->fRxDrops;
+     return;
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
+index d198968..f7a4d8c 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
+@@ -1643,5 +1643,52 @@ struct Seen {
+   }
+ };
+ 
++// Adaptive associationTick cadence: keep 250 ms during boot, scan, join, EAP, country/driver initialization,
++// or any state transition; back off to 2000 ms (0.5/s vs 4.0/s, -87.5% idle timer wakeups) once stably
++// authorized and quiet for kAssocTickQuietThreshold consecutive ticks (1 s). Still 2.5x faster than kCountersMs (5 s).
++constexpr unsigned kAssocTickActiveMs = 250;
++constexpr unsigned kAssocTickIdleMs = 2000;
++constexpr uint32_t kAssocTickQuietThreshold = 4;
++
++struct AssocTickState {
++  uint32_t quietTicks = 0;
++  uint32_t lastIntervalMs = kAssocTickActiveMs;
++  uint32_t idleTicks = 0;
++  uint32_t activeTicks = 0;
++};
++
++struct AssocTickSample {
++  bool enabled = true;
++  bool power = false;
++  bool associated = false;
++  bool authorized = false;
++  bool scanOwed = false;
++  bool listKnown = false;
++  bool driverAvailable = false;
++  bool countryPosted = false;
++  bool activity = false;
++};
++
++inline unsigned nextAssocTickMs(AssocTickState &st, const AssocTickSample &s)
++{
++  const bool steady = s.enabled && s.power && s.associated && s.authorized && !s.scanOwed &&
++                      s.listKnown && s.driverAvailable && s.countryPosted && !s.activity;
++  if (!steady) {
++    st.quietTicks = 0;
++    st.lastIntervalMs = kAssocTickActiveMs;
++    ++st.activeTicks;
++    return kAssocTickActiveMs;
++  }
++  if (st.quietTicks < kAssocTickQuietThreshold) {
++    ++st.quietTicks;
++    st.lastIntervalMs = kAssocTickActiveMs;
++    ++st.activeTicks;
++    return kAssocTickActiveMs;
++  }
++  st.lastIntervalMs = kAssocTickIdleMs;
++  ++st.idleTicks;
++  return kAssocTickIdleMs;
++}
++
+ }  // namespace a80211
+ }  // namespace sm8750wifi
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
+index 444b2cc..17bce4c 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
+@@ -435,7 +435,7 @@ struct VdevStart {
+ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start, bool restart)
+ {
+   wmiBegin(w, buffer, capacity, restart ? kWmiCmdVdevRestart : kWmiCmdVdevStart);
+-  uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, kWmiVdevStartWords);
++  uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, 32);
+   if (cmd) {
+     wmiPut(cmd, 0, start.vdevId);
+     wmiPut(cmd, 2, start.beaconIntervalTu);
+@@ -469,6 +469,10 @@ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t ca
+     wmiPut(channel, 5, power << 8);
+   }
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no notice-of-absence descriptors
++  // TB322FC OEM vdev_start_add_mlo_params: 12-byte disabled non-MLO structure (tag 0x3d6) + empty partner array
++  uint8_t *mlo = wmiTlv(w, kWmiTagArrayStruct, 12);
++  if (mlo) wmiPut(mlo, 0, (0x3d6u << 16) | 8u);
++  (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no partner links
+   return wmiEnd(w);
+ }
+ 
+@@ -500,7 +504,7 @@ inline uint32_t assocBuildVdevUp(WmiWriter &w, uint8_t *buffer, uint32_t capacit
+                                  const uint8_t *bssid)
+ {
+   wmiBegin(w, buffer, capacity, kWmiCmdVdevUp);
+-  uint8_t *cmd = wmiStruct(w, kWmiTagVdevUpCmd, kWmiVdevUpWords);
++  uint8_t *cmd = wmiStruct(w, kWmiTagVdevUpCmd, 9);
+   if (cmd) {
+     wmiPut(cmd, 0, vdevId);
+     wmiPut(cmd, 1, aid);
+@@ -693,7 +697,7 @@ struct PeerAssoc {
+ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const PeerAssoc &assoc)
+ {
+   wmiBegin(w, buffer, capacity, kWmiCmdPeerAssoc);
+-  uint8_t *cmd = wmiStruct(w, kWmiTagPeerAssocCmd, kWmiPeerAssocWords);
++  uint8_t *cmd = wmiStruct(w, kWmiTagPeerAssocCmd, 62);
+   if (cmd) {
+     for (unsigned i = 0; i < 6; ++i) cmd[0 * 4 + i] = assoc.peer[i];
+     wmiPut(cmd, 2, assoc.vdevId);
+@@ -753,9 +757,12 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
+     wmiPut(heSets, 3u * i + 1, assoc.heRxMcs[i]);
+     wmiPut(heSets, 3u * i + 2, assoc.heTxMcs[i]);
+   }
+-  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link parameters
++  // TB322FC OEM peer_assoc_add_mlo_params: 68-byte disabled non-MLO structure (tag 0x3d0)
++  uint8_t *mlo = wmiTlv(w, kWmiTagArrayStruct, 68);
++  if (mlo) wmiPut(mlo, 0, (0x3d0u << 16) | 64u);
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no EHT rate sets
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link partners
++  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no TID-to-link map
+   return wmiEnd(w);
+ }
+ 
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
+index 3f49666..9d6f981 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
+@@ -148,7 +148,7 @@ struct DpStats {
+ };
+ 
+ struct Dp {
+-  CeRing tcl, txComp, reo, reoExc, rel3, idle, linkReturn;
++  CeRing tcl, txComp, tcl1, txComp1, tcl2, txComp2, reo, reoExc, rel3, idle, linkReturn;
+   uint8_t *linkVa = nullptr;
+   uint64_t linkBus = 0;
+   uint32_t linkDescs = 0;
+@@ -240,19 +240,35 @@ inline uint32_t cookieOf(const uint8_t *e) { return get32(e + 4) >> 12; }
+ inline uint32_t rbmOf(const uint8_t *e) { return (get32(e + 4) >> 8) & 0xfu; }
+ inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(get32(e + 4) & 0xffu) << 32; }
+ 
++// WCN7861 idle-link cookie layout (matches idle-list population):
++//   cookie = (((index / 32) + 0x400) << 9) | (index & 31)
++inline bool decodeLinkCookie(uint32_t cookie, uint32_t linkDescs, uint32_t &indexOut)
++{
++  const uint32_t page = cookie >> 9;
++  if (page < 0x400u) return false;
++  const uint32_t slot = cookie & 0x1ffu;
++  if (slot >= 32u) return false;
++  const uint32_t index = (page - 0x400u) * 32u + slot;
++  if (index >= linkDescs) return false;
++  indexOut = index;
++  return true;
++}
++
+ inline bool isOwnedLinkDesc(const Dp &dp, const uint8_t *e)
+ {
+   if (!(get32(e + 28) & kDpReoBufTypeLinkDesc) || !dp.linkVa) return false;
+-  const uint32_t index = cookieOf(e);
+-  return index < dp.linkDescs && rbmOf(e) == kDpRbmIdleDescDev0 &&
++  uint32_t index = 0;
++  if (!decodeLinkCookie(cookieOf(e), dp.linkDescs, index)) return false;
++  return rbmOf(e) == kDpRbmIdleDescDev0 &&
+          addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
+ }
+ 
+ inline bool isOwnedLinkAddr(const Dp &dp, const uint8_t *bufAddr)
+ {
+   if (!dp.linkVa || !bufAddr) return false;
+-  const uint32_t index = cookieOf(bufAddr);
+-  return index < dp.linkDescs && rbmOf(bufAddr) == kDpRbmIdleDescDev0 &&
++  uint32_t index = 0;
++  if (!decodeLinkCookie(cookieOf(bufAddr), dp.linkDescs, index)) return false;
++  return rbmOf(bufAddr) == kDpRbmIdleDescDev0 &&
+          addrOf(bufAddr) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
+ }
+ 
+@@ -261,7 +277,9 @@ inline uint32_t countOwnedLinkChain(const Dp &dp, const uint8_t *firstBufAddr)
+ {
+   auto nextOf = [&](const uint8_t *p) -> const uint8_t * {
+     if (!p || !isOwnedLinkAddr(dp, p)) return nullptr;
+-    return dp.linkVa + uint64_t(cookieOf(p)) * kDpLinkDescBytes + kDpLinkNextAt;
++    uint32_t index = 0;
++    if (!decodeLinkCookie(cookieOf(p), dp.linkDescs, index)) return nullptr;
++    return dp.linkVa + uint64_t(index) * kDpLinkDescBytes + kDpLinkNextAt;
+   };
+   const uint8_t *slow = firstBufAddr;
+   const uint8_t *fast = nextOf(firstBufAddr);
+@@ -324,12 +342,19 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
+   renew(dp);
+   dp.rx = rx;
+   uint64_t pointersBus = 0;
+-  uint8_t *pointers = arenaAlloc(arena, 4 * 8, &pointersBus);
++  uint8_t *pointers = arenaAlloc(arena, 4 * 16, &pointersBus);
+   if (!pointers) return false;
+   uint32_t index = 0;
+   if (!plan(dp.tcl, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0, kDpTcl1R2, 0, pointers, pointersBus, index) ||
+       !plan(dp.txComp, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0, kDpWbm2Sw0R2, kDpRingIdWbm2Sw0, pointers,
+             pointersBus, index) ||
++      !plan(dp.tcl1, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 0x78, kDpTcl1R2 + 8, 0, pointers, pointersBus, index) ||
++      !plan(dp.txComp1, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 4 * kDpWbm2SwR0Stride,
++            kDpWbm2Sw0R2 + 4 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 4, pointers, pointersBus, index) ||
++      !plan(dp.tcl2, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 2 * 0x78, kDpTcl1R2 + 2 * 8, 0, pointers, pointersBus,
++            index) ||
++      !plan(dp.txComp2, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 2 * kDpWbm2SwR0Stride,
++            kDpWbm2Sw0R2 + 2 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 2, pointers, pointersBus, index) ||
+       !plan(dp.reo, arena, kDpReoEntries, kDpReoEntryWords, kDpReo2Sw1R0, kDpReo2Sw1R2, kDpRingIdReo2Sw1, pointers, pointersBus,
+             index) ||
+       !plan(dp.reoExc, arena, kDpReoExcEntries, kDpReoEntryWords, kDpReo2Sw0R0, kDpReo2Sw0R2, kDpRingIdReo2Sw0, pointers,
+@@ -337,7 +362,7 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
+       !plan(dp.rel3, arena, kDpRelEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 3 * kDpWbm2SwR0Stride,
+             kDpWbm2Sw0R2 + 3 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 3, pointers, pointersBus, index) ||
+       !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index) ||
+-      !plan(dp.linkReturn, arena, kDpLinkReturnEntries, kDpWbmEntryWords, kDpSw2Wbm0R0, kDpSw2Wbm0R2, 0, pointers,
++      !plan(dp.linkReturn, arena, 128, kDpWbmEntryWords, kDpSw2Wbm0R0, kDpSw2Wbm0R2, 121, pointers,
+             pointersBus, index))
+     return false;
+   dp.linkDescs = kDpIdleEntries - 1;
+@@ -427,16 +452,27 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint64_t msiAddress, uint3
+   dp.rxInContinuation = false;
+   dp.rxAmsduActive = false;
+   dp.rxAmsduMpdu = DpMpduMeta{};
+-  for (uint32_t block = 0; block < kDpBlocks; ++block) {
+-    if (block > lastBlock) return;
++  const uint32_t order[kDpBlocks] = {kDpBlockProbe, kDpBlockIdle, kDpBlockTcl, kDpBlockTxComp, kDpBlockReo,
++                                     kDpBlockReoExc, kDpBlockRel, kDpBlockReoSetup};
++  for (uint32_t position = 0; position < kDpBlocks; ++position) {
++    const uint32_t block = order[position];
++    if (position > lastBlock) return;
+     trace(block);
+     switch (block) {
+     case kDpBlockProbe:
+       dp.probeGen = io.read(io.ctx, kDpReoGenEnable);
+       dp.probeIdleMisc = io.read(io.ctx, kDpIdleLinkR0 + kRingMisc);
+       break;
+-    case kDpBlockTcl: programRing(dp.writes, io, dp.tcl, true, {}); break;
+-    case kDpBlockTxComp: programRing(dp.writes, io, dp.txComp, false, completed); break;
++    case kDpBlockTcl:
++      programRing(dp.writes, io, dp.tcl, true, {});
++      programRing(dp.writes, io, dp.tcl1, true, {});
++      programRing(dp.writes, io, dp.tcl2, true, {});
++      break;
++    case kDpBlockTxComp:
++      programRing(dp.writes, io, dp.txComp, false, completed);
++      programRing(dp.writes, io, dp.txComp1, false, completed);
++      programRing(dp.writes, io, dp.txComp2, false, completed);
++      break;
+     case kDpBlockReo: programRing(dp.writes, io, dp.reo, false, received); break;
+     case kDpBlockReoExc: programRing(dp.writes, io, dp.reoExc, false, refused); break;
+     case kDpBlockRel: programRing(dp.writes, io, dp.rel3, false, refused); break;
+@@ -447,7 +483,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint64_t msiAddress, uint3
+         uint8_t *e = dp.idle.va + i * dp.idle.words * 4;
+         const uint64_t bus = dp.linkBus + uint64_t(i) * kDpLinkDescBytes;
+         put32(e, uint32_t(bus & 0xffffffffu));
+-        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);
++        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | ((((i / 32u) + 0x400u) << 9) | (i & 31u)) << 12);
+       }
+       dp.idle.ours = dp.linkDescs;
+       dmaWmb();
+@@ -473,7 +509,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint64_t msiAddress, uint3
+     }
+     default: break;
+     }
+-    dp.blocksDone = block + 1;
++    dp.blocksDone = position + 1;
+   }
+   dp.programmed = true;
+ }
+@@ -542,12 +578,26 @@ inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t rad
+   return bytes;
+ }
+ 
+-// Reap WBM2SW0 transmit completions and push freed cookies onto dp.freeTx,
+-// matching ath12k/dp_tx.c ath12k_dp_tx_release_txbuf().
+-inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
++// A local chain of TX buffer indices reaped from WBM2SW0 outside gTxLock, spliced onto dp.freeTx in O(1) under gTxLock.
++struct DpTxReapBatch {
++  uint32_t head = kDpTxBuffers;
++  uint32_t tail = kDpTxBuffers;
++  uint32_t count = 0;
++  uint32_t seen = 0;
++};
++
++// Cheap check (one coherent ring head load, no MMIO) whether WBM2SW0 holds TX completions ready to reap.
++inline bool dpPendingTxComp(const Dp &dp)
++{
++  return dp.programmed && dpdetail::pending(dp.txComp) != 0;
++}
++
++// Reap WBM2SW0 transmit completions and publish the ring tail without touching dp.freeTx so callers can run MMIO lock-free
++// and splice the returned batch onto dp.freeTx in O(1) under gTxLock.
++inline DpTxReapBatch dpReapTxCollect(Dp &dp, const ChipIo &io)
+ {
+   using namespace dpdetail;
+-  uint32_t seen = 0;
++  DpTxReapBatch batch;
+   CeRing &r = dp.txComp;
+   const uint32_t head = slotOf(r, load(r.theirs));
+   bool moved = false;
+@@ -566,17 +616,68 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
+     } else {
+       ++dp.st.txOtherRelease;
+     }
+-    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+-      dp.tx[cookie].busy = false;
+-      dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
+-      dp.freeTx = cookie;
++    if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && addrOf(e) == dp.tx[cookie - 1u].bus) {
++      const uint32_t idx = cookie - 1u;
++      dp.tx[idx].busy = false;
++      dp.tx[idx].nextFree = uint16_t(batch.head);
++      if (batch.head == kDpTxBuffers) batch.tail = idx;
++      batch.head = idx;
++      ++batch.count;
+     } else ++dp.st.txBadCookie;
+     r.ours = (r.ours + 1) % r.entries;
+     moved = true;
+-    ++seen;
++    ++batch.seen;
+   }
+   if (moved) publishTail(dp, io, r);
+-  return seen;
++  return batch;
++}
++
++// O(1) splice of a reaped TX cookie chain onto dp.freeTx (caller holds gTxLock when direct-DMA TX is active).
++inline void dpFreeTxSplice(Dp &dp, const DpTxReapBatch &batch)
++{
++  if (!batch.count || batch.head >= kDpTxBuffers || batch.tail >= kDpTxBuffers) return;
++  dp.tx[batch.tail].nextFree = uint16_t(dp.freeTx);
++  dp.freeTx = batch.head;
++}
++
++// Reap WBM2SW0 transmit completions and push freed cookies onto dp.freeTx,
++// matching ath12k/dp_tx.c ath12k_dp_tx_release_txbuf().
++inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
++{
++  const DpTxReapBatch batch = dpReapTxCollect(dp, io);
++  dpFreeTxSplice(dp, batch);
++  return batch.seen;
++}
++
++// Pop one free TX DMA buffer from dp.freeTx for 1-copy direct-to-DMA staging (caller holds gTxLock).
++inline bool dpAllocTxBuf(Dp &dp, uint32_t &indexOut)
++{
++  const uint32_t idx = dp.freeTx;
++  if (idx >= kDpTxBuffers) return false;
++  DpTxBuf &b = dp.tx[idx];
++  if (!b.va || b.busy) return false;
++  dp.freeTx = b.nextFree;
++  b.busy = true;
++  b.length = 0;
++  indexOut = idx;
++  return true;
++}
++
++// Return an unsubmitted TX DMA buffer to dp.freeTx (copy failure, drop, or teardown; caller holds gTxLock).
++inline void dpReleaseTxBuf(Dp &dp, uint32_t index)
++{
++  if (index >= kDpTxBuffers) return;
++  DpTxBuf &b = dp.tx[index];
++  if (!b.busy) return;
++  b.busy = false;
++  b.length = 0;
++  b.nextFree = uint16_t(dp.freeTx);
++  dp.freeTx = index;
++}
++
++inline uint32_t dpTclTheirs(const Dp &dp)
++{
++  return dpdetail::slotOf(dp.tcl, dpdetail::load(dp.tcl.theirs));
+ }
+ 
+ // Translate SM8750_WIFI_CSUM_* transmit offload requests into TCL descriptor info2 enable bits.
+@@ -613,9 +714,65 @@ inline uint32_t dpRxCksumValid(uint32_t info11, uint32_t info13)
+   return valid;
+ }
+ 
+-// Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO.
+-// Caller must reap completions beforehand if dp.freeTx == kDpTxBuffers and call dpFlushTx() after a non-empty batch.
+-inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
++namespace dpdetail {
++// Check whether the TCL ring has room for one more descriptor using a batch-cached consumer index,
++// refreshing r.theirs (with dmaRmb) only when the cached tail is reached or uninitialized.
++inline bool tclSpaceCached(CeRing &r, uint32_t &cachedTheirs)
++{
++  const uint32_t nextOurs = (r.ours + 1) % r.entries;
++  if (cachedTheirs >= r.entries || nextOurs == cachedTheirs) {
++    cachedTheirs = slotOf(r, load(r.theirs));
++    if (nextOurs == cachedTheirs) return false;
++  }
++  return true;
++}
++
++inline void writeTclDesc(Dp &dp, uint32_t buffer, uint32_t length, uint32_t csumFlags, bool isEapol)
++{
++  CeRing &r = dp.tcl;
++  DpTxBuf &b = dp.tx[buffer];
++  b.length = length;
++  b.busy = true;
++  uint8_t *e = r.va + r.ours * r.words * 4;
++  put32(e + 0, uint32_t(b.bus & 0xffffffffu));
++  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer + 1u) & 0xfffffu) << 12);
++  put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
++  put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
++  put32(e + 16, (length & 0xffffu) | dpTclCksumBits(csumFlags));               // no offset, not to the firmware
++  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | ((dp.pdevId & 0x3u) << kDpTclPmacShift) | (dp.vdevId & 0xffu) << kDpTclVdevShift);
++  put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
++  put32(e + 28, 0);
++  r.ours = (r.ours + 1) % r.entries;
++  ++dp.st.txFrames;
++  dp.st.txBytes += length;
++  if (isEapol) ++dp.st.txEapol;
++}
++}  // namespace dpdetail
++
++// Stage one pre-populated TX DMA buffer (allocated via dpAllocTxBuf) into the TCL ring with zero memcpy.
++// Caller must call dpFlushTx() after a non-empty batch. On false (ring full), caller retains buffer ownership.
++inline bool dpStagePrebuiltTx(Dp &dp, uint32_t buffer, uint32_t length, uint32_t csumFlags, uint32_t &cachedTheirs)
++{
++  using namespace dpdetail;
++  if (!dp.txReady) {
++    ++dp.st.txNotReady;
++    return false;
++  }
++  if (buffer >= kDpTxBuffers || !dp.tx[buffer].busy || !dp.tx[buffer].va || length < 14 || length > kDpTxBufferBytes) {
++    ++dp.st.txTooLong;
++    return false;
++  }
++  if (!tclSpaceCached(dp.tcl, cachedTheirs)) {
++    ++dp.st.txRingFull;
++    return false;
++  }
++  const uint8_t *frame = dp.tx[buffer].va;
++  writeTclDesc(dp, buffer, length, csumFlags, frame[12] == 0x88 && frame[13] == 0x8e);
++  return true;
++}
++
++// Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO, reusing a batch-cached TCL consumer tail.
++inline bool dpStageTxCached(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags, uint32_t &cachedTheirs)
+ {
+   using namespace dpdetail;
+   if (!dp.txReady) {
+@@ -631,33 +788,25 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
+     ++dp.st.txNoBuffer;
+     return false;
+   }
+-  CeRing &r = dp.tcl;
+-  const uint32_t theirs = slotOf(r, load(r.theirs));
+-  if ((r.ours + 1) % r.entries == theirs) {
++  if (!tclSpaceCached(dp.tcl, cachedTheirs)) {
+     ++dp.st.txRingFull;
+     return false;
+   }
+   DpTxBuf &b = dp.tx[buffer];
+   dp.freeTx = b.nextFree;
+   __builtin_memcpy(b.va, frame, length);
+-  b.length = length;
+-  b.busy = true;
+-  uint8_t *e = r.va + r.ours * r.words * 4;
+-  put32(e + 0, uint32_t(b.bus & 0xffffffffu));
+-  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
+-  put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
+-  put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
+-  put32(e + 16, (length & 0xffffu) | dpTclCksumBits(csumFlags));               // no offset, not to the firmware
+-  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
+-  put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
+-  put32(e + 28, 0);
+-  r.ours = (r.ours + 1) % r.entries;
+-  ++dp.st.txFrames;
+-  dp.st.txBytes += length;
+-  if (frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
++  writeTclDesc(dp, buffer, length, csumFlags, frame[12] == 0x88 && frame[13] == 0x8e);
+   return true;
+ }
+ 
++// Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO.
++// Caller must reap completions beforehand if dp.freeTx == kDpTxBuffers and call dpFlushTx() after a non-empty batch.
++inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
++{
++  uint32_t cachedTheirs = dp.tcl.entries;
++  return dpStageTxCached(dp, frame, length, csumFlags, cachedTheirs);
++}
++
+ // Publish all staged TCL descriptors to hardware with one DMA barrier and doorbell write.
+ inline void dpFlushTx(Dp &dp, const ChipIo &io)
+ {
+@@ -972,8 +1121,8 @@ inline void dpAwdlRx(Dp &dp, bool on)
+ }
+ 
+ namespace dpdetail {
+-template <bool Awdl, class Deliver, class DeliverEx>
+-inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deliverEx, bool allowNonEth)
++template <bool Awdl, class Deliver, class DeliverEx, class TxSplice>
++inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deliverEx, bool allowNonEth, TxSplice &txSplice)
+ {
+   uint32_t seen = 0;
+   if (!dp.programmed) return 0;
+@@ -982,8 +1131,10 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
+     if constexpr (Awdl) return deliverEn0(dp, va, first, last, allowAmsdu, fromErrDst, amsduMpdu, hasAmsduMpdu, deliverEx);
+     else return deliverBuffer(dp, va, first, last, allowAmsdu, deliver);
+   };
+-  // ---- transmit completions
+-  seen += dpReapTx(dp, io);
++  // ---- transmit completions (WBM2SW0 MMIO runs lock-free; caller splices reaped cookies onto dp.freeTx)
++  const DpTxReapBatch reaped = dpReapTxCollect(dp, io);
++  if (reaped.count) txSplice(reaped);
++  seen += reaped.seen;
+   // ---- received MSDUs
+   {
+     CeRing &r = dp.reo;
+@@ -1093,7 +1244,8 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
+       uint32_t curLo = get32(e + 0), curHi = get32(e + 4);
+       for (uint32_t hop = 0; hop < ownedChain; ++hop) {
+         ++dp.st.excLinks;
+-        const uint32_t index = curHi >> 12;
++        uint32_t index = 0;
++        if (!decodeLinkCookie(curHi >> 12, dp.linkDescs, index)) break;
+         const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+         const uint32_t nextLo = get32(link + kDpLinkNextAt + 0);
+         const uint32_t nextHi = get32(link + kDpLinkNextAt + 4);
+@@ -1199,7 +1351,8 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
+         bool contFirst = false;
+         bool contPoisoned = false;
+         for (uint32_t hop = 0; hop < ownedChain; ++hop) {
+-          const uint32_t index = curHi >> 12;
++          uint32_t index = 0;
++          if (!decodeLinkCookie(curHi >> 12, dp.linkDescs, index)) break;
+           const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+           const uint32_t nextLo = get32(link + kDpLinkNextAt + 0);
+           const uint32_t nextHi = get32(link + kDpLinkNextAt + 4);
+@@ -1368,22 +1521,34 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
+ 
+ // One turn: the transmit completions, the received MSDUs (each delivered and its buffer posted again), the release rings'
+ // buffers posted again, the exception ring passed over. `deliver(kind, frame, length, csumValid)` gets each frame; the frame
+-// lives in the receive buffer only until deliver returns. Returns how many entries were seen.
++// lives in the receive buffer only until deliver returns. `txSplice` splices any reaped TX cookie batch onto dp.freeTx.
++template <class Deliver, class TxSplice>
++inline uint32_t dpPollWithReap(Dp &dp, const ChipIo &io, Deliver deliver, TxSplice txSplice)
++{
++  auto none = [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {};
++  return dpdetail::poll<false>(dp, io, deliver, none, false, txSplice);
++}
++
+ template <class Deliver>
+ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
+ {
+-  auto none = [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {};
+-  return dpdetail::poll<false>(dp, io, deliver, none, false);
++  return dpPollWithReap(dp, io, deliver, [&](const DpTxReapBatch &b) { dpFreeTxSplice(dp, b); });
+ }
+ 
+ // The same turn while AWDL receives (dpAwdlRx on): `deliverEx(kind, meta, frame, length)` gets en0's frames with their
+ // metadata (meta.csumValid as dpPoll's csumValid; the caller applies dpAllowEn0Frame) and, with `allowNonEth`, AWDL's frames
+ // as kDpRxOther; the non-monitor destination ring is drained too.
++template <class DeliverEx, class TxSplice>
++inline uint32_t dpPollExWithReap(Dp &dp, const ChipIo &io, DeliverEx deliverEx, bool allowNonEth, TxSplice txSplice)
++{
++  auto none = [](uint32_t, const uint8_t *, uint32_t, uint32_t) {};
++  return dpdetail::poll<true>(dp, io, none, deliverEx, allowNonEth, txSplice);
++}
++
+ template <class DeliverEx>
+ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, DeliverEx deliverEx, bool allowNonEth)
+ {
+-  auto none = [](uint32_t, const uint8_t *, uint32_t, uint32_t) {};
+-  return dpdetail::poll<true>(dp, io, none, deliverEx, allowNonEth);
++  return dpPollExWithReap(dp, io, deliverEx, allowNonEth, [&](const DpTxReapBatch &b) { dpFreeTxSplice(dp, b); });
+ }
+ 
+ }  // namespace sm8750wifi
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
+index 1816f7e..1524381 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
+@@ -201,7 +201,8 @@ inline void httFill(HttRx &rx)
+ inline uint32_t httBuildSrngSetup(uint8_t *at, uint32_t capacity, const HttRing &r)
+ {
+   using namespace httdetail;
+-  const uint32_t bytes = kHttSrngSetupWords * 4;
++  // TB322FC (elden) amss20.bin expects 56-byte htt_srng_setup (word 13 = 0).
++  const uint32_t bytes = (kHttSrngSetupWords + 1) * 4;
+   if (!at || capacity < bytes || !r.planned) return 0;
+   for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+   put32(at + 0, kHttMsgSrngSetup | (r.radio & 0xffu) << 8 | (r.htt & 0xffu) << 16 | (r.kind & 0xffu) << 24);
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
+index ff1463b..aae6ccb 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
+@@ -1102,7 +1102,8 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
+ constexpr uint32_t kDpTclBankConfig = 0x00a4408c;
+ constexpr uint32_t kDpBankEncapEthernet = 2u << 1, kDpBankIndexLookup = 1u << 9, kDpBankAddrY = 1u << 11,
+                    kDpBankVdevCheck = 1u << 14;
+-constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup | kDpBankAddrY | kDpBankVdevCheck;
++// TB322FC (elden) OEM STA index bank 0x00000204 (clears AddrY & VdevCheck per elden r92/r98).
++constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup;
+ // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
+ // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
+ // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiNet.h b/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
+index 376824e..4a360aa 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
+@@ -346,6 +346,27 @@ inline NetInterfaceTx netInterfaceTx(bool enterprise, bool txData, bool txEapol,
+   }
+   return {txData, NetTraffic::data};
+ }
++
++// Mirror of the TX-side link & attachment state kept under gTxLock so en0's output
++// fast path acquires only gTxLock (avoiding per-packet gNetLock contention).
++struct NetTxGate {
++  const void *clientCtx = nullptr;
++  bool attached = false;
++  bool enterprise = false;
++  bool txData = false;
++  bool txEapol = false;
++  bool dmaReady = false;
++  uint8_t own[6] = {};
++  uint8_t bssid[6] = {};
++};
++
++inline NetInterfaceTx netTxGateCheck(const NetTxGate &gate, bool userAllowed, const void *ctx, const uint8_t *header,
++                                     uint32_t headerBytes, uint32_t length)
++{
++  const bool allowed = userAllowed && (!ctx || (gate.attached && gate.clientCtx == ctx));
++  if (!allowed) return {};
++  return netInterfaceTx(gate.enterprise, gate.txData, gate.txEapol, header, headerBytes, length, gate.own, gate.bssid);
++}
+ constexpr uint32_t kEapolKeyInfoPairwise = 1u << 3, kEapolKeyInfoInstall = 1u << 6, kEapolKeyInfoAck = 1u << 7,
+                    kEapolKeyInfoMic = 1u << 8, kEapolKeyInfoSecure = 1u << 9, kEapolKeyInfoEncrypted = 1u << 12;
+ constexpr uint32_t kEapolKeyFixedBytes = 4 + 95;   // the 802.1X header and the key frame's fields up to its data length
+@@ -392,8 +413,10 @@ inline const char *netEapolMessageName(uint32_t message)
+ // of copies. EAPOL frames may go out before the port is open; the others only after. Sized to SM8750_WIFI_NET_QUEUE_SLOTS
+ // (512, matching kDpTclEntries) so burst uploads do not stall IOBasicOutputQueue prematurely.
+ constexpr uint32_t kNetQueueSlots = SM8750_WIFI_NET_QUEUE_SLOTS;
++constexpr uint16_t kNetDmaBufNone = 0xffffu;
+ struct NetFrame {
+   uint16_t length = 0;
++  uint16_t dmaBuf = kNetDmaBufNone;
+   uint8_t csumFlags = 0;
+   NetTraffic traffic = NetTraffic::data;
+   uint8_t bytes[SM8750_WIFI_NET_FRAME_MAX];
+@@ -434,7 +457,11 @@ inline NetOffer netOffer(NetQueue &q, bool open, NetTraffic traffic, bool canRet
+     return NetOffer::retry;
+   }
+   NetFrame &f = q.slot[q.head];
+-  if (!copy(f)) return NetOffer::badFrame;
++  f.dmaBuf = kNetDmaBufNone;
++  if (!copy(f)) {
++    f.dmaBuf = kNetDmaBufNone;
++    return NetOffer::badFrame;
++  }
+   if (!control) ++q.dataCount;
+   f.csumFlags = control ? 0 : uint8_t(csumFlags & SM8750_WIFI_CSUM_MASK);
+   f.traffic = traffic;
+@@ -480,6 +507,7 @@ inline void netQueuePop(NetQueue &q, bool sent)
+   if (q.head == q.tail) return;
+   if (!q.slot[q.tail].isControl()) --q.dataCount;
+   q.slot[q.tail].length = 0;
++  q.slot[q.tail].dmaBuf = kNetDmaBufNone;
+   q.slot[q.tail].csumFlags = 0;
+   q.slot[q.tail].traffic = NetTraffic::data;
+   q.tail = (q.tail + 1) % q.slots;
+@@ -487,10 +515,20 @@ inline void netQueuePop(NetQueue &q, bool sent)
+   else ++q.dropped;
+ }
+ 
+-inline void netQueueClear(NetQueue &q)
++template <class Release>
++inline void netQueueClearRelease(NetQueue &q, Release release)
+ {
+   q.stalled = false;
+-  while (q.head != q.tail) netQueuePop(q, false);
++  while (q.head != q.tail) {
++    const uint16_t dmaBuf = q.slot[q.tail].dmaBuf;
++    if (dmaBuf != kNetDmaBufNone) release(dmaBuf);
++    netQueuePop(q, false);
++  }
++}
++
++inline void netQueueClear(NetQueue &q)
++{
++  netQueueClearRelease(q, [](uint16_t) {});
+ }
+ 
+ // The owner returns to RX, completions and station control between slices. A blocked head
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h b/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h
+new file mode 100644
+index 0000000..2680f2c
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++namespace sm8750wifi {
++
++constexpr uint32_t kWifiPollLegacyUs = 2000;
++constexpr uint32_t kWifiPollBurstUs = 250;
++constexpr uint32_t kWifiPollAwdlUs = 500;
++constexpr uint32_t kWifiPollWarmUs = 1000;
++constexpr uint32_t kWifiPollCoolUs = 2000;
++constexpr uint32_t kWifiPollIdleUs = 6000;
++
++constexpr uint64_t kWifiIdleBurstThresholdUs = 40000;   // 40 ms active request/response or stream
++constexpr uint64_t kWifiIdleWarmThresholdUs = 300000;   // 300 ms warm tail
++constexpr uint64_t kWifiIdleCoolThresholdUs = 2000000;  // 2 s quiet window before deep-idle 6 ms poll
++
++inline uint32_t wifiAdaptivePollUs(bool enabled, uint64_t nowUs, uint64_t lastTrafficUs,
++                                   bool blocked, bool awdlFast, bool live)
++{
++  if (!enabled) return kWifiPollLegacyUs;
++  if (!live) return awdlFast ? kWifiPollAwdlUs : kWifiPollLegacyUs;
++  if (blocked) return kWifiPollBurstUs;
++  if (awdlFast) return kWifiPollAwdlUs;
++  if (!lastTrafficUs || nowUs < lastTrafficUs) return kWifiPollCoolUs;
++  const uint64_t idleUs = nowUs - lastTrafficUs;
++  if (idleUs < kWifiIdleBurstThresholdUs) return kWifiPollBurstUs;
++  if (idleUs < kWifiIdleWarmThresholdUs) return kWifiPollWarmUs;
++  if (idleUs < kWifiIdleCoolThresholdUs) return kWifiPollCoolUs;
++  return kWifiPollIdleUs;
++}
++
++}  // namespace sm8750wifi
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
+index cfb6449..75e5b6b 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
+@@ -1559,19 +1559,19 @@ inline void staGroupFrames(Sta &s, uint32_t read, uint32_t missed, uint32_t keyI
+   StaGroupWatch &g = s.group;
+   if (s.step != kStaAssociated || !g.keyed) return;
+   if (read) {
+-    g.others += g.missed + missed;
++    if (g.read) g.others += g.missed + missed;
+     g.missed = 0;
+     g.read = true;
+     return;
+   }
+-  if (!missed) return;
++  if (!g.read || !missed) return;
+   if (!g.missed) g.since = nowMs;
+   g.missed += missed;
+   if (!g.said) {
+     g.said = true;
+     stadetail::say(s, kStaRepGroupMissed, keyIndex, 0);
+   }
+-  if (!g.read || g.others >= kGroupMissedFrames || g.missed < kGroupMissedFrames || nowMs - g.since < kGroupMissedMs ||
++  if (g.others >= kGroupMissedFrames || g.missed < kGroupMissedFrames || nowMs - g.since < kGroupMissedMs ||
+       (s.groupLostAt && nowMs - s.groupLostAt < kGroupHoldOffMs))
+     return;
+   s.groupLostAt = nowMs;
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiTxRecovery.h b/drivers/soc/wifi/Sm8750Wifi/WifiTxRecovery.h
+new file mode 100644
+index 0000000..2ce3614
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiTxRecovery.h
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "WifiProfile.h"
++#include "WifiSta.h"
++
++namespace sm8750wifi {
++
++// The radio worker owns this watch. WBM counters span multiple joins, unlike Sta::kickouts.
++struct WifiTxRecovery {
++  enum Action { Keep, Rejoin, Restart };
++  uint8_t peer[6] = {};
++  uint32_t seen = 0, ackMark = 0, missMark = 0;
++  bool sampling = false, retry = false, restarted = false;
++  Action last = Keep;
++
++  void opened(const Sta &s, uint32_t acked, uint32_t missed)
++  {
++    const bool same = stadetail::sameMac(peer, s.bssid);
++    retry = same && last == Rejoin;
++    if (!same) restarted = false;
++    for (unsigned i = 0; i < 6; ++i) peer[i] = s.bssid[i];
++    last = Keep;
++    seen = s.kickouts;
++    ackMark = acked;
++    missMark = missed;
++    sampling = false;
++  }
++
++  // Run after reaping this turn's completions, so an ACK arriving with a kickout wins.
++  Action observe(Sta &s, uint32_t acked, uint32_t missed, bool allowRestart, uint64_t now)
++  {
++    if (s.step != kStaAssociated || !s.authorized || s.kickouts == seen) return Keep;
++    const bool consecutive = s.kickouts - seen == 1;
++    seen = s.kickouts;
++    if (acked != ackMark) {
++      ackMark = acked;
++      sampling = retry = restarted = false;
++    }
++    if (s.lastKickoutReason != 1) {
++      sampling = retry = false;
++      return Keep;
++    }
++    // A repeat on the immediate retry must also show zero ACKs since that port opened.
++    const bool escalate = retry && !restarted && allowRestart;
++    if (!escalate && (!sampling || !consecutive)) {
++      sampling = true;
++      missMark = missed;
++      return Keep;
++    }
++    if (missed - missMark < 16) return Keep;
++    last = escalate ? Restart : Rejoin;
++    if (escalate) restarted = true;
++    stadetail::loseAssociation(s, kStaDiscKickout, s.lastKickoutReason, now);
++    return last;
++  }
++};
++
++}  // namespace sm8750wifi
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
+index 231b82b..bfa172e 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
+@@ -342,7 +342,9 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask)
+   wmiPut(cfg, 43, kWmiCfgFlag1);
+   wmiPut(cfg, 53, kWmiCfgUsePdevId);
+   wmiPut(cfg, 56, kWmiCfgPeerMapUnmapVersion);
+-  wmiPut(cfg, 67, kWmiCfgFlags2);
++  // TB322FC (elden r55/r98): flags2 = CALC_NEXT_DTIM(1<<9) | PEER_METADATA_V1B(2<<4), hostSvc = REG_CC_EXT(1<<4)
++  wmiPut(cfg, 67, (1u << 9) | (2u << 4));
++  wmiPut(cfg, 68, 1u << 4);
+ }
+ 
+ // The initialisation command: the fixed structure (its host interface versions are all zero, which is what this firmware's own
+@@ -450,6 +452,8 @@ inline uint32_t wmiBuildVdevCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t
+       wmiPut(entry + 4, 1, chains ? chains : 1);
+       wmiPut(entry + 4, 2, chains ? chains : 1);
+     }
++  // TB322FC (elden r55): trailing empty array TLV on VDEV_CREATE
++  (void)wmiTlv(w, kWmiTagArrayStruct, 0);
+   return wmiEnd(w);
+ }
+ 
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
+index c5d49ec..061e91e 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
+@@ -335,6 +335,12 @@ static void testVdev()
+   CHECK(psLength && commandOf(ps) == uint32_t(kWmiCmdStaPowersaveMode));
+   const uint8_t *psCmd = fixedOf(ps, psLength, kWmiTagStaPowersaveModeCmd, &size);
+   CHECK(psCmd && size == 2 * 4 && wmiGet(psCmd, 1) == kWmiStaPsOff);
++  WmiWriter wDtim;
++  uint8_t dtim[64] = {};
++  const uint32_t dtimLen = assocBuildVdevSetParam(wDtim, dtim, sizeof dtim, 0, kWmiVdevParamDtimPolicy, kWmiDtimPolicyStick);
++  CHECK(dtimLen && commandOf(dtim) == uint32_t(kWmiCmdVdevSetParam));
++  const uint8_t *dtimCmd = fixedOf(dtim, dtimLen, kWmiTagVdevSetParamCmd, &size);
++  CHECK(dtimCmd && size == 3 * 4 && wmiGet(dtimCmd, 0) == 0 && wmiGet(dtimCmd, 1) == 0x47u && wmiGet(dtimCmd, 2) == 3u);
+ 
+   // The radio's own set-up of P22, built by the same header.
+   WmiWriter w8;
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp
+index f882756..d281e86 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp
+@@ -1294,7 +1294,12 @@ static void testStaleGroupKey()
+     CHECK(r.stays() && !r.count(kStaRepGroupMissed, 2));
+     staKeyInstalled(r.s, true);
+     missGroup(r, 200, 100);
+-    CHECK(r.stays());
++    CHECK(r.stays() && !r.count(kStaRepGroupMissed, 2));
++    // the first frame decrypted under the new key may arrive with old-key frames in the same turn; none of those pre-read
++    // frames may poison g.others and turn off recovery for later missed rekeys
++    staGroupFrames(r.s, 1, 16, 2, r.now);
++    missGroup(r, 51, 100);
++    CHECK(r.s.disconnect == kStaDiscGroupKey && r.count(kStaRepGroupMissed, 2) == 1);
+   }
+   // a key change that reaches us late: the frames missed until the new key is in do not count, and the new key is watched
+   {
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
+new file mode 100644
+index 0000000..702e9f1
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <assert.h>
++#include <stdio.h>
++#include "../WifiPollAdapt.h"
++
++using namespace sm8750wifi;
++
++int main()
++{
++  // Disabled mode must always return exact legacy 2 ms cadence.
++  assert(wifiAdaptivePollUs(false, 100000, 100000, true, true, true) == kWifiPollLegacyUs);
++  assert(wifiAdaptivePollUs(false, 10000000, 100000, false, false, true) == kWifiPollLegacyUs);
++  assert(wifiAdaptivePollUs(false, 100000, 0, false, false, false) == kWifiPollLegacyUs);
++
++  // Not live: keep legacy 2 ms unless AWDL fast wake is active.
++  assert(wifiAdaptivePollUs(true, 100000, 100000, false, false, false) == kWifiPollLegacyUs);
++  assert(wifiAdaptivePollUs(true, 100000, 100000, true, false, false) == kWifiPollLegacyUs);
++  assert(wifiAdaptivePollUs(true, 100000, 0, false, true, false) == kWifiPollAwdlUs);
++
++  // Blocked TX ring always uses burst cadence (250 us) to reclaim WBM completions quickly.
++  assert(wifiAdaptivePollUs(true, 99999999, 1000, true, false, true) == kWifiPollBurstUs);
++  assert(wifiAdaptivePollUs(true, 99999999, 1000, true, true, true) == kWifiPollBurstUs);
++
++  // AWDL fast wake uses 500 us when not TX-blocked.
++  assert(wifiAdaptivePollUs(true, 99999999, 1000, false, true, true) == kWifiPollAwdlUs);
++
++  // Uninitialized or non-monotonic clock defaults safely to 2 ms cool tier.
++  assert(wifiAdaptivePollUs(true, 100000, 0, false, false, true) == kWifiPollCoolUs);
++  assert(wifiAdaptivePollUs(true, 50000, 100000, false, false, true) == kWifiPollCoolUs);
++
++  // Active traffic tiers & exact boundary transitions.
++  const uint64_t t0 = 1000000;
++  assert(wifiAdaptivePollUs(true, t0, t0, false, false, true) == kWifiPollBurstUs);
++  assert(wifiAdaptivePollUs(true, t0 + 39999, t0, false, false, true) == kWifiPollBurstUs);
++  assert(wifiAdaptivePollUs(true, t0 + 40000, t0, false, false, true) == kWifiPollWarmUs);
++  assert(wifiAdaptivePollUs(true, t0 + 299999, t0, false, false, true) == kWifiPollWarmUs);
++  assert(wifiAdaptivePollUs(true, t0 + 300000, t0, false, false, true) == kWifiPollCoolUs);
++  assert(wifiAdaptivePollUs(true, t0 + 1999999, t0, false, false, true) == kWifiPollCoolUs);
++  assert(wifiAdaptivePollUs(true, t0 + 2000000, t0, false, false, true) == kWifiPollIdleUs);
++  assert(wifiAdaptivePollUs(true, t0 + 60000000, t0, false, false, true) == kWifiPollIdleUs);
++
++  printf("WIFI_POLL_ADAPT_HOST_PASS\n");
++  return 0;
++}
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
+new file mode 100644
+index 0000000..a7a42b5
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit test for Sm8750Wifi station power-save DTIM stick policy (upstream bc04a876).
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <vector>
++#include "WifiAssoc.h"
++
++using namespace sm8750wifi;
++
++namespace {
++struct BuiltCmd {
++  uint32_t cmdId = 0;
++  uint32_t tag = 0;
++  uint32_t w0 = 0, w1 = 0, w2 = 0;
++};
++
++static BuiltCmd parseCmd(const uint8_t *buf, uint32_t len)
++{
++  assert(len >= kWmiCmdHeaderBytes + 8);
++  BuiltCmd out;
++  out.cmdId = wmiGet(buf, 0);
++  const uint32_t tlvHdr = wmiGet(buf + kWmiCmdHeaderBytes, 0);
++  out.tag = tlvHdr >> 16;
++  const uint32_t bodyLen = tlvHdr & 0xffffu;
++  const uint8_t *body = buf + kWmiCmdHeaderBytes + 4;
++  assert(kWmiCmdHeaderBytes + 4 + bodyLen <= len);
++  if (bodyLen >= 4) out.w0 = wmiGet(body, 0);
++  if (bodyLen >= 8) out.w1 = wmiGet(body, 1);
++  if (bodyLen >= 12) out.w2 = wmiGet(body, 2);
++  return out;
++}
++
++// Mirrors Sm8750Wifi.cpp psTurn() 3-step sequence for want=1 and 1-step for want=0.
++struct PsState {
++  uint32_t generation = 0;
++  uint32_t applied = 0;
++  uint32_t step = 0;
++  uint32_t changes = 0;
++};
++
++static void runPsTurn(PsState &ps, uint32_t netGen, bool awdlActive, uint32_t wanted, uint32_t vdevId,
++                      uint32_t psIdleMs, int sendRc, std::vector<BuiltCmd> &sent)
++{
++  if (ps.generation != netGen) {
++    ps.generation = netGen;
++    ps.applied = 0;
++    ps.step = 0;
++  }
++  const uint32_t want = (!awdlActive && wanted) ? 1u : 0u;
++  if (want == ps.applied) {
++    if (!want) ps.step = 0;
++    if (ps.step == 0) return;
++  }
++  uint8_t buf[64] = {};
++  WmiWriter w;
++  uint32_t n = 0;
++  if (want && ps.step == 0)
++    n = assocBuildVdevSetParam(w, buf, sizeof buf, vdevId, kWmiVdevParamDtimPolicy, kWmiDtimPolicyStick);
++  else if (want && ps.step == 1)
++    n = assocBuildStaPsParam(w, buf, sizeof buf, vdevId, kWmiStaPsParamInactivityTime, psIdleMs);
++  else
++    n = assocBuildPowersaveMode(w, buf, sizeof buf, vdevId, want ? kWmiStaPsOn : kWmiStaPsOff);
++  assert(n > 0);
++  if (sendRc == 0) return;  // busy: retry same step next turn
++  if (sendRc < 0) {
++    ps.step = 0;
++    ps.applied = want;
++    return;
++  }
++  sent.push_back(parseCmd(buf, n));
++  if (want && ps.step < 2) {
++    ++ps.step;
++    return;
++  }
++  ps.step = 0;
++  ps.applied = want;
++  ++ps.changes;
++}
++}  // namespace
++
++int main()
++{
++  // 1. Verify exact ath12k WMI constants.
++  static_assert(kWmiVdevParamDtimPolicy == 0x47u, "WMI_VDEV_PARAM_DTIM_POLICY");
++  static_assert(kWmiDtimPolicyStick == 3u, "WMI_VDEV_DTIM_POLICY_STICK");
++
++  // 2. Full 3-step enable sequence: DTIM stick -> inactivity time -> PS on.
++  PsState ps;
++  std::vector<BuiltCmd> sent;
++  runPsTurn(ps, 1, false, 1, 0, 200, 1, sent);
++  assert(ps.step == 1 && ps.applied == 0 && ps.changes == 0 && sent.size() == 1);
++  assert(sent[0].cmdId == kWmiCmdVdevSetParam && sent[0].tag == kWmiTagVdevSetParamCmd &&
++         sent[0].w0 == 0 && sent[0].w1 == 0x47u && sent[0].w2 == 3u);
++
++  // Busy transport retries step 1 without advancing.
++  runPsTurn(ps, 1, false, 1, 0, 200, 0, sent);
++  assert(ps.step == 1 && sent.size() == 1);
++
++  runPsTurn(ps, 1, false, 1, 0, 200, 1, sent);
++  assert(ps.step == 2 && ps.applied == 0 && sent.size() == 2);
++  assert(sent[1].cmdId == kWmiCmdStaPowersaveParam && sent[1].tag == kWmiTagStaPowersaveParamCmd &&
++         sent[1].w0 == 0 && sent[1].w1 == kWmiStaPsParamInactivityTime && sent[1].w2 == 200u);
++
++  runPsTurn(ps, 1, false, 1, 0, 200, 1, sent);
++  assert(ps.step == 0 && ps.applied == 1 && ps.changes == 1 && sent.size() == 3);
++  assert(sent[2].cmdId == kWmiCmdStaPowersaveMode && sent[2].tag == kWmiTagStaPowersaveModeCmd &&
++         sent[2].w0 == 0 && sent[2].w1 == kWmiStaPsOn);
++
++  // Steady-state no-op.
++  runPsTurn(ps, 1, false, 1, 0, 200, 1, sent);
++  assert(sent.size() == 3);
++
++  // 3. AWDL active disables PS in one step.
++  runPsTurn(ps, 1, true, 1, 0, 200, 1, sent);
++  assert(ps.step == 0 && ps.applied == 0 && ps.changes == 2 && sent.size() == 4);
++  assert(sent[3].cmdId == kWmiCmdStaPowersaveMode && sent[3].w1 == kWmiStaPsOff);
++
++  // 4. New association generation resets applied/step and re-sends DTIM stick first.
++  runPsTurn(ps, 2, false, 1, 0, 200, 1, sent);
++  assert(ps.step == 1 && ps.applied == 0 && sent.size() == 5 &&
++         sent[4].cmdId == kWmiCmdVdevSetParam && sent[4].w1 == 0x47u && sent[4].w2 == 3u);
++
++  // 5. Hard send error aborts cleanly without infinite loop.
++  runPsTurn(ps, 2, false, 1, 0, 200, -1, sent);
++  assert(ps.step == 0 && ps.applied == 1 && sent.size() == 5);
++
++  puts("WIFI_PS_DTIM_HOST_PASS");
++  return 0;
++}
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp
+new file mode 100644
+index 0000000..873800c
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "WifiTxRecovery.h"
++#include <cassert>
++#include <cstdio>
++
++using namespace sm8750wifi;
++
++static void openPort(WifiTxRecovery &watch, Sta &s, uint32_t acked, uint32_t missed, uint8_t ap = 1)
++{
++  s = Sta{};
++  s.step = kStaAssociated;
++  s.authorized = s.choice.found = true;
++  s.bssid[0] = ap;
++  watch.opened(s, acked, missed);
++}
++
++int main()
++{
++  using Watch = WifiTxRecovery;
++  Watch watch;
++  Sta s;
++  uint64_t now = 100;
++  auto kick = [&](uint32_t acked, uint32_t missed, uint32_t reason = 1, bool allowRestart = true) {
++    uint8_t event[20] = {};
++    wmiPut(event, 0, uint32_t(kWmiTagPeerStaKickoutEvent) << 16 | 16);
++    event[4] = s.bssid[0];
++    wmiPut(event, 3, reason);
++    assert(staOnEvent(s, kWmiEvtPeerStaKickout, event, sizeof event, ++now));
++    return watch.observe(s, acked, missed, allowRestart, now);
++  };
++
++  openPort(watch, s, 9, 100);
++  assert(kick(9, 310) == Watch::Keep);
++  assert(watch.observe(s, 9, 510, true, now) == Watch::Keep); // polling is not a second kickout
++  assert(kick(10, 510) == Watch::Keep); // ACK in the same turn
++  assert(kick(10, 530, 2) == Watch::Keep);
++  assert(kick(10, 580) == Watch::Keep);
++  assert(kick(10, 595) == Watch::Keep);
++  assert(kick(10, 596) == Watch::Rejoin);
++  assert(s.disconnect == kStaDiscKickout && s.step == kStaTeardown);
++
++  openPort(watch, s, 10, 596);
++  assert(kick(10, 611) == Watch::Keep);
++  assert(kick(10, 612) == Watch::Restart);
++  openPort(watch, s, 0, 0); // a cold restart resets WBM, but cannot start a restart loop
++  assert(kick(0, 30) == Watch::Keep);
++  assert(kick(0, 46) == Watch::Rejoin);
++  openPort(watch, s, 0, 46);
++  assert(kick(0, 100) == Watch::Keep);
++  assert(kick(0, 116) == Watch::Rejoin);
++  openPort(watch, s, 0, 116);
++  assert(kick(1, 150) == Watch::Keep); // recovered on retry
++  assert(kick(1, 166) == Watch::Rejoin);
++  openPort(watch, s, 1, 166, 2);
++  assert(kick(1, 200) == Watch::Keep); // different AP
++  assert(kick(1, 216) == Watch::Rejoin);
++  openPort(watch, s, 1, 216, 2);
++  assert(kick(1, 300, 1, false) == Watch::Keep);
++  assert(kick(1, 316, 1, false) == Watch::Rejoin);
++
++  openPort(watch, s, 0, 0, 3);
++  assert(kick(0, 0xfffffff8u) == Watch::Keep);
++  assert(kick(0, 8) == Watch::Rejoin);
++  openPort(watch, s, 0, 8, 3);
++  s.options.kickoutEnds = true;
++  assert(kick(0, 100) == Watch::Keep);
++  assert(s.disconnect == kStaDiscKickout && !s.kickouts);
++  std::puts("WIFI_TX_RECOVERY_PASS");
++}
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
+new file mode 100644
+index 0000000..f41bd28
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
+@@ -0,0 +1,523 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for P5c Wi-Fi TX fast path (1-copy direct-to-DMA, NetTxGate,
++// lock-free WBM2SW0 reap + O(1) splice, cached TCL tail, mid-slice recovery,
++// live tx_opt toggling, teardown cleanup) and adaptive idle associationTick.
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++#include "WifiApple80211.h"
++#include "WifiDp.h"
++#include "WifiNet.h"
++
++namespace {
++using namespace sm8750wifi;
++
++struct FakeChip {
++  uint32_t writes = 0;
++  uint32_t lastWriteAddr = 0;
++  uint32_t lastWriteVal = 0;
++};
++
++uint32_t fakeRead(void *, uint32_t) { return 0; }
++void fakeWrite(void *ctx, uint32_t addr, uint32_t val)
++{
++  auto *c = static_cast<FakeChip *>(ctx);
++  ++c->writes;
++  c->lastWriteAddr = addr;
++  c->lastWriteVal = val;
++}
++
++struct TxHarness {
++  FakeChip chip;
++  ChipIo io{&chip, fakeRead, fakeWrite};
++  std::vector<uint8_t> mem;
++  Arena arena;
++  HttRx htt;
++  Dp dp;
++  std::vector<NetFrame> slots;
++  NetQueue q;
++  volatile uint32_t *tclHead = nullptr;
++  volatile uint32_t *txCompHead = nullptr;
++  uint32_t txCompProduced = 0;
++
++  TxHarness() : mem(32u << 20, 0), slots(kNetQueueSlots)
++  {
++    arenaInit(arena, mem.data(), 0x80000000ull, uint32_t(mem.size()));
++    assert(httPlan(htt, arena, true));
++    assert(dpPlan(dp, arena, &htt));
++    dpProgram(dp, io, 0xfeed0000ull);
++    dpTxSetup(dp, io, 1, 0, 0x123, 0x5);
++    assert(dp.programmed && dp.txReady);
++    tclHead = dp.tcl.theirs;
++    txCompHead = dp.txComp.theirs;
++    q.slot = slots.data();
++    q.slots = uint32_t(slots.size());
++  }
++
++  uint32_t countFreeTx() const
++  {
++    uint32_t n = 0;
++    uint32_t cur = dp.freeTx;
++    bool seen[kDpTxBuffers] = {};
++    while (cur < kDpTxBuffers) {
++      assert(!seen[cur]);
++      assert(!dp.tx[cur].busy);
++      seen[cur] = true;
++      ++n;
++      cur = dp.tx[cur].nextFree;
++    }
++    assert(cur == kDpTxBuffers);
++    return n;
++  }
++
++  uint32_t countBusyTx() const
++  {
++    uint32_t n = 0;
++    for (uint32_t i = 0; i < kDpTxBuffers; ++i)
++      if (dp.tx[i].busy) ++n;
++    return n;
++  }
++
++  // Simulate hardware consuming one TCL descriptor and pushing its WBM2SW0 completion.
++  void hwCompleteOne(uint32_t tclSlot, bool badCookie = false)
++  {
++    const uint8_t *e = dp.tcl.va + tclSlot * dp.tcl.words * 4;
++    const uint32_t w0 = dpdetail::get32(e + 0);
++    const uint32_t w1 = dpdetail::get32(e + 4);
++    const uint32_t cookie = badCookie ? 0u : (w1 >> 12);
++    const uint64_t bus = uint64_t(w0) | (uint64_t(w1 & 0xffu) << 32);
++
++    // Advance TCL consumer pointer by one slot.
++    const uint32_t nextTcl = (tclSlot + 1u) % dp.tcl.entries;
++    *tclHead = nextTcl * dp.tcl.words;
++
++    // Emit WBM2SW0 completion entry.
++    CeRing &c = dp.txComp;
++    uint8_t *ce = c.va + txCompProduced * c.words * 4;
++    dpdetail::put32(ce + 0, uint32_t(bus & 0xffffffffu));
++    dpdetail::put32(ce + 4, uint32_t((bus >> 32) & 0xffu) | (kDpRbmSw0 << 8) | ((cookie & 0xfffffu) << 12));
++    dpdetail::put32(ce + 8, kDpRelSrcTqm);  // reason 0 = acked
++    txCompProduced = (txCompProduced + 1u) % c.entries;
++    *txCompHead = txCompProduced * c.words;
++  }
++};
++
++void makeEthFrame(uint8_t *buf, uint32_t len, uint8_t tag, bool eapol = false)
++{
++  std::memset(buf, 0, len);
++  for (unsigned i = 0; i < 6; ++i) {
++    buf[i] = uint8_t(0xaa + i);
++    buf[6 + i] = uint8_t(0x10 + i);
++  }
++  buf[12] = eapol ? 0x88 : 0x08;
++  buf[13] = eapol ? 0x8e : 0x00;
++  for (uint32_t i = 14; i < len; ++i) buf[i] = uint8_t(tag ^ (i & 0xffu));
++}
++
++void testNetTxGateParity()
++{
++  NetTxGate gate;
++  int clientObj = 1;
++  int otherObj = 2;
++  const uint8_t own[6] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15};
++  const uint8_t bssid[6] = {0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf};
++  gate.attached = true;
++  gate.clientCtx = &clientObj;
++  gate.enterprise = true;
++  gate.txData = true;
++  gate.txEapol = true;
++  std::memcpy(gate.own, own, 6);
++  std::memcpy(gate.bssid, bssid, 6);
++
++  uint8_t ipHdr[22] = {};
++  makeEthFrame(ipHdr, sizeof ipHdr, 1, false);
++
++  // Authorized data frame.
++  NetInterfaceTx tx = netTxGateCheck(gate, true, &clientObj, ipHdr, sizeof ipHdr, 1500);
++  assert(tx.open && tx.traffic == NetTraffic::data);
++
++  // Wrong ctx or detached or user disallowed -> closed.
++  assert(!netTxGateCheck(gate, true, &otherObj, ipHdr, sizeof ipHdr, 1500).open);
++  assert(!netTxGateCheck(gate, false, &clientObj, ipHdr, sizeof ipHdr, 1500).open);
++  gate.attached = false;
++  assert(!netTxGateCheck(gate, true, &clientObj, ipHdr, sizeof ipHdr, 1500).open);
++  // nullptr ctx (kernel-internal sm8750_wifi_net_send) bypasses attach check, matching offerFrame.
++  assert(netTxGateCheck(gate, true, nullptr, ipHdr, sizeof ipHdr, 1500).open);
++  gate.attached = true;
++
++  // Enterprise native EAPOL-Start accepted, EAPOL-Key rejected.
++  uint8_t eapStart[18] = {};
++  std::memcpy(eapStart, bssid, 6);
++  std::memcpy(eapStart + 6, own, 6);
++  eapStart[12] = 0x88;
++  eapStart[13] = 0x8e;
++  eapStart[14] = 1;               // version
++  eapStart[15] = kEapolTypeStart; // type 1, body len 0
++  tx = netTxGateCheck(gate, true, &clientObj, eapStart, sizeof eapStart, sizeof eapStart);
++  assert(tx.open && tx.traffic == NetTraffic::nativeEap);
++
++  eapStart[15] = kEapolTypeKey;   // EAPOL-Key must never pass en0
++  tx = netTxGateCheck(gate, true, &clientObj, eapStart, sizeof eapStart, sizeof eapStart);
++  assert(!tx.open);
++
++  gate.txData = false;
++  assert(!netTxGateCheck(gate, true, &clientObj, ipHdr, sizeof ipHdr, 1500).open);
++}
++
++void testDirectDmaParityAndRollback()
++{
++  TxHarness h;
++  assert(h.countFreeTx() == kDpTxBuffers);
++  assert(h.countBusyTx() == 0);
++
++  // 1. Copy failure rollback: zero DpTxBuf leak.
++  uint32_t rolledIdx = 0;
++  NetOffer offerRes = netOffer(
++      h.q, true, NetTraffic::data, true, 128,
++      [&](NetFrame &f) {
++        assert(dpAllocTxBuf(h.dp, rolledIdx));
++        dpReleaseTxBuf(h.dp, rolledIdx);
++        f.dmaBuf = kNetDmaBufNone;
++        return false;
++      },
++      SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4);
++  assert(offerRes == NetOffer::badFrame);
++  assert(netQueueCount(h.q) == 0);
++  assert(h.countFreeTx() == kDpTxBuffers);
++  assert(h.countBusyTx() == 0);
++
++  // 2. Compare descriptor produced by dpStagePrebuiltTx vs legacy dpStageTx.
++  uint8_t payload[200];
++  makeEthFrame(payload, sizeof payload, 0x5a, false);
++  const uint32_t csum = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
++
++  // Stage #0 via direct-DMA 1-copy.
++  uint32_t directBuf = 0;
++  offerRes = netOffer(
++      h.q, true, NetTraffic::data, true, sizeof payload,
++      [&](NetFrame &f) {
++        assert(dpAllocTxBuf(h.dp, directBuf));
++        std::memcpy(h.dp.tx[directBuf].va, payload, sizeof payload);
++        f.dmaBuf = uint16_t(directBuf);
++        return true;
++      },
++      csum);
++  assert(offerRes == NetOffer::queued);
++  assert(h.countFreeTx() == kDpTxBuffers - 1);
++
++  const NetFrame *f0 = netQueuePeek(h.q);
++  assert(f0 && f0->dmaBuf == directBuf);
++  uint32_t cachedTheirs = h.dp.tcl.entries;
++  const uint32_t slot0 = h.dp.tcl.ours;
++  assert(dpStagePrebuiltTx(h.dp, f0->dmaBuf, f0->length, f0->csumFlags, cachedTheirs));
++  netQueuePop(h.q, true);
++
++  // Stage #1 via legacy dpStageTx.
++  const uint32_t slot1 = h.dp.tcl.ours;
++  assert(dpStageTx(h.dp, payload, sizeof payload, csum));
++
++  const uint8_t *desc0 = h.dp.tcl.va + slot0 * h.dp.tcl.words * 4;
++  const uint8_t *desc1 = h.dp.tcl.va + slot1 * h.dp.tcl.words * 4;
++  // Words 2..7 (bank, metadata, length+csum, tid+pdev+vdev, searchIndex+cacheSet, zero) must be bit-identical.
++  assert(std::memcmp(desc0 + 8, desc1 + 8, 24) == 0);
++  // Buffers have distinct cookies and identical payload bytes.
++  const uint32_t c0 = dpdetail::cookieOf(desc0);
++  const uint32_t c1 = dpdetail::cookieOf(desc1);
++  assert(c0 == directBuf + 1u && c1 != c0 && c1 >= 1u && c1 <= kDpTxBuffers);
++  assert(std::memcmp(h.dp.tx[c0 - 1u].va, payload, sizeof payload) == 0);
++  assert(std::memcmp(h.dp.tx[c1 - 1u].va, payload, sizeof payload) == 0);
++
++  // Reap via lock-free collect + O(1) splice.
++  assert(!dpPendingTxComp(h.dp));
++  h.hwCompleteOne(slot0);
++  h.hwCompleteOne(slot1);
++  assert(dpPendingTxComp(h.dp));
++  const DpTxReapBatch batch = dpReapTxCollect(h.dp, h.io);
++  assert(batch.seen == 2 && batch.count == 2);
++  assert(!dpPendingTxComp(h.dp));
++  // Before splice, freeTx still missing 2 buffers (proves dpReapTxCollect does not mutate dp.freeTx).
++  assert(h.countFreeTx() == kDpTxBuffers - 2);
++  dpFreeTxSplice(h.dp, batch);
++  assert(h.countFreeTx() == kDpTxBuffers);
++  assert(h.countBusyTx() == 0);
++}
++
++void testLiveToggleAndRingWrap()
++{
++  TxHarness h;
++  uint32_t tclConsumed = 0;
++  uint32_t totalSent = 0;
++  uint32_t directCount = 0;
++  uint32_t legacyCount = 0;
++
++  // Push 1600 frames across >3 full TCL ring wrap-arounds, alternating txOpt 1 and 0 mid-flight.
++  for (uint32_t round = 0; round < 32; ++round) {
++    const bool txOpt = (round % 2) == 0;
++    for (uint32_t i = 0; i < 50; ++i) {
++      uint8_t frame[120];
++      makeEthFrame(frame, sizeof frame, uint8_t((round * 50 + i) & 0xffu), i == 0);
++      NetOffer r = netOffer(
++          h.q, true, NetTraffic::data, true, sizeof frame,
++          [&](NetFrame &f) {
++            if (txOpt) {
++              uint32_t idx = 0;
++              if (dpAllocTxBuf(h.dp, idx)) {
++                std::memcpy(h.dp.tx[idx].va, frame, sizeof frame);
++                f.dmaBuf = uint16_t(idx);
++                return true;
++              }
++            }
++            std::memcpy(f.bytes, frame, sizeof frame);
++            return true;
++          },
++          SM8750_WIFI_CSUM_IP4);
++      assert(r == NetOffer::queued);
++    }
++
++    uint32_t cachedTheirs = h.dp.tcl.entries;
++    while (const NetFrame *f = netQueuePeek(h.q)) {
++      if (f->dmaBuf != kNetDmaBufNone) {
++        if (!dpStagePrebuiltTx(h.dp, f->dmaBuf, f->length, f->csumFlags, cachedTheirs)) break;
++        ++directCount;
++      } else {
++        if (!dpStageTxCached(h.dp, f->bytes, f->length, f->csumFlags, cachedTheirs)) break;
++        ++legacyCount;
++      }
++      netQueuePop(h.q, true);
++      ++totalSent;
++    }
++
++    // Complete all staged TCL descriptors and reap.
++    while (tclConsumed != h.dp.tcl.ours) {
++      h.hwCompleteOne(tclConsumed);
++      tclConsumed = (tclConsumed + 1u) % h.dp.tcl.entries;
++    }
++    const DpTxReapBatch reaped = dpReapTxCollect(h.dp, h.io);
++    dpFreeTxSplice(h.dp, reaped);
++    assert(h.countFreeTx() == kDpTxBuffers);
++  }
++  assert(totalSent == 1600);
++  assert(directCount == 800 && legacyCount == 800);
++  assert(h.dp.st.txEapol == 32);
++  assert(h.dp.st.txRingFull == 0 && h.dp.st.txNoBuffer == 0);
++}
++
++void testRingFullRetainsDmaBufAndMidSliceReap()
++{
++  uint8_t frame[64];
++  makeEthFrame(frame, sizeof frame, 0x33, false);
++
++  // 1. Fill TCL ring completely (kDpTclEntries - 1 = 511 entries) with direct-DMA frames,
++  // then verify frame #512 hits txRingFull, retains its dmaBuf in NetQueue, and stages once hardware advances.
++  TxHarness h2;
++  uint32_t cached2 = h2.dp.tcl.entries;
++  for (uint32_t i = 0; i < kDpTclEntries - 1u; ++i) {
++    uint32_t idx = 0;
++    assert(dpAllocTxBuf(h2.dp, idx));
++    std::memcpy(h2.dp.tx[idx].va, frame, sizeof frame);
++    assert(dpStagePrebuiltTx(h2.dp, idx, sizeof frame, 0, cached2));
++  }
++  // Put one more direct-DMA frame in NetQueue; it must fail with txRingFull and KEEP its dmaBuf.
++  uint32_t heldBuf = 0;
++  assert(netOffer(h2.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &f) {
++           assert(dpAllocTxBuf(h2.dp, heldBuf));
++           std::memcpy(h2.dp.tx[heldBuf].va, frame, sizeof frame);
++           f.dmaBuf = uint16_t(heldBuf);
++           return true;
++         }) == NetOffer::queued);
++  const NetFrame *head = netQueuePeek(h2.q);
++  assert(head && head->dmaBuf == heldBuf);
++  assert(!dpStagePrebuiltTx(h2.dp, head->dmaBuf, head->length, 0, cached2));
++  assert(h2.dp.st.txRingFull == 1);
++  assert(h2.dp.tx[heldBuf].busy);  // still owned by NetQueue!
++
++  // Hardware completes slot 0 -> cached2 refreshes on retry and succeeds with zero copy.
++  h2.hwCompleteOne(0);
++  assert(dpTclTheirs(h2.dp) == 1);
++  assert(dpStagePrebuiltTx(h2.dp, head->dmaBuf, head->length, 0, cached2));
++  netQueuePop(h2.q, true);
++  assert(netQueueCount(h2.q) == 0);
++
++  // 2. Exhaust NetQueue data capacity (510 slots) with direct-DMA frames, confirm retry sets stalled
++  // without leaking any DpTxBuf, then clear and confirm all 1023 buffers return.
++  {
++    TxHarness hq;
++    const uint32_t cap = netDataCapacity(hq.q);
++    for (uint32_t i = 0; i < cap; ++i) {
++      assert(netOffer(hq.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &f) {
++               uint32_t idx = 0;
++               assert(dpAllocTxBuf(hq.dp, idx));
++               std::memcpy(hq.dp.tx[idx].va, frame, sizeof frame);
++               f.dmaBuf = uint16_t(idx);
++               return true;
++             }) == NetOffer::queued);
++    }
++    bool copyCalled = false;
++    assert(netOffer(hq.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &) {
++             copyCalled = true;
++             return true;
++           }) == NetOffer::retry);
++    assert(!copyCalled && hq.q.stalled);
++    assert(hq.countFreeTx() == kDpTxBuffers - cap);
++    netQueueClearRelease(hq.q, [&](uint16_t buf) { dpReleaseTxBuf(hq.dp, buf); });
++    assert(hq.countFreeTx() == kDpTxBuffers && hq.countBusyTx() == 0);
++  }
++
++  // 2. Exhaust all 1023 DMA buffers, enqueue a fallback frame (dmaBuf == kNetDmaBufNone),
++  // complete 10 hardware TX descriptors, verify mid-slice reap recovers cleanly with 0 txNoBuffer.
++  TxHarness h3;
++  uint32_t tclSlot = 0;
++  for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
++    uint32_t idx = 0;
++    assert(dpAllocTxBuf(h3.dp, idx));
++    std::memcpy(h3.dp.tx[idx].va, frame, sizeof frame);
++    // Keep TCL moving so we can consume all 1023 DMA buffers without filling TCL.
++    if (i >= 256) {
++      // Advance TCL consumer without emitting WBM completion (simulating firmware TQM queue holding MSDUs).
++      *h3.tclHead = ((tclSlot + 1u) % h3.dp.tcl.entries) * h3.dp.tcl.words;
++      tclSlot = (tclSlot + 1u) % h3.dp.tcl.entries;
++    }
++    uint32_t c = h3.dp.tcl.entries;
++    assert(dpStagePrebuiltTx(h3.dp, idx, sizeof frame, 0, c));
++  }
++  assert(h3.dp.freeTx == kDpTxBuffers);
++  // Fallback frame when freeTx is empty.
++  uint32_t dummyIdx = 0;
++  assert(!dpAllocTxBuf(h3.dp, dummyIdx));
++  assert(netOffer(h3.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &f) {
++           std::memcpy(f.bytes, frame, sizeof frame);
++           return true;
++         }) == NetOffer::queued);
++  assert(netQueuePeek(h3.q)->dmaBuf == kNetDmaBufNone);
++
++  // Now hardware completes 4 buffers on WBM2SW0 -> dpPendingTxComp turns true -> reap + splice -> stage succeeds!
++  for (uint32_t i = 0; i < 4; ++i) {
++    const uint32_t slot = (tclSlot + i) % h3.dp.tcl.entries;
++    h3.hwCompleteOne(slot);
++  }
++  assert(dpPendingTxComp(h3.dp));
++  const DpTxReapBatch mid = dpReapTxCollect(h3.dp, h3.io);
++  assert(mid.count == 4);
++  dpFreeTxSplice(h3.dp, mid);
++  uint32_t c3 = h3.dp.tcl.entries;
++  assert(dpStageTxCached(h3.dp, netQueuePeek(h3.q)->bytes, sizeof frame, 0, c3));
++  netQueuePop(h3.q, true);
++  assert(h3.dp.st.txNoBuffer == 0);
++}
++
++void testTeardownAndPollWithReap()
++{
++  TxHarness h;
++  uint8_t frame[96];
++  makeEthFrame(frame, sizeof frame, 0x77, false);
++
++  // Mix 20 direct-DMA frames and 10 legacy frames in NetQueue, then tear down via netQueueClearRelease.
++  for (uint32_t i = 0; i < 30; ++i) {
++    assert(netOffer(h.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &f) {
++             if (i < 20) {
++               uint32_t idx = 0;
++               assert(dpAllocTxBuf(h.dp, idx));
++               std::memcpy(h.dp.tx[idx].va, frame, sizeof frame);
++               f.dmaBuf = uint16_t(idx);
++             } else {
++               std::memcpy(f.bytes, frame, sizeof frame);
++             }
++             return true;
++           }) == NetOffer::queued);
++  }
++  assert(h.countFreeTx() == kDpTxBuffers - 20);
++  uint32_t released = 0;
++  netQueueClearRelease(h.q, [&](uint16_t buf) {
++    dpReleaseTxBuf(h.dp, buf);
++    ++released;
++  });
++  assert(released == 20);
++  assert(netQueueCount(h.q) == 0);
++  assert(h.countFreeTx() == kDpTxBuffers);
++  assert(h.countBusyTx() == 0);
++
++  // Verify dpPollWithReap invokes the splice callback with reaped TX batch.
++  uint32_t buf = 0;
++  assert(dpAllocTxBuf(h.dp, buf));
++  std::memcpy(h.dp.tx[buf].va, frame, sizeof frame);
++  uint32_t c = h.dp.tcl.entries;
++  const uint32_t slot = h.dp.tcl.ours;
++  assert(dpStagePrebuiltTx(h.dp, buf, sizeof frame, 0, c));
++  h.hwCompleteOne(slot);
++
++  uint32_t splicedCount = 0;
++  const uint32_t seen = dpPollWithReap(
++      h.dp, h.io, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {},
++      [&](const DpTxReapBatch &b) {
++        splicedCount += b.count;
++        dpFreeTxSplice(h.dp, b);
++      });
++  assert(seen == 1 && splicedCount == 1);
++  assert(h.countFreeTx() == kDpTxBuffers);
++}
++
++void testAdaptiveAssocTick()
++{
++  using namespace sm8750wifi::a80211;
++  AssocTickState st;
++  AssocTickSample s;
++  s.enabled = true;
++  s.power = true;
++  s.associated = false;
++  s.authorized = false;
++  s.scanOwed = false;
++  s.listKnown = true;
++  s.driverAvailable = true;
++  s.countryPosted = true;
++  s.activity = false;
++
++  // Unassociated stays at 250 ms forever.
++  for (int i = 0; i < 10; ++i) assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++
++  // Associated but not yet authorized (4-way / EAP in progress) stays at 250 ms.
++  s.associated = true;
++  for (int i = 0; i < 10; ++i) assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++
++  // Authorized + steady: 4 quiet warmup ticks at 250 ms, then relaxes to 2000 ms.
++  s.authorized = true;
++  for (uint32_t i = 0; i < kAssocTickQuietThreshold; ++i)
++    assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++  assert(nextAssocTickMs(st, s) == kAssocTickIdleMs);
++  assert(nextAssocTickMs(st, s) == kAssocTickIdleMs);
++  assert(st.idleTicks == 2);
++
++  // Live scan owed snaps immediately back to 250 ms.
++  s.scanOwed = true;
++  assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++  assert(st.quietTicks == 0);
++  s.scanOwed = false;
++  for (uint32_t i = 0; i < kAssocTickQuietThreshold; ++i)
++    assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++  assert(nextAssocTickMs(st, s) == kAssocTickIdleMs);
++
++  // Any state/country/scan activity snaps immediately back to 250 ms.
++  s.activity = true;
++  assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++  s.activity = false;
++
++  // Runtime toggle off (machdep.sm8750_wifi_idle_tick=0) locks to legacy 250 ms.
++  s.enabled = false;
++  for (int i = 0; i < 10; ++i) assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++}
++
++}  // namespace
++
++int main()
++{
++  testNetTxGateParity();
++  testDirectDmaParityAndRollback();
++  testLiveToggleAndRingWrap();
++  testRingFullRetainsDmaBufAndMidSliceReap();
++  testTeardownAndPollWithReap();
++  testAdaptiveAssocTick();
++  std::printf("wifi_perf_host: all 6 test suites passed\n");
++  return 0;
++}
+diff --git a/drivers/soc/wifi/abi/26C91-mac17j.json b/drivers/soc/wifi/abi/26C91-mac17j.json
+index e607002..34be20f 100644
+--- a/drivers/soc/wifi/abi/26C91-mac17j.json
++++ b/drivers/soc/wifi/abi/26C91-mac17j.json
+@@ -3,7 +3,7 @@
+   "build": "26C91",
+   "target": "mac17j",
+   "kernelcache": "kernelcache.release.mac17j",
+-  "kernelcache_sha256": "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87"
++  "kernelcache_sha256": "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
+  },
+  "classes": {
+   "IOEthernetController": {
+@@ -5877,6 +5877,71 @@
+      "signature": "virtual IOReturn setRC2_BT_COEX_PARAM(apple80211_rc2_bt_coex_param *) = 0;"
+     }
+    }
++  },
++  "IOSkywalkPacketBufferPool": {
++   "bundle": "com.apple.iokit.IOSkywalkFamily",
++   "vtable_address_point": "0xfffffe000890e350",
++   "instance_size": "0xc0",
++   "base_slots": 39,
++   "pure_count": 0,
++   "pure_slot_indices": [],
++   "slots": [
++    ["0xfffffe000ae7f828", "0x3771", "__ZN25IOSkywalkPacketBufferPoolD1Ev"],
++    ["0xfffffe000ae7f830", "0x56b7", "__ZN25IOSkywalkPacketBufferPoolD0Ev"],
++    ["0xfffffe000c2a1478", "0xbaa2", "__ZNK8OSObject7releaseEi"],
++    ["0xfffffe000c2a146c", "0x3607", "__ZNK8OSObject14getRetainCountEv"],
++    ["0xfffffe000c2a143c", "0x2e4a", "__ZNK8OSObject6retainEv"],
++    ["0xfffffe000c2a140c", "0x3a87", "__ZNK8OSObject7releaseEv"],
++    ["0xfffffe000c2a1274", "0x89a9", "__ZNK8OSObject9serializeEP11OSSerialize"],
++    ["0xfffffe000ae7f890", "0xfffc", "__ZNK25IOSkywalkPacketBufferPool12getMetaClassEv"],
++    ["0xfffffe000c29de00", "0xfc74", "__ZNK15OSMetaClassBase9isEqualToEPKS_"],
++    ["0xfffffe000c2a11e4", "0x5635", "__ZNK8OSObject12taggedRetainEPKv"],
++    ["0xfffffe000ae803c0", "0xbe60", "__ZNK25IOSkywalkPacketBufferPool13taggedReleaseEPKv"],
++    ["0xfffffe000c2a1054", "0x32e5", "__ZNK8OSObject13taggedReleaseEPKvi"],
++    ["0xfffffe000c2fc030", "0x9209", "__ZN8OSObject8DispatchE5IORPC"],
++    ["0xfffffe000c4a31ec", "0xb518", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase0Ev"],
++    ["0xfffffe000c4a31b8", "0x565f", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase1Ev"],
++    ["0xfffffe000c4a3184", "0xab6d", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase2Ev"],
++    ["0xfffffe000c3e340c", "0x8ee2", "__ZN15OSMetaClassBase8DispatchE5IORPC"],
++    ["0xfffffe000c4a311c", "0x46e9", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase4Ev"],
++    ["0xfffffe000c4a30e8", "0xe986", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase5Ev"],
++    ["0xfffffe000c4a30b4", "0x7ec6", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase6Ev"],
++    ["0xfffffe000c4a3080", "0xb1d4", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase7Ev"],
++    ["0xfffffe000c2a1048", "0x4a6a", "__ZN8OSObject4initEv"],
++    ["0xfffffe000ae80664", "0xedc5", "__ZN25IOSkywalkPacketBufferPool4freeEv"],
++    ["0xfffffe000c4a3668", "0x0112", "__ZN8OSObject18_RESERVEDOSObject0Ev"],
++    ["0xfffffe000c4a364c", "0xb5b6", "__ZN8OSObject18_RESERVEDOSObject1Ev"],
++    ["0xfffffe000c4a3630", "0x2429", "__ZN8OSObject18_RESERVEDOSObject2Ev"],
++    ["0xfffffe000c4a3614", "0x69d8", "__ZN8OSObject18_RESERVEDOSObject3Ev"],
++    ["0xfffffe000c4a35f8", "0x682c", "__ZN8OSObject18_RESERVEDOSObject4Ev"],
++    ["0xfffffe000c4a35dc", "0x7886", "__ZN8OSObject18_RESERVEDOSObject5Ev"],
++    ["0xfffffe000c4a35c0", "0x1f38", "__ZN8OSObject18_RESERVEDOSObject6Ev"],
++    ["0xfffffe000c4a35a4", "0x3b4b", "__ZN8OSObject18_RESERVEDOSObject7Ev"],
++    ["0xfffffe000c4a3588", "0xb785", "__ZN8OSObject18_RESERVEDOSObject8Ev"],
++    ["0xfffffe000c4a356c", "0xe3f2", "__ZN8OSObject18_RESERVEDOSObject9Ev"],
++    ["0xfffffe000c4a3550", "0x5a9b", "__ZN8OSObject19_RESERVEDOSObject10Ev"],
++    ["0xfffffe000c4a3534", "0xfb88", "__ZN8OSObject19_RESERVEDOSObject11Ev"],
++    ["0xfffffe000c4a3518", "0x9439", "__ZN8OSObject19_RESERVEDOSObject12Ev"],
++    ["0xfffffe000c4a34fc", "0x69d2", "__ZN8OSObject19_RESERVEDOSObject13Ev"],
++    ["0xfffffe000c4a34e0", "0x3c13", "__ZN8OSObject19_RESERVEDOSObject14Ev"],
++    ["0xfffffe000c4a34c4", "0x7d04", "__ZN8OSObject19_RESERVEDOSObject15Ev"],
++    ["0xfffffe000ae7fb24", "0xf120", "__ZN25IOSkywalkPacketBufferPool12initWithNameEPKcPvjPKNS_11PoolOptionsE"],
++    ["0xfffffe000ae7fb58", "0x24ca", "__ZN25IOSkywalkPacketBufferPool12initWithNameEPKcP8OSObjectjPKNS_11PoolOptionsE"],
++    ["0xfffffe000ae80e2c", "0xdfd1", "__ZN25IOSkywalkPacketBufferPool14allocatePacketEPP15IOSkywalkPacketj"],
++    ["0xfffffe000aeb1124", "0xba90", "__ZN25IOSkywalkPacketBufferPool14allocatePacketEjPP15IOSkywalkPacketj"],
++    ["0xfffffe000aeb1224", "0x131d", "__ZN25IOSkywalkPacketBufferPool15allocatePacketsEjPjPP15IOSkywalkPacketj"],
++    ["0xfffffe000aeb1424", "0x530b", "__ZN25IOSkywalkPacketBufferPool16deallocatePacketEP15IOSkywalkPacket"],
++    ["0xfffffe000aeb14b0", "0x39f7", "__ZN25IOSkywalkPacketBufferPool17deallocatePacketsEPP15IOSkywalkPacketj"],
++    ["0xfffffe000ae80f38", "0x29ff", "__ZN25IOSkywalkPacketBufferPool20deallocatePacketListEP15IOSkywalkPacket"],
++    ["0xfffffe000aeb157c", "0x35f5", "__ZN25IOSkywalkPacketBufferPool21deallocatePacketChainEy"],
++    ["0xfffffe000aeb1590", "0xa075", "__ZN25IOSkywalkPacketBufferPool20allocatePacketBufferEPP21IOSkywalkPacketBufferj"],
++    ["0xfffffe000aeb1644", "0x47d8", "__ZN25IOSkywalkPacketBufferPool21allocatePacketBuffersEPjPP21IOSkywalkPacketBufferj"],
++    ["0xfffffe000aeb16fc", "0x7bcd", "__ZN25IOSkywalkPacketBufferPool22deallocatePacketBufferEP21IOSkywalkPacketBuffer"],
++    ["0xfffffe000aeb179c", "0x8a47", "__ZN25IOSkywalkPacketBufferPool23deallocatePacketBuffersEPP21IOSkywalkPacketBufferj"],
++    ["0xfffffe000ae80c78", "0x9672", "__ZN25IOSkywalkPacketBufferPool9newPacketEP25IOSkywalkPacketDescriptorPP15IOSkywalkPacket"],
++    ["0xfffffe000ae80ce8", "0x307e", "__ZN25IOSkywalkPacketBufferPool15newPacketBufferEP31IOSkywalkPacketBufferDescriptorPP21IOSkywalkPacketBuffer"],
++    ["0xfffffe000ae80d28", "0xddcc", "__ZN25IOSkywalkPacketBufferPool16newMemorySegmentEP32IOSkywalkMemorySegmentDescriptorPP22IOSkywalkMemorySegment"]
++   ]
+   }
+  },
+  "linked_symbols": {
+@@ -5949,6 +6014,9 @@
+   "__ZNK15IOSkywalkPacket21getDataVirtualAddressEv": "0xfffffe000ae82268",
+   "__ZN22IOSkywalkNetworkPacket11setHeadroomEh": "0xfffffe000ae835f8",
+   "__ZN22IOSkywalkNetworkPacket19setLinkHeaderLengthEh": "0xfffffe000ae83634",
+-  "__ZN17IO80211Controller20loadCardCapabilitiesEP23IO80211SkywalkInterface": "0xfffffe000a61455c"
++  "__ZN17IO80211Controller20loadCardCapabilitiesEP23IO80211SkywalkInterface": "0xfffffe000a61455c",
++  "__ZN25IOSkywalkPacketBufferPool10gMetaClassE": "0xfffffe000cc807a0",
++  "__ZN25IOSkywalkPacketBufferPoolC2EPK11OSMetaClass": "0xfffffe000ae7f7b0",
++  "__ZN25IOSkywalkPacketBufferPoolD2Ev": "0xfffffe000ae7f820"
+  }
+ }
+diff --git a/drivers/soc/wifi/abi/README.md b/drivers/soc/wifi/abi/README.md
+index b1e79ed..79aa7a5 100644
+--- a/drivers/soc/wifi/abi/README.md
++++ b/drivers/soc/wifi/abi/README.md
+@@ -3,7 +3,7 @@
+ 
+ `26C91-mac17j.json` pins the exact arm64e C++ ABI that `Sm8750AirLink` (`drivers/soc/wifi/Sm8750AirLink/`) compiles against for one macOS kernel collection: the vtable slot counts, arm64e `IA + addr` PAC diversities, resolved target symbols, `OSMetaClass` instance sizes, pure-virtual signatures, linked symbols, and `APPLE80211_M_*` event codes for `IO80211Family`, `IOSkywalkFamily`, `IONetworkingFamily`, and `corecapture`.
+ 
+-It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tooling/awdl-abi.py` reads: for the six IO80211 classes Sm8750AirLink subclasses and the four bases the generated headers declare (`IOEthernetController`, `IOSkywalkInterface`, `IOSkywalkNetworkInterface`, `IOSkywalkEthernetInterface`), the bundle, vtable address point, instance size, slot list (`[address, PAC diversity, target symbol]`), base slot count and pure-virtual slots; and the pinned addresses of the linked symbols. `awdl-abi.py check-kc` re-derives every slot, diversity, target symbol and instance size of all ten classes from the pinned collection's chained fixups and metaclass constructors, so the manifest is that collection's data. The C++ declarations under `pure_slots` are the one part the collection does not carry (those slots point at `___cxa_pure_virtual`); `check-object` holds the compiled subclasses to their slot counts and diversities. Generated C++ ABI headers (`AppleController26C91.h`, `AppleAwdlProtocol26C91.h`, and `AppleInfraProtocol26C91.h`) are build outputs produced by `drivers/soc/wifi/tooling/awdl-abi.py header` and are never hand-edited out of sync with the manifest.
++It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tooling/awdl-abi.py` reads: for the seven IO80211/IOSkywalk classes Sm8750AirLink subclasses and the four bases the generated headers declare (`IOEthernetController`, `IOSkywalkInterface`, `IOSkywalkNetworkInterface`, `IOSkywalkEthernetInterface`), the bundle, vtable address point, instance size, slot list (`[address, PAC diversity, target symbol]`), base slot count and pure-virtual slots; and the pinned addresses of the linked symbols. `awdl-abi.py check-kc` re-derives every slot, diversity, target symbol and instance size of all eleven classes from the pinned collection's chained fixups and metaclass constructors, so the manifest is that collection's data. The C++ declarations under `pure_slots` are the one part the collection does not carry (those slots point at `___cxa_pure_virtual`); `check-object` holds the compiled subclasses to their slot counts and diversities. Generated C++ ABI headers (`AppleController26C91.h`, `AppleAwdlProtocol26C91.h`, `AppleInfraProtocol26C91.h`, and `ApplePacketPool26C91.h`) are build outputs produced by `drivers/soc/wifi/tooling/awdl-abi.py header` and are never hand-edited out of sync with the manifest.
+ 
+ | Field | Value |
+ | --- | --- |
+@@ -15,14 +15,15 @@ It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tool
+ | `IO80211AWDLProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **585** slots (base 521), **65** pure virtuals (slot 504 + slots 521–584) |
+ | `IO80211InfraInterface` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **484** slots (base 475), **1** pure virtual (slot 483 `setMacAddress(mloAddrArray &)`) |
+ | `IO80211InfraProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **690** slots (base 484), **207** pure virtuals (slot 483 + slots 484–689) |
+-| Linked symbols | 70 uniquely exported symbols across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
++| `IOSkywalkPacketBufferPool` | `com.apple.iokit.IOSkywalkFamily`, instance size `0xc0` (192 B), **55** slots (base 39), 0 pure virtuals; `allocatePacket(IOSkywalkPacket**, unsigned int)` = slot 41 (`0xdfd1`) |
++| Linked symbols | 73 pinned addresses across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
+ 
+ ## Build-Time Gates (`drivers/soc/wifi/tooling/awdl-abi.py`)
+ 
+-- `awdl-abi.py header [--abi DATA.json] --out DIR`: generates `AppleController26C91.h`, `AppleAwdlProtocol26C91.h`, and `AppleInfraProtocol26C91.h` from the pinned manifest.
+-- `awdl-abi.py check-kc [--abi DATA.json] KC.bin`: refuses any kernel collection whose SHA-256, `OSMetaClass` instance sizes, or vtable slots (counts, symbols, `IA + addr` PAC diversities) of any of the ten classes differ from `26C91-mac17j.json`.
+-- `awdl-abi.py check-object [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra OBJECT.o`: parses Mach-O arm64e `ARM64_RELOC_AUTHENTICATED_POINTER` relocations and verifies exact slot count (471, 585, or 690), every 16-bit PAC diversity, zero `___cxa_pure_virtual` residue, exact allowlisted overrides (including `enable`/`disable` slots 272/273 and `configureIfnet` slot 492 on `Sm8750AirLinkInterface`), and exact Apple targets in every inherited slot (including slot 16 `__ZN15OSMetaClassBase8DispatchE5IORPC` after `llvm-objcopy --redefine-sym`).
++- `awdl-abi.py header [--abi DATA.json] --out DIR`: generates `AppleController26C91.h`, `AppleAwdlProtocol26C91.h`, `AppleInfraProtocol26C91.h`, and `ApplePacketPool26C91.h` from the pinned manifest.
++- `awdl-abi.py check-kc [--abi DATA.json] KC.bin`: refuses any kernel collection whose SHA-256, `OSMetaClass` instance sizes, or vtable slots (counts, symbols, `IA + addr` PAC diversities) of any of the eleven classes differ from `26C91-mac17j.json`.
++- `awdl-abi.py check-object [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra|Sm8750SkywalkPacketPool OBJECT.o`: parses Mach-O arm64e `ARM64_RELOC_AUTHENTICATED_POINTER` relocations and verifies exact slot count (471, 585, 690, or 55), every 16-bit PAC diversity, zero `___cxa_pure_virtual` residue, exact allowlisted overrides (including `enable`/`disable` slots 272/273 and `configureIfnet` slot 492 on `Sm8750AirLinkInterface`, and `allocatePacket` slot 41 on `Sm8750SkywalkPacketPool`), and exact Apple targets in every inherited slot (including slot 16 `__ZN15OSMetaClassBase8DispatchE5IORPC` after `llvm-objcopy --redefine-sym`).
+ - `awdl-abi.py check-imports [--abi DATA.json] [--descriptor KEXT.json] KC.bin OBJ1.o [OBJ2.o ...]`: verifies every undefined external symbol resolves uniquely in `KC.bin` (or `Sm8750WifiRadio.h` sibling exports from `Sm8750Wifi`).
+-- `awdl-abi.py self-test [--abi DATA.json]`: offline synthetic regression test verifying the gates accept valid 471/585/690-slot subclasses and refuse drifted PAC diversities, extra/missing slots, pure-virtual residue, stolen overrides, wrong keys/relocations, un-rebound slot 16, and changed KC SHA-256.
++- `awdl-abi.py self-test [--abi DATA.json]`: offline synthetic regression test verifying the gates accept valid 471/585/690/55-slot subclasses and refuse drifted PAC diversities, extra/missing slots, pure-virtual residue, stolen overrides, wrong keys/relocations, un-rebound slot 16, and changed KC SHA-256.
+ 
+ **Never carry slot numbers across macOS seeds.** Rebuild `26C91-mac17j.json` for a new donor collection; the gates are designed to fail loudly if the collection changes.
+diff --git a/drivers/soc/wifi/board-header.py b/drivers/soc/wifi/board-header.py
+index 4113066..7525191 100644
+--- a/drivers/soc/wifi/board-header.py
++++ b/drivers/soc/wifi/board-header.py
+@@ -60,7 +60,7 @@ def generate(board):
+               for n in names]
+     lines.append("#define ERHAI_WIFI_IMAGES " + "\\\n" + " \\\n".join(images))
+     # One driver serves every model: the files a model replaces, accepted in place of the board's of the same name.
+-    own = [f for v in board["variants"] for f in v.get("wifi_firmware", [])]
++    own = [f for v in board.get("variants", []) for f in v.get("wifi_firmware", [])]
+     for f in own:
+         if f["name"] not in files or f["name"] == "amss20.bin" or f["size"] != files[f["name"]]["size"]:
+             raise ValueError(f"{f['name']}: a model replaces a board file other than amss20.bin, of the same size")
+diff --git a/drivers/soc/wifi/tooling/awdl-abi.py b/drivers/soc/wifi/tooling/awdl-abi.py
+index 7e3b402..99679dc 100755
+--- a/drivers/soc/wifi/tooling/awdl-abi.py
++++ b/drivers/soc/wifi/tooling/awdl-abi.py
+@@ -4,7 +4,7 @@
+ 
+     awdl-abi.py header        [--abi DATA.json] --out DIR
+     awdl-abi.py check-kc      [--abi DATA.json] KC.bin
+-    awdl-abi.py check-object  [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra OBJECT.o
++    awdl-abi.py check-object  [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra|Sm8750SkywalkPacketPool OBJECT.o
+     awdl-abi.py check-imports [--abi DATA.json] [--descriptor KEXT.json] KC.bin OBJ1.o [OBJ2.o ...]
+     awdl-abi.py self-test     [--abi DATA.json]
+     awdl-abi.py show          [--abi DATA.json]
+@@ -103,6 +103,11 @@ SUBCLASS_CONTRACTS = {
+             22, 293, 366, 367, 381, 382, 383, 385, 386, 387, 388, 389, 390, 439,
+         }),
+     },
++    'Sm8750SkywalkPacketPool': {
++        'base': 'IOSkywalkPacketBufferPool',
++        'required_overrides': frozenset({41}),  # allocatePacket(IOSkywalkPacket**, uint32_t)
++        'allowed_overrides': frozenset({41}),
++    },
+ }
+ 
+ # Verified base classes checked against the donor kernel collection in check-kc.
+@@ -113,6 +118,7 @@ KC_CHECK_CLASSES = (
+     'IO80211AWDLProtocol',
+     'IO80211InfraInterface',
+     'IO80211InfraProtocol',
++    'IOSkywalkPacketBufferPool',
+ )
+ # Their bases, which only the generated headers read; check-kc verifies them too, so every slot, diversity, symbol and size in
+ # the manifest is re-derived from the pinned collection (only pure_slots' declarations are not in it).
+@@ -188,9 +194,14 @@ CLASS_TYPES = frozenset({
+     'IOSkywalkEthernetInterface',
+     'IOSkywalkInterface',
+     'IOSkywalkLogicalLink',
++    'IOSkywalkMemorySegment',
++    'IOSkywalkMemorySegmentDescriptor',
+     'IOSkywalkNetworkInterface',
+     'IOSkywalkPacket',
++    'IOSkywalkPacketBuffer',
++    'IOSkywalkPacketBufferDescriptor',
+     'IOSkywalkPacketBufferPool',
++    'IOSkywalkPacketDescriptor',
+     'IOSkywalkPacketQueue',
+ })
+ 
+@@ -299,6 +310,17 @@ RETURN_TYPES = {
+     'getAssocState()': 'bool',
+     'setLinkState(IO80211LinkState, unsigned int)': 'void',
+     'configureIfnet()': 'void',
++    # IOSkywalkPacketBufferPool virtuals (all non-void slots)
++    'initWithName(char const*, void*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*)': 'bool',
++    'initWithName(char const*, OSObject*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*)': 'bool',
++    'allocatePacket(IOSkywalkPacket**, unsigned int)': 'IOReturn',
++    'allocatePacket(unsigned int, IOSkywalkPacket**, unsigned int)': 'IOReturn',
++    'allocatePackets(unsigned int, unsigned int*, IOSkywalkPacket**, unsigned int)': 'IOReturn',
++    'allocatePacketBuffer(IOSkywalkPacketBuffer**, unsigned int)': 'IOReturn',
++    'allocatePacketBuffers(unsigned int*, IOSkywalkPacketBuffer**, unsigned int)': 'IOReturn',
++    'newPacket(IOSkywalkPacketDescriptor*, IOSkywalkPacket**)': 'IOReturn',
++    'newPacketBuffer(IOSkywalkPacketBufferDescriptor*, IOSkywalkPacketBuffer**)': 'IOReturn',
++    'newMemorySegment(IOSkywalkMemorySegmentDescriptor*, IOSkywalkMemorySegment**)': 'IOReturn',
+ }
+ 
+ # Methods exposed as public: on each generated class so subclasses can override or invoke them
+@@ -343,6 +365,9 @@ PUBLIC_METHODS = {
+         'getAssocState', 'setMacAddress',
+     }),
+     'IO80211InfraProtocol': frozenset(),  # all pure slots are emitted public
++    'IOSkywalkPacketBufferPool': frozenset({
++        'taggedRelease', 'free', 'initWithName', 'allocatePacket', 'deallocatePacket',
++    }),
+ }
+ 
+ KERNEL_PREFIXES = (
+@@ -368,6 +393,7 @@ def load_abi(path):
+         'IO80211AWDLProtocol': (585, 521, 0x130, 65),
+         'IO80211InfraInterface': (484, 475, 0x130, 1),
+         'IO80211InfraProtocol': (690, 484, 0x130, 207),
++        'IOSkywalkPacketBufferPool': (55, 39, 0xc0, 0),
+     }
+     for cls, (slots, base, size, pure) in expected.items():
+         if cls not in classes:
+@@ -758,21 +784,43 @@ def generate_infra_stubs(abi):
+     return '\n'.join(decl_lines) + '\n', '\n'.join(def_lines) + '\n'
+ 
+ 
++def generate_packet_pool_header(abi):
++    block, ref_types = render_class_block(
++        abi, 'IOSkywalkPacketBufferPool', 'OSObject', include_nested=('PoolOptions',)
++    )
++    fwd = render_forward_decls(ref_types, exclude={'IOSkywalkPacketBufferPool'})
++    return (
++        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
++        '// Generated by drivers/soc/wifi/tooling/awdl-abi.py from drivers/soc/wifi/abi/26C91-mac17j.json.\n'
++        '// Build output pinned to macOS 27.3.1 (26C91, mac17j). Virtual declarations use Apple C++ names verbatim.\n'
++        '#pragma once\n'
++        '\n'
++        '#include <IOKit/IOReturn.h>\n'
++        '#include <libkern/c++/OSObject.h>\n'
++        '\n'
++        f'{fwd}\n'
++        '\n'
++        f'{block}\n'
++    )
++
++
+ def write_headers(abi, out_dir):
+     out = Path(out_dir)
+     out.mkdir(parents=True, exist_ok=True)
+     ctrl_path = out / 'AppleController26C91.h'
+     awdl_path = out / 'AppleAwdlProtocol26C91.h'
+     infra_path = out / 'AppleInfraProtocol26C91.h'
++    pool_path = out / 'ApplePacketPool26C91.h'
+     stubs_decl_path = out / 'AppleInfraStubsDecl26C91.inc'
+     stubs_def_path = out / 'AppleInfraStubsDef26C91.inc'
+     ctrl_path.write_text(generate_controller_header(abi))
+     awdl_path.write_text(generate_awdl_header(abi))
+     infra_path.write_text(generate_infra_header(abi))
++    pool_path.write_text(generate_packet_pool_header(abi))
+     s_decl, s_def = generate_infra_stubs(abi)
+     stubs_decl_path.write_text(s_decl)
+     stubs_def_path.write_text(s_def)
+-    return ctrl_path, awdl_path, infra_path
++    return ctrl_path, awdl_path, infra_path, pool_path
+ 
+ 
+ # --------------------------------------------------------------------------------- fileset kernelcache reader
+@@ -1367,7 +1415,8 @@ def self_test(abi):
+     problems = []
+     refused_count = 0
+ 
+-    for cls_name in ('Sm8750AirLinkController', 'Sm8750AirLinkInterface', 'Sm8750AirLinkInfra'):
++    for cls_name in ('Sm8750AirLinkController', 'Sm8750AirLinkInterface',
++                     'Sm8750AirLinkInfra', 'Sm8750SkywalkPacketPool'):
+         contract = SUBCLASS_CONTRACTS[cls_name]
+         base_info = abi['classes'][contract['base']]
+         nslots = len(base_info['slots'])
+@@ -1379,13 +1428,15 @@ def self_test(abi):
+         except Refused as exc:
+             problems.append(f'{cls_name}: refused valid synthetic vtable: {exc}')
+ 
+-        sample_pure = base_info['pure_slot_indices'][0]
+-        sample_inherited = 402 if cls_name == 'Sm8750AirLinkController' else 480
++        pure_slots = base_info['pure_slot_indices']
++        sample_slot = pure_slots[0] if pure_slots else sorted(contract['required_overrides'])[0]
++        sample_inherited = {'Sm8750SkywalkPacketPool': 44, 'Sm8750AirLinkController': 402}.get(cls_name, 480)
++        sample_missing = 20 if cls_name == 'Sm8750SkywalkPacketPool' else 200
+         cases = {}
+ 
+         # 1. Wrong PAC diversity
+         bad = dict(good)
+-        bad[sample_pure] = (bad[sample_pure][0], bad[sample_pure][1] ^ 1, True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
++        bad[sample_slot] = (bad[sample_slot][0], bad[sample_slot][1] ^ 1, True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+         cases['wrong PAC diversity'] = bad
+ 
+         # 2. Extra virtual method appended beyond base slot count
+@@ -1395,13 +1446,14 @@ def self_test(abi):
+ 
+         # 3. Missing slot relocation
+         bad = dict(good)
+-        del bad[200]
++        del bad[sample_missing]
+         cases['missing slot relocation'] = bad
+ 
+-        # 4. Pure-virtual residue
+-        bad = dict(good)
+-        bad[sample_pure] = ('___cxa_pure_virtual', bad[sample_pure][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+-        cases['pure-virtual residue'] = bad
++        # 4. Pure-virtual residue (for bases with pure slots)
++        if pure_slots:
++            bad = dict(good)
++            bad[pure_slots[0]] = ('___cxa_pure_virtual', bad[pure_slots[0]][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
++            cases['pure-virtual residue'] = bad
+ 
+         # 5. Stolen / unexpected slot override
+         bad = dict(good)
+@@ -1413,17 +1465,17 @@ def self_test(abi):
+ 
+         # 6. Wrong PAC key
+         bad = dict(good)
+-        bad[sample_pure] = (bad[sample_pure][0], bad[sample_pure][1], True, 1, ARM64_RELOC_AUTHENTICATED_POINTER)
++        bad[sample_slot] = (bad[sample_slot][0], bad[sample_slot][1], True, 1, ARM64_RELOC_AUTHENTICATED_POINTER)
+         cases['wrong PAC key'] = bad
+ 
+         # 7. Missing address diversification
+         bad = dict(good)
+-        bad[sample_pure] = (bad[sample_pure][0], bad[sample_pure][1], False, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
++        bad[sample_slot] = (bad[sample_slot][0], bad[sample_slot][1], False, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+         cases['non-address-diversified pointer'] = bad
+ 
+         # 8. Unsigned relocation
+         bad = dict(good)
+-        bad[sample_pure] = (bad[sample_pure][0], bad[sample_pure][1], True, 0, ARM64_RELOC_UNSIGNED)
++        bad[sample_slot] = (bad[sample_slot][0], bad[sample_slot][1], True, 0, ARM64_RELOC_UNSIGNED)
+         cases['unsigned relocation'] = bad
+ 
+         # 9. Un-rebound slot 16 (_RESERVEDOSMetaClassBase3 instead of Dispatch(IORPC))
+@@ -1436,8 +1488,8 @@ def self_test(abi):
+         bad[1] = (base_info['slots'][1][2], bad[1][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+         cases['parent deleting destructor in slot 1'] = bad
+ 
+-        # 11. Missing required overrides (e.g. enable/disable/configureIfnet, getLogPipes 429, getBSDInterface 293, getAssocState 439)
+-        req_slots = (272, 273, 492) if cls_name == 'Sm8750AirLinkInterface' else (293, 439) if cls_name == 'Sm8750AirLinkInfra' else (429,)
++        # 11. Missing required overrides
++        req_slots = {'Sm8750AirLinkInterface': (272, 273, 492), 'Sm8750AirLinkInfra': (293, 439), 'Sm8750SkywalkPacketPool': (41,)}.get(cls_name, (429,))
+         for req_slot in req_slots:
+             bad = dict(good)
+             bad[req_slot] = (base_info['slots'][req_slot][2], bad[req_slot][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+@@ -1462,16 +1514,19 @@ def self_test(abi):
+ 
+     # 13. Header generation sanity check
+     with tempfile.TemporaryDirectory() as tmpdir:
+-        ctrl_h, awdl_h, infra_h = write_headers(abi, tmpdir)
++        ctrl_h, awdl_h, infra_h, pool_h = write_headers(abi, tmpdir)
+         ctrl_txt = ctrl_h.read_text()
+         awdl_txt = awdl_h.read_text()
+         infra_txt = infra_h.read_text()
++        pool_txt = pool_h.read_text()
+         if 'static_assert(sizeof(IO80211Controller) == 296' not in ctrl_txt:
+             problems.append('header: missing IO80211Controller size static_assert')
+         if 'static_assert(sizeof(IO80211AWDLProtocol) == 304' not in awdl_txt:
+             problems.append('header: missing IO80211AWDLProtocol size static_assert')
+         if 'static_assert(sizeof(IO80211InfraProtocol) == 304' not in infra_txt:
+             problems.append('header: missing IO80211InfraProtocol size static_assert')
++        if 'static_assert(sizeof(IOSkywalkPacketBufferPool) == 192' not in pool_txt:
++            problems.append('header: missing IOSkywalkPacketBufferPool size static_assert')
+         for cls_name, decl in (
+             ('IO80211VirtualInterface', 'virtual void configureIfnet();'),
+             ('IO80211SkywalkInterface', 'virtual IOReturn enable(unsigned int) override;'),
+@@ -1487,7 +1542,30 @@ def self_test(abi):
+                     pub.add(s)
+             if decl not in pub:
+                 problems.append(f'header: {cls_name} missing public {decl}')
+-        if '__asm__' in ctrl_txt or '__asm__' in awdl_txt or '__asm__' in infra_txt:
++        m = re.search(r'class IOSkywalkPacketBufferPool :.*?\n\};', pool_txt, re.S)
++        pool_by_acc, acc = {'public': set(), 'private': set()}, 'private'
++        for s in (ln.strip() for ln in (m.group(0).splitlines() if m else ())):
++            if s in ('public:', 'private:'):
++                acc = s[:-1]
++            elif acc in pool_by_acc:
++                pool_by_acc[acc].add(s)
++        for want_acc, decl in (
++            ('public', 'struct PoolOptions;'),
++            ('public', 'virtual bool initWithName(char const*, void*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*);'),
++            ('public', 'virtual bool initWithName(char const*, OSObject*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*);'),
++            ('public', 'virtual IOReturn allocatePacket(IOSkywalkPacket**, unsigned int);'),
++            ('public', 'virtual IOReturn allocatePacket(unsigned int, IOSkywalkPacket**, unsigned int);'),
++            ('public', 'virtual void deallocatePacket(IOSkywalkPacket*);'),
++            ('private', 'virtual IOReturn allocatePackets(unsigned int, unsigned int*, IOSkywalkPacket**, unsigned int);'),
++            ('private', 'virtual IOReturn allocatePacketBuffer(IOSkywalkPacketBuffer**, unsigned int);'),
++            ('private', 'virtual IOReturn allocatePacketBuffers(unsigned int*, IOSkywalkPacketBuffer**, unsigned int);'),
++            ('private', 'virtual IOReturn newPacket(IOSkywalkPacketDescriptor*, IOSkywalkPacket**);'),
++            ('private', 'virtual IOReturn newPacketBuffer(IOSkywalkPacketBufferDescriptor*, IOSkywalkPacketBuffer**);'),
++            ('private', 'virtual IOReturn newMemorySegment(IOSkywalkMemorySegmentDescriptor*, IOSkywalkMemorySegment**);'),
++        ):
++            if decl not in pool_by_acc[want_acc]:
++                problems.append(f'header: IOSkywalkPacketBufferPool missing {want_acc} {decl}')
++        if '__asm__' in ctrl_txt or '__asm__' in awdl_txt or '__asm__' in infra_txt or '__asm__' in pool_txt:
+             problems.append('header: forbidden __asm__ alias found in generated virtual class header')
+ 
+     # 14. Multi-segment va_for_offset() with VA gaps and check_imports() bundle/N_PEXT enforcement
+@@ -1576,7 +1654,8 @@ def self_test(abi):
+         raise Refused('AWDL ABI gate self-test FAILED: ' + '; '.join(problems))
+     return (
+         f'AWDL ABI gate self-test PASS: accepted valid Sm8750AirLinkController (471), '
+-        f'Sm8750AirLinkInterface (585) & Sm8750AirLinkInfra (690), refused {refused_count} drifted cases, generated headers clean'
++        f'Sm8750AirLinkInterface (585), Sm8750AirLinkInfra (690) & Sm8750SkywalkPacketPool (55), '
++        f'refused {refused_count} drifted cases, generated headers clean'
+     )
+ 
+ 
+@@ -1587,7 +1666,7 @@ def main():
+     parser.add_argument('--abi', type=Path, default=DEFAULT_ABI)
+     parser.add_argument('--out', type=Path, help='header: output directory')
+     parser.add_argument('--class', dest='cls_name',
+-                        help='check-object: Sm8750AirLinkController, Sm8750AirLinkInterface, or Sm8750AirLinkInfra')
++                        help='check-object: Sm8750AirLinkController, Sm8750AirLinkInterface, Sm8750AirLinkInfra, or Sm8750SkywalkPacketPool')
+     parser.add_argument('--objects', type=Path, nargs='*', default=(), help='check-imports: compiled .o files')
+     parser.add_argument('--descriptor', type=Path, help='check-imports: Sm8750AirLink.json descriptor')
+     parser.add_argument('--kernel', type=Path, help='check-imports: replacement kernel.macho for com.apple.kernel')
+@@ -1599,8 +1678,8 @@ def main():
+         if args.command == 'header':
+             if not args.out:
+                 sys.exit('header requires --out DIR')
+-            ctrl_h, awdl_h, infra_h = write_headers(abi, args.out)
+-            print(f'AWDL ABI: wrote {ctrl_h}, {awdl_h}, and {infra_h}')
++            ctrl_h, awdl_h, infra_h, pool_h = write_headers(abi, args.out)
++            print(f'AWDL ABI: wrote {ctrl_h}, {awdl_h}, {infra_h}, and {pool_h}')
+         elif args.command == 'check-kc':
+             if len(args.paths) != 1:
+                 sys.exit('check-kc requires KC.bin')

@@ -237,6 +237,88 @@ class TestMultiBootGptPlanner(unittest.TestCase):
             inspect_lun0_gpt(bytes(stock))
         self.assertIn("REDLINE MISMATCH", str(ctx.exception))
 
+    def test_shared_repair_preserves_layout_and_requires_matched_backup(self):
+        import elden_gpt_carve as gpt
+
+        original = carve_multiboot_gpt(
+            make_synthetic_stock_lun0_gpt(), ["android", "linux", "macos"],
+            sizing=MultiBootSizing(android_gib=64, linux_gib=40, shared_gib=8),
+        )
+        expected = gpt.installed_partitions(original["inspected"])
+        shared = expected["shared_data"]
+        offset = (shared["number"] - 1) * GPT_ENTRY_SIZE
+
+        def legacy(blob, entries, header):
+            data = bytearray(blob)
+            data[entries + offset : entries + offset + 16] = uuid.UUID(GUID_MS_BASIC_DATA).bytes_le
+            struct.pack_into("<I", data, header + 88, _crc32(data[entries : entries + 32 * GPT_ENTRY_SIZE]))
+            struct.pack_into("<I", data, header + 16, 0)
+            struct.pack_into("<I", data, header + 16, _crc32(data[header : header + GPT_HEADER_SIZE]))
+            return bytes(data)
+
+        main = legacy(original["primary_blob"], 2 * SECTOR_SIZE, SECTOR_SIZE)
+        tail = legacy(original["backup_blob"], 0, 4 * SECTOR_SIZE)
+        with self.assertRaisesRegex(ValueError, "shared_data.*modem_a"):
+            gpt.installed_partitions(inspect_lun0_gpt(main))
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "repair"
+            with self.assertRaisesRegex(ValueError, "Backup GPT"):
+                gpt.export_shared_data_repair(main, original["backup_blob"], out)
+            self.assertFalse(out.exists())
+            gpt.export_shared_data_repair(main, tail, out)
+            self.assertEqual((out / "gpt_main0.bin").read_bytes(), original["primary_blob"])
+            self.assertEqual((out / "gpt_backup0.bin").read_bytes(), original["backup_blob"])
+            with self.assertRaises(FileExistsError):
+                gpt.export_shared_data_repair(main, tail, out)
+            with self.assertRaisesRegex(ValueError, "未发现"):
+                gpt.export_shared_data_repair(original["primary_blob"], original["backup_blob"], out)
+
+    def test_unknown_tail_overlap_and_missing_partitions_block_planning(self):
+        import elden_gpt_carve as gpt
+
+        original = carve_multiboot_gpt(make_synthetic_stock_lun0_gpt(), ["android", "macos"],
+                                       sizing=MultiBootSizing(android_gib=64, shared_gib=8))
+        with self.assertRaisesRegex(ValueError, "refused removal.*shared_data"):
+            carve_multiboot_gpt(original["primary_blob"], ["android", "macos"],
+                                sizing=MultiBootSizing(android_gib=64), keep_existing=True)
+        parts = gpt.installed_partitions(original["inspected"])
+        shared = parts["shared_data"]
+        pos = 2 * SECTOR_SIZE + (shared["number"] - 1) * GPT_ENTRY_SIZE
+
+        def modified(**fields):
+            entry = {**shared, **fields}
+            data = bytearray(original["primary_blob"])
+            data[pos : pos + GPT_ENTRY_SIZE] = gpt._pack_entry(
+                uuid.UUID(entry["type_guid"]), uuid.UUID(entry["unique_guid"]),
+                entry["first_lba"], entry["last_lba"], entry["attrs"], entry["name"],
+            )
+            struct.pack_into("<I", data, SECTOR_SIZE + 88, _crc32(data[8192 : 8192 + 32 * GPT_ENTRY_SIZE]))
+            struct.pack_into("<I", data, SECTOR_SIZE + 16, 0)
+            struct.pack_into("<I", data, SECTOR_SIZE + 16, _crc32(data[SECTOR_SIZE : SECTOR_SIZE + GPT_HEADER_SIZE]))
+            return bytes(data)
+
+        for bad, hint in (
+            (modified(name="macos"), "重复"),
+            (modified(first_lba=parts["macos_nvram"]["first_lba"]), "重叠"),
+            (modified(last_lba=original["inspected"]["backup_lba"]), "超出"),
+        ):
+            for inspect in (inspect_lun0_gpt, gpt.inspect_lun0_gpt):
+                with self.assertRaisesRegex(ValueError, hint):
+                    inspect(bad)
+        unknown = modified(name="rom_data")
+        with self.assertRaisesRegex(ValueError, "rom_data"):
+            gpt.carve_lun0_gpt(unknown)
+        with self.assertRaisesRegex(ValueError, "rom_data"):
+            carve_multiboot_gpt(unknown, ["android", "macos"])
+        for name in ("macos", "macos_esp", "macos_nvram"):
+            info = inspect_lun0_gpt(original["primary_blob"])
+            info["partitions"] = [p for p in info["partitions"] if p["name"] != name]
+            with self.assertRaisesRegex(ValueError, name):
+                gpt.installed_partitions(info)
+        parts["macos_nvram"]["num_sectors"] -= 1
+        with self.assertRaisesRegex(ValueError, "macos_nvram"):
+            gpt.installed_partitions(original["inspected"])
+
     def test_keep_existing_blocks_shifting_carved_partitions(self):
         stock = make_synthetic_stock_lun0_gpt()
         first = carve_multiboot_gpt(stock, ["android", "macos"], sizing=MultiBootSizing(android_gib=64))

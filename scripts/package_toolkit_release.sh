@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v1.0.0-elden"
+VERSION="v1.0.3-elden"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 NPU=0
@@ -56,7 +56,7 @@ if (manifest.get("upstream_commit") != "4c19514fc7847b5dd0d81e6828c0347e28923fb3
         manifest.get("npu") != {"abi": 1, "default_enabled": False}):
     raise SystemExit("Expected matching pack-npu archives in --out")
 PYTHON
-  if [ "$VERSION" = "v1.0.0-elden" ]; then VERSION=v1.0.0-elden-toolkit-npu; fi
+  if [ "$VERSION" = "v1.0.3-elden" ]; then VERSION=v1.0.3-elden-toolkit-npu; fi
 fi
 if [[ "$VERSION" == v0.17.* ]]; then
   if [ "$NPU" -eq 1 ]; then
@@ -85,7 +85,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     echo "ERROR: Building macOS arm64 companion binaries requires macOS (or pass --skip-build for scripts-only dry-run)." >&2
     exit 1
   fi
-  echo "==> [1/4] Building all 6 arm64 companion tools..."
+  echo "==> [1/4] Building all 7 arm64 companion tools..."
   bash "$REPO_ROOT/tools/EldenHaptics/build_elden_haptic.sh" --out "$STAGE/tools/EldenHaptics"
   bash "$REPO_ROOT/tools/EldenOta/build_elden_ota.sh" --out "$STAGE/tools/EldenOta"
   bash "$REPO_ROOT/tools/EldenToolbox/build_elden_toolbox.sh" --out "$STAGE/tools/EldenToolbox"
@@ -107,7 +107,10 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
           git clone --quiet https://github.com/yzddmr6/onepluspad-2pro-macos.git "$FACE_UPSTREAM"
         fi
         git -C "$FACE_UPSTREAM" checkout --quiet "$UPSTREAM_REV"
-        CAM_PATCH="$REPO_ROOT/patches/${PATCH_BASE}-elden/07-haptics-camera-ota-ufs.patch"
+        CAM_PATCH="$REPO_ROOT/patches/${PATCH_BASE}-elden/07-camera.patch"
+        if [ "$PATCH_BASE" = v0.17.0 ]; then
+          CAM_PATCH="$REPO_ROOT/patches/${PATCH_BASE}-elden/07-haptics-camera-ota-ufs.patch"
+        fi
         if [ -f "$CAM_PATCH" ]; then
           git -C "$FACE_UPSTREAM" apply "$CAM_PATCH"
         else
@@ -165,7 +168,9 @@ echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnosti
 cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
 cp "$REPO_ROOT/tools/EldenOta/elden-self-update.py" "$STAGE/tools/EldenOta/"
-cp "$REPO_ROOT/elden.py" "$STAGE/"
+cp "$REPO_ROOT/elden.py" "$REPO_ROOT/elden_gui.py" "$STAGE/"
+mkdir -p "$STAGE/scripts/elden_wizard"
+cp "$REPO_ROOT/scripts/elden_wizard/"*.py "$STAGE/scripts/elden_wizard/"
 cp "$REPO_ROOT/Elden一键向导.command" "$STAGE/"
 cp "$REPO_ROOT/tools/EldenStatus/org.elden.npud.plist" "$STAGE/tools/EldenStatus/"
 cp "$REPO_ROOT/tools/EldenStatus/org.elden.refreshd.plist" "$STAGE/tools/EldenStatus/"
@@ -177,12 +182,17 @@ cp "$REPO_ROOT/tools/EldenPowerKeySleep/install_powerkey_sleep.sh" "$STAGE/tools
 for sc in \
   check_firmware_pins.py \
   collect_blackbox_logs.sh \
+  elden-ota-files.txt \
+  elden-install-runtime.sh \
+  elden-self-update.sh \
   elden-assemble-linux.py \
   elden-assemble-macos.py \
   elden-installer-prep.py \
   elden-sign-boot.py \
   elden_avb_downgrade_diag.py \
+  elden_boot_image.py \
   elden_gpt_carve.py \
+  elden_restore.py \
   elden_identity.py \
   elden_multiboot.py \
   elden_powerkey_sleep.c \
@@ -190,6 +200,8 @@ for sc in \
   elden_runtime.py \
   elden_sensor_pack.py \
   prepare_stage2b.py \
+  gui_assets.py \
+  ota_push.sh \
   patch_invariants.py \
   verify_release.py \
   split_elden_patch.py \
@@ -207,12 +219,17 @@ cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"
 cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
 cp -R "$REPO_ROOT/boards/elden/"* "$STAGE/boards/elden/"
 cp -R "$REPO_ROOT/patches/${PATCH_BASE}-elden" "$STAGE/patches/"
+if [ "$PATCH_BASE" != v1.0.0 ]; then
+  cp -R "$REPO_ROOT/patches/v1.0.0-elden" "$STAGE/patches/"
+fi
 cp "$REPO_ROOT/docs/FIRST_INSTALL.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/MULTI_OS_GUIDE.zh.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/MULTI_OS_COEXISTENCE_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/PREBUILT_AND_INSTALLER_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/TROUBLESHOOTING.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/USB_HOST_DEBUG_SPEC.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/AI_AGENT_PLAYBOOK.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/THIRD_PARTY_ANDROID_PORTS.md" "$STAGE/docs/"
 cp "$REPO_ROOT/templates/recipe.example.toml" "$STAGE/templates/"
 cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/SECURITY.md" "$STAGE/"
 
@@ -227,7 +244,7 @@ cat > "$STAGE/README-TOOLKIT.md" <<EOF
 
 ## 中文快速指南
 
-### 1. 包含的 6 套预编译 macOS arm64 配套工具（\`tools/\`，不强行预装在系统镜像中）
+### 1. 包含的 7 套预编译 macOS arm64 配套工具（\`tools/\`，不强行预装在系统镜像中）
 解压后直接运行统一交互脚本按需选装、卸载或管理自启：
 \`\`\`bash
 bash tools/install_elden_toolkit.sh                  # 中文交互式菜单
@@ -246,6 +263,7 @@ bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota
 - \`templates/recipe.example.toml\`：自定义开机用户名/密码与纯净原生引导（\`--clean-setup\`）配置模板
 - \`docs/FIRST_INSTALL.md\`：从零构建与 9008 首次安装完整手册（含 GKI v4 签包、\`.259/.358\` 免降级 LUN4 重签 \`elden_resign_testkey_chain.py\`、\`elden_gpt_carve.py\` 分区雕刻与 \`prepare_stage2b.py\` 刷机产物打包）
 - \`docs/MULTI_OS_GUIDE.zh.md\` + \`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\`：中文多系统安装教程、架构规范与工具包（支持 Android / macOS / Mainline Linux Tier 1 组合及实验性 iPadOS / WOA 规划、LUN0 4K GPT 规划、\`unixnu.toml\` 菜单、单 \`boot_a\` Stage 0 挂载与无损还原）
+- \`docs/AI_AGENT_PLAYBOOK.md\` + \`docs/THIRD_PARTY_ANDROID_PORTS.md\`：安装前完整备份与排障流程，以及澎湃 OS / ColorOS 的实验兼容边界
 - \`docs/PREBUILT_AND_INSTALLER_SPEC.md\` + \`scripts/elden-installer-prep.py\` + \`scripts/installer/\`：方案 A 零 Linux 预编译组装与方案 B 机内离线/在线安装器编排工具
 - \`docs/TROUBLESHOOTING.md\`：刷前诊断（含 \`elden_avb_downgrade_diag.py\` AVB/ABL/MBN 离线体检）、锁屏睡眠排障、AVB \`rollback_index\`（Android 15/16）、固件指纹与分区 QDL 报错速查排障手册
 - \`docs/USB_HOST_DEBUG_SPEC.md\`：平板 USB-C 主机/设备调试手册（Android \`adb/fastboot/9008\`、iPhone \`usbmuxd\`、串口开发板与 \`en1\` CDC-NCM 互连）
@@ -280,6 +298,7 @@ cp -r <本工具包目录>/boards/elden boards/
 - \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`: Power-key display-sleep & instant-lock daemon (restores physical power-key screen-off when \`disablesleep 1\` or USB Host/DP dock sleep hold is active)
 - \`docs/FIRST_INSTALL.md\`: End-to-end first-time EDL 9008 install & reproducible stage2b packaging guide (including \`elden_sensor_pack.py\` for auto-rotation & ALS, GKI v4 boot signing, \`.259/.358\` LUN4 zero-downgrade \`elden_resign_testkey_chain.py\`, \`elden_gpt_carve.py\`, and \`prepare_stage2b.py\`)
 - \`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\`: Multi-OS coexistence spec & CLI toolkit (Android / macOS / Mainline Linux Tier 1 presets plus opt-in experimental iPadOS / WOA planning, 4K LUN0 GPT planner, \`unixnu.toml\` menu builder, single-\`boot_a\` Stage 0 hook/unhook, and offline \`doctor\`)
+- \`docs/AI_AGENT_PLAYBOOK.md\` + \`docs/THIRD_PARTY_ANDROID_PORTS.md\`: backup and recovery workflow, plus the experimental compatibility boundary for HyperOS / ColorOS ports
 - \`docs/PREBUILT_AND_INSTALLER_SPEC.md\` + \`scripts/elden-installer-prep.py\` + \`scripts/installer/\`: Plan A zero-Linux prebuilt assembly and Plan B on-device installer orchestration helpers
 - \`docs/TROUBLESHOOTING.md\`: Troubleshooting guide for sleep/lockscreen debugging, offline AVB/ABL/MBN diagnostics (\`elden_avb_downgrade_diag.py\`), AVB \`rollback_index\` (Android 15/16), firmware pins, and QDL/partition errors
 - \`docs/USB_HOST_DEBUG_SPEC.md\`: Tablet-as-USB-Debugger guide (Android \`adb/fastboot/9008\`, iPhone \`usbmuxd\`, USB-UART boards, and \`en1\` CDC-NCM PC debugging)
@@ -300,6 +319,14 @@ git apply <this-bundle>/patches/${PATCH_BASE}-elden/*.patch
 cp -r <this-bundle>/boards/elden boards/
 \`\`\`
 EOF
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  python3 -B "$REPO_ROOT/scripts/builder/elden_toolkit.py" "$STAGE" "$VERSION"
+  toolbox="$STAGE/tools/EldenToolbox/EldenToolbox.app"
+  codesign --force --options runtime --sign "${ELDEN_CODESIGN_ID:--}" "$toolbox"
+  codesign --verify --deep --strict "$toolbox"
+  bash "$toolbox/Contents/Resources/Toolkit/tools/install_elden_toolkit.sh" --dry-run --install all >/dev/null
+fi
 
 echo "==> [3/4] Running strict zero-proprietary-firmware & privacy audit on staged bundle..."
 BAD_FILES=$(find "$STAGE" -type f | grep -iE '\.(img|sparse|dmg|pkg|ipsw|bin|mbn|elf|fw|fat|fd|dtb|dtbo|raw|zst|pem|key)$|BOOT\.BIN' || true)
@@ -350,6 +377,9 @@ fi
   cd "$OUT_DIR"
   if [ -n "$TOOLBOX_ZIP" ]; then
     shasum -a 256 "${PKG_NAME}.tar.gz" "$TOOLBOX_ZIP" > SHA256SUMS.txt
+    # Keep release metadata in the existing small asset. Standard checksum readers ignore comments.
+    printf '# elden-components-v1 ' >> SHA256SUMS.txt
+    cat "$STAGE/tools/components.json" >> SHA256SUMS.txt
   else
     shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
   fi
@@ -376,7 +406,7 @@ The optional NPU switch in EldenStatus requires matching v1 kernel and Metal com
 ### SHA-256
 
 \`\`\`text
-$(cd "$OUT_DIR" && cat "${sums[@]}")
+$(cd "$OUT_DIR" && sed '/^#/d' "${sums[@]}")
 \`\`\`
 EOF
     exit 0
@@ -384,32 +414,37 @@ EOF
   cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代（TB322FC）macOS 配套工具包 — \`${VERSION}\`
 
-基于上游 v1.0.0 基线重新打包全套预编译组件与 6 款 Mac 端配套工具，适用于 macOS 27.3。现有用户可直接通过机内更新升级启动文件并更新配套工具，无需重装系统。
+### 已装 macOS 27.3
 
-- 息屏、锁屏与休眠分离：支持按电池/插电分别设置电源键动作、定时休眠、息屏后音频/文件传输后台保活、快速回亮及自动息屏后的触控密码解锁。
-- 外接显示器与双口体验修复：外接屏切换不支持的分辨率时自动回退防卡死；长边口接纯视频线时自动把短边口切换为外设通道；内屏触控绑定跳过外接屏。
-- 显示与输入体验提升：修复 250% 缩放显示对齐、固定刷新率持久同步、触控板防误触与权限提示；连接实体键盘时自动隐藏虚拟键盘，并改善浏览器与应用输入框焦点的自动唤起。
-- 隔空投送（AirDrop）打通双向收发，性能模式交由系统动态调频。
-- 风险提示：内置 TF / microSD 卡槽已默认开启写入，目前仅在单张 exFAT 卡上做过小文件测试，持续写入、重插持久性与睡眠唤醒场景尚未全面实测，请先备份数据并在拔卡前安全弹出。
+1. 在平板上下载本页的 **EldenToolbox** 独立压缩包，解压后打开「组件与自启」→「一键对齐」。工具箱会补齐机内更新工具、更新已安装的组件，并保留原来的自启和锁屏设置。
+2. 组件对齐后会自动检查系统更新。若提示缺少装机记录，请从原装机电脑取回这台平板的记录。确认安装后，等终端显示写入完成再重启。
+3. 重启后打开工具箱，点「检查系统更新」核对结果。以后可以单独更新组件。
 
-**实机验证版本编号**：**\`b80c3c3f\`**（沿用的 macOS 27.3 系统基线）。
+### 首次安装
+
+按电脑系统选择 **EldenWizard** 的 macOS 或 Windows 压缩包。首次分区会清除安卓用户数据，请先备份。主线支持联想原厂 ZUXOS，澎湃 OS、ColorOS 等移植版仍需按设备验证。
+
+### 这次更新
+
+- 电脑向导会提前识别选错的 9008 引导文件。安装器会核对分区范围、主备分区表和当前启动槽，遇到冲突会提示具体原因。
+- 安装器适配了更多批次的触控屏，改进了旧启动镜像和安卓启动记录的识别。
+- 如果启动菜单点选 Android 没反应，系统更新到当前版后可从「检查系统更新」里选「修复启动菜单」。已经进入安卓开机画面后反复重启的情况仍在排查。
+- 加入 Wi-Fi 满格却无法传输时的自动重连，改进蓝牙鼠标回连和外接屏音量控制。这些改动还需要更多实机反馈。
+
+macOS 27.3 沿用实机验收基线 \`b80c3c3f\`，本版尚未完成整机回归测试。
 
 ### Plain-Language Summary
 
-This release rebuilds the v1.0.0 prebuilt archives and all 6 macOS arm64 companion utilities for macOS 27.3. Existing installations can update in place without reinstalling.
+On an existing macOS 27.3 installation, open the standalone EldenToolbox, choose **组件与自启 → 一键对齐**, then confirm the system update separately. Wait for the write to finish, restart and check again. For a first installation, download EldenWizard for your computer and back up Android data before repartitioning.
 
-- Separated display-off, lock, and sleep policies per power source, timed sleep, background keep-running for audio/file transfers, quick-wake, and touch unlock after auto-sleep.
-- External display mode-switch rollback to prevent freezes, automatic short-edge USB host handoff on DP-only cables, and built-in touch isolation from external monitors.
-- 250% scaling alignment fix, persistent fixed refresh-rate sync, touchpad permission alerts, automatic on-screen keyboard suppression when a physical keyboard is connected, and improved focus tracking.
-- Native AirDrop verified in Everyone mode and kernel-managed dynamic frequency scaling in performance mode.
-- Warning: built-in microSD writes are enabled by default and only small-file checks on one exFAT card have been run so far; back up important data and always eject safely before removal.
+This version adds partition and boot slot checks, support for more touch panels, and a repair option for an unresponsive boot menu. Android boot loops are still under investigation. Stock ZUXOS is the supported base. HyperOS and ColorOS ports remain experimental.
 
-**Hardware-verified build**: **\`b80c3c3f\`** (existing macOS 27.3 baseline).
+The previous macOS 27.3 system was verified against hardware baseline \`b80c3c3f\`. Full device testing for this release is pending.
 
 ### 文件校验值（SHA-256）
 
 \`\`\`text
-$(cd "$OUT_DIR" && cat "${sums[@]}")
+$(cd "$OUT_DIR" && sed '/^#/d' "${sums[@]}")
 \`\`\`
 EOF
 )

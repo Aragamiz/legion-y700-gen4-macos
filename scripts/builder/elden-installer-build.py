@@ -42,7 +42,7 @@ BOOT_PARTITION_BYTES = 100_663_296  # 96 MiB (24,576 x 4096 B)
 MAX_PAYLOAD_BYTES = BOOT_PARTITION_BYTES - 65_536
 
 DEFAULT_RELEASE_URL = (
-    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.2-elden"
+    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.3-elden"
 )
 
 # Strictly banned patterns inside the zero-proprietary-firmware initramfs staging tree
@@ -322,20 +322,25 @@ if [ -f /lib/modules/socinfo.ko ]; then
 fi
 
 # Stage 1: Detect active A/B slot (_a or _b) and extract tablet's OWN stock firmware + erhai-sensors.pack strictly read-only
-SLOT=$(tr ' ' '\\n' </run/erhai/abl-cmdline | sed -n 's/^androidboot\\.slot_suffix=_//p' | head -n 1)
-[ "$SLOT" = "b" ] || SLOT="a"
-echo "[elden-init] Active slot=_${{SLOT}}; extracting local TB322FC stock firmware & sensors pack (read-only)..."
-python3 /opt/erhai/elden/scripts/installer/elden_fw_extract.py \\
-    --config /opt/erhai/elden/config/elden_config.toml \\
-    --slot "$SLOT" \\
-    --super-dev /dev/disk/by-partlabel/super \\
-    --modem-dev "/dev/disk/by-partlabel/modem_${{SLOT}}" \\
-    --persist-dev /dev/disk/by-partlabel/persist \\
-    --soc0-dir /sys/devices/soc0 \\
-    --macos-out /run/elden-fw \\
-    --linux-fw-out /lib/firmware \\
-    --report-json /run/erhai/fw-extract.json >/run/erhai/fw-extract.log 2>&1 || \\
-    echo "[elden-init] WARN: stock firmware auto-extraction incomplete (see /run/erhai/fw-extract.log)"
+SLOT=$(python3 /opt/erhai/elden/scripts/installer/elden_on_device_engine.py --detect-slot)
+if [ "$SLOT" = "a" ] || [ "$SLOT" = "b" ]; then
+    export ELDEN_INSTALLER_SLOT="$SLOT"
+    echo "[elden-init] Active slot=_${{SLOT}}; extracting local TB322FC stock firmware & sensors pack (read-only)..."
+    python3 /opt/erhai/elden/scripts/installer/elden_fw_extract.py \\
+        --config /opt/erhai/elden/config/elden_config.toml \\
+        --slot "$SLOT" \\
+        --super-dev /dev/disk/by-partlabel/super \\
+        --modem-dev "/dev/disk/by-partlabel/modem_${{SLOT}}" \\
+        --persist-dev /dev/disk/by-partlabel/persist \\
+        --soc0-dir /sys/devices/soc0 \\
+        --macos-out /run/elden-fw \\
+        --linux-fw-out /lib/firmware \\
+        --report-json /run/erhai/fw-extract.json >/run/erhai/fw-extract.log 2>&1 || \\
+        echo "[elden-init] WARN: stock firmware auto-extraction incomplete (see /run/erhai/fw-extract.log)"
+
+else
+    echo "[elden-init] Cannot determine active slot, skipping firmware extraction" >&2
+fi
 
 # Stage 2: Load firmware-dependent kernel modules AFTER /lib/firmware is populated
 for ko in apfs.ko pci-pwrctrl-pwrseq.ko novatek-nvt36xxx-spi.ko ath.ko ath12k.ko ath12k_wifi7.ko; do
@@ -524,36 +529,14 @@ def patch_erhai_net_clock_sync(erhai_net_path: Path) -> None:
     replacement = (
         "def set_clock():\n"
         "    \"\"\"Sync CLOCK_REALTIME via Elden multi-source SNTP + plain-HTTP Date helper.\"\"\"\n"
-        "    try:\n"
-        "        _inst_dir = '/opt/erhai/elden/scripts/installer'\n"
-        "        if _inst_dir not in sys.path:\n"
-        "            sys.path.insert(0, _inst_dir)\n"
-        "        import elden_tablet_install as _ti\n"
-        "        if _ti.sync_system_clock(force=True).get('ok'):\n"
-        "            return\n"
-        "    except Exception:\n"
-        "        pass\n"
-        "    for _url in (\n"
-        "        'http://connect.rom.miui.com/generate_204',\n"
-        "        'http://connectivitycheck.platform.hicloud.com/generate_204',\n"
-        "        'http://www.baidu.com/',\n"
-        "        'http://captive.apple.com/hotspot-detect.html',\n"
-        "    ):\n"
-        "        try:\n"
-        "            _req = urllib.request.Request(_url, method='HEAD', headers={'Cache-Control': 'no-cache'})\n"
-        "            with urllib.request.urlopen(_req, timeout=6) as _reply:\n"
-        "                _hdr = _reply.headers.get('Date')\n"
-        "                if not _hdr:\n"
-        "                    continue\n"
-        "                _age_raw = _reply.headers.get('Age', '0')\n"
-        "                _age = int(str(_age_raw).split(',', 1)[0].strip()) if _age_raw else 0\n"
-        "                _now = email.utils.parsedate_to_datetime(_hdr).timestamp() + max(0, _age)\n"
-        "            if _now >= 1767225600.0 and abs(_now - time.time()) > 30:\n"
-        "                time.clock_settime(time.CLOCK_REALTIME, _now)\n"
-        "            if _now >= 1767225600.0:\n"
-        "                return\n"
-        "        except (OSError, TypeError, ValueError, http.client.HTTPException):\n"
-        "            continue\n\n\n"
+        "    import os\n"
+        "    if os.environ.get('ELDEN_SETUP_MANAGES_CLOCK'):\n"
+        "        return\n"
+        "    _inst_dir = '/opt/erhai/elden/scripts/installer'\n"
+        "    if _inst_dir not in sys.path:\n"
+        "        sys.path.insert(0, _inst_dir)\n"
+        "    import elden_tablet_install as _ti\n"
+        "    return _ti.sync_system_clock(force=True).get('ok')\n\n"
     )
     patched, count = re.subn(r"def set_clock\(\):[\s\S]*?(?=\ndef main\(\):)", replacement, txt, count=1)
     if count != 1:
@@ -657,6 +640,15 @@ def write_v2_boot(kernel_gz: bytes, ramdisk: bytes, dtb: bytes, cmdline: bytes) 
         return blob if rem == 0 else blob + b"\x00" * (pg - rem)
 
     return bytes(hdr) + pad(kernel_gz) + pad(ramdisk) + pad(dtb)
+
+
+def stage_installer_modules(root: Path, elden_repo: Path) -> None:
+    """Copy the installer entry points with their sibling Python modules."""
+    dest = root / "opt/erhai/elden/scripts/installer"
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(elden_repo / "scripts/elden_boot_image.py", dest.parent / "elden_boot_image.py")
+    for path in (elden_repo / "scripts/installer").glob("elden_*.py"):
+        shutil.copy2(path, dest / path.name)
 
 
 def stage_assembly_sources(root: Path, up_repo: Path, elden_repo: Path) -> None:
@@ -1003,11 +995,8 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         shutil.copy2(ko, root / "lib/modules" / ko.name)
 
     # 8. Stage TB322FC installer engine + multiboot toolkit + configs + upstream pure-Python assembly sources (ZERO vendor FW!)
+    stage_installer_modules(root, elden_repo)
     for rel in (
-        "scripts/installer/elden_fw_extract.py",
-        "scripts/installer/elden_tablet_install.py",
-        "scripts/installer/elden_on_device_engine.py",
-        "scripts/installer/elden_setup_server.py",
         "scripts/builder/elden-pack-prebuilt.py",
         "scripts/builder/elden-pack-linux-prebuilt.py",
         "scripts/elden-assemble-macos.py",
@@ -1376,7 +1365,7 @@ def main() -> int:
     ap.add_argument("--work", type=Path, required=True, help="Working directory (with inputs/, apfsprogs/, out-modules/, Image, dtb, prebuilt.sha256)")
     ap.add_argument("--up-repo", type=Path, required=True, help="Upstream onepluspad-2pro-macos repo path")
     ap.add_argument("--elden-repo", type=Path, default=REPO_ROOT, help="legion-y700-gen4-macos repo path")
-    ap.add_argument("--version", default="v1.0.2-elden")
+    ap.add_argument("--version", default="v1.0.3-elden")
     ap.add_argument("--release-url", default=DEFAULT_RELEASE_URL)
     ap.add_argument("--session-seconds", type=int, default=1800)
     ap.add_argument("--aosp-testkey", type=Path, default=None, help="Optional public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...) for standalone locked-BL boot_a signing")

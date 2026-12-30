@@ -1109,7 +1109,8 @@ final class StatusPopoverController: NSViewController {
         let menu = NSMenu()
         menu.addItem(withTitle: "EldenStatus 设置…", action: #selector(preferences), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "显示与休眠…", action: #selector(showSleepSettings), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "检查并更新系统…", action: #selector(openSelfUpdate), keyEquivalent: "").target = self
+        let updateTitle = SystemUpdate.checking ? "正在检查系统更新…" : "检查系统更新…"
+        menu.addItem(withTitle: updateTitle, action: SystemUpdate.checking ? nil : #selector(openSelfUpdate), keyEquivalent: "").target = self
         menu.addItem(withTitle: "系统设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 EldenStatus", action: #selector(quitApp), keyEquivalent: "").target = self
@@ -1118,20 +1119,7 @@ final class StatusPopoverController: NSViewController {
 
     @objc private func openSelfUpdate() {
         dismiss?()
-        let updater = "/usr/local/bin/elden-self-update"
-        guard FileManager.default.isExecutableFile(atPath: updater) else {
-            let alert = NSAlert()
-            alert.alertStyle = .informational
-            alert.messageText = "尚未安装机内自更新工具"
-            alert.informativeText = "请先运行套件安装脚本安装 ota 组件（bash tools/install_elden_toolkit.sh），即可直接在此一键更新系统与 3K 启动选单。"
-            alert.runModal()
-            return
-        }
-        let script = "tell application \"Terminal\"\nactivate\ndo script \"\(updater) --update-uefi --reboot\"\nend tell"
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", script]
-        try? p.run()
+        SystemUpdate.check()
     }
 
     private func makeOverview() -> PanelSection {
@@ -1262,7 +1250,7 @@ final class StatusPopoverController: NSViewController {
         bootSwitchAndroidTile.target = self
         bootSwitchAndroidTile.action = #selector(switchBootTarget(_:))
         bootSwitchAndroidTile.tag = 1
-        bootSwitchAndroidTile.toolTip = "设置下次重启直接进入原厂 Android (ZUXOS)"
+        bootSwitchAndroidTile.toolTip = "下次重启进入当前安装的 Android"
 
         bootSwitchLinuxTile.target = self
         bootSwitchLinuxTile.action = #selector(switchBootTarget(_:))
@@ -1783,145 +1771,6 @@ final class StatusPopoverController: NSViewController {
 //    recovers a stuck switchedForCurrentLock flag if FUS fails to resign console, and NEVER lets
 //    macOS's com.apple.screenIsUnlocked preheat teardown wipe pendingLockAfterSleep.
 
-// MARK: - EldenLockWakeState
-struct EldenLockWakeState: Equatable {
-    // Creation of the new session and takeover of the console are separate events.
-    private enum Phase { case idle, switching, waitingForUnlock, offConsole }
-    private var phase = Phase.idle
-    var switchInFlight: Bool { phase == .switching }
-    var waitingForUnlock: Bool { phase == .waitingForUnlock }
-    var switchedForCurrentLock: Bool { phase != .idle }
-    var pendingLockAfterSleep = false
-    var isDisplaySleeping = false
-    var isSystemSleeping = false
-    var prelockInFlight = false
-    var switchVerifyDeferred = false
-    var nativeRescueRetries = 0
-    static let maxNativeRescueRetries = 2
-
-    var isSleeping: Bool { isDisplaySleeping || isSystemSleeping }
-
-    private mutating func beginSleep(onConsole: Bool) {
-        if !isSleeping { nativeRescueRetries = 0 }
-        // A new sleep can renew the verification budget, never the right to submit.
-        if onConsole && waitingForUnlock {
-            phase = .switching
-            switchVerifyDeferred = true
-        }
-        if onConsole && !switchedForCurrentLock && !prelockInFlight {
-            pendingLockAfterSleep = true
-        }
-    }
-
-    mutating func onDisplaySleepBegan(onConsole: Bool) {
-        beginSleep(onConsole: onConsole)
-        isDisplaySleeping = true
-    }
-
-    mutating func onSystemSleepBegan(onConsole: Bool) {
-        beginSleep(onConsole: onConsole)
-        isSystemSleeping = true
-    }
-
-    mutating func onDisplayWakeCompleted(onConsole: Bool, screenLocked: Bool) -> Bool {
-        // A watchdog sleep can interrupt prelock without delivering its cancel.
-        if isSleeping { prelockInFlight = false }
-        isDisplaySleeping = false
-        isSystemSleeping = false
-        // A late didWake must not restart verification or replenish the retry budget.
-        if !onConsole { pendingLockAfterSleep = false }
-        return onConsole && !switchedForCurrentLock && !prelockInFlight &&
-               (pendingLockAfterSleep || screenLocked)
-    }
-
-    mutating func onSystemWakeCompleted(displayAsleep: Bool, onConsole: Bool, screenLocked: Bool) -> Bool {
-        if displayAsleep {
-            isSystemSleeping = false
-            isDisplaySleeping = true
-            return false
-        }
-        return onDisplayWakeCompleted(onConsole: onConsole, screenLocked: screenLocked)
-    }
-
-    mutating func consumeWakeLockRequest(screenLocked: Bool) -> Bool {
-        guard !isSleeping, !prelockInFlight, !switchedForCurrentLock else { return false }
-        defer { pendingLockAfterSleep = false }
-        return pendingLockAfterSleep || screenLocked
-    }
-
-    mutating func onPowerKeyPrelockStarted() {
-        prelockInFlight = true
-        pendingLockAfterSleep = false
-        nativeRescueRetries = 0
-    }
-
-    mutating func onPowerKeyCancelOrTimeout() {
-        // Cancelling the pending sleep cannot cancel an already submitted FUS request.
-        prelockInFlight = false
-    }
-
-    mutating func onSessionResignedConsole() {
-        if switchedForCurrentLock { phase = .offConsole }
-        prelockInFlight = false
-        pendingLockAfterSleep = false
-        switchVerifyDeferred = false
-        nativeRescueRetries = 0
-    }
-
-    mutating func onSessionReturnedToConsole() {
-        phase = .idle
-        pendingLockAfterSleep = false
-        isDisplaySleeping = false
-        isSystemSleeping = false
-        prelockInFlight = false
-        switchVerifyDeferred = false
-        nativeRescueRetries = 0
-    }
-
-    mutating func beginSwitchAttempt(onConsole: Bool) -> Bool {
-        guard onConsole, !isSleeping, !switchedForCurrentLock else { return false }
-        phase = .switching
-        pendingLockAfterSleep = false
-        switchVerifyDeferred = false
-        return true
-    }
-
-    mutating func onSwitchVerifyTimeout(onConsole: Bool, screenLocked: Bool, soleDesktop: Bool) -> Bool {
-        guard switchInFlight else { return false }
-        if isSleeping || prelockInFlight {
-            // Keep switchGate through sleep. Verify the session after wake or cancellation.
-            switchVerifyDeferred = true
-            return false
-        }
-        switchVerifyDeferred = false
-        guard onConsole else { phase = .offConsole; return false }
-        if soleDesktop && !screenLocked { phase = .idle; return false }
-        guard soleDesktop, screenLocked, nativeRescueRetries < Self.maxNativeRescueRetries else {
-            // A late didWake/screenIsLocked must not bypass a rejected retry.
-            phase = .waitingForUnlock
-            return false
-        }
-        // Retry in place. Going idle would release the shared gate between requests.
-        nativeRescueRetries += 1
-        return true
-    }
-
-    mutating func consumeDeferredSwitchVerify() -> Bool {
-        guard switchInFlight, switchVerifyDeferred, !isSleeping, !prelockInFlight else { return false }
-        switchVerifyDeferred = false
-        return true
-    }
-
-    mutating func onNativeUnlock() {
-        if waitingForUnlock { phase = .idle }
-    }
-
-    func shouldRescueAwakeNativeLock(onConsole: Bool, screenLocked: Bool) -> Bool {
-        // The 850 ms check can supply a missing first request, never a retry.
-        !isSleeping && !prelockInFlight && !switchedForCurrentLock && onConsole && screenLocked
-    }
-}
-
 // MARK: - EldenLockManager
 private final class EldenHudCurtainWindow: NSWindow {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -1967,7 +1816,6 @@ final class EldenLockManager: NSObject {
     }
     private var switchedForCurrentLock: Bool { state.switchedForCurrentLock }
     private var switchGate: FileHandle?
-    private var isDisplaySleeping: Bool { state.isDisplaySleeping }
     private var prelockInFlight: Bool { state.prelockInFlight }
     private var activePrelockSeq: UInt64 = 0
     private var wakeCheckWorks: [DispatchWorkItem] = []
@@ -2195,10 +2043,8 @@ final class EldenLockManager: NSObject {
                 if let enabled {
                     self.cachedAuthDBEnabled = enabled
                 }
-                if rescueIfNativeLocked && enabled == true && !Self.isMainDisplayAsleep() &&
-                   self.state.shouldRescueAwakeNativeLock(onConsole: Self.isSessionOnConsole(),
-                                                          screenLocked: Self.isSessionScreenLocked()) {
-                    _ = self.switchToLockScreen(allowNativeFallback: false)
+                if rescueIfNativeLocked && enabled == true {
+                    self.rescueNativeLockIfNeeded()
                 }
             }
         }
@@ -2629,22 +2475,26 @@ final class EldenLockManager: NSObject {
         // Both wake notifications describe one handoff. Keep its original deadlines.
         guard wakeCheckWorks.isEmpty, !switchedForCurrentLock else { return }
         // Run directly on main so cancellation cannot leave a nested Task queued.
-        let primary = DispatchWorkItem { [weak self] in
-            guard let self, !Self.isMainDisplayAsleep(),
-                  self.state.consumeWakeLockRequest(screenLocked: Self.isSessionScreenLocked()) else { return }
-            _ = self.switchToLockScreen(allowNativeFallback: false)
-        }
-        let rescue = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.wakeCheckWorks.removeAll()
-            guard !Self.isMainDisplayAsleep(),
-                  self.state.shouldRescueAwakeNativeLock(onConsole: Self.isSessionOnConsole(),
-                                                       screenLocked: Self.isSessionScreenLocked()) else { return }
-            _ = self.switchToLockScreen(allowNativeFallback: false)
-        }
+        let primary = DispatchWorkItem { [weak self] in self?.checkWakeLock(at: .primary) }
+        let rescue = DispatchWorkItem { [weak self] in self?.checkWakeLock(at: .rescue) }
         wakeCheckWorks = [primary, rescue]
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: primary)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: rescue)
+    }
+
+    private func checkWakeLock(at check: EldenLockWakeState.WakeCheck) {
+        if check == .rescue { wakeCheckWorks.removeAll() }
+        guard !Self.isMainDisplayAsleep(), Self.isSessionOnConsole(),
+              state.consumeWakeLockRequest(screenLocked: Self.isSessionScreenLocked(), at: check) else { return }
+        _ = switchToLockScreen(allowNativeFallback: false)
+    }
+
+    private func rescueNativeLockIfNeeded() {
+        guard !Self.isMainDisplayAsleep(),
+              state.shouldRescueAwakeNativeLock(onConsole: Self.isSessionOnConsole(),
+                                               screenLocked: Self.isSessionScreenLocked(),
+                                               wakeCheckPending: !wakeCheckWorks.isEmpty) else { return }
+        _ = switchToLockScreen(allowNativeFallback: false)
     }
 
     private func handleDisplayWakeCompleted() {
@@ -2676,9 +2526,7 @@ final class EldenLockManager: NSObject {
         // CRITICAL (macOS 27.3 ARM): loginwindow always broadcasts com.apple.screenIsLocked ~6.15 s
         // into display-sleep even when sysadminctl -screenLock is off. NEVER invoke SACSwitchToLoginWindow()
         // during sleep transition (causes mid-s2idle frozen FUS switch or stuck black shield).
-        guard !isDisplaySleeping, !prelockInFlight, Self.isSessionOnConsole() else { return }
-        guard !state.isSystemSleeping, !Self.isMainDisplayAsleep() else { return }
-        _ = switchToLockScreen(allowNativeFallback: false)
+        rescueNativeLockIfNeeded()
     }
 
     @objc private func handleScreenIsUnlocked(_ note: Notification) {

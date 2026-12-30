@@ -193,9 +193,11 @@ def check_bootshim_elden_ramoops(shim_bytes: bytes) -> None:
 def load_prebuilt_boot_archive(archive_path: Path) -> dict[str, bytes]:
     """Extract stage0.bin, esp-shim.bin, erhai-esp.fd, UniXNU.efi, Ext4Dxe.efi from elden-prebuilt-boot.tar.zst."""
     try:
+        from compression import zstd
+    except ImportError:
         raw_tar = subprocess.check_output(["zstd", "-dc", str(archive_path)])
-    except FileNotFoundError as exc:
-        raise RuntimeError("`zstd` CLI is required to read elden-prebuilt-boot.tar.zst") from exc
+    else:
+        raw_tar = zstd.decompress(archive_path.read_bytes())
     members: dict[str, bytes] = {}
     with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
         for m in tf.getmembers():
@@ -216,10 +218,8 @@ def compose_bootshim_uefi(esp_shim_bytes: bytes, esp_fd_bytes: bytes) -> bytes:
         raise ValueError("Composed BootShim+UEFI does not carry an ARM64 'ARMd' header")
     img_sz = struct.unpack_from("<Q", combined, 16)[0]
     if img_sz != len(combined):
-        # Patch image_size if FD size differs from shim's placeholder
-        buf = bytearray(combined)
-        struct.pack_into("<Q", buf, 16, len(buf))
-        combined = bytes(buf)
+        # Changing the header cannot change the FD copy length compiled into BootShim.
+        raise ValueError(f"BootShim IMAGE_BYTES={img_sz} differs from shim + FD size {len(combined)} (Pitfall #77)")
     check_bootshim_elden_ramoops(combined)
     return combined
 
@@ -632,6 +632,12 @@ def build_multiboot_boot_a(
         combined[stage0_off : stage0_off + len(populated)] = populated
         combined[uefi_off:end] = shim
         raw_v4 = _write_gki_v4(bytes(combined))
+
+    if raw_only or unsigned_avb:
+        # Signed outputs pass the same checks inside sign_boot.
+        issues = _load_sign_module().check_elden_boot_shim_payload(raw_v4)
+        if issues:
+            raise ValueError(issues[0]["message"])
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if raw_only:

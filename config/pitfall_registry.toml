@@ -404,7 +404,8 @@ enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_powerkey_prelock_defer_and_offconsole_invariants",
   "test_verify_release.py::test_native_screenlock_wake_rescue_hardening",
-  "tools/EldenStatus/EldenStatus.swift::token:EldenLockWakeState",
+  "tools/EldenStatus/LockWakeState.swift::token:struct EldenLockWakeState",
+  "tools/EldenStatus/test_lock_manager.sh::token:testNativeLockDuringWake()",
   "scripts/elden_powerkey_sleep.c::token:rescue-native-lock",
 ]
 
@@ -610,11 +611,12 @@ id = 48
 workspace_ids = [50]
 severity = "P2"
 subsystem = "ota_dbg3_reboot_enxio_handling"
-summary = "Running ota_push.sh --dbg3 --reboot drops the USB CDC-ACM device immediately when elden-ota triggers reboot, raising OSError ENXIO; ota_push.sh must catch OSError cleanly only when --reboot is set and exit 0 while still failing on non-reboot errors."
+summary = "USB disconnects during --dbg3 --reboot must be tolerated only after the tablet confirms a successful update. A failed apply, missing reply or missing serial device must stop the wizard."
 enforcement = "automated_guard"
 guards = [
   "scripts/ota_push.sh::token:except OSError",
   "test_elden_ota.py::test_ota_push_dbg3_reboot_handles_enxio_cleanly",
+  "test_elden_ota.py::test_dbg3_applies_before_reboot",
 ]
 
 [[pitfalls]]
@@ -1575,7 +1577,7 @@ summary = "On-tablet elden-self-update.py bootstrapped built-in Python 3.14 via 
 enforcement = "automated_guard"
 guards = [
   "tools/EldenOta/elden-self-update.py::init_self_update_state",
-  "elden.py::_download_github_with_fallback",
+  "scripts/elden_wizard/network.py::_download_github_with_fallback",
   "test_elden_wizard.py::test_pitfall119_self_update_default_mirror_and_download_fallback",
 ]
 
@@ -1659,7 +1661,7 @@ enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:dp_d0_host",
   "run_upstream_host_tests.sh::suite:dp_d6_handoff",
-  "patches/v1.0.0-elden/06-wifi-bt-usb-dp-gpu.patch::token:testHdmiFhd120()",
+  "patches/v1.0.0-elden/06-dp.patch::token:testHdmiFhd120()",
   "tools/EldenStatus/EldenStatus.swift::token:elden-dp-1080p120",
 ]
 
@@ -1686,8 +1688,8 @@ summary = "Issue #50 investigation. Updating the scan flag before controller ack
 enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:bt_hci_shim",
-  "patches/v1.0.0-elden/06-wifi-bt-usb-dp-gpu.patch::token:testLeReconnectScan()",
-  "patches/v1.0.0-elden/06-wifi-bt-usb-dp-gpu.patch::token:sm8750-bt-le-reconnect",
+  "patches/v1.0.0-elden/06-bluetooth.patch::token:testLeReconnectScan()",
+  "patches/v1.0.0-elden/06-bluetooth.patch::token:sm8750-bt-le-reconnect",
   "scripts/collect_blackbox_logs.sh::token:le-reconnect",
 ]
 
@@ -1696,12 +1698,14 @@ id = 128
 workspace_ids = []
 severity = "P0"
 subsystem = "installer_session_and_slot_mark"
-summary = "Issue #52 investigation. Upstream boot_slot.py stops on /run/installer-hold to protect a damaged GPT. Use a separate busy file for the install session and honor both in the idle watchdog. Only run the slot A helper on A, propagate fatal errors and pause the automatic reboot on a zero-exit warning."
+summary = "Issue #52 investigation. Upstream boot_slot.py stops on /run/installer-hold to protect a damaged GPT. Use a separate busy file for the install session and honor both in the idle watchdog. Reject an unbootable active slot instead of silently targeting standby. Only run the slot A helper on A, propagate fatal errors and pause the automatic reboot on a zero-exit warning."
 enforcement = "automated_guard"
 guards = [
   "test_on_device_installer.py::test_pitfall78_on_device_engine_holds_session_during_install",
   "test_on_device_installer.py::test_on_device_engine_e2e_install_update_reinstall_and_redlines",
   "test_on_device_installer.py::test_boot_slot_warning_pauses_automatic_restart",
+  "test_on_device_installer.py::test_bootloop_does_not_redirect_active_slot_to_standby",
+  "test_on_device_installer.py::test_staged_installer_modules_are_self_contained",
   "scripts/builder/elden-ui/ui.c::token:S_SLOT_WARNING",
 ]
 
@@ -1714,8 +1718,8 @@ summary = "On-device Linux RAM installer starts with raw Qualcomm PMIC RTC behin
 enforcement = "automated_guard"
 guards = [
   "test_on_device_installer.py::test_clock_sync_sntp_http_fallback_and_ssl_cert_not_yet_valid_retry",
-  "scripts/installer/elden_tablet_install.py::token:def sync_system_clock(",
-  "scripts/installer/elden_tablet_install.py::token:def is_cert_time_error(",
+  "scripts/installer/elden_clock.py::token:def sync_system_clock(",
+  "scripts/installer/elden_clock.py::token:def is_cert_time_error(",
   "scripts/builder/elden-installer-build.py::token:def patch_erhai_net_clock_sync(",
 ]
 
@@ -1730,4 +1734,227 @@ guards = [
   "test_on_device_installer.py::test_pitfall130_novatek_pid_binary_guard_and_super_zero_extent_fallback",
   "scripts/builder/elden-installer-build.py::token:audit_novatek_module_pid_guard",
   "scripts/installer/elden_fw_extract.py::token:non_linear: bool = False",
+]
+
+[[pitfalls]]
+id = 131
+workspace_ids = []
+severity = "P0"
+subsystem = "windows_9008_whql_driver_and_qusb_bulk"
+summary = "Qualcomm's qcom_usb_userspace_drivers_x64.exe runs qpm-cli/qsc-cli, qdclr.exe, and qdinstall.exe (`pnputil /add-driver *.inf /subdirs /install /force`), which exits with code 1 on Windows 10 / builds rejecting `/force` on `/add-driver`; meanwhile SetupAPI treated empty SPDRP_SERVICE (driverless QUSB_BULK_CID:...) as needs_winusb=False (falsely showing green ready), Start-Process -ArgumentList failed to double-quote paths containing spaces, and zh-CN UAC cancellations returned exit 1 instead of 1223. Extract only the Microsoft WHQL-signed qcserlib.inf + qcserlib.cat from the Authenticode-verified .exe and install directly via `pnputil /add-driver <inf> /install` (no /force) + newdev.dll ForceBind, classify empty SPDRP_SERVICE / QUSB_BULK as driver_missing + needs_winusb, quote elevated -File paths, and catch NativeErrorCode 1223 locale-independently."
+enforcement = "automated_guard"
+guards = [
+  "test_elden_gui_and_bundled_key.py::test_pitfall131_windows_whql_qcserlib_direct_extract_qusb_bulk_and_uac_quoting",
+  "scripts/elden_wizard/edl.py::token:def _extract_qcserlib_from_qcom_exe(",
+  "scripts/elden_wizard/edl.py::token:def _classify_windows_9008_driver(",
+  "scripts/elden_wizard/edl.py::token:def _build_elevated_ps1_runas_cmd(",
+]
+
+[[pitfalls]]
+id = 132
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_multiboot_preflight"
+summary = "A missing Android source or incomplete picker payload could surface after repartitioning. Resolve the slot and build the checked final multiboot image before writing GPT or formatting ESP. Recover the installed layout and preserve a matching menu on update and reinstall."
+enforcement = "automated_guard"
+guards = [
+  "test_on_device_installer.py::test_on_device_engine_e2e_install_update_reinstall_and_redlines",
+  "test_on_device_installer.py::test_android_data_confirmation_matches_partition_operation",
+  "test_on_device_installer.py::test_detect_active_slot_and_unlocked_bl_without_bootconfig",
+]
+
+[[pitfalls]]
+id = 133
+workspace_ids = []
+severity = "P0"
+subsystem = "android_restore_plan"
+summary = "Desktop restore used a boot-only dry run before writing additional partition tables. Resolve slot geometry from LUN4, compare reciprocal GPT headers and entries, then dry-run and read back every target in the verified plan."
+enforcement = "automated_guard"
+guards = [
+  "test_elden_wizard.py::test_slot_b_backup_and_restore_share_verified_geometry",
+  "test_first_install_tools.py::test_restore_android_boot_dry_run_supports_oem_259_and_rejects_corrupt",
+  "elden_restore.py::execute_plan",
+]
+
+[[pitfalls]]
+id = 134
+workspace_ids = []
+severity = "P1"
+subsystem = "wizard_assembly_and_bundle"
+summary = "Single-system installation used a guessed disk capacity and obsolete GPT filenames. Read the planner output, validate both XMLs and their payloads, and keep reusable scan paths aligned with the assembler. The standalone Mac wizard must carry its patch series and all factory updater dependencies. Prepare upgrades separately so a failed patch or download preserves the local checkout and the last verified installer."
+enforcement = "automated_guard"
+guards = [
+  "test_elden_wizard.py::test_single_os_bundle_uses_carved_disk_geometry_and_actual_payloads",
+  "test_elden_wizard.py::test_assembly_cache_repairs_old_wizard_paths",
+  "test_elden_wizard.py::test_local_upstream_is_read_only_and_failed_patch_keeps_last_build",
+  "test_elden_wizard.py::test_installer_image_cache_auto_refreshes_on_remote_sha256_change",
+  "test_elden_wizard.py::test_sync_status_locates_packaged_or_local_build",
+  "test_elden_gui_and_bundled_key.py::test_dry_run_jobs_complete_cleanly",
+  "test_user_dehardcoding_and_release_notes.py::test_toolkit_wizard_entrypoints",
+  "test_elden_wizard.py::test_builtin_runtime_zstd_and_zero_clang_zero_git_fallbacks",
+  "test_elden_gui_and_bundled_key.py::test_native_macos_shell_sources_present_and_clean",
+  "test_elden_gui_and_bundled_key.py::test_unlocked_9008_prep_emits_exact_96mib_avb_signed_gki_v4_and_lun4_only_xml",
+]
+
+[[pitfalls]]
+id = 135
+workspace_ids = []
+severity = "P1"
+subsystem = "installer_clock_result"
+summary = "A valid network timestamp was cached as success even when the kernel rejected the clock update. Report the failed write and retry the next synchronization."
+enforcement = "automated_guard"
+guards = [
+  "test_on_device_installer.py::test_clock_write_failure_clears_previous_success",
+]
+
+[[pitfalls]]
+id = 136
+workspace_ids = []
+severity = "P1"
+subsystem = "toolbox_launch_agent"
+summary = "Autostart toggles reported success when launchctl failed. Propagate service and file errors and restore the previous settings if a later operation fails."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:try testAutostart()",
+  "tools/EldenToolbox/ToolboxScanner.swift::token:static func updateUserAgent(",
+]
+
+[[pitfalls]]
+id = 137
+workspace_ids = []
+severity = "P1"
+subsystem = "prebuilt_driver_revision"
+summary = "Issues #46, #48 and #50. Replacing userland in an existing release can leave older kernel drivers under the same tag. Check the DP, display audio and BLE objects when packing v1 and expose the same check for archived releases."
+enforcement = "automated_guard"
+guards = [
+  "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
+  "test_verify_release.py::test_active_patch_ownership",
+]
+
+[[pitfalls]]
+id = 138
+workspace_ids = []
+severity = "P0"
+subsystem = "avb_reference_and_stage0_shim_slice"
+summary = "Stage 1 rejected AVB-valid references because of the old shim. Check AVB metadata and integrity on reference reads. Validate each output against its actual UEFI region using the Stage 0 writer's mixed-width layout. Only a verified standalone Android image can seed a blank slot."
+enforcement = "automated_guard"
+guards = [
+  "test_erhai_shim_avb_ref_decoupling.py::test_02_sign_boot_succeeds_from_contaminated_reference_and_produces_clean_output",
+  "test_erhai_shim_avb_ref_decoupling.py::test_07_detect_bootloader_unlocked_does_not_misclassify_locked_old_erhai_boot",
+  "test_erhai_shim_avb_ref_decoupling.py::test_08_stage0_exact_slice_ignores_coincidental_erhai_bytes_in_android_kernel",
+  "test_erhai_shim_avb_ref_decoupling.py::test_10_stage0_exact_slice_catches_truncated_fd_bytes_pitfall77",
+  "test_erhai_shim_avb_ref_decoupling.py::test_06_tablet_install_backup_and_final_sign_succeed_with_old_erhai_boot",
+  "test_erhai_shim_avb_ref_decoupling.py::test_11_ref_mode_still_enforces_avb_signature_payload_hash_and_geometry",
+  "test_erhai_shim_avb_ref_decoupling.py::test_invalid_stage0_metadata_is_rejected_by_both_output_checks",
+  "test_erhai_shim_avb_ref_decoupling.py::test_multiboot_checks_the_compiled_fd_and_framebuffer_before_output",
+  "test_erhai_shim_avb_ref_decoupling.py::test_inactive_slot_requires_a_stock_android_image",
+  "test_erhai_shim_avb_ref_decoupling.py::test_invalid_avb_cannot_replace_a_previously_verified_seed",
+  "test_erhai_shim_avb_ref_decoupling.py::test_desktop_and_device_agree_on_android_sources",
+  "test_erhai_shim_avb_ref_decoupling.py::test_repack_v4_checks_existing_v4_before_writing",
+  "verify_release.py::boot_uefi_region",
+  "scripts/elden-sign-boot.py::_extract_stage0_uefi_slice",
+]
+
+[[pitfalls]]
+id = 139
+workspace_ids = []
+severity = "P1"
+subsystem = "wizard_firehose_selection"
+summary = "A renamed Android bootloader can pass qdl dry-run and fail at the Sahara handshake. Check ELF segments, entry point and Firehose protocol markers on selection and stage the checked bytes before qdl."
+enforcement = "automated_guard"
+guards = [
+  "test_elden_gui_and_bundled_key.py::test_firehose_selection_and_job_start_reject_renamed_abl",
+  "test_elden_gui_and_bundled_key.py::test_firehose_discovery_skips_invalid_first_candidate",
+  "test_elden_wizard.py::test_firehose_checks_elf_and_protocol_before_staging",
+  "test_elden_wizard.py::test_firehose_rechecks_replaced_file_before_qdl",
+  "test_elden_wizard.py::test_firehose_prompt_retries_after_invalid_cached_choice",
+]
+
+[[pitfalls]]
+id = 140
+workspace_ids = []
+severity = "P1"
+subsystem = "wifi_tx_recovery"
+summary = "A live beacon stream can mask stalled station TX. Use WBM deltas between low-ACK kickouts on an authorized link. Rejoin first and allow one radio restart if the same peer still has zero ACKs. Include the v1.0.1 group-key and AirLink fixes with their ABI checks."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:wifi_tx_recovery_host",
+  "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
+  "run_upstream_host_tests.sh::token:awdl-abi.py self-test",
+  "patches/v1.0.0-elden/06-wifi.patch::token:gTxRecovery.observe",
+  "patches/v1.0.0-elden/06-wifi.patch::token:HiddenInterface",
+  "patches/v1.0.0-elden/08-build-tools-and-signing.patch::token:Sm8750SkywalkPacketPool",
+]
+
+[[pitfalls]]
+id = 141
+workspace_ids = []
+severity = "P1"
+subsystem = "system_update"
+summary = "A downloaded release can outlive a failed apply or a rollback. Compare the mounted Project release, confirm the checked digest before writing and exclude factory-only toolbox replacements."
+enforcement = "automated_guard"
+guards = [
+  "test_update_paths.py::test_running_release_ignores_cache_stage_and_rollback",
+  "test_update_paths.py::test_check_only_read_only_and_invalid_sources",
+  "test_update_paths.py::test_only_successful_apply_marks_pending",
+  "test_update_paths.py::test_toolbox_only_repack_is_not_system_update",
+]
+
+[[pitfalls]]
+id = 142
+workspace_ids = []
+severity = "P1"
+subsystem = "toolkit_updates"
+summary = "The standalone and factory toolbox need their component payloads after extraction. Install the updater in a persistent directory, track revisions independently and preserve login settings during upgrades."
+enforcement = "automated_guard"
+guards = [
+  "test_update_paths.py::test_packaged_toolbox_installs_seven_and_preserves_autostart",
+  "test_update_paths.py::test_staged_face_runtime_preserves_offsets_and_rechecks_models",
+  "test_elden_wizard.py::test_full_toolkit_sync_is_independent_of_status_app",
+  "test_prebuilt_and_macos_assembly.py::test_verify_rejects_incomplete_factory_toolbox",
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:try testComponentUpdates()",
+  "scripts/builder/elden-pack-prebuilt.py::check_toolbox_payload",
+]
+
+[[pitfalls]]
+id = 143
+workspace_ids = []
+severity = "P1"
+subsystem = "upgrade_alignment"
+summary = "Legacy installs lack receipts or Python. Align installed tools and the updater, verify the factory and downloadable copies, and reject mismatched system or scan records before OTA."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:try testAlignment()",
+  "test_update_paths.py::test_alignment_requires_matching_updater_system_and_firmware",
+  "test_update_paths.py::test_legacy_scan_export_cannot_mix_previous_install",
+  "test_update_paths.py::test_release_alignment_rejects_mixed_archives",
+  "scripts/builder/elden-pack-prebuilt.py::verify_toolkit_release",
+]
+
+[[pitfalls]]
+id = 144
+workspace_ids = []
+severity = "P0"
+subsystem = "partition_compatibility"
+summary = "Validate actual partition bounds, mirrors and both boot slots before reuse. Restrict legacy shared-data repair to verified copies of the original GPT pair."
+enforcement = "automated_guard"
+guards = [
+  "test_multiboot_toolkit.py::test_shared_repair_preserves_layout_and_requires_matched_backup",
+  "test_multiboot_toolkit.py::test_unknown_tail_overlap_and_missing_partitions_block_planning",
+  "test_elden_wizard.py::test_relocated_boot_a_matches_verified_xml_and_corrupt_lun4_fails",
+  "test_elden_gui_and_bundled_key.py::test_layout_inspection_reports_broken_slot_and_mismatched_tail",
+  "test_elden_wizard.py::test_bootloop_backup_keeps_diagnostics_without_picking_standby",
+]
+
+[[pitfalls]]
+id = 145
+workspace_ids = []
+severity = "P1"
+subsystem = "android_boot_recovery"
+summary = "Prefer the current Android kernel over stale ESP backups, bind saved references to the slot and image digest, and allow same-release menu repair independently of the system disk."
+enforcement = "automated_guard"
+guards = [
+  "test_on_device_installer.py::test_android_reference_is_bound_to_slot_and_live_rom",
+  "test_update_paths.py::test_menu_repair_matches_running_release_and_only_applies_uefi",
+  "scripts/installer/elden_boot_source.py::saved_android_reference",
 ]

@@ -16,7 +16,7 @@ Archives emitted:
 Usage:
   python3 scripts/builder/elden-pack-prebuilt.py pack --repo <src> --out <out> --dist <dist> [--profile <p>]
   python3 scripts/builder/elden-pack-prebuilt.py pack-npu --help
-  python3 scripts/builder/elden-pack-prebuilt.py verify --dist <dist> [--config <toml>]
+  python3 scripts/builder/elden-pack-prebuilt.py verify --dist <dist> [--config <toml>] [--toolkit-dir <release>]
   python3 scripts/builder/elden-pack-prebuilt.py hydrate --dist <dist> --out <target-out> [--config <toml>]
 """
 from __future__ import annotations
@@ -36,6 +36,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import zipfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
@@ -666,6 +667,81 @@ def pack_npu(args, cfg):
         return result
 
 
+# Check individual objects because a partial rebuild can leave stale code in the same module.
+DRIVER_MARKERS = (
+    ("Sm8750Dp", "Sm8750Dp.o", b"elden-dp-1080p120", "HDMI 1080p120 (#46)"),
+    ("ErhaiAudioOutput", "Sm8750AudioDevice.o", b"_ZNK17Sm8750AudioDevice8controlsEjb", "display volume (#48)"),
+    ("Sm8750Bluetooth", "Sm8750Bluetooth.o", b"sm8750-bt-le-reconnect", "BLE reconnect diagnostics (#50)"),
+    ("Sm8750Wifi", "Sm8750Wifi.o", b"Sm8750WifiTxRecoveryV1", "Wi-Fi TX recovery"),
+    ("Sm8750AirLink", "Sm8750SkywalkQueues.o", b"Sm8750SkywalkPacketPool", "AWDL packet preparation"),
+    ("Sm8750AirLink", "Sm8750AirLinkInterface.o", b"HiddenInterface", "hidden AWDL service"),
+)
+
+
+def check_driver_objects(modules, read_object) -> list[str]:
+    issues = []
+    for module, name, marker, feature in DRIVER_MARKERS:
+        if module not in modules:
+            continue
+        path = f"native-kexts/{module}/{name}"
+        try:
+            data = read_object(path)
+        except FileNotFoundError:
+            issues.append(f"{path}: missing object, rebuild {module}")
+            continue
+        if marker not in data:
+            issues.append(f"{path}: missing {feature}, rebuild {module}")
+    return issues
+
+
+def project_userland_sha256(items: list[tuple[str, Path, int | None]]) -> str:
+    """Data:/Applications is only seeded on first install. OTA rebuilds Project."""
+    digest = hashlib.sha256()
+    for name, path, mode in sorted(items):
+        if name.startswith("toolbox/"):
+            continue
+        if path.is_symlink():
+            value = ("link", os.readlink(path))
+        else:
+            value = (mode if mode is not None else path.stat().st_mode & 0o777, sha256_file(path))
+        digest.update(json.dumps([name, *value]).encode())
+    return digest.hexdigest()
+
+
+TOOLBOX_KIT = "Contents/Resources/Toolkit"
+TOOLBOX_REQUIRED = (
+    "tools/components.json", "tools/install_elden_toolkit.sh",
+    "tools/EldenStatus/EldenStatus.app/Contents/MacOS/EldenStatus",
+    "tools/EldenStatus/elden-refreshd", "tools/EldenStatus/elden-npud",
+    "tools/EldenKeyboard/EldenKeyboard.app/Contents/MacOS/EldenKeyboard",
+    "tools/EldenUnlock/EldenUnlock.app/Contents/MacOS/EldenUnlock", "tools/EldenUnlock/elden-unlockd",
+    "tools/EldenPowerKeySleep/elden-powerkey-sleep", "tools/EldenHaptics/elden-haptic",
+    "tools/EldenOta/elden-ota", "tools/EldenOta/elden-self-update.py",
+    "tools/EldenOta/runtime.tar.gz", "tools/EldenOta/runtime.sha256", "scripts/elden-install-runtime.sh",
+    "scripts/elden-ota-files.txt", "scripts/elden-self-update.sh", "scripts/elden_wizard/releases.py",
+)
+
+
+def check_toolbox_payload(app: Path) -> str:
+    kit = app / TOOLBOX_KIT
+    missing = [name for name in TOOLBOX_REQUIRED if not (kit / name).is_file()]
+    if missing:
+        raise ValueError(f"Incomplete EldenToolbox.app, use the packaged toolkit build. Missing {missing}")
+    return sha256_file(kit / "tools/components.json")
+
+
+def toolbox_metadata(app: Path, cfg: dict) -> dict:
+    digest = check_toolbox_payload(app)
+    catalog = json.loads((app / TOOLBOX_KIT / "tools/components.json").read_bytes())
+    return {
+        "toolbox_bundled": True,
+        "toolbox_components_sha256": digest,
+        "release_tag": catalog["tag"],
+        "ota_revision": catalog["revisions"]["ota"],
+        "macos_build": cfg["device"]["macos_build"],
+    }
+
+
 def pack_prebuilt(
     *,
     repo: Path,
@@ -691,6 +767,12 @@ def pack_prebuilt(
     hit = sorted(banned.intersection(modules))
     if hit:
         raise ValueError(f"Profile {profile_name!r} contains banned modules: {hit}")
+
+    upstream_version = (repo / "VERSION").read_text().strip() if (repo / "VERSION").is_file() else "0.17.0"
+    if upstream_version.startswith("1."):
+        issues = check_driver_objects(modules, lambda path: (out / path).read_bytes())
+        if issues:
+            raise ValueError("Stale kernel drivers:\n  - " + "\n  - ".join(issues))
 
     # 1. Boot archive (prefer elden FD/DTB/shim from elden-release, falling back to $OUT canonical paths).
     fd_src = out / "elden-release/elden-esp-v0.14.0.fd"
@@ -800,10 +882,10 @@ def pack_prebuilt(
     userland_items.extend(_collect_dir_items(util_inst, "utilities/install", skip_prefixes=ELDEN_SKIP_UTILITIES))
 
     tb_src = Path(toolbox_app).resolve() if toolbox_app is not None else (out / "toolbox/EldenToolbox.app")
-    toolbox_bundled = False
+    toolbox = {}
     if tb_src.is_dir() and (tb_src / "Contents/MacOS/EldenToolbox").is_file():
+        toolbox = toolbox_metadata(tb_src, cfg)
         userland_items.extend(_collect_dir_items(tb_src, "toolbox/EldenToolbox.app"))
-        toolbox_bundled = True
     elif toolbox_app is not None:
         raise FileNotFoundError(f"Missing EldenToolbox.app executable in {tb_src}")
 
@@ -824,7 +906,6 @@ def pack_prebuilt(
         res = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True)
         if res.returncode == 0:
             upstream_commit = res.stdout.strip()
-    upstream_version = (repo / "VERSION").read_text().strip() if (repo / "VERSION").is_file() else "0.17.0"
 
     fw = cfg.get("firmware", {})
     firmware_pins = {k: v for k, v in fw.items() if k.endswith("_sha256") or k.endswith("_bytes")}
@@ -841,11 +922,11 @@ def pack_prebuilt(
         "built_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "firmware_pins": firmware_pins,
         "archives": archives_meta,
+        "project_userland_sha256": project_userland_sha256(userland_items),
     }
     if (out / NPU_MARKER).exists():
         manifest["npu"] = {"abi": 1, "default_enabled": False}
-    if toolbox_bundled:
-        manifest["toolbox_bundled"] = True
+    manifest.update(toolbox)
     manifest_path = dist / MANIFEST_NAME
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
@@ -872,6 +953,7 @@ def inject_toolbox_prebuilt(
     dist = Path(dist).resolve()
     if not (toolbox_app.is_dir() and (toolbox_app / "Contents/MacOS/EldenToolbox").is_file()):
         raise FileNotFoundError(f"Invalid EldenToolbox.app bundle: {toolbox_app}")
+    toolbox = toolbox_metadata(toolbox_app, cfg)
 
     base_violations = verify_prebuilt_dist(base_dist, cfg)
     if base_violations:
@@ -899,11 +981,12 @@ def inject_toolbox_prebuilt(
         shutil.copytree(toolbox_app, tb_dst, symlinks=True)
 
         user_items = _collect_dir_items(user_root, "")
+        manifest["project_userland_sha256"] = project_userland_sha256(user_items)
         dest_user_zst = dist / ARCHIVE_NAMES["userland"]
         _pack_tar_zst(user_items, dest_user_zst)
 
     manifest["built_at_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    manifest["toolbox_bundled"] = True
+    manifest.update(toolbox)
     manifest["archives"]["userland"] = {
         "filename": ARCHIVE_NAMES["userland"],
         "bytes": dest_user_zst.stat().st_size,
@@ -923,7 +1006,48 @@ def inject_toolbox_prebuilt(
     return manifest
 
 
-def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
+def verify_toolkit_release(directory: Path, manifest: dict, userland: tarfile.TarFile) -> None:
+    """Compare the published checksums, both downloads and the factory copy."""
+    lines = (directory / "SHA256SUMS.txt").read_bytes().splitlines(keepends=True)
+    marker = b"# elden-components-v1 "
+    rows = [line[len(marker):] for line in lines if line.startswith(marker)]
+    if len(rows) != 1 or hashlib.sha256(rows[0]).hexdigest() != manifest.get("toolbox_components_sha256"):
+        raise ValueError("toolkit and prebuilt component catalogs differ")
+    catalog = json.loads(rows[0])
+    tag = catalog["tag"]
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", tag) or tag != manifest.get("release_tag"):
+        raise ValueError("toolkit tag differs from system release")
+    if catalog["revisions"]["ota"] != manifest.get("ota_revision"):
+        raise ValueError("OTA revision differs from system release")
+    kit = f"legion-y700-gen4-macos-toolkit-{tag}-macos-arm64"
+    standalone = directory / f"EldenToolbox-{tag}-macos-arm64.zip"
+    archive = directory / f"{kit}.tar.gz"
+    for path in (standalone, archive):
+        suffix = b"  " + path.name.encode()
+        matches = [line.rstrip() for line in lines if line.rstrip().endswith(suffix)]
+        if matches != [sha256_file(path).encode() + suffix]:
+            raise ValueError(f"release digest mismatch: {path.name}")
+
+    def app_files(tar: tarfile.TarFile, prefix: str) -> dict[str, bytes]:
+        return {m.name[len(prefix):]: hashlib.sha256(tar.extractfile(m).read()).digest()
+                for m in tar if m.isfile() and m.name.startswith(prefix)}
+
+    factory = app_files(userland, "toolbox/EldenToolbox.app/")
+    with tarfile.open(archive, "r:gz") as tar:
+        if tar.extractfile(f"{kit}/tools/components.json").read() != rows[0]:
+            raise ValueError("toolkit installer catalog differs from update feed")
+        if app_files(tar, f"{kit}/tools/EldenToolbox/EldenToolbox.app/") != factory:
+            raise ValueError("toolkit app differs from factory app")
+    with zipfile.ZipFile(standalone) as zf:
+        prefix = "EldenToolbox.app/"
+        files = {m.filename[len(prefix):]: hashlib.sha256(zf.read(m)).digest()
+                 for m in zf.infolist() if not m.is_dir() and m.filename.startswith(prefix)}
+        if not files or files != factory:
+            raise ValueError("standalone app differs from factory app")
+
+
+def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool = False,
+                         toolkit_dir: Path | None = None) -> list[str]:
     """Mandatory compliance & integrity gate for elden prebuilt release archives. Returns list of violations."""
     dist = Path(dist).resolve()
     violations: list[str] = []
@@ -952,6 +1076,8 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
         if not m:
             violations.append(f"Malformed line in {SUMS_NAME}: {line!r}")
             continue
+        if m.group(2) in sums:
+            violations.append(f"Duplicate entry in {SUMS_NAME}: {m.group(2)}")
         sums[m.group(2)] = m.group(1)
 
     expected_sum_files = {MANIFEST_NAME, *ARCHIVE_NAMES.values()}
@@ -1007,6 +1133,35 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
             tar_path = tmp_dir / f"{role}.tar"
             _zstd_decompress(dist / filename, tar_path)
             with tarfile.open(tar_path, "r") as tar:
+                if role == "userland" and toolkit_dir is not None:
+                    try:
+                        verify_toolkit_release(toolkit_dir, manifest, tar)
+                    except (OSError, KeyError, ValueError, tarfile.TarError, zipfile.BadZipFile) as exc:
+                        violations.append(f"Toolkit release mismatch: {exc}")
+                # Older releases shipped a scanner-only app without an offline catalog.
+                if role == "userland" and "toolbox_components_sha256" in manifest:
+                    prefix = f"toolbox/EldenToolbox.app/{TOOLBOX_KIT}/"
+                    members = {m.name for m in tar.getmembers() if m.isfile() and m.size > 0}
+                    missing = [name for name in TOOLBOX_REQUIRED if prefix + name not in members]
+                    if missing:
+                        violations.append(f"Incomplete toolbox component payload: {missing}")
+                    else:
+                        catalog = tar.extractfile(prefix + "tools/components.json")
+                        if hashlib.sha256(catalog.read()).hexdigest() != manifest["toolbox_components_sha256"]:
+                            violations.append("Toolbox component catalog digest mismatch")
+                if role == "kernel" and require_current_drivers:
+                    def read_object(path: str) -> bytes:
+                        try:
+                            member = tar.getmember(path)
+                        except KeyError:
+                            return b""
+                        if not member.isfile():
+                            return b""
+                        with tar.extractfile(member) as obj:
+                            return obj.read()
+
+                    modules = cfg.get("profiles", {}).get(manifest.get("profile"), {}).get("modules", manifest_mods)
+                    violations.extend(check_driver_objects(modules, read_object))
                 for member in tar.getmembers():
                     rel = PurePosixPath(member.name)
                     if rel.is_absolute() or ".." in rel.parts or not rel.parts:
@@ -1212,7 +1367,16 @@ def hydrate_prebuilt(dist: Path, out: Path, cfg: dict) -> dict:
         for role, filename in ARCHIVE_NAMES.items():
             tar_path = tmp_dir / f"{role}.tar"
             _zstd_decompress(dist / filename, tar_path)
+            # A signed app is a complete bundle. Retaining removed resources
+            # from an earlier extraction invalidates its resource seal.
+            if role == "userland":
+                previous = out / "toolbox/EldenToolbox.app"
+                if previous.is_dir() and not previous.parent.is_symlink():
+                    shutil.rmtree(previous)
             _safe_extract_tar(tar_path, out)
+    # The Project volume travels in BOOT.BIN, including when a previous boot is restored.
+    shutil.copyfile(dist / SUMS_NAME, out / SUMS_NAME)
+    shutil.copyfile(dist / MANIFEST_NAME, out / MANIFEST_NAME)
     return json.loads((dist / MANIFEST_NAME).read_text())
 
 
@@ -1249,6 +1413,9 @@ def main() -> int:
     p_ver = sub.add_parser("verify", help="Run full compliance + SHA-256 verification on a prebuilt dist directory")
     p_ver.add_argument("--dist", type=Path, required=True)
     p_ver.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    p_ver.add_argument("--toolkit-dir", type=Path, help="Compare the toolkit tarball, standalone ZIP and factory app")
+    p_ver.add_argument("--require-current-drivers", action="store_true",
+                       help="Check v1 display, audio, Bluetooth, Wi-Fi and AirLink objects before release")
 
     p_hyd = sub.add_parser("hydrate", help="Verify and extract prebuilt archives into an assembly output directory")
     p_hyd.add_argument("--dist", type=Path, required=True)
@@ -1289,7 +1456,8 @@ def main() -> int:
             return 0
 
         if args.cmd == "verify":
-            violations = verify_prebuilt_dist(args.dist, cfg)
+            violations = verify_prebuilt_dist(args.dist, cfg, require_current_drivers=args.require_current_drivers,
+                                              toolkit_dir=args.toolkit_dir)
             if violations:
                 print("FAIL ❌ Prebuilt compliance gate failed:", file=sys.stderr)
                 for v in violations:

@@ -5,6 +5,7 @@
 [device]
 model = "LENOVO TB322FC"
 board = "elden"
+macos_build = "26C62"
 soc = "SM8750P"
 ram_gb = 16
 storage_gb = 512

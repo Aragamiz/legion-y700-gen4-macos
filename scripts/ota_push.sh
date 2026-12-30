@@ -17,6 +17,7 @@ HOST="${ELDEN_OTA_HOST:-erhai@Lenovo-Legion-Y700-Gen-4.local}"
 BOOT_BIN=""
 REBOOT_FLAG=""
 USE_DBG3=0
+PYTHON_BIN="${ELDEN_PYTHON:-python3}"
 DBG3_DEV="${ELDEN_DBG3_DEV:-/dev/cu.usbmodemERHAIDBG3}"
 
 need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
@@ -42,7 +43,7 @@ BOOT_BIN="${BOOT_BIN:-$WORKDIR/stage2b/BOOT.BIN}"
 [[ -f "$BOOT_BIN" ]] || { echo "ERROR: $BOOT_BIN not found; run stage_esp.sh first or pass --boot-bin" >&2; exit 1; }
 
 echo "[1/3] Running pre-flash gate on $BOOT_BIN (profile=$PROFILE)..."
-python3 "$SCRIPT_DIR/verify_release.py" --config "$CONFIG" --boot-bin "$BOOT_BIN" --profile "$PROFILE"
+"$PYTHON_BIN" "$SCRIPT_DIR/verify_release.py" --config "$CONFIG" --boot-bin "$BOOT_BIN" --profile "$PROFILE"
 
 SHA256="$(shasum -a 256 "$BOOT_BIN" | awk '{print $1}')"
 echo "[2/3] Streaming verified BOOT.BIN (${SHA256:0:12}...) to $HOST:/tmp/elden_ota_BOOT.BIN..."
@@ -50,22 +51,30 @@ scp -q "$BOOT_BIN" "$HOST:/tmp/elden_ota_BOOT.BIN"
 
 if [[ "$USE_DBG3" -eq 1 ]]; then
   echo "[3/3] Applying non-interactively via USB DBG3 ($DBG3_DEV) root shell..."
-  python3 - "$SCRIPT_DIR/tablet_selfcheck.py" "$DBG3_DEV" "$SHA256" "$REBOOT_FLAG" <<'PY'
-import importlib.util, sys
+  "$PYTHON_BIN" - "$SCRIPT_DIR/tablet_selfcheck.py" "$DBG3_DEV" "$SHA256" "$REBOOT_FLAG" <<'PY'
+import errno
+import importlib.util
+import sys
+
 sc_path, dev, sha, rflag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 spec = importlib.util.spec_from_file_location("sc", sc_path)
-sc = importlib.util.module_from_spec(spec); spec.loader.exec_module(sc)
-cmd = f"/usr/local/bin/elden-ota apply /tmp/elden_ota_BOOT.BIN --expected-sha256 {sha} {rflag}".strip()
-assert len(cmd) < 200, f"DBG3 OTA command too long ({len(cmd)} chars)"
-try:
-    print(sc.usb_shell_exec(dev, cmd, timeout=45.0))
-except OSError as exc:
-    if rflag == "--reboot":
-        print(f"[ota_push] USB DBG3 disconnected on reboot ({exc}); OTA reboot initiated cleanly.")
+sc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sc)
+# Confirm the remote exit status before reboot can tear down the serial link.
+cmd = f"/usr/local/bin/elden-ota apply /tmp/elden_ota_BOOT.BIN --expected-sha256 {sha}; echo OTA_RC=$?"
+result = sc.usb_shell_exec(dev, cmd, timeout=45.0)
+print(result)
+if "OTA_RC=0" not in result.splitlines():
+    sys.exit("DBG3 did not confirm a successful OTA apply")
+sc.usb_shell_exec(dev, "rm -f /tmp/elden_ota_BOOT.BIN", timeout=5.0)
+if rflag == "--reboot":
+    try:
+        sc.usb_shell_exec(dev, "/sbin/reboot", timeout=5.0)
+    except OSError as exc:
+        if exc.errno not in (errno.ENXIO, errno.EIO):
+            raise
+        print(f"[ota_push] USB DBG3 disconnected on reboot ({exc}).")
         sys.exit(0)
-    raise
-if not rflag:
-    sc.usb_shell_exec(dev, "rm -f /tmp/elden_ota_BOOT.BIN", timeout=5.0)
 PY
 else
   echo "[3/3] Applying via on-device elden-ota (atomic rename + BOOT.PREV.BIN rollback + F_FULLFSYNC/F_NOCACHE + fsck_msdos -n)..."

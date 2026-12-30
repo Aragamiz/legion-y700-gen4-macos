@@ -12,7 +12,8 @@ class SdhcRecoveryTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         for series in ("v1.0.0-elden", "v0.17.0-elden"):
             with self.subTest(series=series):
-                patch = root / "patches" / series / "07-haptics-camera-ota-ufs.patch"
+                name = "07-sdhc.patch" if series == "v1.0.0-elden" else "07-haptics-camera-ota-ufs.patch"
+                patch = root / "patches" / series / name
                 self.run_recovery_cases(patch.read_text())
 
     def run_recovery_cases(self, patch):

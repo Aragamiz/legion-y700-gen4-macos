@@ -3,6 +3,7 @@
 """Regression tests for tools/EldenOta (elden-ota.swift) & companion tool build scripts."""
 from __future__ import annotations
 
+import os
 import shutil
 import struct
 import subprocess
@@ -160,6 +161,39 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
         self.assertIn('if rflag == "--reboot":', src)
         self.assertIn("sys.exit(0)", src)
         self.assertIn("raise", src)
+
+    def test_dbg3_applies_before_reboot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            boot = root / "BOOT.BIN"
+            boot.write_bytes(b"fixture")
+            script = root / "ota_push.sh"
+            shutil.copyfile(REPO_ROOT / "scripts/ota_push.sh", script)
+            (root / "verify_release.py").touch()
+            (root / "scp").write_text("#!/bin/sh\nexit 0\n")
+            (root / "scp").chmod(0o755)
+            (root / "tablet_selfcheck.py").write_text("""
+import errno, os
+def usb_shell_exec(dev, cmd, timeout):
+    assert len(cmd) + 32 < 220
+    if cmd == '/sbin/reboot':
+        print('REBOOT REQUESTED')
+        raise OSError(errno.ENXIO, 'disconnected')
+    if os.environ['REPLY'] == 'missing':
+        raise FileNotFoundError(dev)
+    return os.environ['REPLY']
+""")
+            for reply in ("missing", "timeout", "OTA_RC=1", "OTA_RC=0"):
+                with self.subTest(reply=reply):
+                    env = dict(os.environ, PATH=td + os.pathsep + os.environ["PATH"],
+                               ELDEN_PYTHON=sys.executable, REPLY=reply)
+                    result = subprocess.run(
+                        ["bash", str(script), "--boot-bin", str(boot), "--dbg3", "--reboot"],
+                        cwd=root, env=env, capture_output=True, text=True,
+                    )
+                    success = reply == "OTA_RC=0"
+                    self.assertEqual(result.returncode == 0, success, result.stderr)
+                    self.assertEqual("REBOOT REQUESTED" in result.stdout, success)
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "macOS swiftc required for live binary tests")

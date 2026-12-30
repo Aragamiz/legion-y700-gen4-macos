@@ -393,6 +393,7 @@ class TestPlanBCustomRatioAndPlanAWizard(unittest.TestCase):
                 "y",                        # already backed up
                 str(wd / "gpt_main0.bin"),
                 str(wd / "boot_a.img"),
+                "",                         # optional LUN4 backup
                 str(wd / "fw"),
                 "",                         # skip sensors_pack
                 "1",                        # 16 GB RAM
@@ -421,6 +422,7 @@ class TestPlanBCustomRatioAndPlanAWizard(unittest.TestCase):
                 str(wd / "prog_firehose_ddr.elf"),
                 "y",                        # already backed up
                 str(wd / "boot_a.img"),
+                str(wd / "gpt_main4.bin"),
             ])
             buf2 = io.StringIO()
             with mock.patch("builtins.input", side_effect=lambda _p="": next(win_ans)), redirect_stdout(buf2):
@@ -430,6 +432,7 @@ class TestPlanBCustomRatioAndPlanAWizard(unittest.TestCase):
             self.assertIn("elden-installer-prep.py", out2)
             self.assertIn("--installer", out2)
             self.assertIn("--stock-boot", out2)
+            self.assertIn("--gpt4", out2)
             self.assertIn("flash_installer_boot_a.xml", out2)
 
 

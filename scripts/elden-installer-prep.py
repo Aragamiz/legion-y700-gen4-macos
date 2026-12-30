@@ -2,17 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Cross-platform (Windows / macOS / Linux) host helper for Plan B (`elden-installer.img`).
 
-Prepares a TB322FC `elden-installer.img` for EITHER:
-  - Route 1 (Locked Bootloader / Green Boot on ZUXOS .096 or .073):
-      Inspects the user's backed-up stock `boot_a.img`, signs `elden-installer.img` with the
-      AOSP `testkey` inheriting the stock `props` and `rollback_index` (matching `rb=0` on .096
-      or `rb=1738713600` on .073), verifies the resulting exact 96 MiB (100,663,296 B) image,
-      and writes a strict LUN4 `boot_a`-ONLY QDL XML (`flash_installer_boot_a.xml`, zero LUN0 writes).
-  - Route 2 (Unlocked Bootloader):
-      Either (a) prepares an exact 96 MiB (100,663,296 B) unsigned GKI v4 image + strict LUN4
-      `boot_{a,b}`-ONLY QDL XML (`--unlocked-9008`) for 6-second 9008 flashing with built-in `qdl`,
-      or (b) verifies `elden-installer.img` integrity (`--inspect-only`) for zero-write
-      `fastboot boot elden-installer.img`.
+Verify the installer, prepare a signed GKI v4 image and optionally emit the
+slot-specific QDL XML. --image-only produces the Fastboot image without
+requiring a LUN4 partition map.
 """
 from __future__ import annotations
 
@@ -24,14 +16,19 @@ from pathlib import Path
 import shutil
 import struct
 import sys
+import tempfile
 import tomllib
-import xml.etree.ElementTree as ET
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from elden_boot_image import BOOT_PARTITION_BYTES, boot_image_kind
+from elden_gpt_carve import detect_active_boot_slot_from_gpt4, resolve_lun4_boot_geometry
+
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
 SIGN_SCRIPT = REPO_ROOT / "scripts/elden-sign-boot.py"
 
-BOOT_PARTITION_BYTES = 100_663_296  # 96 MiB (24,576 x 4096 B sectors on LUN4)
 MAX_UNSIGNED_PAYLOAD_BYTES = BOOT_PARTITION_BYTES - 65_536  # leave >= 64 KiB for AVB vbmeta + footer
 
 
@@ -144,70 +141,11 @@ def _resolve_boot_slot_geometry(
     gpt4: Path | None = None,
     rawprogram4: Path | None = None,
 ) -> tuple[str, int, int, int]:
-    if slot not in ("a", "b"):
-        raise ValueError(f"Unsupported slot {slot!r} (expected 'a' or 'b')")
-    label = f"boot_{slot}"
-    sector_bytes = int(cfg["partitions"].get("sector_size", 4096))
-    if gpt4 is not None:
-        data = gpt4.read_bytes()
-        if len(data) < sector_bytes * 2 or data[sector_bytes : sector_bytes + 8] != b"EFI PART":
-            raise ValueError(f"Invalid LUN4 GPT header in {gpt4}")
-        num_entries, entry_sz = struct.unpack_from("<II", data, sector_bytes + 80)
-        entries_lba = struct.unpack_from("<Q", data, sector_bytes + 72)[0]
-        base = entries_lba * sector_bytes
-        for i in range(num_entries):
-            off = base + i * entry_sz
-            if off + 128 > len(data):
-                break
-            if data[off : off + 16] == b"\x00" * 16:
-                continue
-            first_lba, last_lba = struct.unpack_from("<QQ", data, off + 32)
-            name = data[off + 56 : off + 128].decode("utf-16-le", "replace").rstrip("\x00")
-            if name == label:
-                return label, 4, first_lba, last_lba - first_lba + 1
-        raise ValueError(f"Partition '{label}' not found in {gpt4}")
-    if rawprogram4 is not None:
-        root = ET.parse(rawprogram4).getroot()
-        for elem in root.iter("program"):
-            if elem.attrib.get("physical_partition_number") == "4" and elem.attrib.get("label") == label:
-                return label, 4, int(elem.attrib["start_sector"]), int(elem.attrib["num_partition_sectors"])
-        raise ValueError(f"Partition '{label}' not found in {rawprogram4}")
-    if slot == "b":
-        raise ValueError("Slot 'b' requires --gpt4 <gpt_main4.bin> or --rawprogram4 <rawprogram4.xml> for exact boot_b LBA.")
-    boot_cfg = cfg["partitions"]["allowed_targets"]["boot_a"]
-    return "boot_a", int(boot_cfg["lun"]), int(boot_cfg["start_sector"]), int(boot_cfg["num_sectors"])
-
-
-def detect_active_boot_slot_from_gpt4(gpt4: Path, *, sector_bytes: int = 4096) -> str:
-    """Inspect LUN4 primary GPT A/B attributes (edk2 QcomModulePkg bits 48..55) and return active slot ('a' or 'b')."""
-    data = gpt4.read_bytes()
-    if len(data) < sector_bytes * 2 or data[sector_bytes : sector_bytes + 8] != b"EFI PART":
-        raise ValueError(f"Invalid LUN4 GPT header in {gpt4}")
-    num_entries, entry_sz = struct.unpack_from("<II", data, sector_bytes + 80)
-    entries_lba = struct.unpack_from("<Q", data, sector_bytes + 72)[0]
-    base = entries_lba * sector_bytes
-    attrs: dict[str, int] = {}
-    for i in range(num_entries):
-        off = base + i * entry_sz
-        if off + 128 > len(data):
-            break
-        if data[off : off + 16] == b"\x00" * 16:
-            continue
-        name = data[off + 56 : off + 128].decode("utf-16-le", "replace").rstrip("\x00")
-        if name in ("boot_a", "boot_b"):
-            attrs[name] = struct.unpack_from("<Q", data, off + 48)[0]
-
-    def _score(attr: int) -> tuple[int, int, int]:
-        active = 1 if (attr & (1 << 50)) else 0
-        bootable = 0 if (attr & (1 << 55)) else 1
-        priority = (attr >> 48) & 0x3
-        return (active, bootable, priority)
-
-    if "boot_b" in attrs and "boot_a" in attrs:
-        return "b" if _score(attrs["boot_b"]) > _score(attrs["boot_a"]) else "a"
-    if "boot_b" in attrs and (attrs["boot_b"] & (1 << 50)):
-        return "b"
-    return "a"
+    if slot == "a" and gpt4 is None and rawprogram4 is None:
+        target = cfg["partitions"]["allowed_targets"]["boot_a"]
+    else:
+        target = resolve_lun4_boot_geometry(slot=slot, gpt4_path=gpt4, rawprogram4_path=rawprogram4)
+    return f"boot_{slot}", int(target["lun"]), int(target["start_sector"]), int(target["num_sectors"])
 
 
 def write_boot_a_only_xml(
@@ -257,26 +195,32 @@ def write_boot_a_only_xml(
     xml_path.write_text(xml, encoding="utf-8")
 
 
-def _is_installer_boot_file(path: Path) -> bool:
-    with path.open("rb") as f:
-        hdr = f.read(4096)
-        if len(hdr) < 64 or hdr[:8] != b"ANDROID!":
-            return True
-        if b"erhai.installer=1" in hdr[64:576]:
-            return True
-        ksize = struct.unpack_from("<I", hdr, 8)[0]
-        rem = min(max(ksize, 0), BOOT_PARTITION_BYTES)
-        tail = b""
-        while rem > 0:
-            chunk = f.read(min(2 * 1024 * 1024, rem))
-            if not chunk:
-                break
-            rem -= len(chunk)
-            buf = tail + chunk
-            if b"erhai.installer=1" in buf or b"-elden-inst" in buf:
-                return True
-            tail = buf[-64:]
-    return False
+def _stage_inactive_boot(
+    stock_boot: Path | None, out_dir: Path, slot: str, *, gpt4: Path | None,
+    rawprogram4: Path | None, sign_mod, allow_oem: bool,
+) -> str:
+    """A seed is a complete bootable output, not just a source of AVB properties."""
+    if stock_boot is None or not stock_boot.is_file():
+        raise ValueError("--seed-inactive-boot requires --stock-boot <backup_boot.img>.")
+    if gpt4 is None and rawprogram4 is None:
+        raise ValueError("--seed-inactive-boot requires --gpt4 or --rawprogram4 for exact inactive boot slot LBA.")
+    if stock_boot.stat().st_size != BOOT_PARTITION_BYTES:
+        raise ValueError(f"--seed-inactive-boot requires a full {BOOT_PARTITION_BYTES}-byte boot partition.")
+
+    other = "b" if slot == "a" else "a"
+    name = f"stock_boot_{other}_seed.img"
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        staged = Path(tmp) / name
+        shutil.copyfile(stock_boot, staged)
+        kind = boot_image_kind(staged)
+        if kind != "stock_android":
+            raise ValueError(f"--seed-inactive-boot requires a stock Android kernel, got {kind}.")
+        report = sign_mod.inspect_avb_boot(staged, expected_rollback_index=None)
+        issues = [i["code"] for i in report["issues"] if not (allow_oem and i["code"] == "pubkey_mismatch")]
+        if issues:
+            raise ValueError(f"--seed-inactive-boot failed AVB verification: {issues}")
+        staged.replace(out_dir / name)
+    return name
 
 
 def prepare_locked_bl_installer(
@@ -307,7 +251,7 @@ def prepare_locked_bl_installer(
             "with embedded initramfs & DTB."
         )
     sign_mod = _load_sign_module()
-    stock_report = sign_mod.inspect_avb_boot(stock_boot, expected_rollback_index=None)
+    stock_report = sign_mod.inspect_avb_boot(stock_boot, expected_rollback_index=None, check_shim_payload=False)
     if not stock_report.get("pubkey_matches_aosp_testkey") and not allow_unlocked:
         raise ValueError(
             "Stock boot_a is signed with Lenovo OEM key "
@@ -360,17 +304,11 @@ def prepare_locked_bl_installer(
     if not verify_report.get("passed") or signed_img.stat().st_size != BOOT_PARTITION_BYTES:
         raise ValueError(f"Signed installer failed self-verification: {verify_report}")
 
-    seed_name: str | None = None
+    seed_name = None
     if seed_inactive_boot:
-        if gpt4 is None and rawprogram4 is None:
-            raise ValueError("--seed-inactive-boot requires --gpt4 or --rawprogram4 for exact inactive boot slot LBA.")
-        if _is_installer_boot_file(stock_boot):
-            raise ValueError("Refusing --seed-inactive-boot: --stock-boot appears to be an installer image, not stock Android.")
-        if stock_boot.stat().st_size != BOOT_PARTITION_BYTES:
-            raise ValueError(f"Refusing --seed-inactive-boot: --stock-boot size {stock_boot.stat().st_size} != {BOOT_PARTITION_BYTES}")
-        other_slot = "b" if slot == "a" else "a"
-        seed_name = f"stock_boot_{other_slot}_seed.img"
-        shutil.copyfile(stock_boot, out_dir / seed_name)
+        seed_name = _stage_inactive_boot(
+            stock_boot, out_dir, slot, gpt4=gpt4, rawprogram4=rawprogram4, sign_mod=sign_mod, allow_oem=False,
+        )
 
     write_boot_a_only_xml(
         xml_path,
@@ -408,6 +346,7 @@ def prepare_unlocked_bl_installer(
     gpt4: Path | None = None,
     rawprogram4: Path | None = None,
     seed_inactive_boot: bool = False,
+    image_only: bool = False,
 ) -> dict:
     """Pack an exact 96 MiB AVB-signed GKI v4 installer + strict LUN4 boot_{a,b}-only XML for Unlocked BL.
 
@@ -471,31 +410,24 @@ def prepare_unlocked_bl_installer(
     if not verify_report.get("passed") or out_img.stat().st_size != BOOT_PARTITION_BYTES:
         raise ValueError(f"Unlocked AVB installer failed self-verification: {verify_report}")
 
-    seed_name: str | None = None
+    seed_name = None
     if seed_inactive_boot:
-        if stock_boot is None or not stock_boot.is_file():
-            raise ValueError("--seed-inactive-boot requires --stock-boot <backup_boot.img>.")
-        if gpt4 is None and rawprogram4 is None:
-            raise ValueError("--seed-inactive-boot requires --gpt4 or --rawprogram4 for exact inactive boot slot LBA.")
-        if _is_installer_boot_file(stock_boot):
-            raise ValueError("Refusing --seed-inactive-boot: --stock-boot appears to be an installer image, not stock Android.")
-        if stock_boot.stat().st_size != BOOT_PARTITION_BYTES:
-            raise ValueError(f"Refusing --seed-inactive-boot: --stock-boot size {stock_boot.stat().st_size} != {BOOT_PARTITION_BYTES}")
-        other_slot = "b" if slot == "a" else "a"
-        seed_name = f"stock_boot_{other_slot}_seed.img"
-        shutil.copyfile(stock_boot, out_dir / seed_name)
+        seed_name = _stage_inactive_boot(
+            stock_boot, out_dir, slot, gpt4=gpt4, rawprogram4=rawprogram4, sign_mod=sign_mod, allow_oem=True,
+        )
 
-    write_boot_a_only_xml(
-        xml_path,
-        out_img.name,
-        cfg,
-        slot=slot,
-        gpt4=gpt4,
-        rawprogram4=rawprogram4,
-        seed_inactive_boot_filename=seed_name,
-    )
+    if not image_only:
+        write_boot_a_only_xml(
+            xml_path,
+            out_img.name,
+            cfg,
+            slot=slot,
+            gpt4=gpt4,
+            rawprogram4=rawprogram4,
+            seed_inactive_boot_filename=seed_name,
+        )
     return {
-        "route": "unlocked_bl_9008",
+        "route": "unlocked_bl_fastboot" if image_only else "unlocked_bl_9008",
         "slot": slot,
         "seeded_inactive_boot": seed_name,
         "installer_v2": v4,
@@ -508,7 +440,7 @@ def prepare_unlocked_bl_installer(
         "unsigned_sha256": verify_report["sha256"],
         "signed_size": out_img.stat().st_size,
         "unsigned_size": out_img.stat().st_size,
-        "qdl_xml": str(xml_path),
+        "qdl_xml": None if image_only else str(xml_path),
     }
 
 
@@ -521,15 +453,18 @@ def main() -> int:
     ap.add_argument("--key", type=Path, default=None, help="Path to AOSP testkey_rsa4096.pem (defaults to bundled keys/aosp_testkey_rsa4096.pem)")
     ap.add_argument("--expected-sha256", type=str, default=None, help="Optional expected SHA-256 of elden-installer.img")
     ap.add_argument("--allow-unlocked", action="store_true", help="Allow signing against non-AOSP stock boot on unlocked BL")
-    ap.add_argument("--unlocked-9008", action="store_true", help="Prepare exact 96 MiB unsigned GKI v4 image + LUN4 boot XML for unlocked BL 9008 flash")
+    ap.add_argument("--unlocked-9008", action="store_true", help="Prepare exact 96 MiB signed GKI v4 image + LUN4 boot XML for unlocked BL 9008 flash")
     ap.add_argument("--slot", choices=("a", "b"), default="a", help="Active Android A/B boot slot on LUN4 (default: a)")
     ap.add_argument("--gpt4", type=Path, default=None, help="Optional LUN4 gpt_main4.bin to read exact boot_a/boot_b LBA")
     ap.add_argument("--rawprogram4", type=Path, default=None, help="Optional LUN4 rawprogram4.xml to read exact boot_a/boot_b LBA")
     ap.add_argument("--seed-inactive-boot", action="store_true", help="Also copy verified stock boot into blank inactive LUN4 boot slot")
+    ap.add_argument("--image-only", action="store_true", help="Prepare the signed image for Fastboot without an EDL XML")
     ap.add_argument("--inspect-only", action="store_true", help="Only validate elden-installer.img header & budget")
     args = ap.parse_args()
 
     cfg = tomllib.loads(args.config.read_text(encoding="utf-8"))
+    if args.image_only and (not args.unlocked_9008 or args.seed_inactive_boot or args.inspect_only):
+        ap.error("--image-only requires --unlocked-9008 without --seed-inactive-boot or --inspect-only")
     if args.unlocked_9008 and not args.inspect_only:
         res = prepare_unlocked_bl_installer(
             args.installer,
@@ -542,8 +477,12 @@ def main() -> int:
             gpt4=args.gpt4,
             rawprogram4=args.rawprogram4,
             seed_inactive_boot=args.seed_inactive_boot,
+            image_only=args.image_only,
         )
         print(json.dumps(res, indent=2))
+        if args.image_only:
+            print(f"  fastboot boot {res['signed_image']}")
+            return 0
         print(f"\nPASS ✅ Ready for 6-second 9008 boot_{args.slot} flash (unlocked BL + AVB footer, zero LUN0 writes):")
         print(f"  qdl --storage ufs <firehose.elf> {res['qdl_xml']}")
         return 0
@@ -556,7 +495,7 @@ def main() -> int:
                 f"\nPASS ✅ Valid TB322FC installer.img ({v2['payload_size']:,} B payload, "
                 f"{v2['free_avb_bytes']:,} B free in 96 MiB boot_a)."
             )
-            print(f"  - Route 2 (Unlocked BL): fastboot boot {args.installer}")
+            print("  - Route 2 (Unlocked BL): prepare with --unlocked-9008 --image-only")
             print(
                 f"  - Route 1 (Locked BL):   re-run with --stock-boot <backup_boot_a.img> --out {args.out}"
             )
