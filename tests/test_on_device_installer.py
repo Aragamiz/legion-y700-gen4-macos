@@ -1078,6 +1078,56 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 CARVE.clean_install_input(primary, CARVE.read_lun0_metadata(primary))
 
+    def test_inspect_lun0_and_probe_with_shared_data_partition(self) -> None:
+        from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt
+
+        server = _load("elden_shared_data_setup", "scripts/installer/elden_setup_server.py")
+        carved = carve_multiboot_gpt(
+            make_synthetic_stock_lun0_gpt(),
+            ["android", "macos"],
+            sizing=MultiBootSizing(android_gib=64, shared_gib=16),
+        )
+        total_sectors = carved["inspected"]["total_sectors"]
+        tail_off = total_sectors * TAB.SECTOR_BYTES - len(carved["backup_blob"])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            disk = root / "lun0"
+            cmd = root / "cmdline"
+            cmd.write_text("androidboot.slot_suffix=_a")
+
+            def write_pair(main: bytes, backup: bytes) -> None:
+                with disk.open("wb") as stream:
+                    stream.write(main)
+                    stream.seek(tail_off)
+                    stream.write(backup)
+
+            # 1. Modern shared_data (GUID_LINUX_FS): must not raise NameError and legacy_shared_data is False.
+            write_pair(carved["primary_blob"], carved["backup_blob"])
+            dev = TAB.inspect_lun0_device(disk)
+            self.assertFalse(dev["legacy_shared_data"])
+            self.assertTrue(dev["already_carved"])
+            probed = server.probe_tb322fc_device(
+                partlabel_dir=root / "labels", cmdline_path=cmd, lun0_dev=disk,
+                sda_size=root / "size", power_sysfs=root, fw_report_path=root / "report",
+            )
+            self.assertIsNone(probed["layout_error"])
+            self.assertFalse(probed["deep_only"])
+            self.assertEqual(probed["installed"]["layout"], "android-macos")
+
+            # 2. Legacy shared_data (GUID_MS_BASIC_DATA): must report legacy_shared_data=True cleanly.
+            shared = next(p for p in carved["inspected"]["partitions"] if p["name"] == "shared_data")
+            idx0 = shared["number"] - 1
+            legacy_main, legacy_tail = overlapping_pair(
+                carved,
+                extend_to=carved["inspected"]["partitions"][15]["last_lba"],
+                edit=lambda entries: entries.__setitem__(
+                    slice(idx0 * 128, idx0 * 128 + 16), CARVE.GUID_MS_BASIC_DATA.bytes_le
+                ),
+            )
+            write_pair(legacy_main, legacy_tail)
+            dev_legacy = TAB.inspect_lun0_device(disk)
+            self.assertTrue(dev_legacy["legacy_shared_data"])
+
     def test_android_data_confirmation_matches_partition_operation(self) -> None:
         server = _load("elden_setup_server", "scripts/installer/elden_setup_server.py")
         srv = server.EldenSetupServer(lambda line: None, async_net=False)

@@ -34,6 +34,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 INSTALLER_DIR = Path(__file__).resolve().parent
 if str(INSTALLER_DIR) not in sys.path:
