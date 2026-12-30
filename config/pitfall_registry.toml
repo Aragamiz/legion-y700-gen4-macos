@@ -1993,3 +1993,16 @@ guards = [
   "test_elden_gui_and_bundled_key.py::test_triple_boot_cleanup_without_erasing_a_slot",
   "scripts/elden_wizard/slot_cleanup.py::inspect_backup",
 ]
+
+[[pitfalls]]
+id = 148
+workspace_ids = []
+severity = "P0"
+subsystem = "windows_embed_sys_path"
+summary = "Windows embeddable Python (python*._pth) runs in isolated sys.path mode and omits the script directory, crashing subprocess CLI scripts like verify_release.py with ModuleNotFoundError for sibling modules (elden_gpt_carve/multiboot). Every standalone script importing siblings must insert Path(__file__).resolve().parent into sys.path and python*._pth must include ..\\app\\scripts."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::token:_SCRIPT_DIR = Path(__file__).resolve().parent",
+  "scripts/elden_gpt_carve.py::token:_SCRIPT_DIR = Path(__file__).resolve().parent",
+  "test_elden_gui_and_bundled_key.py::test_isolated_python_subprocess_cli_imports_for_windows_embed",
+]

@@ -36,6 +36,10 @@ import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
 SECTOR_SIZE = 4096
 GPT_HEADER_FMT = "<8sIIIIQQQQ16sQIII"
 GPT_HEADER_SIZE = 92

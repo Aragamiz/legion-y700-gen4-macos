@@ -1295,6 +1295,102 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             self.assertIn(".259/.358 OEM", st_pc_oem["error"])
             fetch_pb.assert_not_called()
 
+    def test_isolated_python_subprocess_cli_imports_for_windows_embed(self) -> None:
+        """Regression guard (Pitfall #148): Windows python-embed ._pth omits script dir from sys.path."""
+        import ast
+        import subprocess
+        from _gpt_fixtures import make_gpt4, make_synthetic_stock_lun0_gpt
+        import elden_restore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gpt4 = root / "gpt_main4.bin"
+            make_gpt4(gpt4, "a")
+            stock = root / "stock.img"
+            with stock.open("wb") as stream:
+                stream.truncate(96 << 20)
+            xml_p = elden_restore.stage_plan(root, "a", stock, gpt4, None, None)
+
+            # 1. verify_release.py --xml --gpt4 must import elden_gpt_carve under python -I (isolated sys.path)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(REPO_ROOT / "scripts/verify_release.py"),
+                    "--config",
+                    str(REPO_ROOT / "config/elden_config.toml"),
+                    "--xml",
+                    str(xml_p),
+                    "--allow-boot-a",
+                    "--gpt4",
+                    str(gpt4),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"Isolated verify_release.py failed:\n{res.stdout}\n{res.stderr}")
+
+            # 2. elden_gpt_carve.py must import multiboot.os_catalog under python -I (isolated sys.path)
+            prim = make_synthetic_stock_lun0_gpt()
+            gpt0_p = root / "gpt_main0.bin"
+            gpt0_b = root / "gpt_backup0.bin"
+            gpt0_p.write_bytes(prim)
+            # Construct matching backup GPT via elden_gpt_carve
+            import elden_gpt_carve as gpt
+            info = gpt.inspect_lun0_gpt(prim)
+            bak = bytearray(prim[2 * gpt.SECTOR_SIZE : 6 * gpt.SECTOR_SIZE])
+            hdr = bytearray(prim[gpt.SECTOR_SIZE : 2 * gpt.SECTOR_SIZE])
+            import struct
+            struct.pack_into("<QQ", hdr, 24, info["backup_lba"], 1)
+            struct.pack_into("<Q", hdr, 72, info["backup_lba"] - 4)
+            bak_blob = bak + hdr
+            gpt._refresh_gpt_crc(bak_blob, 0, 4 * gpt.SECTOR_SIZE, info["num_entries"] * gpt.GPT_ENTRY_SIZE)
+            gpt0_b.write_bytes(bytes(bak_blob))
+
+            carve_probe = (
+                "import pathlib, runpy, sys\n"
+                "ns = runpy.run_path(sys.argv[1])\n"
+                "p, b = ns['clean_stock_gpt_pair'](pathlib.Path(sys.argv[2]).read_bytes(), pathlib.Path(sys.argv[3]).read_bytes())\n"
+                "assert len(p) == 24576 and len(b) == 20480\n"
+            )
+            res2 = subprocess.run(
+                [sys.executable, "-I", "-c", carve_probe, str(REPO_ROOT / "scripts/elden_gpt_carve.py"), str(gpt0_p), str(gpt0_b)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res2.returncode, 0, f"Isolated elden_gpt_carve.py failed:\n{res2.stdout}\n{res2.stderr}")
+
+        # 3. Every standalone CLI script in scripts/ importing sibling modules must configure sys.path
+        scripts_dir = REPO_ROOT / "scripts"
+        sibling_names = {
+            p.stem if p.is_file() else p.name
+            for p in scripts_dir.iterdir()
+            if (p.suffix == ".py" or (p.is_dir() and any(p.glob("*.py")))) and p.name != "__pycache__"
+        }
+        missing_sys_path: list[str] = []
+        for py in sorted(scripts_dir.glob("*.py")):
+            src = py.read_text(encoding="utf-8")
+            if '__name__ == "__main__"' not in src and "__name__ == '__main__'" not in src:
+                continue
+            tree = ast.parse(src, filename=str(py))
+            imports_sibling = False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    if any(a.name.split(".")[0] in sibling_names for a in node.names):
+                        imports_sibling = True
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    if node.module.split(".")[0] in sibling_names:
+                        imports_sibling = True
+            if imports_sibling and "sys.path" not in src:
+                missing_sys_path.append(py.name)
+        self.assertEqual(missing_sys_path, [], f"Standalone scripts importing siblings without sys.path: {missing_sys_path}")
+
+        # 4. Windows embeddable ._pth & CI smoke check must guard bundled script paths
+        wf_txt = (REPO_ROOT / ".github/workflows/build-wizard-apps.yml").read_text(encoding="utf-8")
+        self.assertIn(r"..\app\scripts", wf_txt)
+        self.assertIn("scripts/verify_release.py", wf_txt)
+        self.assertIn("--gpt4", wf_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

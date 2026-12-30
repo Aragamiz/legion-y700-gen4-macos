@@ -146,11 +146,17 @@ jobs:
           Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$env:WIN_PY_VERSION/python-$env:WIN_PY_VERSION-embed-amd64.zip" -OutFile $pyZip
           Expand-Archive -Path $pyZip -DestinationPath $pyDir -Force
 
-          # Enable site-packages in python312._pth so bundled cryptography loads cleanly
+          # Enable site-packages and bundled app paths in python312._pth so embedded
+          # Python loads bundled cryptography and sibling wizard scripts reliably
+          # (python*._pth puts embeddable Python in isolated sys.path mode).
           $pth = Get-ChildItem -Path $pyDir -Filter "python*._pth" | Select-Object -First 1
           $content = Get-Content $pth.FullName -Raw
           $content = $content -replace '#import site', 'import site'
-          if ($content -notmatch 'Lib\\site-packages') { $content = $content + "`r`nLib\site-packages`r`n" }
+          foreach ($entry in @('Lib\site-packages', '..\app', '..\app\scripts')) {
+            if ($content -notmatch [regex]::Escape($entry)) {
+              $content = $content.TrimEnd() + "`r`n$entry`r`n"
+            }
+          }
           Set-Content -Path $pth.FullName -Value $content -Encoding ASCII
 
           # Install cryptography wheel (needed for Route 1 AVB RSA-4096 signing) into embedded site-packages
@@ -192,10 +198,11 @@ jobs:
           }
           Get-ChildItem -Path $appDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 
-          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + Win32 SetupAPI 9008 probe + bundled WHQL driver direct extract + qdl)
+          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + Win32 SetupAPI 9008 probe + bundled WHQL driver direct extract + isolated child script imports + qdl)
           $smoke = @'
-          import cryptography, pathlib, sys, tempfile, time
-          sys.path.insert(0, sys.argv[1])
+          import cryptography, pathlib, subprocess, sys, tempfile, time
+          app_dir = pathlib.Path(sys.argv[1])
+          sys.path.insert(0, str(app_dir))
           import elden_gui as g
           from elden_wizard import edl
 
@@ -211,6 +218,29 @@ jobs:
               out = pathlib.Path(work)
               inf = edl._extract_qcserlib_from_qcom_exe(pathlib.Path(driver['bundled_installer']), out)
               assert inf and inf.is_file() and (out / 'qcserlib.cat').is_file(), (inf, out)
+              # Verify child CLI scripts run under embedded Python without ModuleNotFoundError
+              # (regression guard for python*._pth isolated sys.path omitting script dir).
+              subprocess.run(
+                  [
+                      sys.executable, '-B', str(app_dir / 'scripts/verify_release.py'),
+                      '--config', str(app_dir / 'config/elden_config.toml'),
+                      '--xml', str(app_dir / 'templates/qdl/flash_esp.xml'),
+                  ],
+                  check=True,
+              )
+              dummy_gpt4 = out / 'gpt_main4.bin'
+              dummy_gpt4.write_bytes(b'\x00' * 24576)
+              gpt4_res = subprocess.run(
+                  [
+                      sys.executable, '-B', str(app_dir / 'scripts/verify_release.py'),
+                      '--config', str(app_dir / 'config/elden_config.toml'),
+                      '--xml', str(app_dir / 'templates/qdl/flash_esp.xml'),
+                      '--gpt4', str(dummy_gpt4),
+                  ],
+                  capture_output=True, text=True,
+              )
+              assert gpt4_res.returncode != 0, gpt4_res
+              assert 'ModuleNotFoundError' not in gpt4_res.stderr and 'Traceback' not in gpt4_res.stderr, gpt4_res.stderr
               print(f'WIN_BUNDLE_SMOKE_OK setupapi={elapsed_ms:.1f}ms inf={inf.name}', key, device, driver)
           '@
           & "$pyDir\python.exe" -B -c $smoke $appDir

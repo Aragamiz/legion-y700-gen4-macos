@@ -36,8 +36,12 @@ import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
 _CALLER_ROOT = Path(__file__).absolute().parent.parent
-_ROOT = Path(__file__).resolve().parent.parent
+_ROOT = _SCRIPT_DIR.parent
 if (_CALLER_ROOT / "config/elden_config.toml").is_file():
     DEFAULT_CONFIG = _CALLER_ROOT / "config/elden_config.toml"
 elif (_CALLER_ROOT / "elden_config.toml").is_file():
