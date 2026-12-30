@@ -93,22 +93,30 @@ final class ToolboxViewModel: ObservableObject {
         guard !busy else { return }
         checkedSystem = nil
         checkingComponents = true
+        let initialSelection = UpdateSource.selected
         Task {
             defer { checkingComponents = false }
             let local = ComponentPackage.bundled()
-            do {
-                let remote = try await ComponentPackage.latest()
-                if let local, local.catalog.isNewer(than: remote.catalog) {
+            var selection = initialSelection
+            while true {
+                do {
+                    let remote = try await ComponentPackage.latest(selection: selection)
+                    if let local, local.catalog.isNewer(than: remote.catalog) {
+                        package = local
+                        componentMessage = "内置版本较新，使用 \(local.catalog.tag)"
+                    } else {
+                        package = remote
+                        componentMessage = "\(remote.source.title) · \(remote.catalog.tag)"
+                    }
+                } catch {
                     package = local
-                    componentMessage = "内置版本较新，使用 \(local.catalog.tag)"
-                } else {
-                    package = remote
-                    componentMessage = "\(remote.source.title) · \(remote.catalog.tag)"
+                    let reason = error is CancellationError ? "已取消换源。" : error.localizedDescription
+                    componentMessage = reason + (local.map { " 使用内置版本 \($0.catalog.tag)" } ?? " 请下载完整工具箱。")
                 }
-            } catch {
-                package = local
-                let reason = error is CancellationError ? "已取消换源。" : error.localizedDescription
-                componentMessage = reason + (local.map { " 使用内置版本 \($0.catalog.tag)" } ?? " 请下载完整工具箱。")
+                // EldenStatus can change the shared preference while the picker is disabled.
+                let current = UpdateSource.selected
+                guard current != selection else { break }
+                selection = current
             }
         }
     }

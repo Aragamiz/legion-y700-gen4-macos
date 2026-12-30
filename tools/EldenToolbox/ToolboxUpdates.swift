@@ -277,8 +277,8 @@ struct ComponentPackage: Sendable {
         return data
     }
 
-    static func latest() async throws -> Self {
-        let preferred = UpdateSource.selected == .official ? UpdateSource.official : .direct
+    static func latest(selection: UpdateSource) async throws -> Self {
+        let preferred = selection == .official ? UpdateSource.official : .direct
         return try await preferred.retrying { source in
             try await DownloadSlot.transfer(source) {
                 var package: Self

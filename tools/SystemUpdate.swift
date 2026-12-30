@@ -116,7 +116,7 @@ enum SystemUpdate {
 
     private static func launch(_ release: SystemRelease, source: UpdateSource, option: String) async throws {
         let path = executable
-        var args = [path, "--expected-sums-sha256", release.sumsSha256] + source.arguments
+        var args = [path, "--expected-sums-sha256", release.sumsSha256, "--no-save-mirror"] + source.arguments
         if release.releaseTag.wholeMatch(of: #/v[0-9]+(?:\.[0-9]+)*-elden/#) != nil {
             args += ["--release-tag", release.releaseTag]
         }

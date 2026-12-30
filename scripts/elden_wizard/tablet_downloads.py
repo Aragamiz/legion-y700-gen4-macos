@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import urllib.parse
 import urllib.request
 from typing import Callable, TypeVar
 
@@ -104,16 +105,25 @@ class TabletDownloads:
 
     def download(self, raw_url: str, dst: Path, *, state: WizardState,
                  expected_sha256: str | None = None, validator: Callable[[Path], bool] | None = None) -> Path:
+        # The GitHub API may have pinned a release after this client was created.
+        match = re.search(r"/releases/download/([^/]+)/", urllib.parse.urlsplit(raw_url).path)
+        if self.tag == "latest" and match:
+            self.tag = match[1]
+
+        sha = expected_sha256
+
         def attempt() -> Path:
+            nonlocal sha
             size = None
             if state.mirror_mode == "official":
-                url, sha = self.resolve(state, dst.name, expected_sha256)
+                url, resolved = self.resolve(state, dst.name, expected_sha256)
+                if sha is None:
+                    sha = resolved  # Keep the index digest if the user retries via GitHub.
                 size = self.assets[dst.name].get("size") if self.assets else None
                 if size is not None and (not isinstance(size, int) or not 0 < size <= 2 << 30):
                     raise ValueError("官网镜像文件大小异常。")
             else:
                 url = network.rewrite_github_url(raw_url, state.mirror_mode, state.custom_mirror_prefix)
-                sha = expected_sha256
             return network.download_verified(url, dst, state=state, expected_sha256=sha,
                                              validator=validator, mirrored_size=size)
         return with_consent(state, attempt)

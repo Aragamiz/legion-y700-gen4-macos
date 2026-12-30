@@ -416,22 +416,23 @@ def init_self_update_state(
     custom_mirror: str | None = None,
     proxy: str | None = None,
     persist: bool = True,
+    preserve_mirror: bool = False,
 ) -> WizardState:
     """Load/initialize WizardState for on-tablet self-update, aligning fresh runs with DEFAULT_SELF_UPDATE_MIRROR."""
     had_saved_state = (work_root / "wizard_state.json").is_file()
     state = WizardState.load(work_root)
+    if not had_saved_state:
+        state.mirror_mode = DEFAULT_SELF_UPDATE_MIRROR
+    if preserve_mirror:
+        state.preserve_mirror()
     if mirror:
         state.mirror_mode = mirror
         if custom_mirror:
             state.custom_mirror_prefix = network.normalize_mirror_prefix(custom_mirror)
         if proxy:
             state.proxy_url = proxy.strip()
-        if persist:
-            state.save()
-    elif not had_saved_state:
-        state.mirror_mode = DEFAULT_SELF_UPDATE_MIRROR
-        if persist:
-            state.save()
+    if persist and (mirror or not had_saved_state):
+        state.save()
     return state
 
 
@@ -494,6 +495,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         custom_mirror=args.custom_mirror,
         proxy=args.proxy,
         persist=not (args.dry_run or args.check_only or args.probe_mirrors),
+        preserve_mirror=args.no_save_mirror,
     )
 
     if args.probe_mirrors:
@@ -670,6 +672,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", default=DEFAULT_PROFILE)
     ap.add_argument("--release-tag", default=None, help="指定 Release 标签（默认最新）")
     ap.add_argument("--mirror", choices=(*network.MIRROR_PRESETS, "official"), default=None, help="切换镜像源模式（official 为官网镜像）")
+    ap.add_argument("--no-save-mirror", action="store_true", help="仅本次使用所选下载源，保留已保存的镜像设置")
     ap.add_argument("--custom-mirror", default=None, help="自定义 GitHub 加速前缀")
     ap.add_argument("--proxy", default=None, help="本地代理地址")
     ap.add_argument("--probe-mirrors", action="store_true", help="并发测速所有镜像源并退出")

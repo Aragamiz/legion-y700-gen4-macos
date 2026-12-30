@@ -163,6 +163,86 @@ class UpdatePaths(unittest.TestCase):
             self.assertEqual(state.mirror_mode, "direct")
             self.assertEqual(ask.call_count, 2)
 
+    def test_direct_retry_keeps_official_checksum_digest(self):
+        su = self.su
+        dl = su.tablet_downloads
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+        dest = self.root / "PREBUILT-SHA256SUMS"
+        dest.write_bytes(b"old")
+        url = su.network._release_download_url("latest", dest.name)
+        digest = hashlib.sha256(self.sums.encode()).hexdigest()
+        client = dl.TabletDownloads(None)
+
+        def transfer(target, dst, **kwargs):
+            if target != url:
+                raise TimeoutError()
+            dst.write_text(self.sums + "\n")  # Valid list, different bytes.
+
+        with (mock.patch.object(client, "resolve", return_value=("https://example.org/file", digest)),
+              mock.patch.object(su.network, "_download_with_progress", side_effect=transfer),
+              mock.patch.object(dl, "confirm_switch", return_value=True)):
+            with self.assertRaisesRegex(dl.DownloadFailure, "SHA-256"):
+                client.download(url, dest, state=state)
+        self.assertEqual(dest.read_bytes(), b"old")
+
+    def test_api_selected_tag_survives_switch_to_official(self):
+        su = self.su
+        dl = su.tablet_downloads
+        dest = self.root / "PREBUILT-SHA256SUMS"
+        tag = "v1.2.3-elden"
+        sha = hashlib.sha256(self.sums.encode()).hexdigest()
+        asset = dict(name=dest.name, sha256=sha, path=f"/downloads/{tag}/{sha}/{dest.name}")
+        index = json.dumps({"releases": [{"tag": tag, "assets": [asset]}]}).encode()
+        opener = mock.Mock()
+        opener.open.side_effect = lambda *a, **kw: io.BytesIO(index)
+
+        def transfer(url, dst, **kwargs):
+            if url.startswith("https://github.com/"):
+                raise TimeoutError()
+            dst.write_text(self.sums)
+
+        with (mock.patch.object(su.network, "_build_url_opener", return_value=opener),
+              mock.patch.object(su.network, "_download_with_progress", side_effect=transfer),
+              mock.patch.object(dl, "confirm_switch", return_value=True)):
+            for target in ("v1.0.0-elden", "latest", tag):
+                state = su.WizardState(work_dir=str(self.work), mirror_mode="direct")
+                url = su.network._release_download_url(target, dest.name)
+                client = dl.TabletDownloads(None)
+                if target == "v1.0.0-elden":
+                    with self.assertRaisesRegex(dl.DownloadFailure, "指定版本"):
+                        client.download(url, dest, state=state)
+                    self.assertFalse(dest.exists())
+                else:
+                    client.download(url, dest, state=state)
+                    self.assertEqual(client.tag, tag)
+                    self.assertEqual(dest.read_text(), self.sums)
+
+    def test_gui_mirror_override_survives_saves_without_changing_default(self):
+        su = self.su
+        dist = self.root / "dist"
+        dist.mkdir()
+        for name in su.releases.PREBUILT_REQUIRED_FILES:
+            (dist / name).touch()
+        args = ["--work-dir", str(self.work), "--mirror", "official", "--no-save-mirror", "--repair-menu"]
+        for previous in (None, "wget_la"):
+            if previous:
+                su.init_self_update_state(self.work, mirror=previous)
+            saved = previous or su.DEFAULT_SELF_UPDATE_MIRROR
+            with mock.patch.object(su, "repair_menu", return_value=0) as repair:
+                self.assertEqual(su.main(args), 0)
+            state = repair.call_args.args[0]
+            self.assertEqual(state.mirror_mode, "official")
+            self.assertEqual(su.WizardState.load(self.work).mirror_mode, saved)
+            with mock.patch.object(su.releases, "run_cmd"), contextlib.redirect_stdout(io.StringIO()):
+                su.releases.ensure_prebuilt_archives(state, local_dir=dist)
+            self.assertEqual(su.WizardState.load(self.work).mirror_mode, saved)
+            state.mirror_mode = "direct"  # An accepted switch in the same run.
+            state.mark_step("verified")
+            restored = su.init_self_update_state(self.work)
+            self.assertEqual(restored.mirror_mode, saved)
+            self.assertEqual(restored.prebuilt_dir, str(dist.resolve()))
+            self.assertIn("verified", restored.completed_steps)
+
     def test_serial_ranges_reject_wrong_offsets_before_replacing_cache(self):
         net = self.su.network
         block = 4 << 20
