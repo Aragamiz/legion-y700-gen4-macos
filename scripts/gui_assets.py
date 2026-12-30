@@ -1324,6 +1324,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
                 </div>
               </button>
+              <button type="button" class="btn" data-mode="clean_slot">清理系统分区与 A / B 引导</button>
               <button type="button" class="btn" data-mode="clean_gpt">清理脏分区表（恢复原厂 16 分区布局）</button>
             </div>
 
@@ -1673,6 +1674,12 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <p id="run-desc">点击下方按钮后会自动先完成安全模拟校验，确认无误后再写入平板。</p>
             </div>
 
+            <div id="slot-picker" class="card hidden">
+              <div class="card-head"><h3>移除分区表项</h3><span class="hint">可多选 · 原空间转为未分配空闲区，不会自动扩容安卓或 macOS</span></div>
+              <div id="slot-partitions"></div>
+              <div class="card-head" style="margin-top:16px"><h3>清空备用引导</h3><span class="hint">可选 · 同步标为不可启动 · 再点一次取消</span></div>
+              <div class="kv-grid" id="slot-options"></div>
+            </div>
             <div id="tablet-next-preview" class="callout ok hidden">
               <strong>6 秒刷入后会发生什么？</strong><br>
               平板自动重启约 16 秒后，屏幕直接进入 3K 中文触控界面：自动读取本机固件 → 点选双/三/单系统并调比例 → 连 Wi-Fi 全自动装齐！
@@ -1832,6 +1839,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         {{ id: 'prep', title: '缓存与地址', sub: '固件与推送通道' }},
         {{ id: 'run',  title: '1 分钟升级', sub: '无损推送与回滚' }},
       ],
+      clean_slot: [
+        {{ id: 'home', title: '选择操作', sub: '清理系统分区与引导' }},
+        {{ id: 'prep', title: '连接平板', sub: '只读检测分区和引导' }},
+        {{ id: 'run', title: '选择清理范围', sub: '分区与引导可独立选择' }},
+      ],
       clean_gpt: [
         {{ id: 'home', title: '选择操作', sub: '清理脏分区表' }},
         {{ id: 'prep', title: '连接平板', sub: '只读备份主表和尾表' }},
@@ -1847,6 +1859,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     const app = {{
       mode: 'tablet_installer',
       cleanPreview: null,
+      targetSlot: '',
+      partitionNumbers: [],
       stepIdx: 0,
       preset: 'android-macos',
       skuGb: 512,
@@ -1972,6 +1986,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
       if (pageId === 'prep') {{
         app.cleanPreview = null;
+        app.targetSlot = '';
+        app.partitionNumbers = [];
+        if (app.mode === 'clean_slot') $('btn-next').textContent = '只读检测分区和引导 →';
         $('backup-inline-box').classList.add('hidden');
         if (app.mode === 'clean_gpt') $('btn-next').textContent = '只读备份并查看清理范围 →';
         refreshPrepVisibility();
@@ -1989,7 +2006,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     function refreshPrepVisibility() {{
       const isUpd = app.mode === 'update_macos';
       const isRes = app.mode === 'restore_android';
-      const isClean = app.mode === 'clean_gpt';
+      const isClean = isCleanup();
       $('sec-firehose').classList.toggle('hidden', isUpd);
       $('sec-backups').classList.toggle('hidden', isUpd || isClean);
       $('backup-row').classList.toggle('hidden', isClean);
@@ -2005,6 +2022,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         pc_install: ['连接平板，准备好原厂引导与分区表', '选好原厂备份后会自动识别 256G / 512G / 1TB 容量和绿锁状态。'],
         update_macos: ['确认上次缓存与推送方式', '1 分钟增量重拼新版 BOOT.BIN，保留全部文件，异常自动回滚。'],
         restore_android: ['选好原厂备份，准备还原安卓', '写回原厂引导与分区表后会自动逐字节回读校验，确保完好无损。'],
+        clean_slot: ['清理系统分区与引导', '连接 9008 后，先备份分区表和两槽引导，再选择要移除的分区表项或备用引导。'],
         clean_gpt: ['清理脏分区表', '先读取本机主表和尾表，检查原厂保护区。下一步确认清空数据后才会写入。'],
       }};
       $('prep-title').textContent = heads[app.mode][0];
@@ -2145,11 +2163,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           actBtn.disabled = app.winDrvBusy;
           actBtn.classList.remove('hidden');
           nextBlockReason = isMissing ? '请先一键安装 9008 WinUSB 驱动' : '请先一键切换 WinUSB 驱动';
-        }} else if (!fhVal && (!unlocked || app.mode === 'restore_android' || app.mode === 'clean_gpt')) {{
+        }} else if (!fhVal && (!unlocked || app.mode === 'restore_android' || isCleanup())) {{
           txt.textContent = '当前只需做这一步：选取 prog_firehose_ddr.elf 高通引导文件（或点下方从线刷包目录导入）。';
           dot.textContent = '1';
           nextBlockReason = '请先选取高通引导文件';
-        }} else if (app.mode === 'clean_gpt') {{
+        }} else if (isCleanup()) {{
           stepReady = canBackup;
           nextBlockReason = '等待平板进入 9008 模式…';
           txt.textContent = canBackup ? '已连接。点击下方按钮读取本机分区表。' : nextBlockReason;
@@ -2231,7 +2249,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const fhVal = $('inp-firehose').value.trim();
       const unlockedFastbootOnly = app.mode === 'tablet_installer' && unlocked && !fhVal;
       const need9008 = (app.mode === 'tablet_installer' && !unlockedFastbootOnly)
-        || app.mode === 'restore_android' || app.mode === 'clean_gpt';
+        || app.mode === 'restore_android' || isCleanup();
       const radar = $('edl-radar-run');
       const rTxt = $('edl-radar-run-text');
       const btn = $('btn-next');
@@ -2239,6 +2257,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
       // While a job is actively running or just succeeded (tablet rebooting!), freeze 9008 warning radar
       if (app.jobRunning) {{
+        if (app.mode === 'clean_slot') $('slot-picker').querySelectorAll('input,button').forEach(el => el.disabled = true);
         radar.classList.add('hidden');
         btn.classList.add('hidden');
         $('btn-cancel-job').classList.remove('hidden');
@@ -2263,10 +2282,20 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         pc_install: '开始打包并刷入平板',
         update_macos: '开始 1 分钟无损升级',
         restore_android: '开始还原原厂安卓',
+        clean_slot: '核对清理范围…',
         clean_gpt: '清理脏分区表',
       }};
 
       radar.classList.toggle('hidden', !need9008);
+      if (app.mode === 'clean_slot' && !app.targetSlot && !app.partitionNumbers.length) {{
+        btn.disabled = true;
+        btn.classList.remove('ready-pulse');
+        btn.textContent = '请选择清理项';
+        const scan = app.cleanPreview?.slot_scan;
+        const available = scan ? [...scan.slots, ...scan.extras].some(item => !item.blocked) : false;
+        hint.textContent = !scan ? '请先返回上一步完成只读检测' : (available ? '请选择分区表项或引导' : '没有可清理的分区或引导');
+        return;
+      }}
       if (app.mode !== 'update_macos' && (need9008 || fhVal) && !firehoseReady(fhVal)) {{
         btn.disabled = true;
         btn.classList.remove('ready-pulse');
@@ -2387,7 +2416,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       updateLayoutPreview();
     }}
 
+    function isCleanup() {{
+      return app.mode === 'clean_gpt' || app.mode === 'clean_slot';
+    }}
+
     function collectConfig() {{
+      if (app.mode === 'clean_slot') {{
+        return {{ mode: app.mode, firehose_path: $('inp-firehose').value.trim(),
+          preview_id: app.cleanPreview?.job_id, target_slot: app.targetSlot, partition_numbers: app.partitionNumbers }};
+      }}
       if (app.mode === 'clean_gpt') {{
         return {{ mode: app.mode, firehose_path: $('inp-firehose').value.trim(), preview_id: app.cleanPreview?.job_id }};
       }}
@@ -2426,6 +2463,55 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       return String(s).replace(/[&<>"']/g, (c) => ({{ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }}[c]));
     }}
 
+    function slotScope() {{
+      const extras = app.cleanPreview?.slot_scan?.extras || [];
+      const selected = extras.filter(p => app.partitionNumbers.includes(p.number));
+      const boot = app.targetSlot ? '将 ' + app.targetSlot.toUpperCase() + ' 槽标为不可启动并清空引导' : '保留 A、B 槽引导';
+      if (!selected.length) return app.targetSlot ? '仅' + boot : '请选择分区表项或引导';
+      const names = selected.map(p => p.name + '（' + p.size + '）').join('、');
+      return '移除 ' + names + ' 分区表项，' + boot;
+    }}
+
+    function renderSlotPicker() {{
+      const scan = app.cleanPreview?.slot_scan;
+      if (!scan) {{
+        $('slot-options').innerHTML = '';
+        $('slot-partitions').innerHTML = '<p class="hint">尚未读取本机分区表与引导，请返回上一步检测。</p>';
+        return;
+      }}
+      $('slot-options').innerHTML = scan.slots.map(item => {{
+        const status = item.unbootable ? '已标记不可启动' : (item.successful ? '有启动成功记录' : '无启动成功记录');
+        const selected = item.slot === app.targetSlot;
+        const badge = item.slot === scan.current ? ' · 当前' : '';
+        return '<button type="button" class="choice-card' + (selected ? ' selected' : '') +
+          '" data-slot="' + item.slot + '" aria-pressed="' + selected + '"' + (item.blocked ? ' disabled' : '') +
+          '><h3>' + item.slot.toUpperCase() + ' 槽' + badge + '</h3><p>' +
+          escapeHtml(item.label + ' · ' + status) + '</p><p>' +
+          escapeHtml(item.blocked || (selected ? '已选清空引导' : '点击清空引导')) + '</p></button>';
+      }}).join('');
+      $('slot-partitions').innerHTML = scan.extras.map(part => {{
+        const name = escapeHtml(part.name + ' · ' + part.size);
+        if (part.blocked) return '<p class="hint">' + name + ' · ' + escapeHtml(part.blocked) + '，保留</p>';
+        const label = part.label ? ' · ' + escapeHtml(part.label) : '';
+        return '<label class="check-label"><input type="checkbox" value="' + part.number + '"' +
+          (app.partitionNumbers.includes(part.number) ? ' checked' : '') +
+          '><span>' + name + label + '</span></label>';
+      }}).join('') || '<p class="hint">没有额外分区</p>';
+    }}
+
+    $('slot-options').addEventListener('click', (event) => {{
+      const btn = event.target.closest('button[data-slot]');
+      if (!btn || btn.disabled || app.jobRunning || app.jobDone) return;
+      app.targetSlot = app.targetSlot === btn.dataset.slot ? '' : btn.dataset.slot;
+      renderReview();
+      updateRunGate();
+    }});
+    $('slot-partitions').addEventListener('change', () => {{
+      app.partitionNumbers = Array.from($('slot-partitions').querySelectorAll('input:checked'), el => Number(el.value));
+      renderReview();
+      updateRunGate();
+    }});
+
     function renderReview() {{
       const cfg = collectConfig();
       const unlockedFastbootOnly = cfg.mode === 'tablet_installer' && cfg.unlocked_bl && !cfg.firehose_path;
@@ -2436,10 +2522,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         pc_install: ['准备就绪 · 电脑端打包并直刷', '将按你设定的空间比例组装全部镜像并通过安全体检。'],
         update_macos: ['准备就绪 · 1 分钟无损升级 macOS', '旧版会自动留存，启动异常自动回滚。'],
         restore_android: ['准备就绪 · 1 分钟还原原厂安卓', '写回后自动逐字节回读核对 SHA-256。'],
-        clean_gpt: ['恢复原厂 16 分区布局', app.cleanPreview?.summary],
+        clean_slot: ['选择要移除的分区表项或备用引导', '移除分区表项仅释放为未分配空闲区（不会自动扩容安卓或 macOS，需重新分区或新建分区后方可使用）。安卓数据区与现役 macOS 套件受保护。'],
+        clean_gpt: ['恢复原厂 16 分区布局', app.cleanPreview?.summary || '请先返回上一步读取本机分区表。'],
       }};
       $('run-title').textContent = titles[cfg.mode][0];
       $('run-desc').textContent = titles[cfg.mode][1];
+      if (cfg.mode === 'clean_slot' && app.jobDone) {{
+        $('run-title').textContent = '清理完成';
+        $('run-desc').textContent = '双槽引导及原始分区表已保存在电脑上。';
+      }}
       const nextPreview = $('tablet-next-preview');
       nextPreview.classList.toggle('hidden', cfg.mode !== 'tablet_installer');
       if (cfg.mode === 'tablet_installer') {{
@@ -2449,14 +2540,20 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           : '<strong>6 秒刷入后会发生什么？</strong><br>平板自动重启约 16 秒后，屏幕直接进入 3K 中文触控界面：自动读取本机固件 → 点选双/三/单系统并调比例 → 连 Wi-Fi 全自动装齐！';
       }}
 
-      const items = cfg.mode === 'clean_gpt' ? [
-        ['写入范围', '仅主表和尾表，保留当前引导'],
+      const showSlots = cfg.mode === 'clean_slot' && !app.jobDone && Boolean(app.cleanPreview?.slot_scan);
+      $('slot-picker').classList.toggle('hidden', !showSlots);
+      if (showSlots) renderSlotPicker();
+      const items = cfg.mode === 'clean_slot' ? [
+        ['清理范围', slotScope()],
+        ['双槽引导及分区表备份', app.cleanPreview?.out_dir || '（尚未读取）'],
+      ] : cfg.mode === 'clean_gpt' ? [
+        ['写入范围', '仅主表和尾表，保留当前引导（若当前为单系统 macOS 引导，清理后请接着走「恢复原厂安卓系统」写回原厂 boot，或直接刷入触控安装器）'],
         ['数据影响', '安卓用户数据可能丢失，macOS、Linux、共享盘及其他额外分区将被移除。'],
-        ['原表诊断备份', app.cleanPreview.out_dir],
+        ['原表诊断备份', app.cleanPreview?.out_dir || '（尚未读取）'],
       ] : [
         ['绿锁签名密钥', cfg.unlocked_bl ? (cfg.firehose_path ? '已解锁 Bootloader（9008 6 秒直刷）' : '已解锁 Bootloader（制备镜像，手动 Fastboot）') : '内置公开 AOSP 密钥（免下载）'],
       ];
-      if (cfg.mode !== 'update_macos' && cfg.mode !== 'clean_gpt') {{
+      if (cfg.mode !== 'update_macos' && !isCleanup()) {{
         items.push(['目标槽位', cfg.slot.toUpperCase() + ' 槽']);
         items.push(['原厂引导备份', cfg.stock_boot || (unlockedFastbootOnly ? '（未选，制备镜像可留空）' : '（未选，请返回上一步）')]);
       }}
@@ -2669,6 +2766,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           $('job-banner').classList.remove('hidden');
           $('job-banner').textContent = '无法启动任务：' + err.message;
         }}
+        if (action === 'clean_slot') renderSlotPicker();
         if (action !== 'update_macos' && cfg.firehose_path) checkFirehose();
         updateCoachBanners();
       }}
@@ -2693,7 +2791,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             msg.classList.remove('hidden', 'ok', 'warn', 'danger');
             if (data.status === 'done') {{
               msg.classList.add('ok');
-              if (app.mode === 'clean_gpt') {{
+              if (isCleanup()) {{
                 app.cleanPreview = data;
                 goStepIndex(app.stepIdx + 1);
                 return;
@@ -2740,7 +2838,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               app.lastOutDir = data.out_dir;
               $('btn-open-out').classList.remove('hidden');
             }}
-            if (app.mode === 'clean_gpt') {{
+            if (app.mode === 'clean_gpt' || (app.mode === 'clean_slot' && app.partitionNumbers.length)) {{
               $('inp-gpt0').value = '';
               $('inp-gpt0-bak').value = '';
             }}
@@ -2753,6 +2851,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             banner.classList.add('danger');
             banner.innerHTML = `<strong>执行未完成</strong><br>${{escapeHtml(data.error || '请展开下方日志查看详情。')}}`;
           }}
+          if (app.mode === 'clean_slot' && !app.jobDone) renderSlotPicker();
           updateCoachBanners();
         }}
       }} catch (_e) {{}}
@@ -2765,9 +2864,17 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const clean = action === 'clean_gpt';
       $('clean-gpt-note').classList.toggle('hidden', !clean);
       $('clean-gpt-note').textContent = clean
-        ? app.cleanPreview.summary + '安卓用户数据可能丢失，macOS、Linux 和共享分区将被移除。分区表备份只用于诊断。' : '';
+        ? (app.cleanPreview?.summary || '') + '安卓用户数据可能丢失，macOS、Linux 和共享分区将被移除。若当前为单系统 macOS 引导，清理后需再走「恢复原厂安卓系统」写回原厂引导或刷入触控安装器。分区表备份只用于诊断。' : '';
       $('confirm-scope').textContent = clean ? '我已备份个人资料，确认可清空数据并重建分区表' : '我已核对上方摘要，确认开始本次操作';
       $('btn-dlg-ok').textContent = clean ? '确认清理分区表' : '确认开始';
+      if (action === 'clean_slot') {{
+        $('clean-gpt-note').classList.remove('hidden');
+        $('clean-gpt-note').textContent = slotScope() + '。' +
+          (app.partitionNumbers.length ? '所选分区的数据将无法访问，原空间转为未分配空闲区（不会自动扩容安卓或 macOS，需重新分区或新建分区后方可使用）。启动菜单可能仍显示旧条目。' : '') +
+          (app.targetSlot ? '该槽将在 LUN4 分区表中标记为不可启动并清空引导，依赖该槽的系统将无法启动。' : '');
+        $('confirm-scope').textContent = '我已核对以上清理范围';
+        $('btn-dlg-ok').textContent = '确认清理所选项';
+      }}
       document.querySelectorAll('.confirm-chk').forEach((c) => {{ c.checked = false; }});
       $('btn-dlg-ok').disabled = true;
       $('dlg-confirm').showModal();
@@ -2925,8 +3032,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         }} else {{
           openConfirmDialog(app.mode);
         }}
-      }} else if (app.mode === 'clean_gpt') {{
-        startJob('preview_clean_gpt', {{ dry_run: false }}, {{ inlineBackup: true }});
+      }} else if (isCleanup()) {{
+        startJob(app.mode === 'clean_slot' ? 'preview_clean_slot' : 'preview_clean_gpt', {{ dry_run: false }}, {{ inlineBackup: true }});
       }} else {{
         goStepIndex(app.stepIdx + 1);
       }}
@@ -3124,7 +3231,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     $('btn-dlg-ok').addEventListener('click', () => {{
       $('dlg-confirm').close();
       const action = app.pendingAction || app.mode;
-      startJob(action, {{ dry_run: false, confirm_flash: true, confirm_erase: action === 'clean_gpt' }});
+      startJob(action, {{ dry_run: false, confirm_flash: true, confirm_erase: isCleanup(),
+        confirm_root: action === 'clean_slot' && app.partitionNumbers.length > 0 }});
     }});
 
     $('btn-cancel-job').addEventListener('click', async () => {{
@@ -3181,11 +3289,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     $('btn-tools-close').addEventListener('click', () => $('dlg-tools').close());
     $('btn-tool-toolkit').addEventListener('click', () => {{
       $('dlg-tools').close();
+      if (isCleanup() && !app.cleanPreview) app.mode = 'tablet_installer';
       goStepIndex(currentFlow().length - 1);
       startJob('sync_toolkit', {{ ssh_host: $('inp-tool-ssh').value.trim(), dry_run: false }});
     }});
     $('btn-tool-blackbox').addEventListener('click', () => {{
       $('dlg-tools').close();
+      if (isCleanup() && !app.cleanPreview) app.mode = 'tablet_installer';
       goStepIndex(currentFlow().length - 1);
       startJob('blackbox_logs', {{ ssh_host: $('inp-tool-ssh').value.trim(), dry_run: false }});
     }});

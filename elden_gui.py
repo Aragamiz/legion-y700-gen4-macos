@@ -632,6 +632,7 @@ class JobRecord:
         self.error = ""
         self.out_dir = ""
         self.gpt_digest = ""
+        self.slot_scan = None
         self.cancelled = False
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
@@ -848,7 +849,7 @@ class WizardController:
 
     def start_job(self, action: str, cfg: dict[str, Any]) -> str:
         uses_loader = action in ("backup_9008", "tablet_installer", "pc_install", "restore_android",
-                                 "preview_clean_gpt", "clean_gpt")
+                                 "preview_clean_gpt", "clean_gpt", "preview_clean_slot", "clean_slot")
         if uses_loader and "firehose_path" in cfg:
             loader = str(cfg.get("firehose_path") or "").strip()
             if loader:
@@ -887,6 +888,8 @@ class WizardController:
         try:
             if job.action == "backup_9008":
                 self._exec_backup_9008(job, cfg, dry_run=dry_run)
+            elif job.action in ("preview_clean_slot", "clean_slot"):
+                self._exec_clean_slot(job, cfg, dry_run=dry_run)
             elif job.action in ("preview_clean_gpt", "clean_gpt"):
                 self._exec_clean_gpt(job, cfg, dry_run=dry_run)
             elif job.action == "tablet_installer":
@@ -943,6 +946,45 @@ class WizardController:
         else:
             job.summary = "已预览只读备份步骤。" if dry_run else f"已备份当前 {self.state.slot.upper()} 槽引导和分区表，文件已填入表单。{bdir}"
 
+    def _exec_clean_slot(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        from elden_wizard import slot_cleanup
+
+        if dry_run:
+            job.summary = "预演流程：备份两槽引导和分区表，选择目标，复核设备后清理并回读。"
+            job.log(job.summary)
+            return
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=False)
+        qdl = _resolve_qdl_executable()
+        if job.action == "preview_clean_slot":
+            folder = backup.new_backup_dir(self.work_dir)
+            job.out_dir = str(folder)
+            job.set_progress(20, "正在只读备份分区表和 A、B 两槽完整引导…")
+            slot_cleanup.read_device(folder, fh, qdl, job.run_subproc)
+            job.set_progress(80, "正在识别槽位和引导指向的分区…")
+            job.slot_scan = slot_cleanup.inspect_backup(folder)
+            job.summary = "已备份两槽引导和分区表。请选择要移除的分区表项或要清空的引导。"
+            return
+
+        preview = self.jobs.get(cfg.get("preview_id"))
+        if (not preview or preview.action != "preview_clean_slot" or preview.status != "done"
+                or not preview.slot_scan or cfg.get("confirm_flash") is not True
+                or cfg.get("confirm_erase") is not True):
+            raise ValueError("请先检测分区和引导并确认清理范围。")
+        numbers = cfg.get("partition_numbers", [])
+        if not isinstance(numbers, list) or any(type(number) is not int for number in numbers):
+            raise ValueError("分区选择无效，请重新检测。")
+        if numbers and cfg.get("confirm_root") is not True:
+            raise ValueError("请确认要移除的分区表项。")
+        job.out_dir = preview.out_dir
+        job.log(f"原始双槽引导和分区表备份：{job.out_dir}")
+        job.set_progress(35, "正在核对两槽引导、分区表和写入范围…")
+        job.summary = slot_cleanup.execute(
+            Path(job.out_dir), preview.slot_scan, cfg.get("target_slot"), numbers,
+            config=DEFAULT_CONFIG, qdl=qdl, firehose=fh, run=job.run_subproc,
+        )
+        if numbers:
+            self.update_state({"gpt_main0": "", "gpt_backup0": ""})
+
     def _exec_clean_gpt(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         import elden_gpt_carve as gpt
         import elden_restore
@@ -990,7 +1032,10 @@ class WizardController:
                 run=job.run_subproc, clean_source=(primary, tail),
             )
         self.update_state({"gpt_main0": "", "gpt_backup0": ""})
-        job.summary = "已恢复原厂 16 分区布局，主表和尾表回读一致。平板保留在 9008 模式。原始分区表已备份。"
+        job.summary = (
+            "已恢复原厂 16 分区布局，主表和尾表回读一致。平板保留在 9008 模式。"
+            "若原为单系统 macOS 引导，请接着走「恢复原厂安卓系统」写回原厂 boot，或直接刷入触控安装器。原始分区表已备份。"
+        )
 
     def _exec_tablet_installer(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         slot = cfg.get("slot", "a")
@@ -1575,6 +1620,7 @@ def create_gui_server(
                         "lines": slice_lines,
                         "next_idx": next_idx,
                         "summary": job.summary,
+                        "slot_scan": job.slot_scan,
                         "error": job.error,
                         "out_dir": job.out_dir,
                     }

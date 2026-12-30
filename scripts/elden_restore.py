@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import json
 import os
@@ -67,6 +68,37 @@ def stage_clean_gpt(stage: Path, primary: bytes, backup: bytes) -> Path:
     return xml
 
 
+def stage_slot_cleanup(stage: Path, slot: str | None, gpt4: Path,
+                       tables: tuple[bytes, bytes] | None,
+                       lun4_tables: tuple[bytes, bytes, dict] | None = None) -> Path:
+    root = ET.Element("data")
+    if slot:
+        from elden_boot_image import BOOT_PARTITION_BYTES
+
+        if lun4_tables is not None:
+            p4, b4, meta4 = lun4_tables
+            gpt.validate_lun4_backup_gpt(p4, b4)
+            bak4 = stage / "gpt_backup4_unbootable.bin"
+            pri4 = stage / "gpt_main4_unbootable.bin"
+            bak4.write_bytes(b4)
+            pri4.write_bytes(p4)
+            # Mark target slot unbootable in LUN4 backup+primary GPT BEFORE zeroing boot_{slot}.
+            _program(root, "BackupGPT4", bak4, 4, meta4["backup_gpt4_start_lba"], meta4["backup_gpt4_num_sectors"])
+            _program(root, "PrimaryGPT4", pri4, 4, 0, 6)
+
+        target = gpt.resolve_lun4_boot_geometry(slot=slot, gpt4_path=gpt4)
+        blank = stage / f"boot_{slot}.img"
+        with blank.open("wb") as stream:
+            stream.truncate(BOOT_PARTITION_BYTES)
+        _program(root, target["label"], blank, 4, target["start_sector"], target["num_sectors"])
+    if tables:
+        _stage_gpt(root, stage, *tables)
+    xml = stage / "clean_slot.xml"
+    ET.indent(root)
+    ET.ElementTree(root).write(xml, encoding="utf-8", xml_declaration=True)
+    return xml
+
+
 def stage_plan(stage: Path, slot: str, stock_boot: Path, gpt4: Path | None,
                primary: Path | None, backup: Path | None, boot_start: int | None = None) -> Path:
     if boot_start is None or gpt4 is not None:
@@ -91,7 +123,8 @@ def stage_plan(stage: Path, slot: str, stock_boot: Path, gpt4: Path | None,
 
 def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
                  serial: str, flash: bool, run, gpt4: Path | None = None,
-                 clean_source: tuple[bytes, bytes] | None = None) -> None:
+                 clean_source: tuple[bytes, bytes] | None = None,
+                 recheck_slot: Callable[[], None] | None = None) -> None:
     stage = xml.parent
     targets = ET.parse(xml).findall("program")
     verify = [sys.executable, str(SCRIPTS / "verify_release.py"), "--config", str(config),
@@ -99,7 +132,7 @@ def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
     if clean_source is not None:
         if [item.get("label") for item in targets] != ["BackupGPT", "PrimaryGPT"]:
             raise ValueError("清理任务只能写入本机 LUN0 尾表和主表。")
-    else:
+    elif any(item.get("label") in ("boot_a", "boot_b") for item in targets):
         verify.append("--allow-boot-a")
     if gpt4:
         verify.extend(["--gpt4", str(gpt4)])
@@ -113,7 +146,7 @@ def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
 
     loader = stage_firehose_for_qdl(firehose, stage, dry_run=False)
     args = ["-s", "ufs"]
-    if clean_source is not None:
+    if clean_source is not None or recheck_slot is not None:
         args.append("-R")
     if serial:
         args.extend(["-S", serial])
@@ -135,6 +168,8 @@ def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
             live = read_lun0_pair(Path(tmp), stage / loader, qdl, run)
         if live != clean_source:
             raise ValueError("本机分区表与确认页不符，请返回重新读取。")
+    if recheck_slot is not None:
+        recheck_slot()
     # qdl -n can create dummy readbacks. Only files produced by this write count.
     for path in readbacks:
         path.unlink(missing_ok=True)

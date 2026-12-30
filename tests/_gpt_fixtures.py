@@ -173,13 +173,30 @@ def build_synthetic_lun4_gpt(boot_a_start: int = 113318, boot_b_start: int = 200
     return bytes(mbr) + hdr + bytes(entries)
 
 
-def make_gpt4(path: Path, active: str, *, boot_a_start: int = 113318, unbootable: bool = False) -> None:
+def make_lun4_backup_from_primary(primary: bytes) -> bytes:
+    """Build a matching 5-sector LUN4 backup GPT blob from a valid 6-sector primary GPT."""
+    sec = 4096
+    entries = primary[2 * sec : 6 * sec]
+    hdr = bytearray(primary[sec : sec + 92])
+    current, backup, _first, last = struct.unpack_from("<QQQQ", hdr, 24)
+    struct.pack_into("<QQ", hdr, 24, backup, current)
+    struct.pack_into("<Q", hdr, 72, last + 1)
+    struct.pack_into("<I", hdr, 16, 0)
+    struct.pack_into("<I", hdr, 16, _crc32(bytes(hdr)))
+    return entries + bytes(hdr).ljust(sec, b"\x00")
+
+
+def make_gpt4(path: Path, active: str, *, boot_a_start: int = 113318, unbootable: bool = False,
+              inactive_flags: int = 0x3B, backup_path: Path | None = None) -> None:
     """Write a synthetic LUN4 GPT with active slot flags and updated header/entry CRC32."""
     buf = bytearray(build_synthetic_lun4_gpt(boot_a_start, 213318))
     for idx, slot in enumerate(("a", "b")):
-        flags = (0xB7 if unbootable else 0x7F) if active == slot else 0x3B
+        flags = (0xB7 if unbootable else 0x7F) if active == slot else inactive_flags
         struct.pack_into("<Q", buf, 8192 + idx * 128 + 48, flags << 48)
     struct.pack_into("<I", buf, 4096 + 88, _crc32(bytes(buf[8192:])))
     struct.pack_into("<I", buf, 4096 + 16, 0)
     struct.pack_into("<I", buf, 4096 + 16, _crc32(bytes(buf[4096 : 4096 + 92])))
-    path.write_bytes(buf)
+    raw = bytes(buf)
+    path.write_bytes(raw)
+    if backup_path is not None:
+        backup_path.write_bytes(make_lun4_backup_from_primary(raw))

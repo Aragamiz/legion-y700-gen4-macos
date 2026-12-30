@@ -215,25 +215,43 @@ def new_backup_dir(work_dir: Path) -> Path:
 
 def read_lun0_pair(directory: Path, firehose: Path, qdl: str, run) -> tuple[bytes, bytes]:
     """Ask the programmer for the physical end, independent of the primary's backup LBA."""
+    return _read_lun_gpt_pair(directory, 0, "gpt_main0.bin", "gpt_backup0.bin", "read_lun0.xml", firehose, qdl, run)
+
+
+def read_lun4_pair(directory: Path, firehose: Path, qdl: str, run) -> tuple[bytes, bytes]:
+    """Read both primary (LBA 0..5) and physical tail (5 sectors) GPT blobs from LUN4."""
+    return _read_lun_gpt_pair(directory, 4, "gpt_main4.bin", "gpt_backup4.bin", "read_lun4.xml", firehose, qdl, run)
+
+
+def _read_lun_gpt_pair(
+    directory: Path,
+    lun: int,
+    main_name: str,
+    backup_name: str,
+    xml_name: str,
+    firehose: Path,
+    qdl: str,
+    run,
+) -> tuple[bytes, bytes]:
     root = ET.Element("data")
     for label, name, start, count in (
-        ("PrimaryGPT", "gpt_main0.bin", "0", 6),
-        ("BackupGPT", "gpt_backup0.bin", "NUM_DISK_SECTORS-5.", 5),
+        ("PrimaryGPT", main_name, "0", 6),
+        ("BackupGPT", backup_name, "NUM_DISK_SECTORS-5.", 5),
     ):
         ET.SubElement(root, "read", label=label, filename=name, file_sector_offset="0",
-                      SECTOR_SIZE_IN_BYTES=str(gpt.SECTOR_SIZE), physical_partition_number="0",
+                      SECTOR_SIZE_IN_BYTES=str(gpt.SECTOR_SIZE), physical_partition_number=str(lun),
                       start_sector=start, num_partition_sectors=str(count))
-    xml = directory / "read_lun0.xml"
+    xml = directory / xml_name
     ET.ElementTree(root).write(xml, encoding="utf-8", xml_declaration=True)
     loader = stage_firehose_for_qdl(firehose, directory, dry_run=False)
     try:
         run([qdl, "-R", "-s", "ufs", loader, xml.name], cwd=directory)
     finally:
         (directory / loader).unlink(missing_ok=True)
-    main = (directory / "gpt_main0.bin").read_bytes()
-    tail = (directory / "gpt_backup0.bin").read_bytes()
+    main = (directory / main_name).read_bytes()
+    tail = (directory / backup_name).read_bytes()
     if len(main) != gpt.PRIMARY_GPT_BYTES or len(tail) != gpt.BACKUP_GPT_BYTES:
-        raise ValueError("未能完整读取本机主表和尾表，请重新备份。")
+        raise ValueError(f"未能完整读取本机 LUN{lun} 主表和尾表，请重新备份。")
     return main, tail
 
 

@@ -1980,3 +1980,16 @@ guards = [
   "tools/EldenVoice/tests/HoldTests.swift::token:VoiceFold.duration == 0.28",
   "tools/EldenVoice/tests/run.sh::token:tests/WindowTests.swift",
 ]
+
+[[pitfalls]]
+id = 147
+workspace_ids = []
+severity = "P0"
+subsystem = "wizard_slot_cleanup"
+summary = "A/B boot selection cannot establish storage ownership. Allow independent partition selection with a shared boot. Protect the current boot, userdata and shared partitions, then recheck both boot images and GPTs before writing."
+enforcement = "automated_guard"
+guards = [
+  "test_elden_gui_and_bundled_key.py::test_single_slot_cleanup_rechecks_both_boot_images_and_preserves_userdata",
+  "test_elden_gui_and_bundled_key.py::test_triple_boot_cleanup_without_erasing_a_slot",
+  "scripts/elden_wizard/slot_cleanup.py::inspect_backup",
+]

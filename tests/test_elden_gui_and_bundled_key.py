@@ -138,8 +138,14 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn('id="btn-import-rom-dir"', html)
         self.assertIn("updateRunGate", html)
         self.assertNotIn("step-chip", html)  # Sidebar progress timeline must NOT be clickable jump tabs
+        self.assertIn('data-mode="clean_slot"', html)
         self.assertIn('data-mode="clean_gpt"', html)
         self.assertIn("preview_clean_gpt", html)
+        self.assertIn("app.cleanPreview?.slot_scan", html)
+        self.assertIn("if (isCleanup() && !app.cleanPreview) app.mode = 'tablet_installer'", html)
+        self.assertIn("单系统 macOS 引导", html)
+        self.assertNotIn("回收分区", html)
+        self.assertNotIn("空间已释放", html)
         self.assertIn(self.token, html)
 
     def test_boot_image_classifier_and_cache_cleanup_preserves_backups(self) -> None:
@@ -433,6 +439,8 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
     def test_dry_run_jobs_complete_cleanly(self) -> None:
         for action, extra in (
             ("backup_9008", {"slot": "a"}),
+            ("preview_clean_slot", {}),
+            ("clean_slot", {}),
             ("preview_clean_gpt", {}),
             ("clean_gpt", {"confirm_flash": True, "confirm_erase": True}),
             ("update_macos", {"ota_channel": "dbg3", "ssh_host": "user@tablet.local"}),
@@ -484,6 +492,367 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
                 return st
             time.sleep(0.05)
         self.fail(f"job {action} timed out")
+
+    def test_single_slot_cleanup_rechecks_both_boot_images_and_preserves_userdata(self):
+        import shutil
+        import struct
+        import subprocess
+        import xml.etree.ElementTree as ET
+        from unittest import mock
+        import elden_gpt_carve as gpt
+        from elden_boot_image import BOOT_PARTITION_BYTES
+        from _gpt_fixtures import make_gpt4, make_synthetic_android_v4_boot, make_synthetic_stock_lun0_gpt, overlapping_pair
+
+        carved = gpt.carve_lun0_gpt(make_synthetic_stock_lun0_gpt(), userdata_gib=64)
+        parts = gpt.inspect_lun0_gpt(carved["primary_blob"])["partitions"]
+
+        def custom_layout(entries):
+            offset = 18 * gpt.GPT_ENTRY_SIZE
+            entries[offset:offset + 16] = gpt.GUID_LINUX_FS.bytes_le
+            struct.pack_into("<72s", entries, offset + 56, "custom_system".encode("utf-16-le"))
+
+        source = overlapping_pair(carved, extend_to=parts[15]["last_lba"], edit=custom_layout)
+        loader = self.work_dir / "prog_firehose_ddr.elf"
+        loader.write_bytes(make_loader())
+        cfg = {"firehose_path": str(loader)}
+        gpt4 = self.work_dir / "table.bin"
+        gpt4_bak = self.work_dir / "table_bak.bin"
+        make_gpt4(gpt4, "a", backup_path=gpt4_bak)
+        boot, _ = make_synthetic_android_v4_boot()
+        commands = {"a": b"", "b": b"root=PARTLABEL=custom_system"}
+        events = []
+        writes = []
+        corrupt = False
+
+        def qdl(job, cmd, *, cwd=None):
+            if cmd[0] == sys.executable:
+                self.assertIn("--gpt4", cmd)
+                subprocess.run(cmd, check=True, capture_output=True)
+                events.append("verify")
+                return
+            self.assertIn("-R", cmd)
+            if cmd[-1] == "read_lun0.xml":
+                for entry, data in zip(ET.parse(cwd / cmd[-1]).getroot(), source):
+                    (cwd / entry.get("filename")).write_bytes(data)
+            elif cmd[-1] == "read_lun4.xml":
+                for entry, data in zip(ET.parse(cwd / cmd[-1]).getroot(), (gpt4.read_bytes(), gpt4_bak.read_bytes())):
+                    (cwd / entry.get("filename")).write_bytes(data)
+            elif "write" not in cmd:
+                self.assertEqual(cmd[-6:], ["read", "4/113318+24576", "boot_a.img",
+                                            "read", "4/213318+24576", "boot_b.img"])
+                for slot, args in commands.items():
+                    with (cwd / f"boot_{slot}.img").open("wb") as stream:
+                        if args is not None:
+                            stream.write(boot)
+                            stream.seek(44)
+                            stream.write(args)
+                        stream.truncate(BOOT_PARTITION_BYTES)
+                events.append("scan")
+            elif "-n" in cmd:
+                events.append("dry")
+            else:
+                self.assertEqual(events[-3:], ["verify", "dry", "scan"])
+                targets = []
+                for i in range(cmd.index("write"), len(cmd), 6):
+                    _, address, name, _, _, readback = cmd[i:i+6]
+                    targets.append((address, name))
+                    shutil.copyfile(cwd / name, cwd / readback)
+                    if name.startswith("boot"):
+                        with (cwd / name).open("rb") as image:
+                            self.assertTrue(all(block == bytes(len(block)) for block in iter(lambda: image.read(1 << 20), b"")))
+                    if corrupt:
+                        (cwd / readback).write_bytes(b"bad")
+                writes.append(targets)
+                if any(name == "gpt_main4_unbootable.bin" for _, name in targets):
+                    p4 = (cwd / "gpt_main4_unbootable.bin").read_bytes()
+                    b4 = (cwd / "gpt_backup4_unbootable.bin").read_bytes()
+                    info4 = gpt.validate_lun4_backup_gpt(p4, b4)
+                    st4 = gpt.boot_slot_status(info4["entries"])
+                    cleared = next(name[5] for _, name in targets if name.startswith("boot_"))
+                    self.assertTrue(st4[f"boot_{cleared}"]["unbootable"])
+                    self.assertFalse(st4[f"boot_{cleared}"]["active"])
+                    self.assertFalse(st4[f"boot_{cleared}"]["successful"])
+                if any(name == "gpt_main0.bin" for _, name in targets):
+                    main = (cwd / "gpt_main0.bin").read_bytes()
+                    tail = (cwd / "gpt_backup0.bin").read_bytes()
+                    info = gpt.inspect_lun0_gpt(main)
+                    gpt.validate_backup_gpt(main, tail, info)
+                    self.assertEqual(info["partitions"], parts[:18])
+                    self.assertEqual(main[8192:8192 + 18 * 128], source[0][8192:8192 + 18 * 128])
+
+        with mock.patch.object(gui.JobRecord, "run_subproc", qdl):
+            def scan():
+                result = self._run_job_to_completion("preview_clean_slot", cfg)
+                self.assertEqual(result["status"], "done", result)
+                return result
+
+            preview = scan()
+            self.assertEqual(events, ["scan"])
+            self.assertEqual(preview["slot_scan"]["extras"][-1]["candidate"], "b")
+            request = dict(cfg, preview_id=preview["job_id"], target_slot="b", confirm_flash=True, confirm_erase=True)
+            for changed in (dict(target_slot="a"), dict(confirm_erase=False), dict(partition_numbers=[19]),
+                            dict(partition_numbers=[16], confirm_root=True),
+                            dict(partition_numbers=[17], confirm_root=True)):
+                denied = self._run_job_to_completion("clean_slot", request | changed)
+                self.assertEqual(denied["status"], "error", denied)
+            # Legacy root_number parameter is removed and must not trigger partition deletion.
+            legacy_ignored = self._run_job_to_completion(
+                "clean_slot", dict(cfg, preview_id=preview["job_id"], confirm_flash=True, confirm_erase=True,
+                                   confirm_root=True, root_number=19),
+            )
+            self.assertEqual(legacy_ignored["status"], "error", legacy_ignored)
+            commands["a"] = b"root=PARTLABEL=custom_system"
+            stale = self._run_job_to_completion("clean_slot", request)
+            self.assertIn("已变化", stale["error"])
+            self.assertFalse(writes)
+            self.assertIsNone(scan()["slot_scan"]["extras"][-1]["candidate"])
+            commands["a"] = b""
+            # Bootable inactive slot B must update LUN4 BackupGPT4 + PrimaryGPT4 to unbootable BEFORE zeroing boot_b.
+            result = self._run_job_to_completion("clean_slot", request)
+            self.assertEqual(result["status"], "done", result)
+            self.assertIn("标记为不可启动", result["summary"])
+            self.assertEqual(writes[-1], [
+                ("4/999996", "gpt_backup4_unbootable.bin"),
+                ("4/0", "gpt_main4_unbootable.bin"),
+                ("4/213318", "boot_b.img"),
+            ])
+            result = self._run_job_to_completion("clean_slot", dict(request, partition_numbers=[19], confirm_root=True))
+            self.assertEqual(result["status"], "done", result)
+            self.assertIn("未分配空闲区", result["summary"])
+            self.assertNotIn("空间已释放", result["summary"])
+            tail = carved["layout"]["backup_gpt_start_lba"]
+            self.assertEqual(writes[-1], [
+                ("4/999996", "gpt_backup4_unbootable.bin"),
+                ("4/0", "gpt_main4_unbootable.bin"),
+                ("4/213318", "boot_b.img"),
+                (f"0/{tail}", "gpt_backup0.bin"),
+                ("0/0", "gpt_main0.bin"),
+            ])
+            self.assertEqual((Path(preview["out_dir"]) / "gpt_main0.bin").read_bytes(), source[0])
+            # Already-unbootable inactive slot B skips rewriting LUN4 GPT and only zeroes boot_b.
+            make_gpt4(gpt4, "a", inactive_flags=0x80, backup_path=gpt4_bak)
+            already_unbootable = scan()
+            res_unb = self._run_job_to_completion("clean_slot", dict(request, preview_id=already_unbootable["job_id"]))
+            self.assertEqual(res_unb["status"], "done", res_unb)
+            self.assertEqual(writes[-1], [("4/213318", "boot_b.img")])
+
+            make_gpt4(gpt4, "ambiguous", backup_path=gpt4_bak)
+            self.assertTrue(all(s["blocked"] for s in scan()["slot_scan"]["slots"]))
+            make_gpt4(gpt4, "b", backup_path=gpt4_bak)
+            commands["a"] = None
+            self.assertEqual(scan()["slot_scan"]["slots"][0]["label"], "空槽")
+            commands["a"] = b"root=PARTUUID=" + parts[18]["unique_guid"].encode()
+            commands["b"] = b""
+            inverse = scan()
+            self.assertEqual(inverse["slot_scan"]["extras"][-1]["candidate"], "a")
+            corrupt = True
+            failed = self._run_job_to_completion("clean_slot", dict(request, target_slot="a", preview_id=inverse["job_id"]))
+            self.assertIn("回读 SHA-256", failed["error"])
+            self.assertEqual(writes[-1], [
+                ("4/999996", "gpt_backup4_unbootable.bin"),
+                ("4/0", "gpt_main4_unbootable.bin"),
+                ("4/113318", "boot_a.img"),
+            ])
+
+    def test_triple_boot_cleanup_without_erasing_a_slot(self):
+        import shutil
+        import subprocess
+        import xml.etree.ElementTree as ET
+        from unittest import mock
+        import elden_gpt_carve as gpt
+        from elden_boot_image import BOOT_PARTITION_BYTES
+        from elden_wizard import slot_cleanup
+        from multiboot.boot_hook_elden import build_multiboot_boot_a
+        from multiboot.gpt_planner import carve_multiboot_gpt, MultiBootSizing
+        from _gpt_fixtures import (
+            make_gpt4, make_synthetic_android_v4_boot, make_synthetic_bootshim,
+            make_synthetic_stage0, make_synthetic_stock_lun0_gpt,
+        )
+
+        disk = carve_multiboot_gpt(
+            make_synthetic_stock_lun0_gpt(), ["android", "linux", "macos"],
+            sizing=MultiBootSizing(linux_gib=96, linux_split_data=True, shared_gib=16),
+        )
+        device = self.work_dir / "mock-device"
+        device.mkdir()
+        (device / "gpt_main0.bin").write_bytes(disk["primary_blob"])
+        (device / "gpt_backup0.bin").write_bytes(disk["backup_blob"])
+        make_gpt4(device / "gpt_main4.bin", "a", backup_path=device / "gpt_backup4.bin")
+        android = device / "android.img"
+        android.write_bytes(make_synthetic_android_v4_boot()[0])
+        build_multiboot_boot_a(
+            stage0_bytes=make_synthetic_stage0(), bootshim_uefi_bytes=make_synthetic_bootshim(),
+            out_path=device / "boot_a.img", android_boot_path=android, unsigned_avb=True,
+        )
+        with (device / "boot_b.img").open("wb") as stream:
+            stream.truncate(BOOT_PARTITION_BYTES)
+        loader = self.work_dir / "prog_firehose_ddr.elf"
+        loader.write_bytes(make_loader())
+        cfg = {"firehose_path": str(loader)}
+        original = gpt.inspect_lun0_gpt(disk["primary_blob"])["partitions"]
+        writes = []
+
+        def read_device(folder, firehose, qdl, run):
+            for path in device.glob("*"):
+                shutil.copyfile(path, folder / path.name)
+
+        def qdl(job, cmd, *, cwd=None):
+            if cmd[0] == sys.executable:
+                self.assertNotIn("--allow-boot-a", cmd)
+                xml = Path(cmd[cmd.index("--xml") + 1])
+                self.assertEqual([p.get("label") for p in ET.parse(xml).getroot()], ["BackupGPT", "PrimaryGPT"])
+                subprocess.run(cmd, check=True, capture_output=True)
+                return
+            self.assertIn("-R", cmd)
+            if "-n" in cmd:
+                return
+            self.assertEqual(cmd.count("write"), 2)
+            for i in range(cmd.index("write"), len(cmd), 6):
+                _, address, name, _, _, readback = cmd[i:i + 6]
+                self.assertTrue(address.startswith("0/"))
+                shutil.copyfile(cwd / name, cwd / readback)
+            main = (cwd / "gpt_main0.bin").read_bytes()
+            info = gpt.inspect_lun0_gpt(main)
+            gpt.validate_backup_gpt(main, (cwd / "gpt_backup0.bin").read_bytes(), info)
+            gpt.installed_partitions(info)
+            writes.append(info["partitions"])
+
+        with mock.patch.object(slot_cleanup, "read_device", read_device), mock.patch.object(gui.JobRecord, "run_subproc", qdl):
+            preview = self._run_job_to_completion("preview_clean_slot", cfg)
+            self.assertEqual(preview["status"], "done", preview)
+            scan = preview["slot_scan"]
+            self.assertIn("多系统", scan["slots"][0]["label"])
+            self.assertTrue(all(s["blocked"] for s in scan["slots"]))
+            extras_by_name = {p["name"]: p for p in scan["extras"]}
+            self.assertTrue(extras_by_name["macos"]["blocked"])
+            parts = {p["name"]: p["number"] for p in scan["extras"]}
+            request = dict(cfg, preview_id=preview["job_id"], confirm_flash=True, confirm_erase=True, confirm_root=True)
+            root = parts["linux_rootfs"]
+            for selection in ([], [root, parts["shared_data"]], [parts["macos_esp"]], [parts["macos"]], [root, 16]):
+                result = self._run_job_to_completion("clean_slot", dict(request, partition_numbers=selection))
+                self.assertEqual(result["status"], "error", result)
+            self.assertFalse(writes)
+            for selection in ([root], [root, parts["linux_data"]]):
+                result = self._run_job_to_completion("clean_slot", dict(request, partition_numbers=selection))
+                self.assertEqual(result["status"], "done", result)
+                self.assertEqual(writes[-1], [p for p in original if p["number"] not in selection])
+
+    def test_slot_cleanup_protects_macos_detects_dtb_bootargs_and_fails_fast_on_overlap(self):
+        import gzip
+        import struct
+        import xml.etree.ElementTree as ET
+        import elden_gpt_carve as gpt
+        from elden_boot_image import BOOT_PARTITION_BYTES
+        from elden_wizard import slot_cleanup
+        from multiboot.boot_hook_elden import build_multiboot_boot_a
+        from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt
+        from _gpt_fixtures import (
+            make_gpt4, make_synthetic_android_v4_boot, make_synthetic_bootshim,
+            make_synthetic_stage0, make_synthetic_stock_lun0_gpt, overlapping_pair,
+        )
+
+        def make_fdt(bootargs: str) -> bytes:
+            strings = b"bootargs\x00"
+            val = bootargs.encode("ascii") + b"\x00"
+            val_pad = val + b"\x00" * ((4 - len(val) % 4) % 4)
+            dt_struct = (
+                struct.pack(">I", 1) + b"\x00\x00\x00\x00"
+                + struct.pack(">I", 1) + b"chosen\x00\x00"
+                + struct.pack(">III", 3, len(val), 0) + val_pad
+                + struct.pack(">I", 2)
+                + struct.pack(">I", 2)
+                + struct.pack(">I", 9)
+            )
+            off_rsv = 40
+            rsv = b"\x00" * 16
+            off_struct = off_rsv + len(rsv)
+            off_strings = off_struct + len(dt_struct)
+            total = off_strings + len(strings)
+            hdr = struct.pack(">10I", 0xD00DFEED, total, off_struct, off_strings, off_rsv,
+                              17, 16, 0, len(strings), len(dt_struct))
+            return hdr + rsv + dt_struct + strings
+
+        # 1. Single-OS macOS boot MUST protect macos APFS partition; stock_android with esp+nvram MUST also protect macos.
+        carved = gpt.carve_lun0_gpt(make_synthetic_stock_lun0_gpt(), userdata_gib=64)
+        folder = self.work_dir / "single-macos"
+        folder.mkdir()
+        (folder / "gpt_main0.bin").write_bytes(carved["primary_blob"])
+        (folder / "gpt_backup0.bin").write_bytes(carved["backup_blob"])
+        make_gpt4(folder / "gpt_main4.bin", "a", backup_path=folder / "gpt_backup4.bin")
+        build_multiboot_boot_a(
+            stage0_bytes=make_synthetic_stage0(), bootshim_uefi_bytes=make_synthetic_bootshim(),
+            out_path=folder / "boot_a.img", android_boot_path=None, unsigned_avb=True,
+        )
+        with (folder / "boot_b.img").open("wb") as stream:
+            stream.truncate(BOOT_PARTITION_BYTES)
+        scan_single = slot_cleanup.inspect_backup(folder)
+        mac_single = next(p for p in scan_single["extras"] if p["name"] == "macos")
+        self.assertIn("单系统 macOS", mac_single["blocked"])
+
+        # Stock Android with macos_esp + macos_nvram present must still block standalone macos deletion (no 18-part lock).
+        stock_boot, _ = make_synthetic_android_v4_boot()
+        with (folder / "boot_a.img").open("wb") as stream:
+            stream.write(stock_boot)
+            stream.truncate(BOOT_PARTITION_BYTES)
+        scan_stock = slot_cleanup.inspect_backup(folder)
+        mac_stock = next(p for p in scan_stock["extras"] if p["name"] == "macos")
+        self.assertIn("macos_esp", mac_stock["blocked"])
+
+        # 2. Appended DTB /chosen/bootargs (after gzipped kernel) & verified #BOOTCONFIG protect active Linux root.
+        tri = carve_multiboot_gpt(
+            make_synthetic_stock_lun0_gpt(), ["android", "linux", "macos"],
+            sizing=MultiBootSizing(linux_gib=96),
+        )
+        dtb_dir = self.work_dir / "dtb-linux"
+        dtb_dir.mkdir()
+        (dtb_dir / "gpt_main0.bin").write_bytes(tri["primary_blob"])
+        (dtb_dir / "gpt_backup0.bin").write_bytes(tri["backup_blob"])
+        make_gpt4(dtb_dir / "gpt_main4.bin", "a", backup_path=dtb_dir / "gpt_backup4.bin")
+        fdt_blob = make_fdt("console=ttyMSM0 root=PARTLABEL=linux_rootfs rw")
+        gz_kernel = gzip.compress(b"FAKE_LINUX_IMAGE" * 64)
+        kernel_with_dtb = gz_kernel + b"\x00" * ((4 - len(gz_kernel) % 4) % 4) + fdt_blob
+        hdr = bytearray(4096)
+        struct.pack_into("<8sIIII16sI", hdr, 0, b"ANDROID!", len(kernel_with_dtb), 0, 0, 1584, b"\x00" * 16, 4)
+        with (dtb_dir / "boot_a.img").open("wb") as stream:
+            stream.write(hdr + kernel_with_dtb)
+            stream.truncate(BOOT_PARTITION_BYTES)
+        # Put bootconfig trailer on boot_b pointing to linux_rootfs as well to verify bootconfig parsing too.
+        bc_payload = b'kernel.root = "PARTLABEL=linux_rootfs"\n'
+        bc_trailer = struct.pack("<II", len(bc_payload), sum(bc_payload) & 0xFFFFFFFF) + b"#BOOTCONFIG\n"
+        ramdisk = b"INITRD" + bc_payload + bc_trailer
+        hdr_b = bytearray(4096)
+        struct.pack_into("<8sIIII16sI", hdr_b, 0, b"ANDROID!", 16, len(ramdisk), 0, 1584, b"\x00" * 16, 4)
+        with (dtb_dir / "boot_b.img").open("wb") as stream:
+            stream.write(hdr_b + b"K" * 16 + b"\x00" * (4096 - 16) + ramdisk)
+            stream.truncate(BOOT_PARTITION_BYTES)
+        scan_dtb = slot_cleanup.inspect_backup(dtb_dir)
+        linux_entry = next(p for p in scan_dtb["extras"] if p["name"] == "linux_rootfs")
+        self.assertEqual(linux_entry["blocked"], "两槽共用")
+        # Clear boot_b -> now only active slot A (via appended DTB) owns linux_rootfs -> still protected as 当前槽使用!
+        with (dtb_dir / "boot_b.img").open("wb") as stream:
+            stream.truncate(BOOT_PARTITION_BYTES)
+        scan_dtb_a = slot_cleanup.inspect_backup(dtb_dir)
+        linux_entry_a = next(p for p in scan_dtb_a["extras"] if p["name"] == "linux_rootfs")
+        self.assertEqual(linux_entry_a["blocked"], "当前槽使用")
+
+        # 3. Overlapping LUN0 GPT must fail fast right after read_lun0.xml without reading LUN4 or 192 MiB boot images.
+        ov_main, ov_tail = overlapping_pair(carved)
+        ov_dir = self.work_dir / "overlap-fast-fail"
+        ov_dir.mkdir()
+        loader = self.work_dir / "prog_firehose_ddr.elf"
+        loader.write_bytes(make_loader())
+        calls = []
+
+        def fake_run(cmd, *, cwd=None):
+            calls.append(cmd)
+            if cmd[-1] == "read_lun0.xml":
+                for entry, data in zip(ET.parse(cwd / cmd[-1]).getroot(), (ov_main, ov_tail)):
+                    (cwd / entry.get("filename")).write_bytes(data)
+
+        with self.assertRaisesRegex(gpt.PartitionOverlap, "清理脏分区表"):
+            slot_cleanup.read_device(ov_dir, loader, "qdl", fake_run)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][-1], "read_lun0.xml")
 
     def test_clean_gpt_preview_confirmation_and_verified_metadata_only(self):
         import shutil
