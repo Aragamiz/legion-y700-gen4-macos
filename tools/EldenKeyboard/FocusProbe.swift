@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 import ApplicationServices
+import Carbon
 import AppKit
 import Foundation
 
@@ -99,6 +100,63 @@ extension FocusElement {
 
 private struct FocusUnavailable: Error {}
 
+// AXSelectedText inserts at the caret or replaces the selection. Never read
+// the selection, replace the editor's whole AXValue or use the clipboard.
+enum CandidateInsertion {
+    case inserted, useKeyboard, retry
+
+    static func insert(_ text: String, into focus: InputFocus<AXUIElement>, chromium: Bool = false,
+                       replace: (AXUIElement, String) -> AXError) -> Self {
+        guard case .editor(let field, let secure) = focus else {
+            return chromium ? .retry : .useKeyboard
+        }
+        guard !secure else { return .retry }
+        // Electron may acknowledge AXSelectedText without updating the editor
+        // model. Send one Unicode key sequence instead of attempting both.
+        if chromium { return .useKeyboard }
+        switch replace(field, text) {
+        case .success: return .inserted
+        case .cannotComplete, .invalidUIElement:
+            // A timed-out write may have landed. Replaying it can duplicate text.
+            return .retry
+        default: return .useKeyboard
+        }
+    }
+
+    @MainActor private static var lastTarget: (app: NSRunningApplication, chromium: Bool)?
+
+    @MainActor static func insertAtCaret(_ text: String, target: NSRunningApplication) -> Self {
+        guard AXIsProcessTrusted() else { return .useKeyboard }
+        let pid = target.processIdentifier
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        // A manual keyboard can be used before the first background focus sample.
+        let chromium: Bool
+        if let cached = lastTarget, cached.app == target {
+            chromium = cached.chromium
+        } else {
+            chromium = WebAccessibility.hasChromiumFramework(target.bundleURL)
+                || (try? app.metadata("AXManualAccessibility") as? Bool) != nil
+            lastTarget = (target, chromium)
+        }
+        do {
+            guard let raw = try app.metadata(kAXFocusedUIElementAttribute) else {
+                return chromium ? .retry : .useKeyboard
+            }
+            let focus = try (raw as! AXUIElement).resolveFocus(chromium: chromium)
+            return insert(text, into: focus, chromium: chromium) { field, value in
+                guard (try? field.isSettable(kAXSelectedTextAttribute)) == true else {
+                    return .attributeUnsupported
+                }
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      !IsSecureEventInputEnabled() else { return .invalidUIElement }
+                AXUIElementSetMessagingTimeout(field, 0.25)
+                return AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, value as CFString)
+            }
+        } catch { return chromium ? .retry : .useKeyboard }
+    }
+}
+
 extension AXUIElement: FocusElement {
     func metadata(_ key: String) throws -> Any? {
         var value: CFTypeRef?
@@ -154,6 +212,7 @@ enum SpotlightPanel {
 // One instance per foreground app. The delegate allows only one check in flight.
 struct FocusProbe {
     private var web = WebAccessibility()
+    var isChromium: Bool { web.chromium }
 
     mutating func sample(_ pid: pid_t, bundle: URL?, auto: Bool) -> InputFocus<AXUIElement> {
         if auto, let search = SpotlightPanel.visibleOwner() {

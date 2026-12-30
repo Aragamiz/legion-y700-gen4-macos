@@ -33,8 +33,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "[1/2] Compiling EldenKeyboard v3.4 (Full 6-Row Mac Liquid Glass + Kernel Virtual HID)..."
-swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
-  "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/FocusPolicy.swift" "$SCRIPT_DIR/FocusProbe.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" \
+source "$SCRIPT_DIR/../TinyASR/native.sh"
+cp "$tiny_src/LICENSE" "$APP/Contents/Resources/TinyASR-LICENSE.txt"
+swiftc "${tiny_flags[@]}" -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
+  "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/FocusPolicy.swift" "$SCRIPT_DIR/FocusProbe.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" "$SCRIPT_DIR/DoubaoVoice.swift" "$SCRIPT_DIR/ShortcutPad.swift" "$SCRIPT_DIR/NumberPad.swift" \
   -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices -framework AVFoundation -framework IOKit \
   -o "$APP/Contents/MacOS/EldenKeyboard"
 
@@ -64,6 +66,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>26.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key><string>按住语音按钮时录音，使用 TinyASR 在本机转成文字。</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

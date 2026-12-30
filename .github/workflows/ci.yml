@@ -125,6 +125,8 @@ jobs:
           bash tools/EldenStatus/test_refresh_and_warmup.sh
           bash tools/EldenStatus/test_power_profiles.sh
           bash tools/EldenKeyboard/tests/run.sh
+          bash tools/EldenVoice/tests/run.sh
+          bash tools/TinyASR/tests/run.sh
           clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
             -framework Foundation -framework Metal -framework QuartzCore \
             tools/EldenBench/turnip_memoryless_ab.mm -o "$OUT/turnip_memoryless_ab"
@@ -133,6 +135,7 @@ jobs:
           if [ "${SDK_MAJOR:-0}" -ge 26 ]; then
             bash tools/EldenToolbox/build_elden_toolbox.sh --out "$OUT/EldenToolbox"
             bash tools/EldenKeyboard/build_elden_keyboard.sh --out "$OUT/EldenKeyboard"
+            bash tools/EldenVoice/build_elden_voice.sh
             bash tools/EldenUnlock/build_elden_unlock.sh --out "$OUT/EldenUnlock"
           else
             echo "SDK < 26: running EldenUnlock host C++ ASan+UBSan unit tests (skipping macOS 26 Liquid Glass SwiftUI targets)"
