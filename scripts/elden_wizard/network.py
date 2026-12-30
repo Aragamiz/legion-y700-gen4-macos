@@ -18,7 +18,7 @@ from .console import c_yellow
 from .state import WizardState
 
 GITHUB_REPO = "chenyuhao0628/legion-y700-gen4-macos"
-DEFAULT_RELEASE_TAG = "v1.0.3-elden"
+DEFAULT_RELEASE_TAG = "v1.0.4-elden"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 
